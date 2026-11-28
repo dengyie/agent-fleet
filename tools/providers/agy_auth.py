@@ -416,7 +416,7 @@ class AgyAccountControl:
         adapter = AgyAdapter(command=config.get('command'), environment=config.get('environment'))
         argv = adapter.build_argv('account-auth-check')
         vendor = json.loads(argv[argv.index('--vendor-command') + 1])
-        env = self.accounts.environment(identifier, source)
+        vendor, env = self.accounts.launch_spec(identifier, vendor, source)
         workspace = self.accounts._directory(identifier) / 'auth-workspace'
         from tools.providers.agy_accounts import _directory
         _directory(workspace)

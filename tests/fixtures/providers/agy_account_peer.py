@@ -5,6 +5,15 @@ from pathlib import Path
 import sys
 
 profile = Path(os.environ['GEMINI_HOME'])
+args = sys.argv[1:]
+for flag, expected in (('--gemini-dir', str(profile)),
+                       ('--app-data-dir', 'antigravity-acp')):
+    assert args.count(flag) == 1 and args[args.index(flag) + 1] == expected
+assert not any(arg.split('=', 1)[0] in {'--gemini_dir', '--app_data_dir'} for arg in args)
+for index in reversed([args.index('--gemini-dir'), args.index('--app-data-dir')]):
+    del args[index:index + 2]
+with (profile/'fixture-launches.jsonl').open('a', encoding='utf-8') as stream:
+    stream.write(json.dumps({'method': 'launch', 'argv': args}, ensure_ascii=False) + '\n')
 credential = profile / 'fixture-credential.json'
 trace = profile / 'fixture-trace.jsonl'
 assert os.environ['SSH_CONNECTION'] == '127.0.0.1 0 127.0.0.1 0'

@@ -177,10 +177,23 @@ not a claim that credentials were cleared. A new token is an explicit attempt.
 
 Profiles use `SHA256(account_id)/profile` under the owned supervisor store,
 with POSIX private permissions or Windows private inheritable DACLs.
-`GEMINI_HOME` points there. Following T3, set `SSH_CONNECTION`,
-`AGY_ACP_FORCE_FILE_STORAGE=1` and disable CLI auto-update. Child environments
-exclude ambient Google/Gemini and Hub credentials, browser/display variables
-and Windows case aliases. Existing default login is not imported.
+`GEMINI_HOME` points there. Every selected-account launch also explicitly passes
+`agy acp --gemini-dir <profile> --app-data-dir antigravity-acp`; login,
+authentication verification, task workers, logout and exact-session continuation
+therefore use the same native credential and ACP history directories. This
+follows T3's instance-bound profile and app-data launch contract. Directory
+selection flags in trusted node configuration are rejected for account-bound
+tasks rather than allowed to override the account. `SSH_CONNECTION`,
+`AGY_ACP_FORCE_FILE_STORAGE=1` and disabled CLI auto-update retain the remote
+file-storage behavior. Child environments exclude ambient Google/Gemini and Hub
+credentials, browser/display variables and Windows case aliases. Existing
+default login is not imported.
+
+An account profile containing either legacy `antigravity-cli` or `antigravity`
+data beside the new `antigravity-acp` directory fails closed with
+`provider_account_store`. Fleet never switches the native session database,
+copies credentials, or merges histories implicitly. Such a profile needs explicit
+reconciliation before it can run under the pinned ACP directory contract.
 
 Multiple workers may use a ready account. Cross-process admission/mutation
 locks guard generation fences; every worker holds a separate lease for the

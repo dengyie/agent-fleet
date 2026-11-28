@@ -119,6 +119,13 @@ def start_worker(chain, identifier, name, tmp_path):
 def test_two_accounts_signed_login_bound_tasks_disable_and_native_logout(chain, tmp_path):
     a, b = login(chain, 'work'), login(chain, 'personal')
     assert chain[2].accounts.profile(a) != chain[2].accounts.profile(b)
+    for identifier in (a, b):
+        profile = chain[2].accounts.profile(identifier)
+        launches = [json.loads(row) for row in (profile / 'fixture-launches.jsonl').read_text(
+            encoding='utf-8').splitlines() if json.loads(row)['method'] == 'launch']
+        assert len(launches) == 2
+        for launch in launches:
+            assert launch['argv'][:1] == ['--login'] or launch['argv'] == []
     request = {'machine': 'fixture', 'agent_type': 'agy', 'project': 'fleet',
         'instruction': 'Fixture only', 'client_token': 'bound-create', 'provider_account_id': a}
     task = chain[0].post('/api/tasks', json=request)

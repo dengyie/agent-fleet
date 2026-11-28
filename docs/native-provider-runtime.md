@@ -62,6 +62,12 @@ broker, provider database writer or general RPC compatibility layer is added.
    print/session selectors and shell launchers; instructions are JSON text blocks,
    never part of the vendor command. Preserve allowed provider environment keys
    without forwarding runner, node or Hub credentials.
+   For an explicitly selected Google account, pass the account-private
+   `--gemini-dir <profile> --app-data-dir antigravity-acp` on every vendor launch,
+   including exact continuation and authentication/cleanup probes. Place them
+   before an existing `--` argument terminator, and reject profile/app-data CLI
+   overrides on that path. The unbound default-account execution keeps its
+   existing CLI path.
 2. Spawn under the existing owned process tree. Bound one frame to 1 MiB, bound
    buffered frames and pending requests, and drain stderr independently. Invalid
    UTF-8, malformed frames, ambiguous response IDs, truncated frames and EOF have

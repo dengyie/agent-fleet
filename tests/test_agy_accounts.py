@@ -39,6 +39,54 @@ def test_profiles_never_share_or_inherit_google_credentials(tmp_path):
     assert a['BROWSER'] != 'open'
 
 
+def test_account_launch_spec_pins_t3_storage_and_rejects_overrides(tmp_path):
+    accounts = AgyAccounts(tmp_path / 'accounts')
+    command, env = accounts.launch_spec(A, ['agy', 'acp', '--disable-telemetry'], {})
+    assert command == ['agy', 'acp', '--disable-telemetry', '--gemini-dir', env['GEMINI_HOME'],
+                       '--app-data-dir', 'antigravity-acp']
+
+
+def test_account_launch_spec_preserves_unicode_and_spaced_profile_root(tmp_path):
+    root = tmp_path / '账号 profiles with spaces'
+    accounts = AgyAccounts(root)
+    command, env = accounts.launch_spec(A, ['agy', 'acp'], {})
+    assert Path(env['GEMINI_HOME']).is_relative_to(root)
+    assert command[-4:] == ['--gemini-dir', env['GEMINI_HOME'], '--app-data-dir', 'antigravity-acp']
+
+
+def test_account_launch_spec_places_profile_flags_before_argument_terminator(tmp_path):
+    accounts = AgyAccounts(tmp_path / 'accounts')
+    command, env = accounts.launch_spec(A, ['agy', 'acp', '--', 'payload'], {})
+    assert command == ['agy', 'acp', '--gemini-dir', env['GEMINI_HOME'],
+                       '--app-data-dir', 'antigravity-acp', '--', 'payload']
+
+
+@pytest.mark.parametrize('flag', [
+    '--gemini-dir', '--gemini_dir', '--app-data-dir', '--app_data_dir',
+    '--cli-dir-name', '--cli_dir_name',
+])
+@pytest.mark.parametrize('equals', [False, True])
+def test_account_launch_spec_rejects_all_directory_flag_spellings(tmp_path, flag, equals):
+    accounts = AgyAccounts(tmp_path / 'accounts')
+    override = ['agy', 'acp', f'{flag}=/elsewhere'] if equals else [
+        'agy', 'acp', flag, '/elsewhere']
+    with pytest.raises(ValueError, match='provider_account_store'):
+        accounts.launch_spec(A, override, {})
+
+
+@pytest.mark.parametrize('legacy', ['antigravity-cli', 'antigravity'])
+def test_legacy_account_storage_is_not_silently_redirected(tmp_path, legacy):
+    accounts = AgyAccounts(tmp_path / 'accounts')
+    profile = accounts.profile(A)
+    old = profile / legacy
+    old.mkdir()
+    marker = old / 'retained-history.db'
+    marker.write_bytes(b'retained fixture history')
+    with pytest.raises(ValueError, match='provider_account_store'):
+        accounts.environment(A, {})
+    assert marker.read_bytes() == b'retained fixture history'
+
+
 @pytest.mark.parametrize('winerror', [5, 32, 33])
 def test_state_publish_retries_transient_windows_read_sharing(tmp_path, monkeypatch, winerror):
     from tools.providers import agy_accounts
@@ -248,7 +296,8 @@ def test_actual_personal_login_disable_enable_logout_preserves_history(tmp_path,
         assert hub.execute('enable', 7)[1] == ('succeeded', 'enabled')
         assert control.accounts.read(A)['state'] == 'signed_out'
         calls = [json.loads(line) for line in (profile/'fixture-calls.jsonl').read_text().splitlines()]
-        assert calls.count(['--login']) == 1
+        expected_dirs = ['--gemini-dir', str(profile), '--app-data-dir', 'antigravity-acp']
+        assert calls.count([*expected_dirs, '--login']) == 1
         methods = [json.loads(line) for line in (profile/'fixture-methods.jsonl').read_text().splitlines()]
         assert methods == ['initialize', 'authenticate', 'session/new', 'initialize', 'logout']
         assert any(r['state']=='ready' and r['command_id']==submit['command_id'] and r['revision']==3 for r in hub.reports)
@@ -476,7 +525,9 @@ def test_repeated_login_command_does_not_spawn_again(tmp_path):
         assert hub.execute('submit_login', 3, login_command_id=login['command_id'], response='fixture-code')[1][0]=='succeeded'
         _state(control, 'ready')
         calls = [json.loads(line) for line in (control.accounts.profile(A)/'fixture-calls.jsonl').read_text().splitlines()]
-        assert calls.count(['--login'])==1
+        profile = str(control.accounts.profile(A))
+        expected = ['--gemini-dir', profile, '--app-data-dir', 'antigravity-acp', '--login']
+        assert calls.count(expected) == 1
     finally:
         control.close()
 
