@@ -231,3 +231,7 @@ directory-failure-state、directory-more-failure、directory-deep-link 和
 directory-stale-filter 覆盖空页继续、503恢复、保留列表、键盘焦点、设置返回、
 旧筛选与旧节点信息迟到的竞态，桌面1440px与手机390px均执行。测试不运行真实
 Google授权或供应商模型。
+
+新增前端模块时同时维护 `tests/test_release_layout.py` 的精确文件允许清单。
+提交前除聊天/目录回归外，还应运行该测试及 `test_package_frontend_release.py`、
+`test_verify_frontend_release.py`；实际打包成功不等于精确发布布局门禁已通过。

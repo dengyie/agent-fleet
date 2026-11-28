@@ -52,3 +52,5 @@ Files: `frontend/assets/shell/navigation.js`, `frontend/assets/views/agent-chat/
 Baseline: 5 selected native-chat directory/state browser tests passed on `c11227e` before implementation.
 
 Local verification: frontend combination 270 passed; after the final authority/telemetry review, native chat and directory 41 passed. Ranges overlap, not additive. The 112-file static package contains all three new modules and versioned imports. Final review removed redundant client capability filtering and verified the slow-telemetry race before/after; no backend product changes or new dependencies.
+
+PR CI `46174244471`: 9228 passed / 208 subtests; one failure because the precise release-layout test allowlist omitted the new directory reader. Added only that explicit module entry, preserving the allowlist gate. Final local release-layout, packaging, public-verifier and directory contracts: 55 passed / 2 subtests with Chrome enabled. The first failed CI evidence is retained; the revised candidate requires fresh CI.
