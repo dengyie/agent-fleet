@@ -27,7 +27,8 @@ calls.length=0; results=[{sessions:[{session_id:'original'}],has_more:true,next_
 assert.equal((await readSessionDirectory(api,{machine:'mac',capability:'message',cursor:'e'})).sessions[0].session_id,'original');
 assert.equal(calls.length,1); assert.equal(calls[0].filters.cursor,'e');
 calls.length=0;results=[empty('1')];
-await readSessionDirectory(api,{});assert.equal(calls.length,1);assert.equal(calls[0].filters.limit,100);assert.equal('capability' in calls[0].filters,false);
+const unfiltered=await readSessionDirectory(api,{});assert.equal(unfiltered.next_cursor,'1');assert.equal(unfiltered.has_more,true);
+assert.equal(calls.length,1);assert.equal(calls[0].filters.limit,100);assert.equal('capability' in calls[0].filters,false);
 results=[empty('a'),empty('b'),empty('a')];
 await assert.rejects(readSessionDirectory(api,{capability:'message'}),/游标未推进/);
 results=[empty(null,false)];assert.equal((await readSessionDirectory(api,{capability:'control'})).has_more,false);
