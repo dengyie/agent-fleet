@@ -111,14 +111,25 @@ def test_permission_ack_disk_failure_cannot_report_success_or_escape_thread(
         acp_peer_runtime, monkeypatch):
     peer = acp_peer_runtime
     ack_attempted, thread_errors = threading.Event(), []
+    published = threading.Event()
+    publish = AcpMailbox.publish
+
+    def completed_publish(*args, **kwargs):
+        result = publish(*args, **kwargs)
+        published.set()
+        return result
 
     def failing_ack(*_args, **_kwargs):
         ack_attempted.set()
         raise OSError('private fixture disk /private/native/owner')
 
+    monkeypatch.setattr(AcpMailbox, 'publish', completed_publish)
     monkeypatch.setattr(AcpMailbox, 'ack', failing_ack)
     monkeypatch.setattr(threading, 'excepthook', thread_errors.append)
     peer.runner.start()
+    # pending.json becomes visible before publish releases the answer lock.
+    # Exercise failed acknowledgement only after answer delivery is admissible.
+    assert published.wait(2), 'permission publication must complete'
     pending = _pending(peer.root)
     assert AcpMailbox.answer(peer.root, pending['request_id'], 'option_0',
                              timeout=.15) == 'execution_unknown'
