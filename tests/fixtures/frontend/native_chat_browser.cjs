@@ -8,7 +8,7 @@ const [origin, scenario, sid, taskId] = process.argv.slice(2);
   try {
     for (const width of [1440,390]) {
       const page = await browser.newPage({viewport:{width,height:1000}});
-      if (['local-profile','control-confirmation'].includes(scenario)) await page.addInitScript(theme => localStorage.setItem('agent-fleet-theme',theme),width === 390 ? 'dark' : 'light');
+      if (['local-profile','control-confirmation','directory-continuation-state','directory-failure-state','directory-deep-link'].includes(scenario)) await page.addInitScript(theme => localStorage.setItem('agent-fleet-theme',theme),width === 390 ? 'dark' : 'light');
       page.setDefaultTimeout(9000);
       const errors = []; page.on('pageerror', error => errors.push(error.message));
       let writes = 0;
@@ -18,17 +18,134 @@ const [origin, scenario, sid, taskId] = process.argv.slice(2);
         await route.fulfill({response, json:{...body, authenticated:true, user:{id:'browser-owner',role:'admin',name:'Browser Owner'}}});
       });
       if (scenario.startsWith('directory')) {
-        await page.goto(origin + '/assistant?view=sessions');
+        let directoryFailing = scenario === 'directory-failure-state', continuationReads = [];
+        if (['directory-continuation-state','directory-failure-state'].includes(scenario)) {
+          await page.route('**/api/sessions?*', async route => {
+            const url = new URL(route.request().url());
+            if (url.searchParams.get('limit') === '12') return route.continue();
+            if (directoryFailing) return route.fulfill({status:503,json:{ok:false,error:'temporarily_unavailable'}});
+            if (scenario === 'directory-continuation-state' && url.searchParams.get('capability') === 'message') {
+              continuationReads.push(url.searchParams.get('cursor'));
+              if (continuationReads.length <= 5) return route.fulfill({json:{sessions:[],has_more:true,next_cursor:'page-' + continuationReads.length}});
+              // Real DTOs from the loopback Hub; only the traversal is synthetic.
+              const response = await route.fetch({url:origin + '/api/sessions?capability=message&limit=1000'});
+              return route.fulfill({response});
+            }
+            return route.continue();
+          });
+        }
+        await page.goto(origin + '/assistant?view=sessions' + (scenario === 'directory-deep-link' ? '&machine=m1&capability=message' : ''));
+        if (scenario === 'directory-failure-state') {
+          await page.getByText('会话读取失败',{exact:true}).waitFor();
+          assert.equal(await page.getByText('尚未同步到可读会话',{exact:true}).count(),0,'HTTP failure is not an empty directory');
+          directoryFailing = false;
+          await page.getByRole('button',{name:'重试读取',exact:true}).click();
+          await page.locator('.native-session-card').first().waitFor();
+          assert.equal(writes,0); assert.deepEqual(errors,[]); await page.close(); continue;
+        }
         await page.locator('.native-session-card').first().waitFor();
+        if (scenario === 'directory-continuation-state') {
+          await page.getByRole('tab',{name:'可继续对话',exact:true}).click();
+          await page.getByText('还有会话等待查找',{exact:true}).waitFor();
+          assert.equal(continuationReads.length,5,'one action remains bounded');
+          assert.equal(await page.getByText('尚未同步到可读会话',{exact:true}).count(),0);
+          await page.getByRole('button',{name:'继续查找会话',exact:true}).click();
+          await page.locator('.native-session-card').filter({hasText:sid}).waitFor();
+          assert.equal(continuationReads[5],'page-5','continuation resumes the prior scan');
+          assert.match(await page.locator('.native-session-card').first().innerText(),/m1/,'machine identity is visible');
+          assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),true);
+          await page.screenshot({path:'/tmp/fleet-native-web/directory-adaptation-' + width + '.png',fullPage:true});
+          assert.equal(writes,0); assert.deepEqual(errors,[]); await page.close(); continue;
+        }
+        if (scenario === 'directory-deep-link') {
+          const selected = page.getByRole('tab',{name:'可继续对话',exact:true});
+          assert.equal(await selected.getAttribute('aria-selected'),'true');
+          assert.equal(await page.getByLabel('筛选电脑',{exact:true}).inputValue(),'m1');
+          await selected.focus(); await page.keyboard.press('ArrowRight');
+          await page.waitForURL(/capability=control/);
+          assert.equal(await page.getByRole('tab',{name:'可控制',exact:true}).getAttribute('aria-selected'),'true');
+          assert.equal(await page.getByRole('tab',{name:'可控制',exact:true}).evaluate(n=>n===document.activeElement),true,'keyboard change keeps focus');
+          await page.reload();
+          await page.locator('.native-session-card').first().waitFor();
+          assert.equal(await page.getByRole('tab',{name:'可控制',exact:true}).getAttribute('aria-selected'),'true');
+          if (width === 390) await page.locator('#navigation-toggle').click();
+          await page.locator('[data-nav="settings"]').first().click();
+          await page.getByRole('dialog').waitFor();
+          await page.keyboard.press('Escape');
+          await page.waitForURL(/capability=control/);
+          assert.equal(await page.getByRole('tab',{name:'可控制',exact:true}).getAttribute('aria-selected'),'true');
+          assert.equal(writes,0); assert.deepEqual(errors,[]); await page.close(); continue;
+        }
+        if (scenario === 'directory-stale-filter') {
+          let release, caught;
+          const held = new Promise(resolve => {release=resolve});
+          const pending = new Promise(resolve => {caught=resolve});
+          let messageReads = 0;
+          await page.route('**/api/sessions?*',async route => {
+            if (new URL(route.request().url()).searchParams.get('capability') !== 'message') return route.continue();
+            messageReads++; caught(); await held;
+            await route.fulfill({json:{sessions:[],has_more:true,next_cursor:'late-message'}}).catch(()=>{});
+          });
+          await page.getByRole('tab',{name:'可继续对话',exact:true}).click(); await pending;
+          await page.getByRole('tab',{name:'仅可阅读',exact:true}).click();
+          await page.getByText('没有符合当前能力的会话',{exact:true}).waitFor();
+          release(); await page.waitForTimeout(150);
+          assert.equal(messageReads,1,'an aborted batch must not read another page');
+          assert.match(page.url(),/capability=read/);
+          assert.equal(await page.getByRole('tab',{name:'仅可阅读',exact:true}).getAttribute('aria-selected'),'true');
+          assert.equal(await page.getByText('还有会话等待查找',{exact:true}).count(),0,'late message page cannot replace the read filter');
+          await page.evaluate(async () => {
+            const {mountSessions} = await import('/assets/views/sessions.js');
+            const host = document.createElement('div'); document.body.append(host);
+            let releaseStatus;
+            const status = new Promise(resolve => {releaseStatus=resolve;});
+            const reads = [];
+            const dispose = mountSessions(host,{machine:'original-machine',capability:'message',store:{getState:()=>({})},
+              api:{getStatus:()=>status,async listSessions(filters){reads.push(filters);return {sessions:[{session_id:'exact-original',
+                machine_id:'original-machine',control_capability:'available',allowed_actions:['append_user_turn'],
+                message_delivery:{available:true}}],has_more:false,next_cursor:null};}}});
+            try {
+              await new Promise(resolve=>setTimeout(resolve,0));
+              if (!host.querySelector('.native-session-card')) throw new Error('slow telemetry hid an authoritative directory match');
+              const machine = host.querySelector('[aria-label="筛选电脑"]');
+              machine.value=''; machine.dispatchEvent(new Event('change'));
+              const beforeStatus = reads.length;
+              releaseStatus({machines:[{machine:'original-machine',system:{platform:'darwin'}}]});
+              await new Promise(resolve=>setTimeout(resolve,0));
+              if (machine.value !== '' || reads.at(-1).machine) throw new Error('late telemetry reset the explicit machine filter');
+              if (reads.length !== beforeStatus) throw new Error('telemetry duplicated the directory read');
+            } finally {dispose();host.remove();}
+          });
+          assert.equal(writes,0); assert.deepEqual(errors,[]); await page.close(); continue;
+        }
+        if (scenario === 'directory-more-failure') {
+          const positions = []; let fail = true;
+          await page.route('**/api/sessions?*',async route => {
+            const cursor = new URL(route.request().url()).searchParams.get('cursor');
+            if (!cursor) return route.continue();
+            positions.push(cursor);
+            if (fail) return route.fulfill({status:503,json:{ok:false,error:'temporarily_unavailable'}});
+            return route.continue();
+          });
+          assert.equal(await page.locator('.native-session-card').count(),100);
+          await page.getByRole('button',{name:'加载更多会话',exact:true}).click();
+          await page.getByText('会话读取失败',{exact:true}).waitFor();
+          assert.equal(await page.locator('.native-session-card').count(),100,'failure keeps the loaded directory');
+          fail=false; await page.getByRole('button',{name:'重试读取',exact:true}).click();
+          await page.waitForFunction(()=>document.querySelectorAll('.native-session-card').length===106);
+          assert.equal(positions[0],positions[1],'retry uses the same snapshot position');
+          assert.equal(writes,0); assert.deepEqual(errors,[]); await page.close(); continue;
+        }
         if (scenario === 'directory-capability-backfill') {
           assert.equal(await page.locator('.native-session-card').count(),100);
           assert.equal(await page.getByText('继续对话',{exact:true}).count(),0);
-          await page.getByLabel('筛选会话能力').selectOption('message');
+          await page.getByRole('tab',{name:'可继续对话',exact:true}).click();
           const original = page.locator('.native-session-card').filter({hasText:sid});
           await original.waitFor();
           assert.equal(await page.locator('.native-session-card').count(),1);
           await original.click();
           await page.getByText('Native answer from persisted transcript', {exact:true}).waitFor();
+          await page.waitForFunction(()=>!document.querySelector('[aria-label="发送给电脑 Agent"]').disabled);
           assert.equal(await page.getByRole('button',{name:'发送给电脑 Agent'}).isEnabled(),true);
           assert.equal(writes,0,'discovering the old controlled identity must not start a new task');
           assert.deepEqual(errors,[]); await page.close(); continue;
@@ -54,9 +171,9 @@ const [origin, scenario, sid, taskId] = process.argv.slice(2);
         await page.getByLabel('筛选已载入会话').fill('no-match');
         await page.getByText('没有匹配的已载入会话', {exact:true}).waitFor();
         await page.getByLabel('筛选已载入会话').fill('codex');
-        await page.getByLabel('筛选会话能力').selectOption('read');
+        await page.getByRole('tab',{name:'仅可阅读',exact:true}).click();
         assert.equal(await page.locator('.native-session-card').count(),0);
-        await page.getByLabel('筛选会话能力').selectOption('message');
+        await page.getByRole('tab',{name:'可继续对话',exact:true}).click();
         await page.locator('.native-session-card').first().click();
         await page.locator('.native-chat-view').waitFor();
         await page.getByText('Native answer from persisted transcript', {exact:true}).waitFor();

@@ -8,6 +8,10 @@ Selected Vanilla components are adapted from the user-requested [dengyie/awesome
 - `ToolCallBadge`: retained disclosure and states; escapes all dynamic fields, localizes labels and exposes expanded state.
 - `AutoScrollAnchor`: retained scroll/follow behavior and UiIcon; supports the nearest `data-chat-scroll` container, observes viewport size changes, cleans up listeners/observers and scheduled frames, and respects reduced motion. The assistant places its jump control in a non-scrolling viewport wrapper above the composer. Falls back to document scrolling on other surfaces.
 
+## Session directory components (2026-11-29)
+
+`StatusCountTabs` (ledger #114) and `EmptyState` (#27) are consumed from awesome-ui revision `93db8fbc407a5374fd0128eb1fe6a3534caee8ba`, after querying that revision's 260-component registry and reading its design guidelines. Tabs receive application-owned capability labels without invented global counts; the local adaptation adds roving keyboard focus, escaped counts and live JSON-attribute updates. EmptyState reuses the existing UiIcon dependency. External application CSS maps both components to the existing light/dark theme; no Tailwind runtime, new npm dependency or duplicated chat components are introduced. Directory traversal and current authority use only the public backend contract.
+
 The selected awesome-ui revision contains no repository-wide license file; no broader license is inferred here. Reuse was explicitly requested by the repository owner. The original source URLs and revision are retained for audit and updates.
 
 Markdown dependencies are committed browser ES modules, not runtime CDN calls or a new build framework:

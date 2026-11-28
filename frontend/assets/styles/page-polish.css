@@ -79,6 +79,28 @@ body[data-page="agent-chat"] .assistant-thread { scrollbar-gutter: stable; }
 .native-session-card { min-height: 76px; padding: 14px 12px; border-width: 0 0 1px; border-radius: 0; box-shadow: none; }
 .native-session-card:hover { background: var(--panel-hover); }
 .native-directory-empty { min-height: 230px; padding: 44px 20px; }
+/* awesome-ui #114 / #27: keep source structure, adapt to the existing theme. */
+.native-capability-tabs { display: block; max-width: 100%; margin-bottom: 10px; }
+.native-capability-tabs [role=tablist] { display: flex; gap: 4px; padding: 4px; overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-hover); }
+.native-capability-tabs [role=tab] { flex: 1; min-height: 40px; padding: 8px 12px; border: 0; border-radius: 7px; background: transparent; color: var(--text-2); white-space: nowrap; font-size: 12px; transition: background .15s, color .15s; }
+.native-capability-tabs [role=tab][aria-selected=true] { color: var(--text); background: var(--panel); box-shadow: 0 1px 3px #00000010; font-weight: 600; }
+.native-directory-scope { margin: 0 0 18px; line-height: 1.6; font-size: 12px; }
+.native-session-access { padding: 3px 8px; border-radius: 5px; background: var(--panel-hover); color: var(--text-2); font-size: 10px; }
+.native-session-access[data-capability=message] { color: var(--text); border: 1px solid var(--border); }
+empty-state.native-directory-empty { display: flex; gap: 10px; }
+.native-directory-empty > div { max-width: 420px; color: var(--text-2); font-size: 13px; line-height: 1.7; }
+.native-directory-empty > div:first-child { display: grid; place-items: center; width: 48px; height: 48px; margin-bottom: 6px; border-radius: 12px; background: var(--panel-hover); color: var(--text-3); }
+.native-directory-empty > div:nth-child(2) { color: var(--text); font-size: 16px; font-weight: 600; }
+.native-directory-empty .empty-action { min-height: 40px; margin-top: 10px; padding: 8px 16px; border-radius: 8px; color: var(--text); background: var(--panel-hover); border: 1px solid var(--border); }
+.native-directory-node-link { justify-self: center; margin: -12px 0 24px; font-size: 12px; }
+.native-capability-tabs [role=tab]:focus-visible, .native-directory-empty button:focus-visible { outline: 2px solid var(--text-2); outline-offset: 2px; }
+@media (max-width: 767px) {
+  .native-capability-tabs [role=tab] { padding-inline: 9px; font-size: 11px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .native-session-skeleton { animation: none; }
+  .native-capability-tabs [role=tab] { transition: none; }
+}
 
 .plugin-message:not(:empty) { padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); }
 .plugin-catalog { grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 10px; }

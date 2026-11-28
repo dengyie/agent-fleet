@@ -25,6 +25,8 @@ import './ui/ChatPromptInput.js';
 import './ui/StreamMarkdown.js';
 import './ui/ToolCallBadge.js';
 import './ui/ThinkingBlock.js';
+import './ui/StatusCountTabs.js';
+import './ui/EmptyState.js';
 import './ui/AutoScrollAnchor.js';
 
 function protectConsole() {
@@ -47,12 +49,12 @@ function protectConsole() {
   let identityLifetime = null;
   function routeKey(value) {
     if (value.page === 'agent-chat') return value.page + ':' + value.nativeKind + ':' + (value.id || value.machine || '');
-    if (value.page === 'sessions') return value.page + ':' + (value.machine || '');
+    if (value.page === 'sessions') return value.page + ':' + JSON.stringify([value.machine || '', value.capability || '']);
     return value.page + ':' + (value.id || '');
   }
   function routeUrl(value) {
     if (value.page === 'agent-chat') return nativeChatPath(value.nativeKind === 'session' ? {sessionId: value.id} : value.nativeKind === 'task' ? {taskId: value.id} : {machine: value.machine});
-    if (value.page === 'sessions') return nativeDirectoryPath(value.machine);
+    if (value.page === 'sessions') return nativeDirectoryPath(value.machine, value.capability);
     if (value.page === 'assistant') return value.id ? pagePath('conversation', value.id) : pagePath('assistant');
     return value.id ? pagePath(value.page, value.id) : pagePath(value.page);
   }
@@ -164,7 +166,9 @@ function protectConsole() {
       api: client, store, account, identitySignal: identityLifetime.signal,
       onIdentity: ref => adoptRoute(view, {page: 'agent-chat', nativeKind: ref.sessionId ? 'session' : 'task', id: ref.sessionId || ref.taskId}),
     });
-    else if (route.page === 'sessions') view.teardown = mountSessions(target, {api: client, store, machine: route.machine, identitySignal: identityLifetime.signal});
+    else if (route.page === 'sessions') view.teardown = mountSessions(target, {api: client, store, machine: route.machine,
+      capability: route.capability, identitySignal: identityLifetime.signal,
+      onFilterChange: filters => adoptRoute(view, {page: 'sessions', ...filters})});
     else if (route.page === 'muse') view.teardown = mountMuse(target);
     else if (route.page === 'monitoring') view.teardown = mountMonitoring(target, client);
     else if (route.page === 'plugins') view.teardown = mountPlugins(target);

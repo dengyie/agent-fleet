@@ -42,7 +42,8 @@ export function resolveRoute(location = window.location) {
   }
   if (page === 'account') return {page: 'settings', id: 'account'};
   if (page === 'conversation') return {page: 'assistant', id};
-  if (page === 'assistant' && query.get('view') === 'sessions') return {page: 'sessions', machine: query.get('machine') || ''};
+  if (page === 'assistant' && query.get('view') === 'sessions') return {page: 'sessions', machine: query.get('machine') || '',
+    capability: ['message', 'control', 'read'].includes(query.get('capability')) ? query.get('capability') : ''};
   if (page === 'assistant' && query.get('view') === 'computer') return {page: 'agent-chat', nativeKind: 'new', machine: query.get('machine') || ''};
   if ((page === 'session' || page === 'task') && id && query.get('view') === 'chat') return {page: 'agent-chat', nativeKind: page, id};
   return {page: labels[page] ? page : 'invalid', id,
