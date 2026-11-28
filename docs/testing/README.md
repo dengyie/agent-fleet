@@ -75,6 +75,19 @@ python3 -m pytest tests/test_agy_accounts.py tests/test_provider_accounts.py \
   tests/test_provider_account_e2e.py -q
 ```
 
+T3 的 ACP profile 启动目录契约和旧目录 fail-closed 回归单独入口：
+
+```sh
+python3 -m pytest tests/test_agy.py tests/test_agy_acp.py tests/test_agy_accounts.py \
+  tests/test_provider_account_binding.py tests/test_provider_account_e2e.py -q
+```
+
+该入口检查 `--gemini-dir`、`--app-data-dir` 显式绑定于每个账号，并拒绝
+profile 内遗留的 `antigravity-cli` / `antigravity` 账号数据；空目录和 T3 的
+`antigravity-cli/skills` 结构允许且不扫描其内容。独立 peer 会验证
+登录、探测、登出和受管 worker 的实际 argv。续聊 recipe 仍携带原 account ID，
+不会退回机器默认登录。它不代表真实 Google 双账号授权或外部模型验收。
+
 整链用独立本地子进程实现登录/ACP 对端，实际经过 Flask、SQLite、签名队列、
 ControlClient、两个受管 worker，验证登录无 prompt、重试找回、账号 A 停用/退出
 不影响 B、凭据清除而历史保留；不运行真实 AGY、Google 或模型。专项列入

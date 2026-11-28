@@ -107,5 +107,53 @@ assert response.json['account']['provider'] == 'agy'
 - Release/production results will be recorded after the exact branch passes CI and is merged. Real Google authorization, vendor quota and frontend account-picker acceptance remain separate boundaries.
 
 - Entry configuration fresh verification: account/config/crypto/task/control/architecture selection 312 passed in 14.68 seconds. The same HTTP cases now accept valid explicit material, respect argument precedence, and reject missing/invalid keys without disclosure.
+
+## T3 launch-directory follow-up (2026-11-29)
+
+Reference: T3 `eec21fa2250fc95a4dbaf8c11e94ac5305d66a9b`,
+`antigravityAuthSupport.buildAntigravityAcpSpawnInput` and `AntigravityDriver`.
+T3 selects both `--gemini-dir <profile>` and `--app-data-dir antigravity-acp`.
+Fleet previously prepared this settings directory but passed neither flag.
+The existing independent peer trusted `GEMINI_HOME`, masking this CLI contract gap.
+
+- [x] Baseline: account/ACP/E2E suites, 63 passed. No real vendor/model calls.
+- [x] Failing evidence: require explicit directories in the independent account
+  peer and login invocation trace; reject existing alternate native namespaces.
+  Focused run: 5 failed before product changes.
+- [x] Add `AgyAccounts.launch_spec(identifier, command, source=None) -> (argv, env)`.
+  It prepares the same owned profile as `environment`, rejects directory overrides
+  including underscore/equals aliases, and inserts the two T3 directory flags
+  before an existing `--` argument terminator.
+- [x] Call this function from `AgyAccountControl._launch` and the bound-account
+  branch of `agy_worker.main`, including workers restored from old continuation
+  recipes. Do not change unbound task launches or Hub/browser DTOs.
+- [x] Refuse alternate `antigravity`/`antigravity-cli` namespaces under an owned
+  account profile with bounded `provider_account_store`. Empty namespaces and
+  the T3/native `antigravity-cli/skills` directory are allowed without scanning
+  their contents. Preserve every file;
+  require explicit reconciliation rather than moving credentials or changing
+  an existing native conversation's storage. Current live account inventories
+  are empty on Hub, Mac and Windows; terminal/IDE histories are separate.
+- [x] Exercise real fixture workers, exact resume after supervisor restart,
+  login/probe/logout matching directories, namespace conflict, all six supported
+  directory-flag spellings, Unicode/spaced paths, default unbound launches, and
+  `--` argument termination. On the latest-main worktree, the original account/
+  ACP/continuation/history selection passed **250 tests**; client release/layout
+  passed **56 tests and 2 subtests**. The terminator regression reproduced as one
+  failure before the fix and passed on rerun. A second review reproduced the
+  T3 skill-namespace false rejection before its fix; the independent login peer
+  now creates this directory, exercising subsequent probe/worker/logout launches.
+  No vendor/model calls.
+- [x] Update account/runtime/research/testing authority; Ruff error checks, Python
+  3.10 syntax parse, UTF-8 no-BOM and `git diff --check` passed for the changed
+  files. CLI flag parsing evidence on macOS and Windows `agy` 1.5.18 is retained
+  in the private verification cache.
+- [ ] Confirm the latest full PR CI, including Windows suite, then publish from
+  a sanitized public ancestry; follow the existing production release receipt
+  and signed node-client drain/rollback procedure, and verify installed code.
+
+No schema migration, credential import, automatic account rotation or new RPC
+layer. Real dual-Google authorization/model acceptance remains separate from
+fixture evidence and must not be claimed by this repair.
 - Final delivery review reproduced a stale-observation/client-rollback gap: an old poll request could lease a bound task and ignore its account field. The real HTTP/SQLite failing case is retained. Managed runners now declare schema 1 per poll, and the lease transaction excludes bound tasks for legacy/unmanaged polls while continuing to deliver unbound work. Malformed declarations are rejected before leasing; a new journey selector covers rollback delivery.
 - Fresh delivery-fence verification: broad local suite 806 passed, 2 platform skips, 49 subtests; runner/task/source regression 195 passed, 5 subtests. Additional physical Windows runner tests exposed legacy HOME-only expansion fixtures and inherited Hub gates; fixtures now isolate HOME/USERPROFILE and explicitly disable unrelated Hub services. Fresh Windows selection 135 passed, 3 Hub platform skips in 68.01 seconds, plus both NTFS probes. Local runner/account/journey follow-up 122 passed. A fixture's accidental real credential read is handled by rotating the affected node runner credential during upgrade; no credential values are recorded here.

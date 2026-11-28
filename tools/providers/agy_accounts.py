@@ -206,6 +206,25 @@ class AgyAccounts:
     def environment(self, identifier, source=None):
         """Build a clean child env with a case-safe private GEMINI_HOME."""
         profile = self.profile(identifier)
+        # Older launches did not select app-data-dir. Never silently switch a
+        # retained native identity away from data the CLI may have stored there.
+        # Reconciliation is explicit; credentials/history are not moved or read.
+        for name in ('antigravity-cli', 'antigravity'):
+            legacy = profile / name
+            try:
+                if not legacy.exists() and not legacy.is_symlink():
+                    continue
+                if legacy.is_symlink() or not legacy.is_dir():
+                    _fail('provider_account_store')
+                # T3/native AGY may create antigravity-cli/skills even with ACP
+                # app data pinned elsewhere. Do not traverse skill trees.
+                # An unknown sibling fails immediately: at most two entries.
+                with os.scandir(legacy) as entries:
+                    for entry in entries:
+                        if name != 'antigravity-cli' or entry.name != 'skills' or not entry.is_dir():
+                            _fail('provider_account_store')
+            except OSError:
+                _fail('provider_account_store')
         source = os.environ if source is None else source
         env = {key: str(source[key]) for key in _SAFE_ENV if key in source and isinstance(source[key], str)}
         # Keys are case-insensitive on Windows; remove ambient auth from any spelling.
@@ -241,6 +260,22 @@ class AgyAccounts:
         if os.name == 'nt':
             env.setdefault('SYSTEMROOT', os.environ.get('SYSTEMROOT', r'C:\Windows'))
         return env
+
+    def launch_spec(self, identifier, command, source=None):
+        """Pin auth and runtime to the same T3-style owned ACP storage."""
+        directory_flags = {'--gemini-dir', '--gemini_dir', '--app-data-dir',
+                           '--app_data_dir', '--cli-dir-name', '--cli_dir_name'}
+        if (not isinstance(command, list) or not command
+                or any(not isinstance(arg, str) or not arg for arg in command)
+                or any(arg.split('=', 1)[0] in directory_flags for arg in command[1:])):
+            _fail('provider_account_store')
+        env = self.environment(identifier, source)
+        pinned = ['--gemini-dir', env['GEMINI_HOME'], '--app-data-dir', 'antigravity-acp']
+        try:
+            terminator = command.index('--', 1)
+        except ValueError:
+            terminator = len(command)
+        return [*command[:terminator], *pinned, *command[terminator:]], env
 
     def _default(self, identifier, owner):
         return {'schema': _SCHEMA, 'account_id': identifier, 'owner_digest': owner,

@@ -9,6 +9,20 @@ from pathlib import Path
 scenario, record = sys.argv[1:3]
 SESSION = 'agy_native_fixture'
 lock = threading.Lock()
+args = sys.argv[3:]
+
+if '--gemini-dir' in args:
+    from pathlib import Path
+
+    profile = args[args.index('--gemini-dir') + 1]
+    assert Path(profile) == Path(os.environ['GEMINI_HOME'])
+    assert args.count('--gemini-dir') == 1
+    assert args.count('--app-data-dir') == 1
+    assert args[args.index('--app-data-dir') + 1] == 'antigravity-acp'
+    for index in reversed([args.index('--gemini-dir'), args.index('--app-data-dir')]):
+        del args[index:index + 2]
+else:
+    assert '--app-data-dir' not in args
 
 
 def emit(value):
@@ -30,6 +44,11 @@ def update(session_update, **fields):
 def trace(value):
     with open(record, 'a', encoding='utf-8') as stream:
         stream.write(json.dumps(value, ensure_ascii=False) + '\n')
+
+
+if '--gemini-dir' in sys.argv[3:]:
+    trace({'method': 'launch', 'gemini_dir': profile,
+           'app_data_dir': 'antigravity-acp', 'argv': args})
 
 
 pending_prompt = None

@@ -25,6 +25,39 @@ Google 环境、原生 `--login`/ACP logout、原 callback state 绑定。Fleet 
 和节点私有 profile；没有搬入上游 RPC/前端框架、其他认证方式或自动账号轮换。
 只下载小文本源码，未克隆大仓库或运行上游软件。
 
+### 2026-11-29 Agy 多账号启动契约复核
+
+按 2026-11-28 的上游 `main` commit
+[`eec21fa2250fc95a4dbaf8c11e94ac5305d66a9b`](https://github.com/pingdotgg/t3code/commit/eec21fa2250fc95a4dbaf8c11e94ac5305d66a9b)
+重新核对 [`Antigravity guide`](https://github.com/pingdotgg/t3code/blob/eec21fa2250fc95a4dbaf8c11e94ac5305d66a9b/docs/user/providers-antigravity.md)、
+`antigravityAuthSupport.ts`、`AntigravityDriver.ts` 和 `AntigravityAuth.ts`。
+guide 明确支持每个 Google 账号一个独立 Antigravity instance、共享安装运行时；
+ACP spawn 同时指定 `--gemini-dir <instance profile>` 与
+`--app-data-dir antigravity-acp`。因此“CLI 没有内置账号管理命令”不等于
+T3 不能提供多账号；它在产品层按实例绑定隔离 profile、认证流程和会话。
+T3 源码指出部分 CLI 会把不同 profile 的 Google 登录写入同一 OS keyring，
+所以除文件存储开关外，还设置 SSH 标记，并用 `agy acp --login` 登录及 ACP
+协商 `logout` 清除当前 profile。Fleet 采用相同目录选择合同，保留自己的
+operator 所有权、签名队列和节点私有凭据协议，不复制 T3 控制面。
+
+Fleet 以前仅设置 `GEMINI_HOME` 并创建
+`<profile>/antigravity-acp/settings.json`，未在账号登录、验证、登出或 worker
+启动时明确传递这两个目录参数。独立 peer 只检查环境变量，因而没覆盖
+CLI argv 合同。现在每个显式账号进程统一通过账号 profile launcher 加入上述
+参数；账号执行拒绝其它 Gemini/app-data/CLI 目录覆盖。检测到 profile 中已有
+旧 `antigravity-cli` 或 `antigravity` 账号数据时安全失败，不自动迁移凭据或历史。
+复核 `AntigravitySkills.ts` 发现 T3 会挂载 `antigravity-cli/skills`，所以空 namespace
+和这个已知 skills 目录允许存在；仅有界检查 namespace 直属条目，不遍历 skills
+或凭据/历史正文。其它未知条目及 namespace 自身的链接仍拒绝。
+profile 参数会在原 argv 的 `--` 终止符前注入，保留其后的参数语义，避免 CLI
+把隔离目录误当作位置参数。
+Mac 和 Windows 当前安装 `agy` 1.5.18 的 `acp --help` 都暴露这两个目录 flag；
+此证据只证明 CLI 参数存在，不证明真实 OAuth/account isolation。Hub 与双节点
+provider account inventory 在复核时均为空，所以没有线上账号数据待迁移。
+
+更新的上游小文本源码和 SHA-256 清单保存在本机研究缓存
+`~/.cache/agent-fleet/research/t3code-20261129/`，没有把上游代码加入运行时依赖。
+
 | 关注点 | T3 Code | agent-fleet | 结论 |
 |---|---|---|---|
 | 执行归属 | Provider 进程、工作区、Git、terminal、checkpoint 在拥有工作区的 T3 server 环境。Web、Desktop、Mobile 是连到该环境的客户端。 | Hub 负责授权、目录、排队与持久回执；VM/电脑节点主动 poll 已签名命令，启动本机 Agent 并把脱敏的事件与结果回传。浏览器只用公开 HTTP。 | 两边都坚持执行环境拥有文件和凭据；Fleet 由节点出站拉取命令、回传数据的拓扑是安全边界，不能替换成 Hub 直接 SSH/远程文件访问。 |

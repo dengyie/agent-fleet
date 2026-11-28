@@ -333,6 +333,8 @@ def test_acp_owned_cancel_sends_native_cancel_before_exit(tmp_path):
 
 
 def test_acp_cross_supervisor_followups_reuse_native_session_and_hub_stream(tmp_path, monkeypatch):
+    from hashlib import sha256
+
     from hub.bootstrap import create_app
     from hub.config import FleetConfig
     from tools.adapters.agy import AgyAdapter
@@ -353,12 +355,23 @@ def test_acp_cross_supervisor_followups_reuse_native_session_and_hub_stream(tmp_
         runner_id='mac', projects={}, agents={}, cache_dir=tmp_path / 'cache')
     trace = tmp_path / 'repeated-wire.jsonl'
     task = {'attempt_id': 'acp_repeated', 'task_id': 'task_acp', 'agent_type': 'agy', 'instruction': 'first'}
+    provider_account_id = 'pa_' + 'a' * 32
+    owner_digest = sha256(b'test@local').hexdigest()
+    from tools.providers.agy_accounts import AgyAccounts
+    accounts = AgyAccounts(tmp_path / 'provider-accounts')
+    accounts.apply(provider_account_id, 'create', 1, owner_digest=owner_digest)
+    accounts.apply(provider_account_id, 'login', 2, owner_digest=owner_digest)
+    accounts.set_state(provider_account_id, 2, 'ready')
+    task['provider_account_id'] = provider_account_id
     sid = session_prefix('mac') + task['attempt_id']
-    argv = AgyAdapter(command=[sys.executable, str(PEER.resolve()), 'echo', str(trace)]).build_argv('first')
+    adapter = AgyAdapter(command=[sys.executable, str(PEER.resolve()), 'echo', str(trace)])
+    adapter.bind_account(accounts.root, provider_account_id, owner_digest)
+    argv = adapter.build_argv('first')
     argv[2:2] = ['--request-timeout', '2', '--settle-gap', '.03']
     owner = Supervisor(tmp_path / 'manifests', 'mac')
     manifest = owner.launch(agent='agy', command=argv, cwd=str(tmp_path), env_allowlist={},
-                            session_id=sid, attempt_id=task['attempt_id'])
+                            session_id=sid, attempt_id=task['attempt_id'],
+                            capability_manifest={'provider_account_id': provider_account_id})
     capture = RunnerCapture(cfg, task, post, process_group_id=manifest.process_group_id)
     try:
         assert owner.wait_session(sid, timeout_s=5, on_line=capture.line).exit_code == 0
@@ -384,6 +397,12 @@ def test_acp_cross_supervisor_followups_reuse_native_session_and_hub_stream(tmp_
         assert [r['method'] for r in wire if r.get('method') in {'session/new', 'session/resume'}] == [
             'session/new', 'session/resume', 'session/resume']
         assert all(r['params']['sessionId'] == SESSION for r in wire if r.get('method') == 'session/resume')
+        launches = [r for r in wire if r.get('method') == 'launch']
+        assert len(launches) == 3
+        assert all(row['gemini_dir'] == str(accounts.profile(provider_account_id))
+                   and row['app_data_dir'] == 'antigravity-acp' for row in launches)
+        assert all('--gemini-dir' not in row['argv'] and '--app-data-dir' not in row['argv']
+                   for row in launches)
         session = client.get('/api/sessions/' + sid).get_json()['session']
         assert session['status'] == 'closed' and session['current_state'] == 'completed'
     finally:

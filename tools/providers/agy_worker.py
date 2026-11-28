@@ -65,7 +65,7 @@ def main(argv=None):
             from tools.providers.agy_accounts import AgyAccounts
             accounts = AgyAccounts(Path(args.account_root))
             lease = owned.enter_context(accounts.runtime(args.account_id, owner_digest=args.account_owner))
-            environment = accounts.environment(args.account_id, environment)
+            command, environment = accounts.launch_spec(args.account_id, command, environment)
             if lease.cancelled():
                 raise ValueError('provider_account_unavailable')
         if args.control_dir:
