@@ -14,6 +14,8 @@ for index in reversed([args.index('--gemini-dir'), args.index('--app-data-dir')]
     del args[index:index + 2]
 with (profile/'fixture-launches.jsonl').open('a', encoding='utf-8') as stream:
     stream.write(json.dumps({'method': 'launch', 'argv': args}, ensure_ascii=False) + '\n')
+skills = profile / 'antigravity-cli' / 'skills'
+skills.mkdir(parents=True, exist_ok=True)
 credential = profile / 'fixture-credential.json'
 trace = profile / 'fixture-trace.jsonl'
 assert os.environ['SSH_CONNECTION'] == '127.0.0.1 0 127.0.0.1 0'

@@ -189,11 +189,14 @@ file-storage behavior. Child environments exclude ambient Google/Gemini and Hub
 credentials, browser/display variables and Windows case aliases. Existing
 default login is not imported.
 
-An account profile containing either legacy `antigravity-cli` or `antigravity`
-data beside the new `antigravity-acp` directory fails closed with
+Legacy `antigravity-cli` or `antigravity` namespaces containing account data
+beside the new `antigravity-acp` directory fail closed with
 `provider_account_store`. Fleet never switches the native session database,
 copies credentials, or merges histories implicitly. Such a profile needs explicit
-reconciliation before it can run under the pinned ACP directory contract.
+reconciliation before it can run under the pinned ACP directory contract. Empty
+namespace directories and the known `antigravity-cli/skills` directory (including
+a directory link) are allowed. Only namespace entries are checked, at most two;
+skill trees and credential/history contents are never scanned.
 
 Multiple workers may use a ready account. Cross-process admission/mutation
 locks guard generation fences; every worker holds a separate lease for the

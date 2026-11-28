@@ -150,6 +150,7 @@ def test_two_accounts_signed_login_bound_tasks_disable_and_native_logout(chain, 
     assert account(chain, a)['state'] == 'signed_out'
     assert not (chain[2].accounts.profile(a) / 'fixture-credential.json').exists()
     assert marker.read_text(encoding='utf-8') == 'owned history'
+    assert (chain[2].accounts.profile(a) / 'antigravity-cli' / 'skills').is_dir()
     assert (chain[2].accounts.profile(b) / 'fixture-credential.json').exists()
     assert account(chain, b)['state'] == 'ready'
     assert chain[3]._ops.proc_poll(chain[3]._entries[second.session_id].handle) is None

@@ -211,7 +211,19 @@ class AgyAccounts:
         # Reconciliation is explicit; credentials/history are not moved or read.
         for name in ('antigravity-cli', 'antigravity'):
             legacy = profile / name
-            if legacy.exists() or legacy.is_symlink():
+            try:
+                if not legacy.exists() and not legacy.is_symlink():
+                    continue
+                if legacy.is_symlink() or not legacy.is_dir():
+                    _fail('provider_account_store')
+                # T3/native AGY may create antigravity-cli/skills even with ACP
+                # app data pinned elsewhere. Do not traverse skill trees.
+                # An unknown sibling fails immediately: at most two entries.
+                with os.scandir(legacy) as entries:
+                    for entry in entries:
+                        if name != 'antigravity-cli' or entry.name != 'skills' or not entry.is_dir():
+                            _fail('provider_account_store')
+            except OSError:
                 _fail('provider_account_store')
         source = os.environ if source is None else source
         env = {key: str(source[key]) for key in _SAFE_ENV if key in source and isinstance(source[key], str)}

@@ -128,7 +128,9 @@ The existing independent peer trusted `GEMINI_HOME`, masking this CLI contract g
   branch of `agy_worker.main`, including workers restored from old continuation
   recipes. Do not change unbound task launches or Hub/browser DTOs.
 - [x] Refuse alternate `antigravity`/`antigravity-cli` namespaces under an owned
-  account profile with bounded `provider_account_store`. Preserve every file;
+  account profile with bounded `provider_account_store`. Empty namespaces and
+  the T3/native `antigravity-cli/skills` directory are allowed without scanning
+  their contents. Preserve every file;
   require explicit reconciliation rather than moving credentials or changing
   an existing native conversation's storage. Current live account inventories
   are empty on Hub, Mac and Windows; terminal/IDE histories are separate.
@@ -136,9 +138,12 @@ The existing independent peer trusted `GEMINI_HOME`, masking this CLI contract g
   login/probe/logout matching directories, namespace conflict, all six supported
   directory-flag spellings, Unicode/spaced paths, default unbound launches, and
   `--` argument termination. On the latest-main worktree, the original account/
-  ACP/continuation/history selection passed **249 tests**; client release/layout
+  ACP/continuation/history selection passed **250 tests**; client release/layout
   passed **56 tests and 2 subtests**. The terminator regression reproduced as one
-  failure before the fix and passed on rerun. No vendor/model calls.
+  failure before the fix and passed on rerun. A second review reproduced the
+  T3 skill-namespace false rejection before its fix; the independent login peer
+  now creates this directory, exercising subsequent probe/worker/logout launches.
+  No vendor/model calls.
 - [x] Update account/runtime/research/testing authority; Ruff error checks, Python
   3.10 syntax parse, UTF-8 no-BOM and `git diff --check` passed for the changed
   files. CLI flag parsing evidence on macOS and Windows `agy` 1.5.18 is retained

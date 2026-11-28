@@ -45,7 +45,10 @@ Fleet 以前仅设置 `GEMINI_HOME` 并创建
 启动时明确传递这两个目录参数。独立 peer 只检查环境变量，因而没覆盖
 CLI argv 合同。现在每个显式账号进程统一通过账号 profile launcher 加入上述
 参数；账号执行拒绝其它 Gemini/app-data/CLI 目录覆盖。检测到 profile 中已有
-旧 `antigravity-cli` 或 `antigravity` 数据时安全失败，不自动迁移凭据或历史。
+旧 `antigravity-cli` 或 `antigravity` 账号数据时安全失败，不自动迁移凭据或历史。
+复核 `AntigravitySkills.ts` 发现 T3 会挂载 `antigravity-cli/skills`，所以空 namespace
+和这个已知 skills 目录允许存在；仅有界检查 namespace 直属条目，不遍历 skills
+或凭据/历史正文。其它未知条目及 namespace 自身的链接仍拒绝。
 profile 参数会在原 argv 的 `--` 终止符前注入，保留其后的参数语义，避免 CLI
 把隔离目录误当作位置参数。
 Mac 和 Windows 当前安装 `agy` 1.5.18 的 `acp --help` 都暴露这两个目录 flag；

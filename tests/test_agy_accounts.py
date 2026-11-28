@@ -87,6 +87,23 @@ def test_legacy_account_storage_is_not_silently_redirected(tmp_path, legacy):
     assert marker.read_bytes() == b'retained fixture history'
 
 
+def test_t3_native_skill_namespace_does_not_block_account_relaunch(tmp_path):
+    accounts = AgyAccounts(tmp_path / 'accounts')
+    namespace = accounts.profile(A) / 'antigravity-cli'
+    namespace.mkdir()
+    accounts.launch_spec(A, ['agy', 'acp'], {})
+    skill = namespace / 'skills' / 'fixture' / 'SKILL.md'
+    skill.parent.mkdir(parents=True)
+    skill.write_text('Fixture skill, not account data', encoding='utf-8')
+    accounts.launch_spec(A, ['agy', 'acp'], {})
+    assert skill.read_text(encoding='utf-8') == 'Fixture skill, not account data'
+    retained = namespace / 'acp_token.json'
+    retained.write_bytes(b'fixture private marker')
+    with pytest.raises(ValueError, match='provider_account_store'):
+        accounts.launch_spec(A, ['agy', 'acp'], {})
+    assert retained.read_bytes() == b'fixture private marker'
+
+
 @pytest.mark.parametrize('winerror', [5, 32, 33])
 def test_state_publish_retries_transient_windows_read_sharing(tmp_path, monkeypatch, winerror):
     from tools.providers import agy_accounts

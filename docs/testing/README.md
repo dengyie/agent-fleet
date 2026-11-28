@@ -83,7 +83,8 @@ python3 -m pytest tests/test_agy.py tests/test_agy_acp.py tests/test_agy_account
 ```
 
 该入口检查 `--gemini-dir`、`--app-data-dir` 显式绑定于每个账号，并拒绝
-profile 内遗留的 `antigravity-cli` / `antigravity` 数据目录；独立 peer 会验证
+profile 内遗留的 `antigravity-cli` / `antigravity` 账号数据；空目录和 T3 的
+`antigravity-cli/skills` 结构允许且不扫描其内容。独立 peer 会验证
 登录、探测、登出和受管 worker 的实际 argv。续聊 recipe 仍携带原 account ID，
 不会退回机器默认登录。它不代表真实 Google 双账号授权或外部模型验收。
 
