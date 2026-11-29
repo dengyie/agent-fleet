@@ -1,5 +1,5 @@
 """Validated CI bundles and an in-place, data-preserving deployment transaction."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import fcntl
 import hashlib
 import json
@@ -22,6 +22,21 @@ RUNTIME_FILES = ('fleet-gates.conf',)
 REQUIRED = ('hub/web.py', 'hub/bootstrap.py', 'requirements.txt', 'platform_schema.py', 'RELEASE_ORIGIN')
 MAX_ARCHIVE = 128 * 1024 * 1024
 MAX_EXPANDED = 512 * 1024 * 1024
+# Known domain stores must never silently fall out of the host's policies.
+DOMAIN_DATABASES = (
+    'state/fleet.db', 'var/platform/platform.db', 'var/accounts/accounts.db',
+    'var/sessions/meta.db', 'var/adoptions/meta.db', 'var/supervisor/commands.db',
+    'state/muse/muse.db', 'var/sessions/transcripts', 'var/sessions/search.db',
+)
+# Skipping a transcript snapshot is only safe while its storage implementation
+# and initialization dependencies remain unchanged. A changed implementation
+# requires the operator to provision a full snapshot, not assert compatibility.
+TRANSCRIPT_STORAGE_FILES = (
+    'hub/infrastructure/transcript_repository.py', 'hub/infrastructure/sqlite.py',
+    'hub/composition/sessions.py', 'hub/composition/control_plane.py',
+    'hub/config.py', 'hub/bootstrap.py', 'session_schema.py',
+    'fleet_core/session/crypto.py', 'fleet_core/session/redact.py',
+)
 
 
 class DeployError(RuntimeError):
@@ -145,8 +160,8 @@ def backup_databases(live, destination, paths):
             raise DeployError('database_unavailable')
         target = destination / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5) as src:
-            with sqlite3.connect(target) as dst:
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5)) as src:
+            with closing(sqlite3.connect(target)) as dst, dst:
                 src.backup(dst)
                 if dst.execute('PRAGMA integrity_check').fetchall() != [('ok',)] or dst.execute('PRAGMA foreign_key_check').fetchall():
                     raise DeployError('database_backup_invalid')
@@ -161,6 +176,8 @@ def validate_database_inventory(live, snapshot_paths, compatible_paths):
     paths = (*snapshot_paths, *compatible_paths)
     if len(paths) != len(set(paths)):
         raise DeployError('database_inventory_duplicate')
+    if any((live / relative).exists() and relative not in paths for relative in DOMAIN_DATABASES):
+        raise DeployError('database_inventory_incomplete')
     root = live.resolve()
     fingerprints = {}
     for relative in paths:
@@ -179,6 +196,17 @@ def validate_database_inventory(live, snapshot_paths, compatible_paths):
     return fingerprints
 
 
+def validate_unsnapshotted_code(live, backend, compatible_paths):
+    if 'var/sessions/transcripts' not in compatible_paths:
+        return
+    for relative in TRANSCRIPT_STORAGE_FILES:
+        previous, candidate = live / relative, backend / relative
+        if (not previous.is_file() or not candidate.is_file()
+                or previous.is_symlink() or candidate.is_symlink()
+                or previous.read_bytes() != candidate.read_bytes()):
+            raise DeployError('unsnapshotted_database_code_changed')
+
+
 def database_schema_fingerprint(path):
     """Base and optional domain schema/readers required to reopen the database.
 
@@ -186,7 +214,7 @@ def database_schema_fingerprint(path):
     never equals a readable version, so rollback treats it as changed.
     """
     try:
-        with sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5) as db:
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5)) as db:
             base = ('user_version', db.execute('PRAGMA user_version').fetchone()[0])
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone():
                 row = db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
@@ -281,6 +309,7 @@ class Deployment:
             compatible_paths = self.config.get('rollback_compatible_databases', [])
             database_schema_before = validate_database_inventory(
                 self.live, self.config['databases'], compatible_paths)
+            validate_unsnapshotted_code(self.live, stage / 'backend', compatible_paths)
             compatible_schema_before = {path: database_schema_before[path]
                                         for path in compatible_paths}
             if check_only:
@@ -347,10 +376,10 @@ class Deployment:
                                     self.live, backup / 'databases', backup / 'failed-databases',
                                     migrated, uid=self.config.get('uid'), gid=self.config.get('gid'))
                                 record['restored_databases'] = migrated
-                        compatible_schema_after = validate_database_inventory(
-                            self.live, [], compatible_paths)
+                        database_schema_after = validate_database_inventory(
+                            self.live, self.config['databases'], compatible_paths)
                         advanced_compatible = [path for path, before in compatible_schema_before.items()
-                                               if compatible_schema_after[path] != before]
+                                               if database_schema_after[path] != before]
                         if advanced_compatible:
                             record['preserved_compatible_databases'] = advanced_compatible
                         self.hooks.start()
