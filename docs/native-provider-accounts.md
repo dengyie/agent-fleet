@@ -6,6 +6,117 @@ The browser calls Hub HTTP; the node owns the CLI and long-lived credentials.
 The [web frontend](native-web-frontend.md) consumes this contract for account
 management and an AGY task account picker.
 
+## 用户主动登录 SOP（网页 / Fleet CLI）
+
+此流程由用户主动执行。安装、升级、启动客户端、发现本机已有 AGY 会话、打开账号页、
+查看状态和创建 profile 都不会发起 Google 登录。只有点击网页「登录」或运行下面的
+`provider-accounts ... login` 才发送登录操作。开发、发布、健康检查和自动验收不替用户
+发起真实 OAuth。默认 Agy 登录与 Fleet 独立 profile 分开；已有本机登录不会自动导入，
+无需退出、复制或覆盖默认账号。完整实现与验证范围见
+[CLI 实施计划](superpowers/plans/2026-11-29-agy-login-sop.md)。
+
+### 准备条件
+
+1. 已有 Fleet 管理员账号；普通账号、节点 token、runner token 都不能管理 Google 账号。
+2. 目标 Mac / Windows 在线，已安装 AGY 并上报 `provider_accounts.schema_version=1`。
+   该节点的 control client 持续运行并能访问 Hub。Google 凭据保存在所选节点的私有 profile。
+3. Hub 已配置本页下方规定的独立会话加密密钥。无需把 Google 密码提供给 Fleet。
+4. 一次授权从 Hub 接收登录起最多 300 秒；准备好浏览器后再主动发起。授权码或回调 URL
+   直接填网页或 CLI 的隐藏输入，不能放入聊天、shell 参数、环境变量或日志。
+
+### 网页操作（Mac / Windows 共用）
+
+1. 登录 Fleet，打开 **设置 → Google 账号**（`/settings/provider-accounts`）。
+2. 在「电脑节点」选择目标 Mac 或 Windows，核对在线及 AGY 能力提示。
+3. 首次添加该账号时，填写「账号名称」，点击「创建独立账号」。等待状态「未登录」。
+   名称仅是你填写的标签，不是已验证的 Google 邮箱。已有 profile 直接复用，不重复创建。
+4. 在该账号卡片点击「登录」，等待出现「打开 Google 授权页面」；此时才开始本次授权。
+5. 手动打开链接，在 Google 页面选择本次要使用的账号并完成授权。添加第二账号时选择
+   另一个 Google 账号；Fleet 不自动选账号、不自动授权、不轮换账号。
+6. 将 Google 返回的授权码或完整回调 URL 填入同一卡片的「授权结果」，点击「提交授权结果」。
+7. 点击「刷新账号状态」，直到显示「可用」（`ready`）。命令回执成功只表示原生异步登录已启动，
+   不能用它代替 `ready`。本步骤只做原生认证验证，不发送模型 prompt。
+8. 到电脑 Agent 新对话选择相同节点与 AGY，再在「Google 账号」中选择刚才的可用账号。
+   发起模型任务是另一个显式操作。原会话续聊保留原账号，不能换到第二账号或默认账号。
+
+需要放弃时点击该卡片「取消本次登录」。窗口过期后，先刷新确认原流程终态，再主动点击
+「登录」开始新流程；旧码不能投到新流程。响应丢失时页面显示「原请求结果待确认」，
+点击「恢复原账号操作」找回原 token 的操作，不能重建账号或另外启动一次登录。
+刷新后若提示「原授权结果」，仅在该字段重新输入同一次提交的原码；网页不会持久化授权结果。
+
+### CLI 操作
+
+使用已包含 `provider-accounts` 命令的 Fleet 客户端（Python 3.10+）。源码入口是
+`tools/fleet-client.py`；托管安装后的入口在客户端 `current/tools/fleet-client.py`。
+`--hub` 是 Fleet 站点的 HTTPS origin，`--operator` 是 Fleet 管理员用户名/邮箱，
+与本次 Google 邮箱是两个身份。每个命令私下提示 Fleet 密码，session cookie 仅在内存
+使用并在退出时尝试注销，不读取 runner 配置或本机默认 Google 凭据，也不保存登录文件。
+
+macOS / Linux，从仓库根目录运行（将示例节点名替换为目录中的真实值）：
+
+```sh
+# 帮助与只读目录不会发起 Google 登录
+python3 tools/fleet-client.py provider-accounts --help
+python3 tools/fleet-client.py provider-accounts --hub https://fleet.example.com --operator admin@example.com list --machine my-mac
+
+# 第一次添加第二个独立账号；只创建 profile，不登录
+python3 tools/fleet-client.py provider-accounts --hub https://fleet.example.com --operator admin@example.com create --machine my-mac --name "Google second" --client-token google-second-create-001
+
+# 用 create 输出中的真实 account_id 替换下面的示例 ID
+python3 tools/fleet-client.py provider-accounts --hub https://fleet.example.com --operator admin@example.com show --account pa_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+# 准备好后由你显式执行这一条，才开始 Google 登录
+python3 tools/fleet-client.py provider-accounts --hub https://fleet.example.com --operator admin@example.com login --account pa_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --client-token google-second-login-001
+```
+
+上例的 `pa_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` 为示例 ID，请替换整个值后运行。
+`login` 打印经校验的 Google 链接，由你手动打开浏览器。CLI 随后在当前终端等待隐藏输入，
+粘贴本次授权码或完整回调 URL 后回车；CLI 提交原流程并持续读取状态，输出 `ready` 才完成。
+CLI 不自动打开浏览器。密码和授权响应不会输出或写文件；没有可隐藏输入的终端时直接拒绝，
+不会降级为回显输入。
+
+Windows PowerShell 同样使用这个入口，仅 Python 命令不同：
+
+```powershell
+py -3 -X utf8 tools/fleet-client.py provider-accounts --help
+py -3 -X utf8 tools/fleet-client.py provider-accounts --hub https://fleet.example.com --operator admin@example.com list --machine my-windows
+py -3 -X utf8 tools/fleet-client.py provider-accounts --hub https://fleet.example.com --operator admin@example.com create --machine my-windows --name "Google second" --client-token windows-second-create-001
+# 下一条 account_id 请用 create 返回的真实值替换
+py -3 -X utf8 tools/fleet-client.py provider-accounts --hub https://fleet.example.com --operator admin@example.com login --account pa_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --client-token windows-second-login-001
+```
+
+在托管安装中，可把 `tools/fleet-client.py` 换为本机客户端的实际绝对路径；不用复制节点
+凭据到 CLI。CLI 可以运行在另一台电脑上，Google profile 始终创建在 `--machine` 指定节点。
+
+### CLI 中断、重试、取消与完成标准
+
+- 写操作接受 `--client-token`；省略时生成并在发送前打印。保存这个非凭据 token、账号 ID
+  和打印的 `login_command_id`。网络中断或响应丢失后，用**相同管理员、相同参数、相同 token**
+  再运行原命令，恢复原操作，不会重复入队或刷新原 300 秒期限。错误只显示有界状态码。
+- `login` 的提交 token 从原账号 ID 和登录 token 确定性派生。若 Google 响应提交的 HTTP
+  回执丢失，再运行原 `login`：账号已 `ready` 时直接返回；仍在 `verifying` 时等待节点；
+  仍 `waiting` 时只重新输入原授权响应。不要用另一份码覆盖同一提交 token。
+- Ctrl-C / EOF 只结束 CLI 本地等待并尝试注销本次 Fleet session；它不隐式撤销远端登录，
+  远端按原期限结束。要主动取消，使用原 ID（替换下面的完整占位值）：
+
+```sh
+python3 tools/fleet-client.py provider-accounts --hub https://fleet.example.com --operator admin@example.com cancel-login --account pa_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --login-command-id cmd_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb --client-token google-second-cancel-001
+```
+
+- `create` / `cancel-login` 输出的是受理回执；用 `show` 或网页刷新等待节点确认。
+  `login` 则在账号 `ready` 后退出 0；本地输入中断退出 130；HTTP 拒绝、过期、失败、
+  状态替换或有限等待超时退出 1。失败不会自动重新登录、改账号或调用模型。
+- `http_401`：重新验证 Fleet 管理员登录；`http_403`：权限/Origin 拒绝；
+  `http_409`：重放绑定冲突、账号忙或流程不可用等，按网页原回执/本页 API 契约核对；
+  `http_503`：Hub/加密/存储不可用。`transport_unknown` 只表示未拿到确定 HTTP 结果，
+  必须优先恢复原 token。节点离线不能靠本地默认登录绕过。
+- CLI/网页采用同一管理员所有权和 HTTP API，两个入口可查看同一账号状态；授权响应仍需
+  绑定开始该流程的原命令。浏览器未打开或出现登录页不代表账号已 `ready`。
+
+添加第二账号后，分别 `show` 两个显式纳管账号并确认状态、节点和绑定。已有默认 Agy 登录
+不会出现在独立账号目录中；本 SOP 不读取、迁移或验证默认凭据。真实双 Google 授权及模型
+任务结果由用户实际执行后单列验收，不能用自动化 fixture 的通过替代。
+
 ## Authority and capability
 
 Public routes require the existing operator identity or active administrator
