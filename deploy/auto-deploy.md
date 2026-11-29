@@ -12,6 +12,8 @@
 
 `production` 环境需设置 `SSH_HOST`、`SSH_PORT`、`SSH_USER`、`SSH_PRIVATE_KEY`、`SSH_KNOWN_HOSTS`。应用账号、模型、SMTP、ingest 凭据留在服务器，不放入 GitHub。应用账号探针只检查登录、readiness 和旧 Cookie 撤销，不发送模型任务或邮件。
 
+2026-11-29 生产迁至 AWS 美国俄勒冈，公网域名保持不变；GitHub production 的目标与固定主机公钥同步切换，接收容器为 `agent-fleet-runtime`。原香港主站停写并保留恢复树。跨主机恢复必须同步 AWS 后续写入，不能直接重启旧数据库；详见 [AWS 迁移与恢复边界](aws-production-migration.md)。
+
 ## 宿主一次性配置
 
 宿主需要 Python 3.10+、systemd、Docker 和 Nginx；容器继续使用已验证的 canonical launcher。以 `auto-deploy.example.json` 为字段模板，在宿主创建 root:root、0600 的 `/etc/agent-fleet-deploy.json`；填写**当前环境已核实**的路径和容器用户，不能直接执行示例路径。`databases` 必须包含所有已启用的持久 SQLite 库；当前默认配置还包括 `var/supervisor/commands.db`（Hub 默认 outbox 路径），否则该 outbox 的 DDL/版本变更不参与发布快照和 schema rollback 检查。已有宿主配置需单独核对并更新，应用发布不会改写 receiver 的 root 配置。
