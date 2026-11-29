@@ -159,13 +159,51 @@ const [origin, scenario, sid, taskId] = process.argv.slice(2);
           }
           assert.deepEqual(errors,[]); await page.close(); continue;
         }
-        if (scenario === 'directory-pagination') {
+        if (scenario === 'directory-pagination' || scenario === 'directory-lifetime') {
           const loadMore = page.getByRole('button',{name:'加载更多会话'});
           if (!await loadMore.isVisible().catch(() => false)) throw new Error('directory page has no continuation; status=' + await page.locator('.native-directory-status').innerText() + ', button=' + await page.locator('.native-directory > button').evaluate(node => node.outerHTML) + ', rows=' + await page.locator('.native-session-card').count());
           assert.equal(await page.locator('.native-session-card').count(),100);
           await page.getByRole('button',{name:'加载更多会话'}).click();
           await page.waitForFunction(() => document.querySelectorAll('.native-session-card').length >= 106);
           assert.equal(await page.getByRole('button',{name:'加载更多会话'}).count(),0,'last page removes the load-more action');
+          if (scenario === 'directory-lifetime') {
+            const search = page.getByLabel('筛选已载入会话');
+            await search.fill(sid);
+            await page.locator('.native-session-card').filter({hasText:sid}).waitFor();
+            await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+            await page.waitForFunction(() => document.querySelector('.native-session-list').getAttribute('aria-busy') === 'false');
+            assert.equal(await page.locator('.native-session-card').filter({hasText:sid}).count(),1,'focus must preserve an explicitly loaded later-page match');
+            await page.locator('.native-session-card').filter({hasText:sid}).click();
+            await page.locator('.native-chat-view').waitFor();
+            await page.evaluate(() => window.dispatchEvent(new CustomEvent('fleet:navigate',{detail:{path:'/assistant?view=sessions'}})));
+            await page.locator('.native-directory').waitFor();
+            await page.waitForFunction(() => document.querySelector('.native-session-list').getAttribute('aria-busy') === 'false');
+            assert.equal(await search.inputValue(),sid);
+            assert.equal(await page.locator('.native-session-card').filter({hasText:sid}).count(),1,'returning from a session must preserve the loaded directory');
+            await search.fill('');
+            assert.equal(await page.locator('.native-session-card').count(),106);
+            await page.getByRole('button',{name:'刷新',exact:true}).click();
+            await page.waitForFunction(() => document.querySelector('.native-session-list').getAttribute('aria-busy') === 'false');
+            assert.equal(await page.locator('.native-session-card').count(),100,'explicit refresh starts a new directory snapshot');
+            let release, began;
+            const held = new Promise(resolve => {release=resolve;});
+            const started = new Promise(resolve => {began=resolve;});
+            const cursors = [];
+            await page.route('**/api/sessions?*', async route => {
+              const cursor = new URL(route.request().url()).searchParams.get('cursor');
+              if (!cursor) return route.continue();
+              cursors.push(cursor);
+              if (cursors.length === 1) { began(); await held; }
+              await route.continue().catch(() => {});
+            });
+            await page.getByRole('button',{name:'加载更多会话',exact:true}).click(); await started;
+            await page.evaluate(() => window.dispatchEvent(new CustomEvent('fleet:navigate',{detail:{path:'/assistant?view=computer'}})));
+            await page.locator('.native-chat-view').waitFor(); release();
+            await page.evaluate(() => window.dispatchEvent(new CustomEvent('fleet:navigate',{detail:{path:'/assistant?view=sessions'}})));
+            await page.waitForFunction(() => document.querySelectorAll('.native-session-card').length === 106);
+            assert.equal(cursors.length,2,'a paused append resumes once');
+            assert.equal(cursors[0],cursors[1],'a paused append resumes its original cursor');
+          }
           assert.deepEqual(errors,[]); await page.close(); continue;
         }
         await page.getByLabel('筛选已载入会话').fill('no-match');

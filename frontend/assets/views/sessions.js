@@ -9,7 +9,7 @@ import {readSessionDirectory} from './agent-chat/directory.js';
 export function mountSessions(target, {api, store, machine: initialMachine, capability: initialCapability = '', identitySignal, onFilterChange}) {
   let disposed = false, suspended = false, generation = 0, controller, rows = [];
   const metadataController = new AbortController();
-  let cursor = null, hasMore = false, busy = true, readError = null, retryAppend = false;
+  let cursor = null, hasMore = false, busy = true, interrupted = false, readError = null, retryAppend = false;
   const root = el('div', 'native-directory'); target.replaceChildren(root);
   root.append(conversationTargets('sessions'));
   const heading = el('header', 'native-directory-heading'), copy = el('div');
@@ -145,9 +145,17 @@ export function mountSessions(target, {api, store, machine: initialMachine, capa
     rows = []; cursor = null; hasMore = false; more.hidden = true; load();
   }
   machine.addEventListener('change', resetDirectory); family.addEventListener('change', paint); capability.addEventListener('change', resetDirectory); search.addEventListener('input', paint);
-  const focus = () => load(); window.addEventListener('focus', focus);
-  const dispose = () => { if (disposed) return; disposed = true; generation++; controller?.abort(); metadataController.abort(); window.removeEventListener('focus', focus); identitySignal?.removeEventListener('abort', dispose); };
-  dispose.suspend = () => { suspended = true; generation++; controller?.abort(); };
-  dispose.resume = () => { suspended = false; load(); };
+  const dispose = () => { if (disposed) return; disposed = true; generation++; controller?.abort(); metadataController.abort(); identitySignal?.removeEventListener('abort', dispose); };
+  dispose.suspend = () => {
+    suspended = true; interrupted = busy; generation++; controller?.abort(); busy = false;
+    refresh.disabled = false; list.setAttribute('aria-busy', 'false');
+  };
+  dispose.resume = () => {
+    suspended = false;
+    // Loaded pages form one server snapshot. Returning or focusing must not
+    // discard later-page matches; only an explicit refresh starts over.
+    if (interrupted) { interrupted = false; load(retryAppend); }
+    else paint();
+  };
   identitySignal?.addEventListener('abort', dispose, {once: true}); initialize(); load(); return dispose;
 }
