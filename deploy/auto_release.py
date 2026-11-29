@@ -152,6 +152,33 @@ def backup_databases(live, destination, paths):
                     raise DeployError('database_backup_invalid')
 
 
+def validate_database_inventory(live, snapshot_paths, compatible_paths):
+    """Validate the complete deployment database inventory before downtime."""
+    if not isinstance(snapshot_paths, (list, tuple)) or not isinstance(compatible_paths, (list, tuple)):
+        raise DeployError('database_inventory_invalid')
+    if any(not isinstance(path, str) for path in (*snapshot_paths, *compatible_paths)):
+        raise DeployError('database_inventory_invalid')
+    paths = (*snapshot_paths, *compatible_paths)
+    if len(paths) != len(set(paths)):
+        raise DeployError('database_inventory_duplicate')
+    root = live.resolve()
+    fingerprints = {}
+    for relative in paths:
+        candidate = PurePosixPath(relative)
+        if (candidate.is_absolute() or not candidate.parts or '..' in candidate.parts
+                or '\\' in relative or candidate.as_posix() != relative):
+            raise DeployError('database_path_invalid')
+        path = live / relative
+        if (path.is_symlink() or not path.is_file()
+                or not path.resolve().is_relative_to(root)):
+            raise DeployError('database_unavailable')
+        fingerprint = database_schema_fingerprint(path)
+        if fingerprint == ('unreadable', None, None):
+            raise DeployError('database_unreadable')
+        fingerprints[relative] = fingerprint
+    return fingerprints
+
+
 def database_schema_fingerprint(path):
     """Base and optional domain schema/readers required to reopen the database.
 
@@ -251,6 +278,11 @@ class Deployment:
             if last and int(run) < int(last['run']):
                 raise DeployError('stale_deployment')
             self.hooks.preflight(stage / 'backend')
+            compatible_paths = self.config.get('rollback_compatible_databases', [])
+            database_schema_before = validate_database_inventory(
+                self.live, self.config['databases'], compatible_paths)
+            compatible_schema_before = {path: database_schema_before[path]
+                                        for path in compatible_paths}
             if check_only:
                 return {'status': 'checked', 'sha': sha, 'run': str(run)}
             if last and last['sha'] == sha:
@@ -315,6 +347,12 @@ class Deployment:
                                     self.live, backup / 'databases', backup / 'failed-databases',
                                     migrated, uid=self.config.get('uid'), gid=self.config.get('gid'))
                                 record['restored_databases'] = migrated
+                        compatible_schema_after = validate_database_inventory(
+                            self.live, [], compatible_paths)
+                        advanced_compatible = [path for path, before in compatible_schema_before.items()
+                                               if compatible_schema_after[path] != before]
+                        if advanced_compatible:
+                            record['preserved_compatible_databases'] = advanced_compatible
                         self.hooks.start()
                         self.hooks.verify(old_sha)
                         self.hooks.publish(None)
@@ -326,8 +364,9 @@ class Deployment:
                     record['phase'] = 'rolled_back'
                     atomic_json(backup / 'result.json', record)
                     pending.unlink()
-                except BaseException:
+                except BaseException as rollback_error:
                     record['phase'] = 'rollback_failed'
+                    record['rollback_error'] = type(rollback_error).__name__
                     try:
                         atomic_json(pending, record)
                         atomic_json(backup / 'result.json', record)

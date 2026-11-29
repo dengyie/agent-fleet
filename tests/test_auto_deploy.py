@@ -123,6 +123,9 @@ class Hooks:
     def verify(self, sha):
         self.calls.append('verify:' + sha)
         assert 'commit: ' + sha in (self.live / 'RELEASE_ORIGIN').read_text()
+        if sha == OLD and (self.live / 'var/compatible.db').exists():
+            with sqlite3.connect(self.live / 'var/compatible.db') as db:
+                db.execute('SELECT value FROM records').fetchall()
         if (sha == NEW and self.fail_new) or (sha == OLD and self.fail_old):
             # A failed new app may already have committed legitimate user data.
             with sqlite3.connect(self.live / 'var/data.db') as db:
@@ -147,10 +150,12 @@ def backend(root, sha, run):
     (root / 'RELEASE_ORIGIN').write_text(f'commit: {sha}\nrun: {run}\nurl: https://example.test\n')
 
 
-def test_deployment_example_snapshots_the_supervisor_outbox():
+def test_deployment_example_declares_snapshot_and_compatible_databases():
     example = Path(__file__).resolve().parents[1] / 'deploy' / 'auto-deploy.example.json'
     config = json.loads(example.read_text(encoding='utf-8'))
     assert 'var/supervisor/commands.db' in config['databases']
+    assert 'state/muse/muse.db' in config['databases']
+    assert config['rollback_compatible_databases'] == ['var/sessions/transcripts']
 
 
 @pytest.fixture
@@ -172,8 +177,17 @@ def deployment(tmp_path):
     with sqlite3.connect(live / 'var/data.db') as db:
         db.execute('CREATE TABLE records(value TEXT)')
         db.execute("INSERT INTO records VALUES ('before')")
+    with sqlite3.connect(live / 'var/compatible.db') as db:
+        db.execute('CREATE TABLE records(value TEXT)')
+        db.execute("INSERT INTO records VALUES ('before')")
+    (live / 'state/muse').mkdir(parents=True)
+    with sqlite3.connect(live / 'state/muse/muse.db') as db:
+        db.execute('CREATE TABLE accounts(owner TEXT)')
+        db.execute("INSERT INTO accounts VALUES ('before')")
     config = {'live': str(live), 'state': str(tmp_path / 'state'),
-              'frontend_root': str(tmp_path / 'www'), 'databases': ['var/data.db']}
+              'frontend_root': str(tmp_path / 'www'),
+              'databases': ['var/data.db', 'state/muse/muse.db'],
+              'rollback_compatible_databases': ['var/compatible.db']}
     hooks = Hooks(live)
     return release.Deployment(config, hooks), stage, hooks
 
@@ -193,6 +207,9 @@ def test_deployment_preserves_live_inode_runtime_and_creates_consistent_backup(d
     with sqlite3.connect(Path(result['backup']) / 'databases/var/data.db') as db:
         assert db.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
         assert db.execute('SELECT value FROM records').fetchall() == [('before',)]
+    with sqlite3.connect(Path(result['backup']) / 'databases/state/muse/muse.db') as db:
+        assert db.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
+        assert db.execute('SELECT owner FROM accounts').fetchall() == [('before',)]
     assert hooks.calls.index('stop') < hooks.calls.index('start') < hooks.calls.index('publish:' + NEW)
     assert not (manager.state / 'pending.json').exists()
     hooks.calls.clear()
@@ -251,6 +268,47 @@ def test_schema_change_without_version_bump_restores_backup_and_preserves_failed
     assert json.loads((saved / 'result.json').read_text())['restored_databases'] == ['var/data.db']
 
 
+def test_failed_deployment_preserves_compatible_transcript_schema_and_checks_old_release(deployment):
+    manager, stage, hooks = deployment
+    original_start = hooks.start
+
+    def start_with_compatible_transcript_migration():
+        original_start()
+        if NEW in (manager.live / 'RELEASE_ORIGIN').read_text():
+            with sqlite3.connect(manager.live / 'var/compatible.db') as db:
+                db.execute('ALTER TABLE records ADD COLUMN added TEXT')
+                db.execute("INSERT INTO records(value, added) VALUES ('after-start', 'retained')")
+
+    hooks.start = start_with_compatible_transcript_migration
+    hooks.fail_new = True
+    with pytest.raises(release.DeployError, match='rolled_back'):
+        manager.apply(stage, NEW, '100')
+
+    with sqlite3.connect(manager.live / 'var/compatible.db') as db:
+        assert [row[1] for row in db.execute('PRAGMA table_info(records)')] == ['value', 'added']
+        assert db.execute('SELECT value, added FROM records ORDER BY rowid').fetchall() == [
+            ('before', None), ('after-start', 'retained')]
+    saved = next(manager.state.glob('100-*'))
+    record = json.loads((saved / 'result.json').read_text())
+    assert record['preserved_compatible_databases'] == ['var/compatible.db']
+    assert hooks.calls[-2:] == ['verify:' + OLD, 'publish:old']
+
+
+@pytest.mark.parametrize(('path', 'error'), [
+    ('var/missing.db', 'database_unavailable'),
+    ('../outside.db', 'database_path_invalid'),
+])
+def test_invalid_database_inventory_fails_before_maintenance(deployment, path, error):
+    manager, stage, hooks = deployment
+    manager.config['rollback_compatible_databases'] = [path]
+
+    with pytest.raises(release.DeployError, match=error):
+        manager.apply(stage, NEW, '100')
+
+    assert hooks.calls == ['preflight']
+    assert OLD in (manager.live / 'RELEASE_ORIGIN').read_text()
+
+
 def test_partial_copy_is_rolled_back(deployment, monkeypatch):
     manager, stage, hooks = deployment
     copy = release.copy_managed
@@ -277,6 +335,26 @@ def test_failed_rollback_blocks_later_deployments(deployment):
     assert hooks.calls[-1] == 'fail_closed'
     with pytest.raises(release.DeployError, match='unfinished'):
         manager.apply(stage, NEW, '100')
+
+
+def test_incompatible_compatible_database_keeps_deployment_fail_closed(deployment):
+    manager, stage, hooks = deployment
+    original_start = hooks.start
+
+    def migrate_and_start():
+        original_start()
+        if NEW in (manager.live / 'RELEASE_ORIGIN').read_text():
+            with sqlite3.connect(manager.live / 'var/compatible.db') as db:
+                db.execute('ALTER TABLE records ADD COLUMN added TEXT')
+
+    hooks.start = migrate_and_start
+    hooks.fail_new = hooks.fail_old = True
+    with pytest.raises(release.DeployError, match='rollback_failed'):
+        manager.apply(stage, NEW, '100')
+
+    assert hooks.calls[-1] == 'fail_closed'
+    assert 'publish:old' not in hooks.calls
+    assert (manager.state / 'pending.json').exists()
 
 
 @pytest.mark.parametrize('failure', ['result', 'pending'])
