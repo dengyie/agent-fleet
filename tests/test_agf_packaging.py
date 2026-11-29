@@ -16,15 +16,16 @@ import pytest
 from fleet_core import client_release as cr
 
 ROOT = Path(__file__).resolve().parents[1]
+WRAPPERS = ROOT / 'tools' / 'client_bin'
 
 
 def test_source_wrappers_are_utf8_and_executable():
-    wrapper = ROOT / 'bin' / 'agf'
+    wrapper = WRAPPERS / 'agf'
     assert wrapper.read_text(encoding='utf-8').startswith('#!/usr/bin/env python3')
     if os.name != 'nt':
         assert wrapper.stat().st_mode & 0o111
-    assert (ROOT / 'bin' / 'agf.cmd').read_text(encoding='utf-8').startswith('@echo off')
-    for path in (wrapper, ROOT / 'bin' / 'agf.cmd'):
+    assert (WRAPPERS / 'agf.cmd').read_text(encoding='utf-8').startswith('@echo off')
+    for path in (wrapper, WRAPPERS / 'agf.cmd'):
         assert not path.read_bytes().startswith(b'\xef\xbb\xbf')
 
 
@@ -53,13 +54,54 @@ def test_release_archive_preserves_wrapper_modes_and_no_state(tmp_path):
     assert {'bin/agf', 'bin/agf.cmd'} <= names
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='backend deployment receiver is POSIX only')
+def test_deployed_backend_publishes_complete_signed_client(tmp_path):
+    """Exercise Hub packaging from the deployed closure, not the Git checkout."""
+    from deploy.auto_release import MANAGED
+    from hub.application.client_release_service import ClientReleaseService
+
+    backend = tmp_path / 'backend'
+    backend.mkdir()
+    for name in cr.CLIENT_PATHS:
+        if name not in MANAGED or not (ROOT / name).exists():
+            continue
+        source, target = ROOT / name, backend / name
+        if source.is_dir():
+            shutil.copytree(source, target, ignore=shutil.ignore_patterns('__pycache__'))
+        else:
+            shutil.copyfile(source, target)
+    assert not (backend / 'bin').exists()
+    service = ClientReleaseService(source_root=backend,
+        state_path=tmp_path / 'release-state.json', signing_key=bytes(range(32)))
+    signed = service.signed_manifest()
+    assert cr.verify_manifest([service.public_key], signed['manifest'], signed['signature'])
+    blob = service.artifact(signed['manifest']['artifact']['sha256'])
+    client = tmp_path / 'client'
+    info = cr.extract_archive(blob, client)
+    assert {'bin/agf', 'bin/agf.cmd'} <= info['files'].keys()
+    assert info['files'] == cr.tree_files(ROOT) == cr.tree_files(client)
+    result = subprocess.run([sys.executable, str(client / 'bin/agf'), '--help'],
+        cwd=tmp_path, capture_output=True, timeout=20, check=False)
+    assert result.returncode == 0, result.stderr
+    assert b'usage: agf' in result.stdout
+
+
+def test_ambiguous_wrapper_sources_cannot_be_signed(tmp_path):
+    for name in ('bin/agf', 'tools/client_bin/agf'):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('distinct untrusted wrapper ' + name, encoding='utf-8')
+    with pytest.raises(cr.ReleaseFormatError, match='duplicate_client_file'):
+        cr.tree_files(tmp_path)
+
+
 @pytest.mark.parametrize('layout', ['source', 'current'])
 def test_wrapper_passes_spaces_unicode_and_literal_metacharacters(tmp_path, layout):
     root = tmp_path / '中文 client space'
     code = root / 'current' if layout == 'current' else root
     (root / 'bin').mkdir(parents=True)
     (code / 'tools').mkdir(parents=True)
-    shutil.copyfile(ROOT / 'bin' / 'agf', root / 'bin' / 'agf')
+    shutil.copyfile(WRAPPERS / 'agf', root / 'bin' / 'agf')
     (code / 'tools' / 'agf.py').write_text(
         'import json,sys\nprint(json.dumps(sys.argv[1:], ensure_ascii=False))\n', encoding='utf-8')
     arguments = ['space value', '中文', 'literal $(whoami) & "code" ; > output', '--', '--config']
@@ -76,7 +118,7 @@ def test_windows_cmd_wrapper_unicode_spaces_with_native_quoting(tmp_path):
     root = tmp_path / '中文 client space'
     (root / 'bin').mkdir(parents=True)
     (root / 'current' / 'tools').mkdir(parents=True)
-    shutil.copyfile(ROOT / 'bin' / 'agf.cmd', root / 'bin' / 'agf.cmd')
+    shutil.copyfile(WRAPPERS / 'agf.cmd', root / 'bin' / 'agf.cmd')
     (root / 'current' / 'tools' / 'agf.py').write_text(
         'import json,sys\nprint(json.dumps(sys.argv[1:], ensure_ascii=False))\n', encoding='utf-8')
     # cmd /s /c requires its native outer quotes; passing this payload in an
@@ -93,7 +135,7 @@ def test_windows_cmd_wrapper_unicode_spaces_with_native_quoting(tmp_path):
 def test_real_wrapper_help_outside_checkout(tmp_path):
     env = dict(os.environ)
     env.pop('PYTHONPATH', None)
-    result = subprocess.run([sys.executable, str(ROOT / 'bin' / 'agf'), '--help'],
+    result = subprocess.run([sys.executable, str(WRAPPERS / 'agf'), '--help'],
                             cwd=tmp_path, env=env, capture_output=True, text=True, timeout=20, check=False)
     assert result.returncode == 0, result.stderr
     assert 'usage: agf' in result.stdout

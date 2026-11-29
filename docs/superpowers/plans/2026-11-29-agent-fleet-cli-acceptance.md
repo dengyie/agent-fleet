@@ -165,3 +165,9 @@ POSIX-only 的 launcher/PTY 测试不能用于替代 Windows native 测试。Win
 - Linux CI 精确 deselect 这 11 项 Windows 原生用例，Windows job 保留执行。逐项对照原始 `windows-results.xml` 确认 11 项全通过；本机用同一选择器验证 **41 passed, 11 deselected**。不修改证据、不放宽 `release_evidence`，模块内跨平台故障/契约测试继续纳入 Linux 发布门禁。
 - 实际 Windows 最终隔离 fixture 报告为 **173 passed, 13 skipped**，路径 `C:\Users\mango\AppData\Local\Temp\agf-verify-20261130-a1\windows-agf-final2.xml`，SHA-256 `2228f2947e0ee4d4d18448fb76214c58c10a25c6dc3e87a253cb5f102383de50`。跳过为 POSIX 平台范围，非官方 Agent 验收。
 - 最新修复的 CI、main 合并、生产部署与签名客户端发布在获得真实回执前保持待验收。
+
+### 部署闭包审查补充
+
+发现原先只在完整 checkout 打包的测试漏掉真实 Hub 来源：后端包排除顶层 `bin`，Hub 自签名客户端因而缺少 wrapper。端到端回归先复现缺少 `bin/agf`/`bin/agf.cmd`，现把唯一包装器源移至后端既有 `tools/client_bin/`，仅在客户端打包时映射为 `bin`，保持部署接收器和顶层闭包不变。回归从实际后端受管目录构建 Hub 发布服务，校验签名、解包后的完整文件哈希和真实 `agf --help`；源树、部署树、客户端安装树必须同一闭包。
+
+额外 Windows 实机重跑 `windows-agf-final3.xml` 的 1 项失败是测试目录重复嵌套导致 Win32 MAX_PATH，已保留原报告。最终重跑使用用户私有临时目录下的短 basetemp，不能将此失败计作成功。

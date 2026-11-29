@@ -307,7 +307,7 @@ budget, subject to in-flight transport completion.
 ### Task 7: Ship stable macOS/Windows command wrappers and doctor
 
 **Files:**
-- Create: `bin/agf`, `bin/agf.cmd`, `tests/test_agf_packaging.py`
+- Create: `tools/client_bin/agf`, `tools/client_bin/agf.cmd`, `tests/test_agf_packaging.py` (signed client paths remain `bin/agf` and `bin/agf.cmd`)
 - Modify: `fleet_core/client_release.py`, `tools/fleet-client.py`, `docs/native-cli-api.md`, `README.md`; no backend deployment change
 
 **Interfaces:** A copied `client/bin/agf` follows `current/tools/agf.py` only on installations with a `current` layout; a release-local wrapper uses its selected release. Windows installations may select `releases/<version>` directly with no `current` symlink: use that release's `tools/agf.py` or `bin/agf.cmd`. Adding a version-specific `bin` to PATH pins that version and requires explicit switching after upgrade. No self-updating wrapper is installed automatically. `agf.cmd` uses `py -3 -X utf8`; caller `cmd.exe` quoting still applies, so programmatic arbitrary text should use the Python entrypoint with argv. Provider spawn itself does not use a batch shell. Status reports file presence without silently installing PATH entries.

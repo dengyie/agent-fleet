@@ -62,7 +62,7 @@ agents:
 ```
 
 `bin/agf`、`bin/agf.cmd` 和 `tools/interactive/` 属于**签名客户端**发布闭包。
-它们不增加后端部署包的顶层目录，也不自动修改系统或用户 PATH。
+包装器唯一源码位于 `tools/client_bin/`，随既有后端 `tools` 目录部署；Hub 生成签名客户端时将这两项映射为 `bin/agf` 和 `bin/agf.cmd`，不增加后端顶层目录。源树、部署树和安装后客户端的文件哈希闭包相同；也不自动修改系统或用户 PATH。
 
 macOS/Linux 已安装客户端可直接从 current 运行：
 
