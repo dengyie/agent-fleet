@@ -207,7 +207,7 @@ async function request(path, options) {
   }
 
   // Every feature uses this boundary, including non-JSON edge rejections.
-  if (response.status === 401 && !options.deferUnauthorized && typeof window.dispatchEvent === 'function') {
+  if (response.status === 401 && !controller.signal.aborted && !options.deferUnauthorized && typeof window.dispatchEvent === 'function') {
     window.dispatchEvent(new Event('fleet-auth-required'));
   }
   var data = null;
@@ -271,7 +271,7 @@ export async function platformStream(path, {signal, onRun} = {}) {
   let reader;
   try {
     const response = await fetch(target.href, {headers, signal:controller.signal, cache:'no-store'});
-    if (response.status === 401) window.dispatchEvent(new Event('fleet-auth-required'));
+    if (response.status === 401 && !controller.signal.aborted) window.dispatchEvent(new Event('fleet-auth-required'));
     if (!response.ok || !response.headers.get('content-type')?.includes('text/event-stream')) throw new ApiError('http', response.status, 'stream_unavailable');
     reader = response.body.getReader();
     const decoder = new TextDecoder();

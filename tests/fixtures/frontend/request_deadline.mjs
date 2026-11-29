@@ -26,7 +26,7 @@ globalThis.window = {FleetConfig: {apiBaseUrl: origin + '/api'},
   sessionStorage: {getItem: () => ''}, location: {href: origin + '/', origin}};
 try {
   stage = 'import';
-  const {platformRequest} = await import('../../../frontend/assets/api/client.js');
+  const {platformRequest, platformStream} = await import('../../../frontend/assets/api/client.js');
   for (const path of ['/slow', '/error']) {
     stage = `deadline ${path}`;
     await assert.rejects(platformRequest(path, {timeoutMs: 150}),
@@ -42,6 +42,35 @@ try {
   try {
     await assert.rejects(platformRequest('/stuck', {timeoutMs: 100}),
       error => error.kind === 'timeout' && error.code === 'request_timeout');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  stage = 'cancelled unauthorized response';
+  let unauthorized = 0;
+  window.dispatchEvent = () => { unauthorized++; };
+  let completeFetch;
+  globalThis.fetch = () => new Promise(resolve => { completeFetch = resolve; });
+  try {
+    const controller = new AbortController();
+    const pending = platformRequest('/cancelled', {signal: controller.signal});
+    controller.abort();
+    completeFetch({status: 401, ok: false, json: async () => ({ok:false,error:'unauthorized'})});
+    await assert.rejects(pending, error => error.code === 'request_timeout');
+    assert.equal(unauthorized, 0, 'a cancelled read must not start global identity revalidation');
+    const live = platformRequest('/unauthorized');
+    completeFetch({status: 401, ok: false, json: async () => ({ok:false,error:'unauthorized'})});
+    await assert.rejects(live, error => error.status === 401);
+    assert.equal(unauthorized, 1, 'an active unauthorized response still reaches the identity guard');
+    const streamController = new AbortController();
+    const stream = platformStream('/stream', {signal: streamController.signal});
+    streamController.abort();
+    completeFetch({status:401,ok:false});
+    await assert.rejects(stream, error => error.status === 401);
+    assert.equal(unauthorized, 1, 'a cancelled stream must not start global identity revalidation');
+    const activeStream = platformStream('/stream');
+    completeFetch({status:401,ok:false});
+    await assert.rejects(activeStream, error => error.status === 401);
+    assert.equal(unauthorized, 2, 'an active unauthorized stream still reaches the identity guard');
   } finally {
     globalThis.fetch = realFetch;
   }
