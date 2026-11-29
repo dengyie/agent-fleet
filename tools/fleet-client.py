@@ -9,6 +9,7 @@
   python3 tools/fleet-client.py rollback
   python3 tools/fleet-client.py locks [--reclaim-stale]
   python3 tools/fleet-client.py migrate-layout [--reload]
+  python3 tools/fleet-client.py provider-accounts --hub URL --operator ADMIN --help
 
 更新只信 hub 清单的 Ed25519 签名（runner.yaml 的 supervisor public_key）；旧进程
 通过 drain 文件在两轮之间自愿退出，updater 从不 kill 进程。
@@ -183,7 +184,7 @@ def cmd_migrate(args) -> int:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="agent-fleet 节点客户端生命周期")
+    parser = argparse.ArgumentParser(description="agent-fleet 节点客户端生命周期与用户主动账号管理")
     parser.add_argument("--config", default=str(runner_config.DEFAULT_CONFIG_PATH))
     parser.add_argument("--json", action="store_true", help="JSON 输出")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -202,6 +203,8 @@ def main(argv=None) -> int:
     mg = sub.add_parser("migrate-layout")
     mg.add_argument("--reload", action="store_true", help="改写后立即重载服务（会重启）")
     mg.set_defaults(func=cmd_migrate)
+    from tools.provider_accounts_cli import add_parser
+    add_parser(sub)
     args = parser.parse_args(argv)
     try:
         return args.func(args)

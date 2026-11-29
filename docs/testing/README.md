@@ -75,6 +75,17 @@ python3 -m pytest tests/test_agy_accounts.py tests/test_provider_accounts.py \
   tests/test_provider_account_e2e.py -q
 ```
 
+用户主动登录的[网页 / CLI SOP](../native-provider-accounts.md#用户主动登录-sop网页--fleet-cli)
+使用同一组公开 HTTP API。CLI 专项在真实本地 HTTP/SQLite 上使用 Fleet 管理员登录，
+仅脚本化节点回报，验证 create/list/show 不触发登录、显式 login 的原流程绑定、
+中断后显式取消、原 token 找回丢失回执、鉴权撤销、隐藏输入与错误脱敏；不访问 Google、
+不启动 AGY 或模型。Windows 对 Hub POSIX store 测试跳过，客户端验证与直接脚本帮助测试仍运行。
+
+```sh
+PYTHONPATH=. python3 -m pytest tests/test_provider_accounts_cli.py tests/test_provider_accounts.py \
+  tests/test_provider_account_control.py tests/test_provider_account_e2e.py tests/test_cli_stdlib_imports.py -q
+```
+
 T3 的 ACP profile 启动目录契约和旧目录 fail-closed 回归单独入口：
 
 ```sh

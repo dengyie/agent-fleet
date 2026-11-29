@@ -18,7 +18,7 @@
 
 ## 最新更新
 
-2026-11-28：前端会话生命周期、节点与 Agent 选择、登录态恢复和公开工具详情经过完整回归，缓存阅读位置与设置草稿在异步刷新后保持不变。完整历史见 [Release Notes](docs/releases/release-notes.md)。
+2026-11-29：新增 Fleet CLI 的 AGY 独立账号管理与[用户主动登录 SOP](docs/native-provider-accounts.md#用户主动登录-sop网页--fleet-cli)。用户可在 CLI 执行 `provider-accounts ... login` 或在网页点击「登录」，自行完成 Google 授权；查看状态、创建 profile 和客户端升级不会发起授权。完整历史见 [Release Notes](docs/releases/release-notes.md)。
 
 ## Why Agent Fleet?
 
