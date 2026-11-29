@@ -16,6 +16,7 @@ import time
 import tty
 from pathlib import Path
 
+from fleet_core.process.local_process import popen as popen_local
 from fleet_core.process.process_group import posix_group_alive, posix_group_only_zombies
 from .terminal import TerminalError
 
@@ -51,7 +52,7 @@ class PosixTerminalSession:
             self._set_winsize(slave, size)
             read_fd, write_fd = os.pipe()
             helper = str(Path(__file__).with_name('posix_child.py'))
-            self.child = subprocess.Popen([sys.executable, '-I', helper, str(write_fd), *argv], cwd=str(cwd),
+            self.child = popen_local([sys.executable, '-I', helper, str(write_fd), *argv], cwd=str(cwd),
                 env=dict(env), stdin=slave, stdout=slave, stderr=slave,
                 start_new_session=True, close_fds=True, pass_fds=(write_fd,), shell=False)
             os.close(slave)

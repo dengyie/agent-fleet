@@ -222,7 +222,7 @@ def test_old_database_migration_and_failure_are_atomic(tmp_path, monkeypatch):
         assert not set(columns) & {row[1] for row in conn.execute('PRAGMA table_info(sessions)')}
     fixed = SessionRepository(db)
     fixed.init()
-    assert fixed.management_available is True and fixed.schema_version() == 6
+    assert fixed.management_available is True and fixed.schema_version() == 7
     assert fixed.get_session('kept')['observed_features'] == []
     assert fixed.get_session('kept')['runtime_protocol'] == 'unknown'
 
