@@ -41,8 +41,8 @@
 - [x] Verify public release assets, login/session continuity, transcript reads, Mac/Windows heartbeats and tool details.
 - [x] Verify single-Hub topology, post-cutover storage/PSI and pre-existing AWS services.
 - [x] Exercise the production deployment path and independently verify its receipt and resource versions.
-- [ ] Remove the exact temporary transfer authorization/key after verifying durable recovery copies.
-- [ ] Record the new topology and recovery procedure in the canonical runbook and linked indexes.
+- [x] Remove the exact temporary transfer authorization/key after verifying durable recovery copies.
+- [x] Record the new topology and recovery procedure in the canonical runbook and linked indexes.
 
 ## Cutover evidence
 
@@ -57,3 +57,5 @@
 Operational topology and recovery constraints are documented in [the migration runbook](../../../deploy/aws-production-migration.md). Final CI/receipt and acceptance evidence belongs in the private evidence directory and the canonical operations runbook; an in-progress check is never a passing receipt.
 
 The old CI key and the exact temporary read-only transfer authorization have been removed from the source, retaining every unrelated SSH identity. The original source maintenance marker remains; the deployment freeze lock is released only after retirement of those identities.
+
+Final acceptance re-read all 100 baseline IDs in the live 1,000-row directory sample: none missing. The AWS release was rechecked in 36 desktop/mobile pages after deployment. Temporary transfer private key removal and the old restart barrier were verified; the source deployment freeze service exited successfully. Canonical host, tunnel, execution-node and project indexes were updated in place on the vault master branch; `doc-check --quick` passed all three checks.
