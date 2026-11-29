@@ -129,6 +129,37 @@ def test_direct_script_help_works_outside_repo_without_pythonpath(tmp_path):
     assert 'usage: agf' in result.stdout
 
 
+def test_direct_script_managed_launch_outside_repo_keeps_stdlib_imports(tmp_path):
+    """Real inert process proves more than --help or in-process import mocks."""
+    credential = tmp_path / 'credential'
+    credential.write_text('inert-fixture', encoding='utf-8')
+    marker = tmp_path / 'started'
+    config = tmp_path / 'runner.json'
+    config.write_text(json.dumps({
+        'hub': 'https://127.0.0.1:1', 'machine': 'fixture',
+        'credential_file': str(credential),
+        'projects': {'fixture': {'path': str(tmp_path)}},
+        'supervisor': {'enabled': True, 'manifest_dir': str(tmp_path / 'manifests')},
+        'cache_dir': str(tmp_path / 'cache'),
+        'transport': {'mode': 'direct'},
+        'agents': {'codex': {'interactive_command': [sys.executable, '-c',
+            "from pathlib import Path; Path('started').write_text('once'); print('inert fixture')"]}},
+    }), encoding='utf-8')
+    env = dict(os.environ)
+    env.pop('PYTHONPATH', None)
+    result = subprocess.run([sys.executable, str(Path(agf.__file__).resolve()),
+        'codex', '--config', str(config), '--json'], cwd=tmp_path, env=env,
+        capture_output=True, text=True, encoding='utf-8', timeout=25, check=False)
+    assert result.returncode == 74, (result.stdout, result.stderr)
+    receipt = json.loads(result.stdout)
+    assert receipt['phase'] == 'finished' and receipt['agent_exit_code'] == 0
+    assert receipt['reason'] == 'capture_pending'
+    assert marker.read_text() == 'once'
+    manifests = list((tmp_path / 'manifests').glob('runner_*.json'))
+    assert len(manifests) == 1
+    assert json.loads(manifests[0].read_text())['reason'] == 'completed'
+
+
 @pytest.mark.parametrize('platform', ['posix', 'nt'])
 def test_interactive_command_does_not_reuse_batch_defaults(monkeypatch, platform):
     from agent_profiles import PROFILES

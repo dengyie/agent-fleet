@@ -16,7 +16,12 @@ from types import SimpleNamespace
 # Plain-script execution is the deployed entrypoint, including from outside
 # the source checkout.  Do not depend on ambient PYTHONPATH or current cwd.
 if not __package__:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    root = Path(__file__).resolve().parents[1]
+    # Direct execution puts tools/ ahead of the stdlib; its platform package
+    # must not shadow Python's platform module during Supervisor construction.
+    sys.path[:] = [entry for entry in sys.path if Path(entry).resolve() != root / 'tools']
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
 
 from agent_profiles import PROFILES, canonical_family
 from tools.interactive.provider_args import (
