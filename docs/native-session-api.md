@@ -11,6 +11,49 @@ not expose node paths, credentials, signed command payloads, or native database
 details. Errors use the shared bounded shape with a stable `error` code and
 request ID.
 
+## Local interactive `agf` sessions
+
+[The local CLI contract](native-cli-api.md) adds sessions named
+`runner_<machine-hash16>_cli_<hex32>` to the existing directory and event APIs.
+There is no browser endpoint for an executable, shell string, terminal stdin,
+native path or arbitrary PID. Operator/account authorization, ordinary-message
+idempotency and signed Supervisor receipts retain their existing boundaries.
+
+Interactive provenance is projected from persisted events in Hub ingestion
+order: `launch_origin="agf"`, `terminal_kind="pty"|"conpty"` and
+`native_identity_state="unknown"|"pending"|"verified"|"unbound"`. A namespace
+or family label alone does not confer authority. Active interactive sessions
+reject ordinary follow-up as `session_busy`; a missing exact identity rejects it
+as `native_session_unbound`. A completed Claude/Pi terminal can use the existing
+message API only after exact native identity, capture readiness and Supervisor
+ownership are established. Codex new interactive sessions currently lack an
+exact ID handshake; ZCode/Hermes interactive sessions lack binding adapters.
+Their message delivery remains unavailable. Previously verified Runner
+continuation and the independent ZCode desktop bridge retain their contracts.
+
+The local `--session-id` launch option is reserved and currently refuses
+execution. `agf agy` refuses startup with `agy_acp_terminal_required`; it does not
+replace the existing Agy ACP worker or its `request_id/client_token` permission
+answer channel. Interactive PTY sessions do not gain `answer_native_request`.
+
+PTY/ConPTY output is a redacted `source_record` with best-effort capture quality,
+never an inferred `assistant_message`. Verified native JSONL produces the usual
+message/tool DTOs; private exact bindings route archive synchronization into the
+same Fleet session. Source-byte row identity and durable Hub event receipts
+deduplicate replay after a node checkpoint failure. Clients still identify
+events by the Hub ingestion cursor, not vendor sequence, timestamps or text.
+See the CLI contract for terminal-line limits, native-read budgets and offline
+replay; lack of a confirmed upload is not proof of an empty conversation.
+
+Session repository schema **7** atomically upgrades schema 6 with
+`launch_origin`, `launch_origin_cursor`, `terminal_kind`, `terminal_kind_cursor`,
+`native_identity_state` and `native_identity_state_cursor`. Old rows default to
+unknown identity and receive no new authority. Invalid prior column shapes,
+out-of-range stored values/cursors and future schema versions fail closed;
+failed migration rolls back additions and the version update. Provenance
+ordering uses Hub cursors so replayed older start metadata cannot revoke or
+invent newer evidence. This does not add another command queue or event store.
+
 ## Ordinary message delivery
 
 `POST /api/sessions/<session_id>/messages` accepts an ordinary user turn:

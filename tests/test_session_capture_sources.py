@@ -173,6 +173,40 @@ class NativeJsonlByteOffsetTests(unittest.TestCase):
         tailer = native_jsonl.tailer(str(path))
         self.assertEqual([e["n"] for e in tailer.read()], [5])
 
+    def test_oversized_discard_resumes_across_bounded_passes_and_growth(self):
+        path = self._path()
+        path.write_bytes(b'x' * 257)
+        cp = self.dir / 'discard.json'
+        seen = []
+        for _ in range(20):
+            reader = native_jsonl.tailer(str(path), checkpoint_path=str(cp),
+                                        max_line_bytes=64, read_limit_bytes=16)
+            before = reader.offset
+            seen.extend(reader.read())
+            self.assertLessEqual(reader.offset - before, 65)
+            reader.checkpoint_to(str(cp))
+        self.assertEqual(seen, [])
+        with path.open('ab') as stream:
+            stream.write(b'{"suffix": true}\n{"valid": true}\n')
+        for _ in range(10):
+            reader = native_jsonl.tailer(str(path), checkpoint_path=str(cp),
+                                        max_line_bytes=64, read_limit_bytes=16)
+            seen.extend(reader.read())
+            reader.checkpoint_to(str(cp))
+        self.assertEqual(seen, [{'valid': True}])
+
+    def test_oversized_discard_does_not_treat_standalone_cr_as_boundary(self):
+        path = self._path()
+        path.write_bytes(b'x' * 64 + b'\r' + b'{"suffix": true}\n{"valid": true}\n')
+        cp = self.dir / 'cr-edge.json'
+        seen = []
+        for _ in range(30):
+            reader = native_jsonl.tailer(str(path), checkpoint_path=str(cp),
+                                        max_line_bytes=64, read_limit_bytes=16)
+            seen.extend(reader.read())
+            reader.checkpoint_to(str(cp))
+        self.assertEqual(seen, [{'valid': True}])
+
     def test_checkpoint_snapshot_is_leakfree(self):
         path = self._path()
         self._write_lines(path, ['{"n": 1}'])
@@ -180,6 +214,15 @@ class NativeJsonlByteOffsetTests(unittest.TestCase):
         tailer.read()
         cp = tailer.checkpoint()
         self.assertEqual(cp, {"offset": tailer.offset})
+
+    def test_oversized_inner_drain_cr_does_not_emit_discarded_suffix(self):
+        path = self._path()
+        path.write_bytes(b'x' * 65 + b'x' * (native_jsonl._CHUNK * 4 - 1)
+                         + b'\r' + b'{"suffix": true}\n{"valid": true}\n')
+        reader = native_jsonl.tailer(str(path), max_line_bytes=64)
+        self.assertEqual(reader.read(), [{'valid': True}])
+        self.assertEqual(reader.offset, path.stat().st_size)
+        self.assertEqual(reader.read(), [])
 
 
 class StructuredStreamTests(unittest.TestCase):

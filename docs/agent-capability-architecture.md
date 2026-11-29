@@ -52,6 +52,7 @@ flowchart TB
 | Hub persistence | `hub/infrastructure/*_repository.py` | SQLite transactions, cursor durability, schema migration and repository port implementations | Browser rendering or endpoint authorization |
 | Hub transport/composition | `hub/http/session_routes.py`, `hub/composition/sessions.py` | Authentication, request/response adaptation; instantiate and inject concrete repositories | Native CLI spawn or private node identity |
 | Node execution adapters | `tools/adapters/`, `tools/agent_command.py` | Initial CLI syntax, Windows launcher resolution, `native_resume.py` continuation syntax and retained options | Hub authentication, session authority, signed command issuance |
+| Local CLI and terminal | `tools/agf.py`, `tools/interactive/` | Argument admission, local launch composition, PTY/ConPTY I/O and bounded receipts | Browser authorization, arbitrary remote stdin, provider login or another event transport |
 | Node lifecycle | `tools/supervisor/native_resume.py` | Prove exact identity, retained cwd/env/cursor, lifecycle/model guards and execution coordination | Family-specific argv insertion or browser presentation |
 | Native event normalization | `tools/session/normalization.py` | Deterministic bounded vendor JSON → normalized message/tool events | Filesystem reads, subprocesses, encryption, uploads, echo lifecycle |
 | Native storage adapter | `tools/session/native_storage.py` | Bounded read-only SQLite snapshots and exact native ID/cwd verification | Latest-session guessing or writes to vendor stores |
@@ -88,6 +89,53 @@ and `machine.renderSourceControl` entrypoints remain compatible with callers.
 A naturally completed CLI with a nonzero exit can retain its recoverable native
 conversation. A failed capture drain or unverified process group cannot claim
 message delivery. Identity retention and permission to continue are separate.
+
+## Local interactive CLI and native binding
+
+[`agf`](native-cli-api.md) uses the same Runner configuration, Supervisor owner
+records, RunnerCapture, encrypted SessionBridge spool and Hub API. It adds no
+general broker, local RPC service or session database. Interactive command
+recipes are declared separately from batch/print recipes in `agent_profiles.py`
+and node configuration; provider argv cannot override executable, profile,
+credential, cwd or arbitrary session identity. Windows known npm installations
+resolve to a native executable or Node script without invoking a batch shell.
+
+The terminal adapter owns the PTY/ConPTY data plane. Supervisor retains process
+identity and lifecycle authority, including recoverable stop ownership. Windows
+Ctrl-C is an ETX byte written to the owned ConPTY input. `agf` publishes bounded
+started/finished receipts with separate Agent and effective CLI exit codes;
+capture failure or an unconfirmed upload cannot become a successful final
+receipt. The final upload uses the existing transport deadline and encrypted
+replay, never another Agent invocation.
+
+The machine-scoped session ID is `runner_<machine-hash16>_cli_<hex32>`. Private
+`interactive_binding` records bind a reserved Claude UUID or Pi transcript path
+to that ID; the native header and cwd are revalidated before native capture.
+Archive synchronization reuses the same binding and stream rather than creating
+a sibling directory entry. Stable source-byte row event IDs and Hub receipts
+deduplicate native events if checkpoint persistence fails. Public event identity
+remains the Hub ingestion cursor.
+
+PTY text is best-effort `source_record` evidence. Complete logical lines are
+redacted within a 16 Ki-character limit; an overlong line is discarded in full
+and reports `source_overflow`. Native JSONL capture uses the existing 16 MiB line
+limit and 4 MiB pass budget, with complete-line reads permitted to cross the pass
+boundary. Neither terminal output nor an inferred latest native file proves
+conversation identity. Hidden reasoning is not reconstructed from terminal text.
+
+Only verified, closed Claude/Pi interactive sessions can currently gain native
+follow-up. Codex new terminals remain unbound; ZCode/Hermes terminals remain
+message-read-only. Agy's terminal entrypoint fails closed until a real terminal
+frontend over the owned ACP worker is provided. Existing batch Runner exact
+continuation, Agy ACP permissions and the ZCode desktop bridge remain independent.
+Active terminals reject web append, and local `--session-id` also fails closed.
+The browser continues to render `allowed_actions` from current Hub policy.
+
+Schema 7 stores only bounded interactive provenance and its Hub cursor ordering;
+the native ID/path stays node-private. Atomic migration and malformed/old/future
+database coverage are recorded in [the session contract](native-session-api.md#local-interactive-agf-sessions).
+Fixture evidence and remaining native Windows/vendor gates are in
+[the CLI acceptance record](superpowers/plans/2026-11-29-agent-fleet-cli-acceptance.md).
 
 ## Public browser session contract
 

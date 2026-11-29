@@ -40,6 +40,57 @@ def build_resume_argv(family, exe, token, text, options=()):
                               resume_builder=_native_resume_argv)
 
 
+def interactive_resume_recipe(family: str, command: list[str]) -> bool:
+    """Prove the terminal recipe fits the existing native resume builder.
+
+    Identity proves which conversation was captured, not which executable
+    grammar can resume it. Unknown wrappers/subcommands remain observation
+    only. The npm entrypoints come from the existing local command resolver.
+    """
+    from tools.agent_command import _NPM
+    definition = _NPM.get(family)
+    if not definition or not command:
+        return False
+    binary, packages = definition
+    executable = command[0].replace('\\', '/').rsplit('/', 1)[-1].lower()
+    start = 1
+    options = continuation_options(family, command)
+    if executable in {'node', 'node.exe'}:
+        if len(command) < 2:
+            return False
+        script = command[1].replace('\\', '/')
+        if (not any(script.endswith('/' + package + '/' + entry)
+                    for package, entry in packages)
+                or not options or options[0] != command[1]):
+            return False
+        start, options = 2, options[1:]
+    elif executable not in {binary, binary + '.exe'}:
+        return False
+    selectors = {'claude_code': '--session-id', 'pi': '--session'}
+    presentation = {'codex': {'--no-alt-screen'}, 'claude_code': {'--verbose'}}
+    selector_seen = False
+    index = start
+    while index < len(command):
+        arg = command[index]
+        if arg == '--':
+            # Explicit prompt delimiter has no launch-prefix meaning.
+            return not options
+        if arg == selectors.get(family):
+            if selector_seen or index + 1 >= len(command) or not command[index + 1]:
+                return False
+            selector_seen = True
+            index += 2
+            continue
+        if arg in presentation.get(family, set()):
+            index += 1
+            continue
+        if not options or arg != options[0]:
+            return False
+        options.pop(0)
+        index += 1
+    return not options
+
+
 def _live_process_cwd(pid: int) -> str | None:
     """Best-effort live cwd for an attached pid.  Never opens files.
 
@@ -167,6 +218,8 @@ class NativeResumeMixin:
         caps = getattr(m, "capability_manifest", None)
         if not isinstance(caps, Mapping):
             caps = {}
+        if caps.get('launch_origin') == 'agf':
+            return caps.get('native_identity_state') == 'verified' and caps.get('resume') is True
         if "resume" in caps:
             return bool(caps.get("resume"))
         family = str(getattr(m, "agent", "") or "")
@@ -216,6 +269,12 @@ class NativeResumeMixin:
         can still resume after ``_release_handle``.
         """
         m = entry.manifest
+        if m.capability_manifest.get('launch_origin') == 'agf':
+            if m.state not in TERMINAL_STATES:
+                return 'session_busy'
+            if (m.capability_manifest.get('native_identity_state') != 'verified'
+                    or m.capability_manifest.get('resume') is not True):
+                return 'native_session_unbound'
         if entry.handle is None:
             disk = self._read_disk_manifest(session_id)
             if disk is not None:
@@ -298,6 +357,10 @@ class NativeResumeMixin:
     def continuation_ready(self, session_id: str) -> bool:
         """True only when the retained identity can accept another turn safely."""
         m = self.get(session_id)
+        if (m.capability_manifest.get('launch_origin') == 'agf'
+                and (m.capability_manifest.get('native_identity_state') != 'verified'
+                     or m.capability_manifest.get('resume') is not True)):
+            return False
         if not (m.state == 'terminated' and m.reason == 'completed'
                 and self.continuation_retained(session_id)):
             return False

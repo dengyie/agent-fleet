@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+import re
 from typing import Any
 
 from agent_profiles import PROFILES, canonical_family
@@ -45,10 +46,25 @@ def project_session_access(row: Mapping[str, Any], adoption: AdoptionAccess | No
     profile = PROFILES.get(family)
     owned_runner = (adoption is None and str(row['session_id']).startswith('runner_')
                     and dto.get('managed'))
+    interactive_namespace = bool(re.fullmatch(r'runner_(?:[a-f0-9]{16}_)?cli_[A-Za-z0-9_-]+',
+                                             str(row['session_id'])))
+    interactive = interactive_namespace or row.get('launch_origin') == 'agf'
+    interactive_owned = bool(interactive_namespace and owned_runner
+        and row.get('launch_origin') == 'agf' and row.get('terminal_kind') in {'pty', 'conpty'})
+    if interactive and not interactive_owned:
+        allowed.clear()
     delivery_reason = ''
     # ZCode/Hermes continuation is proven only for Runner-owned CLI
     # identities. Captured metadata and adoptions do not establish one.
-    if (not profile or not profile.native_resume
+    if interactive and (not interactive_owned or row.get('native_identity_state') != 'verified'):
+        delivery_reason = 'native_session_unbound'
+    elif interactive_owned and row.get('status') not in {'closed', 'failed'}:
+        # Terminal bytes cannot prove an idle boundary. Only explicit terminal
+        # closure allows an exact-native follow-up, regardless of PTY output.
+        delivery_reason = 'session_busy'
+    elif interactive and family not in {'claude_code', 'codex', 'pi'}:
+        delivery_reason = 'native_resume_unsupported'
+    elif (not profile or not profile.native_resume
             or (profile.runner_resume_only and not owned_runner)
             or (family == 'agy' and row.get('runtime_protocol') != 'acp')):
         delivery_reason = 'native_resume_unsupported'
@@ -62,11 +78,13 @@ def project_session_access(row: Mapping[str, Any], adoption: AdoptionAccess | No
     if delivery_reason:
         allowed.discard('append_user_turn')
     if (not owned_runner or family != 'agy' or row.get('runtime_protocol') != 'acp'
+            or interactive
             or 'interactive_questions' not in row.get('capabilities', [])
             or row.get('status') in {'closed', 'failed'}
             or row.get('current_state') in {'completed', 'failed', 'stopped'}):
         allowed.discard('answer_native_request')
     if (not profile or profile.model_protocol is None or adoption is not None
+            or (interactive and (not interactive_owned or row.get('native_identity_state') != 'verified'))
             or not str(row['session_id']).startswith('runner_')
             or 'model_takeover' not in row.get('capabilities', [])
             or row.get('status') not in {'closed', 'failed'}):
@@ -77,7 +95,7 @@ def project_session_access(row: Mapping[str, Any], adoption: AdoptionAccess | No
         # it were the selected conversation. Preserve its audit history.
         allowed.clear()
         dto['control_unavailable_reason'] = 'native_session_unbound'
-    desktop = (family == 'zcode' and adoption is None
+    desktop = (not interactive and family == 'zcode' and adoption is None
                and str(row['session_id']).startswith('runner_')
                and 'desktop_bridge' in row.get('capabilities', []) and dto.get('managed'))
     if desktop:

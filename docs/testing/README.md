@@ -1,5 +1,55 @@
 # 全流程测试与质量门禁
 
+## 本机交互 CLI `agf`
+
+命令/回执/采集边界见 [`agf` 契约](../native-cli-api.md)，逐平台证据与未完成项见
+[CLI 验收记录](../superpowers/plans/2026-11-29-agent-fleet-cli-acceptance.md)。本次测试使用
+Python fixture 进程、临时加密 spool 和临时 Hub/SQLite；不启动真实 Agent、模型或 OAuth。
+macOS 上可执行的 Win32 故障替身测试不能替代真实 Windows ConPTY 验收；Windows 原生
+测试只在对应主机运行，当前真实 Windows 与生产验证尚未完成。
+
+```sh
+PYTHONPATH=. python3 -m pytest \
+  tests/test_agf_cli_contract.py tests/test_agf_posix_terminal.py \
+  tests/test_agf_windows_terminal.py tests/test_agf_launcher.py \
+  tests/test_agf_supervisor.py tests/test_agf_control_recovery.py \
+  tests/test_agf_packaging.py -q
+```
+
+专项覆盖命令/参数允许列表、中文/空格/代码文本、local-only 零凭据读取、真实 PTY
+控制终端与信号、进程树清理、ConPTY 资源失败回收、精确原生绑定、终端 source 与消息分离、
+脱敏及溢出、离线/丢响应重放、原 checkpoint 事件去重、只读 doctor、跨实例停止所有权、
+签名消息/问题回答拒绝回执恢复、Hub operator 鉴权、v6→v7 原子迁移/损坏回滚和发布闭包。
+
+相关现有回归：
+
+```sh
+PYTHONPATH=. python3 -m pytest \
+  tests/test_agent_profiles.py tests/test_agent_command.py tests/test_runner.py \
+  tests/test_direct_run.py tests/test_native_continuation.py \
+  tests/test_native_session_api.py tests/test_session_access_consistency.py \
+  tests/test_session_repository.py tests/test_session_bridge.py \
+  tests/test_session_upload_recovery.py tests/test_session_spool.py \
+  tests/test_round7_client_release.py tests/test_round7_installer.py \
+  tests/test_provider_accounts_cli.py tests/test_review_store_release_ownership.py \
+  tests/test_boundaries.py -q
+```
+
+Windows fixture 命令（待 Windows 主机执行并保存独立结果）：
+
+```powershell
+$env:PYTHONPATH = '.'
+py -3 -X utf8 -m pytest --basetemp C:\Temp\agf-tests `
+  tests/test_agf_cli_contract.py tests/test_agf_windows_terminal.py `
+  tests/test_agf_supervisor.py tests/test_agf_control_recovery.py `
+  tests/test_agf_packaging.py tests/test_agent_command.py -q
+```
+
+`bin` 仅属于签名客户端闭包。后端 `package-release.sh`、`auto_release.MANAGED` 与 overlay
+清单必须继续一致；`test_backend_receiver_rejects_client_only_bin_root` 与既有 release ownership
+门禁验证这条边界。最终总计、平台跳过原因和具体执行环境由最终验证回执补录，不把单个
+专项通过记为三端 CI、真实 Agent 或线上验收通过。
+
 跨 Agent 原生历史发现审查见[审查记录](../reviews/2026-11-28-native-history-discovery.md)
 与[运行时契约](../native-provider-runtime.md#native-history-discovery-and-hermes)。新增专项覆盖
 两种 Agy 原生目录、中文/空格自定义根、Codex 归档移动保留原身份和游标、Hermes
@@ -494,3 +544,5 @@ PYTHONPATH=. python3 -m pytest tests/test_platform_backup.py \
 MCP 与 Fleet 身份登记浏览器场景同时验证嵌套弹窗操作；MCP 夹具明确检查填写表单、Esc 取消和子窗口关闭后外层设置仍打开。超出设置边界的子弹窗点击不得被当作外层遮罩点击。
 
 设置异步生命周期回归使用真实 Flask/SQLite，并由浏览器暂扣已经提交的响应：节点接入文件在切换分类、关闭设置、替换编辑器、切换配置所属账号以及设置页／助手工作面板缓存淘汰后仍交付一次，退出账号并销毁身份后不得交付。下载文件再经真实 Node 安装器加载，检查新凭据可认证且旧凭据已撤销；不重复生成凭据。系统参数与 hosts 分别覆盖保存成功／失败的迟到响应，验证新草稿和当前提示不被覆盖，并继续保存读回。集成页验证显式重试、重新进入分类、加载中多次切换和后台完成后恢复，健康子面板不得重复挂载。修复范围与证据见[设置生命周期修复计划](../superpowers/plans/2026-11-19-settings-lifecycle-fixes.md)。
+
+`agf` 的 Linux 发布证据门禁精确排除 11 项 Windows native ConPTY/cmd.exe 用例（选择器见 `.github/workflows/ci.yml`）；同一 workflow 的 Windows job 必须实际执行这些用例。Linux 仍运行相同模块的跨平台故障测试，并要求 JUnit 零跳过及全部 journey 完整。完整证据与追加审查见 [CLI 验收记录](../superpowers/plans/2026-11-29-agent-fleet-cli-acceptance.md#2026-11-30-追加深度审查与发布门禁修复)。

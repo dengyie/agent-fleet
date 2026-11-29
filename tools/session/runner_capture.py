@@ -66,7 +66,9 @@ class RunnerCapture:
         self.worker = None
         if replay and process_group_id is None:
             process_group_id = self._replay_group(task)
-        self.bridge = SessionBridge({'agent': task['agent_type'], 'structured_stream': True}, {
+        interactive = task.get('launch_origin') == 'agf'
+        self.bridge = SessionBridge({'agent': task['agent_type'], 'structured_stream': True,
+            **({'pty': True} if interactive else {})}, {
             'session_id': self.session_id, 'machine_id': cfg.machine,
             'attempt_id': task['attempt_id'], 'agent_family': task['agent_type'],
             'process_group_id': process_group_id, 'managed': bool(process_group_id),
@@ -75,15 +77,19 @@ class RunnerCapture:
             'spool_machine_bytes': ARCHIVE_MACHINE_BYTES + (
                 0 if task['attempt_id'].startswith(NATIVE_PREFIX) else LIVE_RESERVE_BYTES),
             'spool_owner_lock': True, 'spool_owner_timeout': 0 if replay else OWNER_WAIT_S,
-            'preserve_source': preserve_source,
+            'preserve_source': preserve_source and not interactive,
+            **({'launch_origin': 'agf', 'terminal_kind': task.get('terminal_kind'),
+                'native_identity_state': 'pending', 'best_effort': True}
+                if interactive else {}),
             'post_json': lambda batch: self._post(post, batch),
         })
         try:
             if not self.record.exists():
                 # No credential or prompt in this recovery index.
-                self.record.write_text(json.dumps({k: task[k] for k in
-                    ('attempt_id', 'agent_type', 'task_id', 'project') if k in task},
-                    ensure_ascii=False), encoding='utf-8')
+                from tools.runner_source import atomic_private_json
+                atomic_private_json(self.record, {k: task[k] for k in
+                    ('attempt_id', 'agent_type', 'task_id', 'project', 'launch_origin',
+                     'terminal_kind', 'native_binding') if k in task})
                 self.bridge.start()
                 metadata = {'task_id': task['task_id']}
                 if task.get('agent_type') == 'agy' and task.get('provider_account_id'):
@@ -148,17 +154,21 @@ class RunnerCapture:
             return {}
         return body
 
-    def line(self, line, *, strict=False):
+    def line(self, line, *, strict=False, source_only=False):
         """Capture one output line; returns True when it was persisted.
 
         Default (task output path): a failure degrades — it is logged once,
         counted and marked on ``degraded`` — and never propagates, so a
         healthy task keeps running.  ``strict=True`` re-raises, for callers
         (native sync) that must not advance their source cursor past a line
-        that was not persisted.
+        that was not persisted. ``source_only=True`` retains worker evidence
+        when a bound native transcript owns normalized messages and tools.
         """
         with self.lock:
             try:
+                if source_only:
+                    self.bridge.record_source(line)
+                    return True
                 try:
                     value = json.loads(line)
                 except ValueError:
@@ -179,10 +189,14 @@ class RunnerCapture:
                                 self.session_id, self.degraded, exc_info=True)
                 return False
 
-    def start_upload(self):
+    def start_upload(self, *, before_flush=None):
+        if self.worker is not None:
+            return
         def upload_loop():
             while not self.stopping.wait(1):
                 try:
+                    if before_flush is not None:
+                        before_flush()
                     self.flush(should_stop=self.stopping.is_set)
                 except Exception:
                     log.exception('Conversation upload failed: %s', self.session_id)
@@ -231,14 +245,15 @@ class RunnerCapture:
             atomic_private_json(self.record, data)
             return True
 
-    def begin_turn(self, text):
+    def begin_turn(self, text, *, record_user=True):
         with self.lock:
             data = json.loads(self.record.read_text())
             data.update(closed=False, resumable=True)
             self.record.write_text(json.dumps(data), encoding='utf-8')
             self.bridge.ingest_one({'kind': 'session_metadata', 'payload': {
                 'native_resume': True, 'resumed': True}})
-            self.bridge.record_user_turn(text)
+            if record_user:
+                self.bridge.record_user_turn(text)
 
     def refresh_metadata(self, *, native_path=None, family=None, force=False, strict=False):
         """Recover display facts without touching a content cursor or Agent.
@@ -355,7 +370,7 @@ def prune_if_done(capture, *, now=None):
         return False
     if not isinstance(data, dict) or data.get('pruned'):
         return False
-    if data.get('resumable'):
+    if data.get('resumable') or data.get('launch_origin') == 'agf':
         # Retain the sequence checkpoint for subsequent turns. Acknowledged
         # encrypted segments are already compacted by LocalSpool.ack().
         return False
@@ -403,6 +418,13 @@ def replay_pending(cfg, post, *, should_stop=lambda: False):
             if _expire_tombstone(record, data):
                 continue
             capture = RunnerCapture(cfg, data, post, replay=True)
+            if data.get('launch_origin') == 'agf':
+                from tools.session.interactive_binding import sync_bound_capture, recover_close
+                try:
+                    sync_bound_capture(capture)
+                except Exception:
+                    log.warning('Interactive native capture pending: session=%s', capture.session_id)
+                recover_close(capture)
             if (data.get('agent_type') == 'agy' and data.get('attempt_id', '').startswith(NATIVE_PREFIX)
                     and (capture.root / (capture.session_id + '.agy-cursor')).exists()):
                 from tools.session.agy_archive import recover_receipt

@@ -26,10 +26,18 @@ from fleet_core.control import canonical_json_bytes, sign_payload, verify_payloa
 
 #: 客户端代码闭包（tools/ 与 fleet_core/ 的全部 import 依赖）。
 CLIENT_PATHS = (
-    "tools", "fleet_core", "connectors",
+    "tools", "fleet_core", "connectors", "bin",
     "agent_profiles.py", "report_schema.py", "session_schema.py",
     "platform_schema.py", "requirements.txt",
 )
+# Hub packages clients from its deployed backend tree, whose managed roots
+# include tools but not bin. Keep one wrapper source and map only these two
+# reviewed files to the client installation layout. Installed client trees
+# already contain bin and remain hashable using the same public file map.
+_CLIENT_BIN_SOURCES = {
+    "bin/agf": "tools/client_bin/agf",
+    "bin/agf.cmd": "tools/client_bin/agf.cmd",
+}
 RELEASE_INFO = "CLIENT_RELEASE.json"
 MANIFEST_DOMAIN = b"agent-fleet/client-manifest/v1\n"
 MANIFEST_KIND = "agent-fleet-client-release"
@@ -77,6 +85,7 @@ def iter_client_files(root) -> list[str]:
     """``root`` 下属于客户端闭包的常规文件（posix 相对路径，已排序）。"""
     root = Path(root)
     out: list[str] = []
+    installed_names = {source: name for name, source in _CLIENT_BIN_SOURCES.items()}
     for entry in CLIENT_PATHS:
         path = root / entry
         if path.is_file() and not path.is_symlink():
@@ -91,13 +100,23 @@ def iter_client_files(root) -> list[str]:
             if (item.is_symlink() or not item.is_file()
                     or item.name in _SKIP_NAMES or item.name.endswith(_SKIP_SUFFIXES)):
                 continue
-            out.append(rel.as_posix())
+            name = rel.as_posix()
+            out.append(installed_names.get(name, name))
+    if len(out) != len(set(out)):
+        raise ReleaseFormatError("duplicate_client_file")
     return sorted(out)
+
+
+def _client_source(root: Path, relative: str) -> Path:
+    source = _CLIENT_BIN_SOURCES.get(relative)
+    if source is not None and (root / source).is_file() and not (root / source).is_symlink():
+        return root / source
+    return root / relative
 
 
 def tree_files(root) -> dict[str, str]:
     root = Path(root)
-    return {rel: sha256_bytes((root / rel).read_bytes()) for rel in iter_client_files(root)}
+    return {rel: sha256_bytes(_client_source(root, rel).read_bytes()) for rel in iter_client_files(root)}
 
 
 def tree_digest(files: Mapping[str, str]) -> str:
@@ -115,7 +134,7 @@ def build_archive(root, info: Mapping[str, Any]) -> bytes:
     root = Path(root)
     members: list[tuple[str, bytes, int]] = []
     for rel in sorted(info["files"]):
-        path = root / rel
+        path = _client_source(root, rel)
         data = path.read_bytes()
         if sha256_bytes(data) != info["files"][rel]:
             raise ReleaseFormatError("tree_changed")

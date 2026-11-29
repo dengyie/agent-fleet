@@ -542,6 +542,19 @@ class ControlClient:
         # 4. local conflict/state gate (a stale resume never resurrects a
         # quarantined/terminated session).
         is_desktop = bool(getattr(manifest, 'capability_manifest', {}).get('desktop_bridge')) if action not in {'adopt', 'manage_provider_account'} else False
+        interactive_caps = (getattr(manifest, 'capability_manifest', {})
+                            if action not in {'adopt', 'manage_provider_account'} else {})
+        if interactive_caps.get('launch_origin') == 'agf':
+            if action == 'answer_native_request':
+                self._receipt(cid, 'rejected', 'unsupported_action')
+                return
+            if action in {'append_user_turn', 'configure_model'}:
+                if state != 'terminated':
+                    self._receipt(cid, 'rejected', 'session_busy')
+                    return
+                if interactive_caps.get('native_identity_state') != 'verified':
+                    self._receipt(cid, 'rejected', 'native_session_unbound')
+                    return
         if is_desktop and action != 'append_user_turn':
             self._receipt(cid, 'rejected', 'unsupported_action')
             return

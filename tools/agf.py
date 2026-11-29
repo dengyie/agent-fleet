@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""Local Agent Fleet command; parsing and composition only, never a shell."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import stat
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from types import SimpleNamespace
+
+# Plain-script execution is the deployed entrypoint, including from outside
+# the source checkout.  Do not depend on ambient PYTHONPATH or current cwd.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from agent_profiles import PROFILES, canonical_family
+from tools.interactive.provider_args import (
+    ProviderArgumentError,
+    validate_provider_argv,
+)
+
+DEFAULT_CONFIG_PATH = Path.home() / '.config' / 'agent-fleet' / 'runner.yaml'
+EXIT_USAGE, EXIT_CONFIG, EXIT_UNAVAILABLE = 64, 65, 69
+_ALIASES = {'claude': 'claude_code', 'codex': 'codex', 'agy': 'agy'}
+_ERROR_CODES = frozenset({
+    'invalid_arguments', 'unknown_agent_family', 'invalid_provider_option',
+    'no_capture_requires_local_only', 'local_only_binding_forbidden',
+    'managed_config_unavailable', 'project_unregistered', 'project_ambiguous',
+    'project_mismatch', 'unknown_project', 'invalid_session_id', 'unknown_session',
+    'session_control_unavailable', 'session_control_failed', 'session_identity_mismatch',
+    'agent_command_unavailable', 'interactive_command_required', 'invalid_agent_command',
+    'agy_acp_terminal_required', 'terminal_unsupported', 'windows_batch_unsupported',
+    'terminal_spawn_failed', 'terminal_setup_failed', 'terminal_read_failed',
+    'terminal_write_failed', 'terminal_not_started', 'launch_failed',
+    'native_session_unbound', 'session_busy', 'capture_unavailable', 'capture_failed',
+    'capture_pending', 'session_id_conflict', 'managed_ownership_unavailable',
+    'launch_unknown', 'terminal_cleanup_failed', 'terminal_restore_failed',
+    'terminal_foreground_required', 'invalid_terminal_size', 'native_binding_conflict',
+})
+
+
+class CliError(ValueError):
+    def __init__(self, code: str, exit_code: int = EXIT_USAGE):
+        self.code, self.exit_code = code, exit_code
+        super().__init__(code)
+
+
+class _Parser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        kwargs['allow_abbrev'] = False
+        super().__init__(*args, **kwargs)
+
+    def error(self, message):
+        # argparse's ordinary message echoes argv, which may contain a key.
+        raise CliError('invalid_arguments')
+
+    def parse_args(self, args=None, namespace=None):
+        raw = list(sys.argv[1:] if args is None else args)
+        split = raw.index('--') if '--' in raw else len(raw)
+        parsed = super().parse_args(raw[:split], namespace)
+        parsed.provider_args = raw[split + 1:] if split < len(raw) else []
+        if parsed.command in {'doctor', 'session'}:
+            if split < len(raw):
+                raise CliError('invalid_arguments')
+            return parsed
+        family = canonical_family(parsed.family)
+        if family not in PROFILES or not PROFILES[family].executable:
+            raise CliError('unknown_agent_family')
+        parsed.family = family
+        if parsed.no_capture:
+            if parsed.mode == 'managed':
+                raise CliError('no_capture_requires_local_only')
+            parsed.mode = 'local-only'
+        parsed.mode = parsed.mode or 'managed'
+        return parsed
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = _Parser(prog='agf', description='Agent Fleet local Agent launcher')
+    sub = parser.add_subparsers(dest='command', required=True)
+    for name, family in [('run', None), *_ALIASES.items()]:
+        command = sub.add_parser(name, help='launch a registered local Agent',
+                                 epilog='Put provider arguments after --.')
+        if family is None:
+            command.add_argument('family')
+        else:
+            command.set_defaults(family=family)
+        command.add_argument('--config', type=Path, default=None)
+        command.add_argument('--mode', choices=('managed', 'local-only'))
+        command.add_argument('--project')
+        command.add_argument('--session-id')
+        command.add_argument('--json', action='store_true')
+        command.add_argument('--no-capture', action='store_true')
+    doctor = sub.add_parser('doctor', help='read-only readiness checks without starting an Agent')
+    doctor.add_argument('--config', type=Path, default=DEFAULT_CONFIG_PATH)
+    doctor.add_argument('--json', action='store_true')
+    session = sub.add_parser('session', help='inspect or stop an owned local agf session')
+    session_sub = session.add_subparsers(dest='session_command', required=True)
+    for action in ('show', 'stop'):
+        command = session_sub.add_parser(action)
+        command.add_argument('session_id')
+        command.add_argument('--config', type=Path, default=DEFAULT_CONFIG_PATH)
+        command.add_argument('--json', action='store_true')
+    return parser
+
+
+def _project_for(cwd: Path, cfg, requested: str | None) -> tuple[str, Path]:
+    from tools.interactive.launcher import project_for
+    return project_for(cwd, cfg, requested)
+
+
+def _load_cfg(path: Path):
+    from tools.runner_config import load_config
+    return load_config(path)
+
+
+def _emit(payload: dict, *, as_json: bool, stream=None) -> None:
+    output = stream or (sys.stdout if as_json or payload.get('ok') else sys.stderr)
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, sort_keys=True), file=output, flush=True)
+    elif payload.get('ok') or payload.get('command') == 'doctor':
+        print('agf: ' + json.dumps(payload, ensure_ascii=False, sort_keys=True), file=output, flush=True)
+    else:
+        print('agf: ' + payload.get('error', 'launch_failed'), file=output, flush=True)
+
+
+def _terminal():
+    if os.name == 'nt':
+        from tools.interactive.windows_terminal import WindowsTerminalSession
+        return WindowsTerminalSession()
+    from tools.interactive.posix_terminal import PosixTerminalSession
+    return PosixTerminalSession()
+
+
+def _receipt_payload(receipt, project: str) -> dict:
+    code = receipt.exit_code
+    if code is not None and code < 0:
+        code = 128 + abs(code)
+    return {'ok': receipt.exit_code in (None, 0) and receipt.reason is None,
+            'phase': 'started' if receipt.exit_code is None else 'finished',
+            'session_id': receipt.session_id, 'agent_family': receipt.family,
+            'mode': receipt.mode, 'capture': receipt.capture, 'exit_code': code,
+            'agent_exit_code': getattr(receipt, 'agent_exit_code', receipt.exit_code),
+            'cwd_project': project,
+            **({'reason': receipt.reason} if receipt.reason in _ERROR_CODES else {})}
+
+
+def _run_launch(ns: argparse.Namespace) -> int:
+    from tools.agent_command import resolve_interactive_command
+    from tools.interactive.launcher import LaunchRequest, launch
+    from tools.adapters import create
+
+    family = ns.family
+    argv = validate_provider_argv(family, ns.provider_args)
+    if family == 'agy':
+        raise CliError('agy_acp_terminal_required', EXIT_UNAVAILABLE)
+    cwd = Path.cwd().resolve()
+    config_path = (ns.config or DEFAULT_CONFIG_PATH).expanduser()
+    if ns.mode == 'local-only':
+        if ns.project is not None or ns.session_id is not None or ns.config is not None:
+            raise CliError('local_only_binding_forbidden')
+        cfg = SimpleNamespace(agents={}, projects={}, machine='local-only', managed_enabled=False)
+        project = 'local'
+    else:
+        try:
+            cfg = _load_cfg(config_path)
+        except Exception:  # noqa: BLE001 - Config loaders may include secrets in errors.
+            raise CliError('managed_config_unavailable', EXIT_CONFIG) from None
+        if not cfg.managed_enabled:
+            raise CliError('managed_config_unavailable', EXIT_CONFIG)
+        try:
+            project, _ = _project_for(cwd, cfg, ns.project)
+        except ValueError as exc:
+            raise CliError(str(exc), EXIT_CONFIG) from None
+        if ns.session_id is not None:
+            _validate_session_id(ns.session_id)
+    # Resolution is local filesystem/config only. Fail before terminal setup.
+    entry = cfg.agents.get(family, {})
+    resolve_interactive_command(family, entry,
+        create(family, environment=entry.get('environment')).execution_env(cwd))
+    request = LaunchRequest(family, argv, cwd, project, ns.mode, ns.session_id, config_path)
+    terminal = _terminal()
+    if ns.json:
+        # Provider output must not corrupt the final machine-readable receipt.
+        terminal.stdout = getattr(sys.stderr, 'buffer', sys.stderr)
+    supervisor = None
+    capture_factory = None
+    if ns.mode == 'managed':
+        from tools.interactive.capture import open_capture
+        from tools.supervisor.supervisor import Supervisor
+        supervisor = Supervisor(cfg.supervisor_manifest_dir, cfg.machine)
+        def capture_factory(session_id, process_group_id):
+            cap = open_capture(request, cfg=cfg, session_id=session_id,
+                               process_group_id=process_group_id,
+                               terminal_kind='conpty' if os.name == 'nt' else 'pty')
+            terminal.on_output = cap.emit_terminal
+            return cap
+    def on_started(receipt):
+        _emit(_receipt_payload(receipt, project), as_json=True, stream=sys.stderr)
+    receipt = launch(request, cfg=cfg, terminal=terminal, supervisor=supervisor,
+                     capture=capture_factory, on_started=on_started)
+    _emit(_receipt_payload(receipt, project), as_json=ns.json)
+    code = int(receipt.exit_code or 0)
+    return 128 + abs(code) if code < 0 else code
+
+
+def _validate_session_id(value: str) -> None:
+    if not isinstance(value, str) or not re.fullmatch(r'runner_(?:[a-f0-9]{16}_)?cli_[a-f0-9]{16,32}', value):
+        raise CliError('invalid_session_id')
+
+
+def _session(ns) -> int:
+    from tools.supervisor.model import ManagedSessionManifest
+    _validate_session_id(ns.session_id)
+    try:
+        cfg = _load_cfg(ns.config.expanduser())
+        if not cfg.managed_enabled:
+            raise ValueError()
+    except Exception:  # noqa: BLE001 - Keep configuration failures redacted at the CLI boundary.
+        raise CliError('managed_config_unavailable', EXIT_CONFIG) from None
+    root = Path(cfg.supervisor_manifest_dir)
+    path = root / (ns.session_id + '.json')
+    try:
+        with path.open('rb') as source:
+            raw = source.read(32769)
+        if len(raw) > 32768:
+            raise ValueError()
+        manifest = ManagedSessionManifest.from_json(raw.decode('utf-8'))
+    except (OSError, ValueError, TypeError):
+        raise CliError('unknown_session', EXIT_UNAVAILABLE) from None
+    if (manifest.session_id != ns.session_id or manifest.machine_id != cfg.machine
+            or manifest.capability_manifest.get('launch_origin') != 'agf'):
+        raise CliError('session_identity_mismatch', EXIT_UNAVAILABLE)
+    if ns.session_command == 'show':
+        payload = {key: manifest.as_dict()[key] for key in (
+            'session_id', 'machine_id', 'agent', 'state', 'managed', 'process_group_id')}
+        payload['native_identity_state'] = ('verified' if manifest.capability_manifest.get(
+            'native_identity_state') == 'verified' else 'unbound')
+        _emit({'ok': True, 'session': payload}, as_json=ns.json)
+        return 0
+    from tools.supervisor.supervisor import Supervisor
+    supervisor = Supervisor(root, cfg.machine)
+    supervisor.get(ns.session_id)
+    result = supervisor.terminate_session(ns.session_id)
+    if result not in {'terminated', 'terminated_forced', 'already_finished', 'no_live_process'}:
+        raise CliError('session_control_failed', EXIT_UNAVAILABLE)
+    _emit({'ok': True, 'session_id': ns.session_id, 'status': result}, as_json=ns.json)
+    return 0
+
+
+def _doctor(ns) -> int:
+    """Inspect bounded local facts only: no subprocess, login or network probe."""
+    from tools.agent_command import resolve_interactive_command
+    from tools.client_update import runtime
+    from tools.spawn_policy import build_child_env
+    checks = {'config': 'unavailable', 'project': 'unknown', 'terminal': 'unsupported',
+              'supervisor': 'unknown', 'spool_key': 'missing'}
+    cfg = None
+    try:
+        cfg = _load_cfg(ns.config.expanduser())
+        checks['config'] = 'ready'
+        checks['supervisor'] = 'configured' if cfg.managed_enabled else 'disabled'
+        try:
+            _project_for(Path.cwd(), cfg, None)
+            checks['project'] = 'registered'
+        except ValueError:
+            checks['project'] = 'unregistered_or_ambiguous'
+        key = Path(cfg.cache_dir) / 'conversations' / 'spool.key'
+        if key.is_file():
+            mode = key.stat().st_mode
+            checks['spool_key'] = ('present' if os.name == 'nt' or not mode & (stat.S_IRWXG | stat.S_IRWXO)
+                                   else 'permissions_unsafe')
+    except Exception:  # noqa: BLE001 - Report unavailable without exposing config contents.
+        cfg = None
+        checks['config'] = 'unavailable'
+    if os.name != 'nt':
+        checks['terminal'] = 'supported'
+    else:
+        try:
+            import ctypes
+            checks['terminal'] = 'supported' if hasattr(ctypes.windll.kernel32, 'CreatePseudoConsole') else 'unsupported'
+        except (AttributeError, OSError):
+            pass
+    agents = {}
+    environment = build_child_env()
+    for family, profile in PROFILES.items():
+        if not profile.executable:
+            continue
+        value = {'terminal': 'unsupported', 'executable': 'unknown', 'native_root': 'unknown'}
+        try:
+            command = resolve_interactive_command(family, cfg.agents.get(family, {}) if cfg else {}, environment)
+            value['terminal'] = 'supported'
+            value['executable'] = 'found' if shutil.which(command[0], path=environment.get('PATH')) else 'missing'
+        except ValueError:
+            pass
+        if profile.native_session_root:
+            value['native_root'] = 'present' if Path(profile.native_session_root).expanduser().is_dir() else 'missing'
+        agents[family] = value
+    runtime_records = {}
+    for role in runtime.ROLES:
+        path = runtime.receipt_path(role)
+        try:
+            # These are evidence files, not a claim that a process is alive.
+            runtime_records[role] = 'present' if path.is_file() else 'missing'
+        except OSError:
+            runtime_records[role] = 'unavailable'
+    info = runtime.client_info()
+    ok = (checks['config'] == 'ready' and checks['project'] == 'registered'
+          and checks['supervisor'] == 'configured' and checks['terminal'] == 'supported'
+          and checks['spool_key'] != 'permissions_unsafe')
+    _emit({'ok': ok, 'command': 'doctor', 'checks': checks, 'agents': agents,
+           'runtime_records': runtime_records,
+           'release': {key: info[key] for key in ('version', 'sequence', 'managed')}}, as_json=ns.json)
+    return 0 if ok else EXIT_CONFIG
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    as_json = '--json' in (raw[:raw.index('--')] if '--' in raw else raw)
+    try:
+        ns = build_parser().parse_args(raw)
+        if ns.command == 'doctor':
+            return _doctor(ns)
+        if ns.command == 'session':
+            return _session(ns)
+        return _run_launch(ns)
+    except SystemExit as exc:
+        return int(exc.code)
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:  # noqa: BLE001 - Last CLI boundary always emits a fixed error code.
+        raw_code = getattr(exc, 'code', None)
+        if raw_code is None and isinstance(exc, ValueError) and len(exc.args) == 1:
+            raw_code = exc.args[0]
+        code = raw_code if isinstance(raw_code, str) and raw_code in _ERROR_CODES else 'launch_failed'
+        exit_code = (exc.exit_code if isinstance(exc, CliError) else
+                     EXIT_USAGE if isinstance(exc, ProviderArgumentError) else EXIT_UNAVAILABLE)
+        _emit({'ok': False, 'error': code}, as_json=as_json)
+        return exit_code
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

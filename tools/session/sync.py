@@ -207,7 +207,9 @@ class NativeArchiveSync:
                         if len(self.completed) > 4096:
                             self.completed.popitem(last=False)
                     continue
-                identity = native_identity(family, path)
+                from tools.session.interactive_binding import binding_for
+                agf_binding = binding_for(self.cfg, family, path)
+                identity = agf_binding['attempt_id'] if agf_binding else native_identity(family, path)
                 if (self.cfg.cache_dir / 'conversations' / (session_prefix(self.cfg.machine) + identity + '.desktop-cursor')).exists():
                     continue  # one source owns this session's message stream
                 group = desktop.register(session_prefix(self.cfg.machine)+identity,
@@ -216,7 +218,6 @@ class NativeArchiveSync:
                 # Only skip future scans when the complete file was read
                 # and acknowledged. Large files continue next pass; pending
                 # uploads and partial lines are never marked complete.
-                identity = native_identity(family, path)
                 checkpoint = self.cfg.cache_dir / 'conversations' / (session_prefix(self.cfg.machine) + identity + '.cursor')
                 if json.loads(checkpoint.read_text())['offset'] == stat.st_size:
                     self.completed[(family, path)] = fingerprint
@@ -235,12 +236,13 @@ class NativeArchiveSync:
             self.stopping.wait(self.interval)
 
 
-def post(cfg, path, body):
+def post(cfg, path, body, *, budget_s=None):
     if cfg.transport is None:
         cfg.transport = Transport()
     return cfg.transport.post_json(cfg.hub + path, body, {
         'Content-Type': 'application/json', 'User-Agent': 'agent-fleet-session-sync/1',
-        'X-Runner-Credential': cfg.machine + ':' + cfg.credential}, timeout=15)
+        'X-Runner-Credential': cfg.machine + ':' + cfg.credential}, timeout=15,
+        **({'deadline': time.monotonic() + budget_s} if budget_s is not None else {}))
 
 
 def _write_desktop_checkpoint(path, state):
@@ -393,6 +395,18 @@ def sync_file(cfg, family, path, send=post, *, desktop_group=None):
         from tools.session.hermes_archive import sync_hermes
         return sync_hermes(cfg, path, send)
     path = Path(path).resolve()
+    from tools.session.interactive_binding import binding_for, sync_bound_capture
+    binding = binding_for(cfg, family, path)
+    if binding is not None:
+        capture = RunnerCapture(cfg, binding, send, replay=True, preserve_source=False)
+        try:
+            count = sync_bound_capture(capture)
+            capture.flush()
+            if not capture.fully_acked():
+                raise RuntimeError('conversation_upload_pending')
+            return count
+        finally:
+            capture.bridge.close()
     identity = native_identity(family, path)
     capture = RunnerCapture(cfg, {'attempt_id': identity, 'agent_type': family, 'task_id': ''},
                             send, process_group_id=desktop_group)

@@ -64,9 +64,23 @@ jobs:
         run: |
           # Descendant migration stays inside the delegated test subtree.
           echo "$$" | sudo tee "$FLEET_COMMAND_CGROUP_ROOT/cgroup.procs" >/dev/null
+          # Native Windows ConPTY/cmd.exe cases run in the dedicated Windows job.
+          # Deselect them here so the Linux release JUnit contains no platform skips;
+          # all cross-platform agf tests in these modules remain part of this gate.
           FLEET_PLAYWRIGHT_MODULE="$RUNNER_TEMP/fleet-browser/node_modules/playwright" \
           FLEET_SCREENSHOTS="$RUNNER_TEMP/fleet-test-evidence/browser" \
           FLEET_BROWSER_CHANNEL=chromium PYTHONPATH=. python -m pytest tests -q \
+            --deselect=tests/test_agf_packaging.py::test_windows_cmd_wrapper_unicode_spaces_with_native_quoting \
+            --deselect=tests/test_agf_windows_launcher.py::test_windows_launcher_native_chinese_path_output_and_real_spool \
+            --deselect=tests/test_agf_windows_launcher.py::test_windows_launcher_preserves_native_nonzero_exit \
+            '--deselect=tests/test_agf_windows_launcher.py::test_windows_launcher_lost_response_recovers_exact_durable_frames[success]' \
+            '--deselect=tests/test_agf_windows_launcher.py::test_windows_launcher_lost_response_recovers_exact_durable_frames[nonzero]' \
+            --deselect=tests/test_agf_windows_launcher.py::test_windows_launcher_ctrl_c_closes_capture_and_reaps_ignoring_descendant \
+            --deselect=tests/test_agf_windows_terminal.py::test_native_utf8_long_argv_and_real_console \
+            --deselect=tests/test_agf_windows_terminal.py::test_native_input_resize_and_ctrl_c \
+            --deselect=tests/test_agf_windows_terminal.py::test_native_cleanup_kills_descendant_after_leader_exit \
+            --deselect=tests/test_agf_windows_terminal.py::test_native_owner_death_kills_entire_job \
+            --deselect=tests/test_agf_windows_terminal.py::test_native_console_modes_and_codepages_are_restored \
             --junitxml="$RUNNER_TEMP/fleet-test-evidence/results.xml" \
             --require-journeys \
             --journey-report="$RUNNER_TEMP/fleet-test-evidence/journeys.json"
@@ -151,6 +165,9 @@ jobs:
           tests/test_native_continuation.py tests/test_runner_config.py
           tests/test_session_bridge.py tests/test_session_upload_recovery.py tests/test_agy_native_history.py
           tests/test_native_history_discovery.py tests/test_hermes_native_history.py tests/test_native_delivery_receipts.py tests/test_native_initialization_recovery.py tests/test_control_client_cli.py
+          tests/test_agf_cli_contract.py tests/test_agf_packaging.py tests/test_session_capture_sources.py
+          tests/test_agf_supervisor.py tests/test_agf_posix_terminal.py tests/test_agf_launcher.py
+          tests/test_agf_windows_terminal.py tests/test_agf_windows_launcher.py
           tests/test_agy.py tests/test_native_transcript_detail.py
           tests/test_native_metadata_recovery.py
           tests/test_agy_acp.py tests/test_acp_transport_bounds.py tests/test_acp_lifecycle_races.py
@@ -200,6 +217,10 @@ jobs:
           tests/test_runner_config.py tests/test_review_runner_spawn.py
           tests/test_session_bridge.py tests/test_session_upload_recovery.py tests/test_agy_native_history.py tests/test_session_probe.py
           tests/test_native_history_discovery.py tests/test_hermes_native_history.py tests/test_native_delivery_receipts.py tests/test_native_initialization_recovery.py tests/test_control_client_cli.py
+          tests/test_agf_cli_contract.py tests/test_agf_packaging.py tests/test_session_capture_sources.py
+          tests/test_agf_control_recovery.py
+          tests/test_agf_supervisor.py tests/test_agf_posix_terminal.py tests/test_agf_launcher.py
+          tests/test_agf_windows_terminal.py tests/test_agf_windows_launcher.py
           tests/test_supervisor_process.py tests/test_discovery.py
           tests/test_review_runner_control.py::test_windows_cross_instance_cancel_checks_orphan_liveness
           tests/test_review_runner_control.py::test_concurrent_supervisors_persist_one_manifest_without_temp_collision
