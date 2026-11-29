@@ -130,6 +130,18 @@ def test_windows_cmd_wrapper_unicode_spaces_with_native_quoting(tmp_path):
     # command failure with an exception in subprocess's UTF-8 reader thread.
     assert result.returncode == 0, result.stderr[:4096]
     assert json.loads(result.stdout.decode('utf-8')) == ['space value', '中文', '--', '--model']
+    # Explicit runtime selection must bypass a broken ambient Python Launcher.
+    (root / 'py.cmd').write_text('@exit /b 91\r\n', encoding='utf-8')
+    (root / 'current/tools/agf.py').write_text(
+        'import json,sys\nprint(json.dumps({"python":sys.executable,"args":sys.argv[1:]}))\n',
+        encoding='utf-8')
+    result = subprocess.run(command, cwd=root,
+        env={**os.environ, 'AGF_PYTHON': sys.executable},
+        capture_output=True, timeout=20, check=False)
+    assert result.returncode == 0, result.stderr[:4096]
+    payload = json.loads(result.stdout.decode('utf-8'))
+    assert Path(payload['python']).resolve() == Path(sys.executable).resolve()
+    assert payload['args'] == ['space value', '中文', '--', '--model']
 
 
 def test_real_wrapper_help_outside_checkout(tmp_path):

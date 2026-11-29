@@ -100,7 +100,11 @@ Set-Location 'C:\path\to\registered\project'
 只有存在 `current` 的布局，复制到 `client/bin` 的 wrapper 才能通过 `current` 跟随版本。
 本次不声称安装器已自动安装可随升级切换的 wrapper；签名客户端发布后须验证实际安装入口。
 
-`agf.cmd` 使用 `py -3 -X utf8`，支持带空格/中文的安装目录；批处理入口仍受调用方
+`agf.cmd` 默认使用 `py -3 -X utf8`，解释器必须已装 Fleet 依赖。若节点现有 Fleet 服务
+使用独立 Python（例如 Conda），先在 PowerShell 设置 `$env:AGF_PYTHON = 'C:\path\to\python.exe'`，
+包装器便直接调用这个解释器；值仅为可执行文件路径，不包含额外参数。可用
+`[Environment]::SetEnvironmentVariable('AGF_PYTHON', $env:AGF_PYTHON, 'User')` 保存到用户环境，
+再打开新终端。配置不会启动 Agent 或登录。包装器支持带空格/中文的安装目录；批处理入口仍受调用方
 `cmd.exe` 语法影响。需要程序化传递任意文本时，直接用 Python 入口和参数数组。
 实际 Agent 启动禁止 `.cmd/.bat`；Windows 已知 Codex/Claude/Pi npm 布局解析成原生 exe
 或 `node.exe + 固定包内 JS`。其他自定义安装须配置原生执行器或 Node 脚本。

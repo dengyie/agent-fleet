@@ -171,3 +171,7 @@ POSIX-only 的 launcher/PTY 测试不能用于替代 Windows native 测试。Win
 发现原先只在完整 checkout 打包的测试漏掉真实 Hub 来源：后端包排除顶层 `bin`，Hub 自签名客户端因而缺少 wrapper。端到端回归先复现缺少 `bin/agf`/`bin/agf.cmd`，现把唯一包装器源移至后端既有 `tools/client_bin/`，仅在客户端打包时映射为 `bin`，保持部署接收器和顶层闭包不变。回归从实际后端受管目录构建 Hub 发布服务，校验签名、解包后的完整文件哈希和真实 `agf --help`；源树、部署树、客户端安装树必须同一闭包。
 
 额外 Windows 实机重跑 `windows-agf-final3.xml` 的 1 项失败是测试目录重复嵌套导致 Win32 MAX_PATH，已保留原报告。最终重跑使用用户私有临时目录下的短 basetemp，不能将此失败计作成功。
+
+### Windows 实机解释器选择
+
+实机发现 `py -3` 指向未安装 PyYAML 的 Python，`agf.cmd doctor --json` 实际返回 69/`launch_failed`。包装器现支持本地显式 `AGF_PYTHON` 可执行路径，允许复用已经运行 Fleet 的解释器，避免新装或替换全局 Python。原生 Windows 回归放置一个返回 91 的环境 `py.cmd`，确认设置 `AGF_PYTHON` 后正确绕过它且中文/空格/参数无损；测试先红后绿。配置仅影响本机入口，不改变 Hub、Agent 配置或登录态。
