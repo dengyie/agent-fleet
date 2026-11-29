@@ -26,7 +26,7 @@ from fleet_core.control import canonical_json_bytes, sign_payload, verify_payloa
 
 #: 客户端代码闭包（tools/ 与 fleet_core/ 的全部 import 依赖）。
 CLIENT_PATHS = (
-    "tools", "fleet_core", "connectors",
+    "tools", "fleet_core", "connectors", "bin",
     "agent_profiles.py", "report_schema.py", "session_schema.py",
     "platform_schema.py", "requirements.txt",
 )

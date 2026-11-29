@@ -102,13 +102,15 @@ class ContinuationCapture:
 
     def send(self, session_id, text, command_id=None):
         with self._lock:
-            # Finalize orphaned earlier results before a later admitted turn
-            # can change the same workspace and invalidate its baseline.
-            self._recover_results(session_id=session_id)
+            manifest = self.supervisor.get(session_id)
+            interactive = getattr(manifest, 'capability_manifest', {}).get('launch_origin') == 'agf'
+            if not interactive:
+                # Preserve ordinary task recovery even when a new turn will
+                # subsequently fail readiness or process-state admission.
+                self._recover_results(session_id=session_id)
             self._threads = {sid: t for sid, t in self._threads.items() if t.is_alive()}
             if session_id in self._threads:
                 return 'session_busy'
-            manifest = self.supervisor.get(session_id)
             if manifest.state != 'terminated' or manifest.reason != 'completed':
                 return 'session_busy' if manifest.state == 'running' else 'unsupported_action'
             if not self.supervisor.continuation_ready(session_id):
@@ -119,6 +121,22 @@ class ContinuationCapture:
                 task = json.loads(record.read_text(encoding='utf-8'))
                 if task.get('pruned') or not task.get('resumable'):
                     return 'capture_unavailable'
+                taskless_interactive = (task.get('task_id') == ''
+                    and task.get('launch_origin') == 'agf'
+                    and interactive)
+                if taskless_interactive:
+                    # Local terminals have no task workspace/result binding.
+                    # Signed command receipts remain owned by ControlClient;
+                    # this optional task result journal must not invent one.
+                    command_id = None
+                else:
+                    if (not isinstance(task.get('task_id'), str)
+                            or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', task['task_id']) is None):
+                        return 'capture_unavailable'
+                    # Finalize orphaned earlier task results before another
+                    # turn can invalidate that task workspace's baseline.
+                    if interactive:
+                        self._recover_results(session_id=session_id)
                 capture = RunnerCapture(self.cfg, task, post,
                     process_group_id=manifest.process_group_id, replay=True)
             except (OSError, ValueError, RuntimeError):
@@ -143,8 +161,12 @@ class ContinuationCapture:
                     self.results.save_draft(draft)
                 # Start capture before returning the delivery receipt; all
                 # subsequent turns share the same durable sequence checkpoint.
-                capture.begin_turn(text)
-                capture.start_upload()
+                # An agf-bound transcript remains the authoritative message
+                # source across terminal and web turns. Worker stdout is raw
+                # evidence only; importing both would duplicate tools/messages.
+                native_bound = interactive and isinstance(task.get('native_binding'), dict)
+                capture.begin_turn(text, record_user=not native_bound)
+                capture.start_upload(before_flush=(lambda: self._sync_native(capture)) if native_bound else None)
                 thread = threading.Thread(target=self._finish,
                     args=(session_id, capture, command_id, baseline, time.monotonic(), task),
                     name='native-continuation-' + session_id[-12:], daemon=True)
@@ -159,6 +181,17 @@ class ContinuationCapture:
                 if spawned:
                     self.supervisor.terminate_session(session_id, grace_s=1)
                 raise
+
+    @staticmethod
+    def _sync_native(capture):
+        from tools.session.interactive_binding import sync_bound_capture
+        try:
+            with capture.lock:
+                sync_bound_capture(capture)
+        except Exception:
+            # Keep the durable cursor for replay; a source read failure must
+            # not kill a healthy provider or prevent other event uploads.
+            logging.getLogger(__name__).warning('Continuation native capture pending')
 
     def _bound_project(self, session_id, task):
         project = self.cfg.projects.get(task.get('project'))
@@ -217,7 +250,13 @@ class ContinuationCapture:
     def _finish(self, session_id, capture, command_id=None, baseline=None, started=None, task=None):
         result = None
         try:
-            result = self.supervisor.wait_session(session_id, timeout_s=float('inf'), on_line=capture.line)
+            native_bound = (task or {}).get('launch_origin') == 'agf' and isinstance((task or {}).get('native_binding'), dict)
+            def source_line(line):
+                return capture.line(line, source_only=True)
+            result = self.supervisor.wait_session(session_id, timeout_s=float('inf'),
+                on_line=source_line if native_bound else capture.line)
+            if native_bound:
+                self._sync_native(capture)
             capture.finish(result.exit_code, resumable=self.supervisor.continuation_ready(session_id))
         except Exception:
             logging.getLogger(__name__).exception('Continuation failed: %s', session_id)

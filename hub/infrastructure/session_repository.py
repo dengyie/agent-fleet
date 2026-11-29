@@ -43,7 +43,7 @@ from session_schema import (
 from hub.infrastructure.sqlite import connect as sqlite_connect
 from fleet_core.agent_evidence import OBSERVED_FEATURES, RUNTIME_PROTOCOLS, observed_event_features
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 _FAMILY_REJECT_MARKERS = ("/", "\\", "token", "key", "secret", "private", "password")
 
@@ -131,6 +131,42 @@ class SessionRepository:
                     raise sqlite3.DatabaseError('invalid session evidence schema')
             else:
                 conn.execute(f'ALTER TABLE sessions ADD COLUMN {name} {declaration}')
+
+    @staticmethod
+    def _migrate_v7(conn) -> None:
+        """Add bounded provenance for local ``agf`` interactive sessions."""
+        columns = {row['name']: row for row in conn.execute('PRAGMA table_info(sessions)')}
+        additions = {
+            'launch_origin': 'TEXT',
+            'launch_origin_cursor': 'INTEGER',
+            'terminal_kind': 'TEXT',
+            'terminal_kind_cursor': 'INTEGER',
+            'native_identity_state': "TEXT NOT NULL DEFAULT 'unknown'",
+            'native_identity_state_cursor': 'INTEGER',
+        }
+        for name, declaration in additions.items():
+            if name in columns:
+                if columns[name]['type'].upper() != declaration.split()[0]:
+                    raise sqlite3.DatabaseError('invalid interactive evidence schema')
+                if name == 'native_identity_state' and (
+                        columns[name]['notnull'] != 1 or columns[name]['dflt_value'] != "'unknown'"):
+                    raise sqlite3.DatabaseError('invalid interactive evidence schema')
+            else:
+                conn.execute(f'ALTER TABLE sessions ADD COLUMN {name} {declaration}')
+        for name, choices in {
+            'launch_origin': ('agf', 'runner', 'native_sync'),
+            'terminal_kind': ('pty', 'conpty'),
+            'native_identity_state': ('unknown', 'pending', 'verified', 'unbound'),
+        }.items():
+            placeholders = ','.join('?' for _ in choices)
+            if conn.execute(f'SELECT 1 FROM sessions WHERE {name} IS NOT NULL AND '
+                            f'(typeof({name}) != \'text\' OR {name} NOT IN ({placeholders})) LIMIT 1',
+                            choices).fetchone():
+                raise sqlite3.DatabaseError('invalid interactive evidence values')
+            cursor = name + '_cursor'
+            if conn.execute(f'SELECT 1 FROM sessions WHERE {cursor} IS NOT NULL AND '
+                            f'(typeof({cursor}) != \'integer\' OR {cursor}<1) LIMIT 1').fetchone():
+                raise sqlite3.DatabaseError('invalid interactive evidence cursor')
 
     @staticmethod
     def _migrate_v4(conn) -> None:
@@ -251,6 +287,7 @@ class SessionRepository:
                 self._migrate_v4(conn)
                 self._migrate_v5(conn)
                 self._migrate_v6(conn)
+                self._migrate_v7(conn)
                 conn.execute("INSERT INTO meta (key,value) VALUES ('schema_version',?) "
                              "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                              (str(SCHEMA_VERSION),))
@@ -342,6 +379,9 @@ class SessionRepository:
             "native_started_at": row.get("native_started_at"),
             "runtime_protocol": (row.get('runtime_protocol')
                 if row.get('runtime_protocol') in RUNTIME_PROTOCOLS else 'unknown'),
+            "launch_origin": row.get('launch_origin') if row.get('launch_origin') in {'agf', 'runner', 'native_sync'} else None,
+            "terminal_kind": row.get('terminal_kind') if row.get('terminal_kind') in {'pty', 'conpty'} else None,
+            "native_identity_state": row.get('native_identity_state') if row.get('native_identity_state') in {'pending', 'verified', 'unbound'} else 'unknown',
             "observed_features": SessionRepository._decode_observed(row.get('observed_features')),
         }
 
@@ -654,8 +694,16 @@ class SessionRepository:
             "native_started_at": (payload.get("native_started_at"), 40),
             "runtime_protocol": (payload.get('runtime_protocol')
                 if payload.get('runtime_protocol') in RUNTIME_PROTOCOLS else None, 32),
+            "launch_origin": (payload.get('launch_origin'), 32),
+            "terminal_kind": (payload.get('terminal_kind'), 16),
+            "native_identity_state": (payload.get('native_identity_state'), 24),
         }
         bounded = {}
+        allowed_values = {
+            "launch_origin": {"agf", "runner", "native_sync"},
+            "terminal_kind": {"pty", "conpty"},
+            "native_identity_state": {"pending", "verified", "unbound"},
+        }
         for field, (value, maximum) in values.items():
             if not isinstance(value, str):
                 bounded[field] = None
@@ -665,6 +713,8 @@ class SessionRepository:
                 bounded[field] = None
                 continue
             bounded[field] = value[:maximum]
+            if field in allowed_values and bounded[field] not in allowed_values[field]:
+                bounded[field] = None
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")

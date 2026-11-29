@@ -475,6 +475,8 @@ class WindowsGroupOps(GroupOps):
         if self._job_active(handle) == 0:
             if handle.proc.poll() is not None:
                 handle._job_reaped = True
+            if getattr(handle, "_job_terminal_owned", False):
+                return
             job, handle._job = handle._job, None
             try:
                 job.release()

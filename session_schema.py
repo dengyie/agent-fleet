@@ -132,11 +132,13 @@ _FORBIDDEN_PAYLOAD_KEYS = frozenset({
 # ``process_group_id`` binding but never ``cmd``/``argv``/``env``/``cwd``/``pid``.
 _GENERIC_PAYLOAD_FIELDS: dict[str, tuple[str, ...]] = {
     'session_start': ('agent_family', 'adapter', 'cli_version', 'client_version',
-                      'model', 'provider', 'native_started_at', 'interactive_questions', 'runtime_protocol'),
+                      'model', 'provider', 'native_started_at', 'interactive_questions', 'runtime_protocol',
+                      'launch_origin', 'terminal_kind', 'native_identity_state'),
     'session_metadata': ('agent_family', 'adapter', 'task_id', 'agent_ref', 'provider_account_id',
                          'title', 'model', 'provider', 'client_version',
                          'native_started_at', 'interactive_questions', 'native_resume',
-                         'resumed', 'desktop_bridge', 'model_takeover', 'runtime_protocol', 'fill_missing'),
+                         'resumed', 'desktop_bridge', 'model_takeover', 'runtime_protocol', 'fill_missing',
+                         'launch_origin', 'terminal_kind', 'native_identity_state'),
     'process_spawn': ('process_family', 'owner', 'group_binding',
                       'process_group_id'),
     'process_exit': ('exit_code', 'duration_s', 'reason'),
@@ -552,6 +554,13 @@ def _session_metadata_payload(payload: Mapping[str, Any], kind: str) -> dict[str
     if 'runtime_protocol' in payload:
         clean['runtime_protocol'] = _enum_payload(payload['runtime_protocol'],
             ('acp', 'cli_json', 'native_transcript', 'desktop_bridge', 'unknown'), 'runtime_protocol')
+    for field, choices in (
+        ('launch_origin', ('agf', 'runner', 'native_sync')),
+        ('terminal_kind', ('pty', 'conpty')),
+        ('native_identity_state', ('pending', 'verified', 'unbound')),
+    ):
+        if field in payload:
+            clean[field] = _enum_payload(payload[field], choices, field)
     for field, maximum in (('title', 160), ('model', 160), ('provider', 96),
                            ('client_version', 96), ('cli_version', 96),
                            ('adapter', 64), ('agent_family', 64),
@@ -904,6 +913,14 @@ def public_session_dto(session: Mapping[str, Any]) -> dict[str, Any]:
         value = _public_id(session.get(field))
         if value:
             dto[field] = value[:64]
+    for field, allowed in (
+        ('launch_origin', {'agf', 'runner', 'native_sync'}),
+        ('terminal_kind', {'pty', 'conpty'}),
+        ('native_identity_state', {'pending', 'verified', 'unbound'}),
+    ):
+        value = session.get(field)
+        if managed and isinstance(value, str) and value in allowed:
+            dto[field] = value
     for field, maximum in (('native_title', 160), ('title_preview', 160), ('model', 160),
                            ('provider', 96), ('client_version', 96),
                            ('adapter', 64)):

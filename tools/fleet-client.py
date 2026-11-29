@@ -2,7 +2,7 @@
 """tools/fleet-client.py — 节点客户端生命周期 CLI（安装/更新/回滚/诊断）。
 
 用法:
-  python3 tools/fleet-client.py status [--json]
+  python3 tools/fleet-client.py [--json] status
   python3 tools/fleet-client.py check
   python3 tools/fleet-client.py update [--dry-run] [--force] [--grace 90]
   python3 tools/fleet-client.py recover
@@ -72,6 +72,14 @@ def _installer(args, *, need_hub: bool) -> Installer:
 
 def cmd_status(args) -> int:
     st = _installer(args, need_hub=False).status()
+    home = Path(st['home'])
+    names = ('agf', 'agf.cmd')
+    st['agf'] = {
+        'bin': str(home / 'bin'),
+        'wrappers': {name: (home / 'bin' / name).is_file() for name in names},
+        'release_wrappers': {name: (home / 'current' / 'bin' / name).is_file() for name in names},
+        'entrypoint_present': (home / 'current' / 'tools' / 'agf.py').is_file(),
+    }
     lines = [f"客户端目录: {st['home']}",
              f"当前版本:   {st['current'] or '（未安装，服务仍跑旧布局）'}"
              + (f"  seq={st['sequence']}" if st["sequence"] is not None else ""),
@@ -91,6 +99,14 @@ def cmd_status(args) -> int:
         lines.append(f"  {role:<15} v={receipt.get('version')} pid={receipt.get('pid')} {alive}")
     if st["pendingTransactions"]:
         lines.append(f"未完成事务: {len(st['pendingTransactions'])}（运行 recover）")
+    lines.append(f"agf 入口目录: {st['agf']['bin']}")
+    for name in names:
+        installed = '存在' if st['agf']['wrappers'][name] else '缺失'
+        released = '存在' if st['agf']['release_wrappers'][name] else '缺失'
+        lines.append(f"  {name:<15} 固定入口={installed}  当前版本入口={released}")
+    entrypoint = '存在' if st['agf']['entrypoint_present'] else '缺失'
+    lines.append(f"  current/tools/agf.py: {entrypoint}")
+    lines.append('交互启动: agf claude / agf codex；诊断: agf doctor。PATH 需自行配置。')
     _emit(args, st, "\n".join(lines))
     return 0
 
@@ -184,11 +200,13 @@ def cmd_migrate(args) -> int:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="agent-fleet 节点客户端生命周期与用户主动账号管理")
+    parser = argparse.ArgumentParser(
+        description="agent-fleet 节点客户端生命周期与用户主动账号管理",
+        epilog="交互启动: agf claude / agf codex；诊断: agf doctor。入口随签名客户端发布，PATH 需自行配置。")
     parser.add_argument("--config", default=str(runner_config.DEFAULT_CONFIG_PATH))
     parser.add_argument("--json", action="store_true", help="JSON 输出")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("status").set_defaults(func=cmd_status)
+    sub.add_parser("status", help="只读查看客户端、服务和 agf 入口是否存在").set_defaults(func=cmd_status)
     sub.add_parser("check").set_defaults(func=cmd_check)
     up = sub.add_parser("update")
     up.add_argument("--dry-run", action="store_true")

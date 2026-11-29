@@ -17,6 +17,29 @@
 
 Windows Hermes 的缺失是安装状态，不记为通过。存在 `.hermes/skills` 不足以证明 CLI 可执行。不会为了验收修改全局模型默认值或自动下载大软件。
 
+## `agf` 交互入口增量（2026-11-30，待实机验收）
+
+上表记录既有 Runner/原生采集与历史安装证据；不能将其直接当作本次 `agf` 交互路径的
+验收。新增命令契约见 [`agf` SOP](../native-cli-api.md)，详细测试矩阵见
+[CLI 验收记录](../superpowers/plans/2026-11-29-agent-fleet-cli-acceptance.md)。
+
+| `agf` 家族 | 本次实现的交互行为 | 网页后续消息边界 | 本次原生客户端验收 |
+|---|---|---|---|
+| Claude Code | PTY/ConPTY；预留 UUID，校验原生 JSONL ID/cwd | 终端结束、精确绑定且权限满足后允许既有续聊 | 待执行；fixture 不代表官方 CLI 通过 |
+| Pi | PTY/ConPTY；预留精确 transcript 路径 | 同上，保留原 provider/model | 待执行 |
+| Codex | PTY/ConPTY；新会话无可靠原生 ID 握手 | 新交互会话消息只读；已有 Runner 精确续聊保留 | 待执行 |
+| ZCode / Hermes | 原生命令或显式交互 recipe | 新交互会话消息只读；已有 Runner/桌面桥独立 | 待执行，未安装不能计通过 |
+| Agy | 启动前返回 `agy_acp_terminal_required` | 现有 ACP worker、账号与权限回答继续独立工作 | 当前不提供 `agf agy` 终端体验 |
+
+本次 macOS/POSIX 回归使用真实本地 Python fixture 进程及临时 Hub/SQLite。
+Windows 实现使用 ConPTY 与 owned Job Object，Ctrl-C 通过输入 ETX；macOS 上的 Win32
+替身仅验证边界/错误处理。**本次真实 Windows ConPTY、官方 Agent、模型/OAuth 和生产部署
+测试尚未执行**，既有 PR120 或客户端 s31 的通过记录不覆盖这一新路径。
+
+活动终端不接受网页 stdin 注入，本机 `--session-id` 目前也拒绝执行。终端字节为完整逻辑行
+脱敏后的 best-effort source 记录；对话内容从精确绑定的原生历史读取。回执区分启动/结束、
+Agent/CLI 退出码及上传待确认；最终 Agent 成功但采集未确认时返回 74，非零 Agent 结果保留。
+
 ## 实现契约
 
 - Windows 默认 npm 命令只解析已知安装布局中的原生 exe 或 Node 脚本，指令始终作为单个 argv；不经 cmd.exe。自定义命令保留其原义，危险 batch 输入继续拒绝。

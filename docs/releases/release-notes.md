@@ -1,5 +1,12 @@
 # Release notes
 
+### 2026-11-30（开发中，待平台与生产验收）
+
+- 新增本机 `agf` 交互入口、只读 doctor、会话查看/停止和显式 PATH 配置 SOP；入口仅加入签名客户端制品，后端部署包保持原闭包。`fleet-client status` 区分固定入口与当前版本入口是否存在。
+- 终端启动复用 PTY/ConPTY、Supervisor 所有权与加密采集。完整逻辑行先脱敏，超界整行丢弃并报告；终端输出作为 best-effort source 记录，原生消息由精确绑定的 transcript 提供。响应未确认时保留离线重放，最终回执区分 Agent 与 CLI 退出码。
+- Claude/Pi 交互会话支持精确原生绑定，网页续聊仍须已结束会话及现有授权；Codex 新终端和 ZCode/Hermes 交互会话保持消息只读。Agy 终端入口与本机 `--session-id` 暂时拒绝执行，既有 Runner 续聊、ACP 权限及用户主动登录流程保留。
+- 新增专项覆盖真实本地 fixture 进程、加密 spool、临时 Hub/SQLite、签名控制拒绝与回执恢复、原子 schema 7 迁移及客户端包闭包。真实 Windows ConPTY、真实 Agent/模型/OAuth 和生产部署验收尚未完成；以 [CLI 验收记录](../superpowers/plans/2026-11-29-agent-fleet-cli-acceptance.md) 的独立证据为准。
+
 ### 2026-11-29
 
 - Fleet CLI 增加 AGY 独立账号的列表、创建、查看、显式登录及原流程取消命令，复用现有管理员 HTTP API；密码和授权响应隐藏输入，session 只保存在内存，断线按原 token 找回操作。

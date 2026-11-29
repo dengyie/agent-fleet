@@ -79,6 +79,7 @@ class SessionServiceError(RuntimeError):
         "invalid_status_transition": 409,
         "session_action_unavailable": 409,
         "session_busy": 409,
+        "native_session_unbound": 409,
         "unsupported_action": 409,
         "invalid_client_token": 400,
         "invalid_message": 400,
@@ -692,6 +693,9 @@ class SessionService:
             raise SessionServiceError('unsupported_action')
         if action == 'append_user_turn' and session.get('message_delivery', {}).get('reason') == 'session_busy':
             raise SessionServiceError('session_busy')
+        if (action == 'append_user_turn' and session.get('launch_origin') == 'agf'
+                and session.get('message_delivery', {}).get('reason') == 'native_session_unbound'):
+            raise SessionServiceError('native_session_unbound')
         if action not in session['allowed_actions']:
             raise SessionServiceError('session_action_unavailable')
 

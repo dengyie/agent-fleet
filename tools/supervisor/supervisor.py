@@ -184,6 +184,10 @@ class Supervisor(HandlesMixin, NativeResumeMixin, NativeRequestMixin):
         #: instead of the generic unknown_session — the operator revoked this
         #: seat; the guard refuses BEFORE any signal.
         self._adoption_revoked: dict[str, str] = {}
+        # Interactive PTY/ConPTY objects are process-local and deliberately
+        # never serialized.  Durable ownership still uses the normal manifest
+        # and owner record below.
+        self._interactive_terminals: dict[str, Any] = {}
 
     # ---- launch ----------------------------------------------------------- #
 
@@ -254,6 +258,202 @@ class Supervisor(HandlesMixin, NativeResumeMixin, NativeRequestMixin):
         self._write_owner(session_id, handle)
         self._maybe_prune()
         return manifest
+
+    def launch_interactive(
+        self, *, agent: str, command: Sequence[str], cwd: str,
+        env_allowlist: Mapping[str, str], session_id: str | None = None,
+        attempt_id: str | None = None,
+        capability_manifest: Mapping[str, Any] | None = None,
+        terminal, size: tuple[int, int] = (80, 24), on_reserved=None,
+    ) -> ManagedSessionManifest:
+        """Reserve exactly one local launch before creating its owned process.
+
+        The private admission digest and normal owner/manifest records survive
+        a response loss. A crash between reservation and ownership is unknown;
+        it can never trigger a second spawn for the same session identifier.
+        """
+        import hashlib
+        import json
+        from fleet_core.locking import OwnedLock, LockBusy
+        from tools.runner_source import atomic_private_json
+        from session_schema import is_valid_session_id
+        from agent_profiles import PROFILES
+        from tools.supervisor.native_resume import continuation_options, interactive_resume_recipe
+
+        if not validate_command(command):
+            raise ValueError("invalid_command")
+        if agent not in PROFILES or not PROFILES[agent].executable:
+            raise ValueError("unknown_agent_family")
+        if terminal is None or not callable(getattr(terminal, "spawn", None)):
+            raise ValueError("terminal_required")
+        session_id = session_id or new_opaque_id("runner_cli")
+        if not is_valid_session_id(session_id) or not all(
+                c.isascii() and (c.isalnum() or c in "_-") for c in session_id):
+            raise ValueError("invalid_session_id")
+        attempt_id = validate_opaque(attempt_id, "attempt_id") if attempt_id else None
+        directory = Path(cwd).resolve(strict=True)
+        if not directory.is_dir():
+            raise ValueError("invalid_project")
+        env = _bounded_spawn_env(env_allowlist)
+        digest = hashlib.sha256(json.dumps({
+            "agent": agent, "command": list(command), "cwd": str(directory),
+            "environment": env, "attempt_id": attempt_id,
+            "machine_id": self._machine_id,
+        }, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        admission = self._owner_path(session_id).with_suffix(".launch.json")
+        lock = OwnedLock(self._manifest_dir / "launch-locks" / (session_id + ".lock"),
+                         "agf-launch")
+        try:
+            lock.acquire(timeout=2)
+        except LockBusy:
+            raise GroupError("session_busy") from None
+        try:
+            if admission.exists() or (self._manifest_dir / (session_id + ".json")).exists():
+                try:
+                    raw = admission.read_bytes()
+                    saved = json.loads(raw) if len(raw) <= 4096 else None
+                except (OSError, ValueError):
+                    saved = None
+                if not isinstance(saved, dict) or saved.get("digest") != digest:
+                    raise GroupError("session_id_conflict")
+                existing = self._entries.get(session_id)
+                manifest = existing.manifest if existing else self._read_disk_manifest(session_id)
+                if manifest is None or manifest.agent != agent:
+                    raise GroupError("launch_unknown")
+                return manifest
+            atomic_private_json(admission, {"version": 1, "digest": digest})
+            kind = "conpty" if self._ops._platform == "windows" else "pty"
+            now = _rfc3339()
+            manifest = ManagedSessionManifest(
+                session_id=session_id, machine_id=self._machine_id,
+                process_group_id=new_opaque_id("grp"), agent=agent,
+                attempt_id=attempt_id, state="launching",
+                group_capability="process_group_only", platform=self._ops._platform,
+                capability_manifest={"launch_origin": "agf", "terminal_kind": kind,
+                    "native_identity_state": "pending", "resume": False},
+                created_at=now, updated_at=now)
+            self._persist(manifest)
+            try:
+                if on_reserved is not None:
+                    on_reserved(manifest)
+                terminal.spawn(command, directory, env, size=size)
+                proc = getattr(terminal, "child", None)
+                if proc is None:
+                    raise GroupError("terminal_spawn_failed")
+                handle = _Bound(proc=proc, _job=getattr(terminal, "job", None),
+                                _job_terminal_owned=True)
+                entry = _ManagedEntry(manifest, handle, cwd=str(directory), env=env,
+                    exe_path=str(command[0]), persist_continuation=interactive_resume_recipe(agent, list(command)),
+                    resume_options=continuation_options(agent, command))
+                _stamp_private_identity(handle, entry)
+                self._entries[session_id] = entry
+                self._interactive_terminals[session_id] = terminal
+                self._write_owner(session_id, handle, strict=True)
+                manifest.state = RUNNING
+                self._persist(manifest)
+            except BaseException:
+                cleanup_failed = False
+                try:
+                    terminal.close()
+                except Exception:
+                    cleanup_failed = True
+                manifest.state = TERMINATED
+                manifest.reason = "escape_unverified" if cleanup_failed else "control_failed"
+                self._interactive_terminals.pop(session_id, None)
+                self._release_handle(session_id)
+                try:
+                    self._persist(manifest)
+                except Exception:
+                    pass
+                raise
+            return manifest
+        finally:
+            lock.release()
+
+    def interactive_state(self, session_id: str) -> str:
+        """Report owned liveness conservatively, including another instance."""
+        try:
+            manifest = self.get(session_id)
+        except (KeyError, ValueError, OSError):
+            return "unknown"
+        if manifest.capability_manifest.get("launch_origin") != "agf":
+            return "unknown"
+        if manifest.state in TERMINAL_STATES:
+            return "terminated"
+        entry = self._entries[session_id]
+        try:
+            handle, code = self._live_handle(session_id, entry)
+            if handle is None:
+                return "terminated" if code == "no_live_process" else "unknown"
+            if self._guard_adopted(session_id):
+                return "unknown"
+            return "active" if self._group_alive_checked(handle) else "terminated"
+        except Exception:
+            return "unknown"
+
+    def complete_interactive(self, session_id: str, exit_code: int, identity=None) -> str:
+        """Finalize an owned terminal only after its entire process tree is gone.
+
+        Another control client's terminal fence always wins over natural exit.
+        A supplied identity is revalidated by the local native identity adapter
+        and retained privately; the public manifest contains bounded evidence.
+        """
+        from fleet_core.process.process_group import posix_group_only_zombies
+        self.get(session_id)
+        entry = self._entries[session_id]
+        with entry.control_lock:
+            m = entry.manifest
+            if m.capability_manifest.get("launch_origin") != "agf":
+                return "unsupported_action"
+            disk = self._read_disk_manifest(session_id)
+            if disk is not None and disk.state in TERMINAL_STATES and disk.reason != "completed":
+                entry.manifest = disk
+                self._interactive_terminals.pop(session_id, None)
+                self._release_handle(session_id)
+                return disk.reason or "terminated"
+            handle = entry.handle
+            terminal = self._interactive_terminals.get(session_id)
+            gone = bool(terminal is not None and getattr(terminal, "cleanup_verified", False)
+                        and terminal.child.poll() is not None)
+            if not gone and handle is not None:
+                try:
+                    gone = not self._ops.group_alive(handle)
+                    if not gone and os.name != "nt" and handle.proc.poll() is not None:
+                        gone = posix_group_only_zombies(handle.proc.pid)
+                except Exception:
+                    gone = False
+            if not gone:
+                self._set_reason(m, "escape_unverified")
+                return "escape_unverified"
+            if identity is not None:
+                self.bind_interactive_identity(session_id, identity)
+            self._interactive_terminals.pop(session_id, None)
+            self._release_handle(session_id)
+            self._mark_terminated(m, "completed" if exit_code == 0 else "control_failed")
+            return m.reason
+
+    def bind_interactive_identity(self, session_id: str, identity) -> bool:
+        """Accept only a revalidated native identity for the original project."""
+        self.get(session_id)
+        entry = self._entries[session_id]
+        if entry.manifest.capability_manifest.get("launch_origin") != "agf":
+            return False
+        try:
+            from tools.interactive.native_identity import verify_identity
+            verified = verify_identity(identity, family=entry.manifest.agent, cwd=Path(entry.cwd))
+            if not verified:
+                return False
+            native = dict(verified) if isinstance(verified, Mapping) else dict(identity)
+            entry.resume_token = native["resume_token"]
+            entry.native_file_path = native["native_file_path"]
+            if not self._continuations.save(entry):
+                return False
+        except (ImportError, KeyError, ValueError, TypeError, OSError):
+            return False
+        entry.manifest.capability_manifest = {**entry.manifest.capability_manifest,
+            "native_identity_state": "verified", "resume": bool(entry.persist_continuation)}
+        self._persist(entry.manifest)
+        return True
 
     # ---- adoption (attach an existing local process) --------------------- #
 
@@ -1260,10 +1460,29 @@ class Supervisor(HandlesMixin, NativeResumeMixin, NativeRequestMixin):
 
     def _persist(self, m: ManagedSessionManifest) -> None:
         target = self._manifest_dir / f"{m.session_id}{self.MANIFEST_SUFFIX}"
+        lock = None
         try:
+            if m.capability_manifest.get('launch_origin') == 'agf':
+                from fleet_core.locking import OwnedLock, LockBusy
+                lock = OwnedLock(self._manifest_dir / 'manifest-locks' / (m.session_id + '.lock'),
+                                 'agf-manifest')
+                try:
+                    lock.acquire(timeout=2)
+                except LockBusy:
+                    raise GroupError('manifest_write_failed') from None
+                previous = self._read_disk_manifest(m.session_id)
+                if (previous is not None and previous.state in TERMINAL_STATES
+                        and previous.reason != 'completed'):
+                    # A different controller may have fenced this terminal
+                    # after completion read its old state. Fence wins under
+                    # the same cross-process lock used by every agf writer.
+                    m.state, m.reason = previous.state, previous.reason
             _atomic_replace_text(target, m.to_json())
         except OSError:
             raise GroupError("manifest_write_failed") from None
+        finally:
+            if lock is not None:
+                lock.release()
 
     # ---- status / DTO --------------------------------------------------------- #
 

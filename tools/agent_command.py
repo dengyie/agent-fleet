@@ -70,3 +70,56 @@ def resolve_command(family, command, environment, *, platform=None):
             if script and node:
                 return [node, str(script), *result[1:]]
     return result
+
+
+class InteractiveCommandError(ValueError):
+    """Only fixed codes cross the local CLI boundary."""
+
+    def __init__(self, code):
+        self.code = code
+        super().__init__(code)
+
+
+def resolve_interactive_command(family, entry, environment, *, platform=None):
+    """Resolve a reviewed terminal recipe without reinterpreting batch flags.
+
+    A customized batch wrapper has no generally safe interactive equivalent.
+    Its node administrator must configure a separate ``interactive_command``.
+    No executable or recipe can be supplied by a browser or provider argv.
+    """
+    from agent_profiles import PROFILES, canonical_family
+    family = canonical_family(family)
+    profile = PROFILES.get(family)
+    if profile is None or not profile.executable:
+        raise InteractiveCommandError('unknown_agent_family')
+    if family == 'agy':
+        raise InteractiveCommandError('agy_acp_terminal_required')
+    if not profile.interactive_terminal:
+        raise InteractiveCommandError('terminal_unsupported')
+    if not isinstance(entry, dict):
+        raise InteractiveCommandError('invalid_agent_command')
+    if 'interactive_command' in entry:
+        command = entry['interactive_command']
+    elif 'command' in entry:
+        batch = entry['command']
+        if batch is None:
+            raise InteractiveCommandError('agent_command_unavailable')
+        if (not isinstance(batch, (tuple, list)) or not profile.default_command
+                or list(batch) != list(profile.default_command)):
+            raise InteractiveCommandError('interactive_command_required')
+        command = profile.interactive_command
+    else:
+        command = profile.interactive_command
+    if not command:
+        raise InteractiveCommandError('agent_command_unavailable')
+    if (not isinstance(command, (list, tuple)) or len(command) > 128
+            or any(not isinstance(arg, str) or not arg or len(arg) > 4096
+                   or '\x00' in arg or '{instruction}' in arg for arg in command)):
+        raise InteractiveCommandError('invalid_agent_command')
+    result = resolve_command(family, command, environment, platform=platform)
+    target_platform = os.name if platform is None else platform
+    if target_platform == 'nt':
+        resolved = shutil.which(result[0], path=environment.get('PATH')) or result[0]
+        if Path(resolved).suffix.lower() in {'.cmd', '.bat'}:
+            raise InteractiveCommandError('windows_batch_unsupported')
+    return result

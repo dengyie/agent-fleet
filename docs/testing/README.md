@@ -1,5 +1,55 @@
 # 全流程测试与质量门禁
 
+## 本机交互 CLI `agf`
+
+命令/回执/采集边界见 [`agf` 契约](../native-cli-api.md)，逐平台证据与未完成项见
+[CLI 验收记录](../superpowers/plans/2026-11-29-agent-fleet-cli-acceptance.md)。本次测试使用
+Python fixture 进程、临时加密 spool 和临时 Hub/SQLite；不启动真实 Agent、模型或 OAuth。
+macOS 上可执行的 Win32 故障替身测试不能替代真实 Windows ConPTY 验收；Windows 原生
+测试只在对应主机运行，当前真实 Windows 与生产验证尚未完成。
+
+```sh
+PYTHONPATH=. python3 -m pytest \
+  tests/test_agf_cli_contract.py tests/test_agf_posix_terminal.py \
+  tests/test_agf_windows_terminal.py tests/test_agf_launcher.py \
+  tests/test_agf_supervisor.py tests/test_agf_control_recovery.py \
+  tests/test_agf_packaging.py -q
+```
+
+专项覆盖命令/参数允许列表、中文/空格/代码文本、local-only 零凭据读取、真实 PTY
+控制终端与信号、进程树清理、ConPTY 资源失败回收、精确原生绑定、终端 source 与消息分离、
+脱敏及溢出、离线/丢响应重放、原 checkpoint 事件去重、只读 doctor、跨实例停止所有权、
+签名消息/问题回答拒绝回执恢复、Hub operator 鉴权、v6→v7 原子迁移/损坏回滚和发布闭包。
+
+相关现有回归：
+
+```sh
+PYTHONPATH=. python3 -m pytest \
+  tests/test_agent_profiles.py tests/test_agent_command.py tests/test_runner.py \
+  tests/test_direct_run.py tests/test_native_continuation.py \
+  tests/test_native_session_api.py tests/test_session_access_consistency.py \
+  tests/test_session_repository.py tests/test_session_bridge.py \
+  tests/test_session_upload_recovery.py tests/test_session_spool.py \
+  tests/test_round7_client_release.py tests/test_round7_installer.py \
+  tests/test_provider_accounts_cli.py tests/test_review_store_release_ownership.py \
+  tests/test_boundaries.py -q
+```
+
+Windows fixture 命令（待 Windows 主机执行并保存独立结果）：
+
+```powershell
+$env:PYTHONPATH = '.'
+py -3 -X utf8 -m pytest --basetemp C:\Temp\agf-tests `
+  tests/test_agf_cli_contract.py tests/test_agf_windows_terminal.py `
+  tests/test_agf_supervisor.py tests/test_agf_control_recovery.py `
+  tests/test_agf_packaging.py tests/test_agent_command.py -q
+```
+
+`bin` 仅属于签名客户端闭包。后端 `package-release.sh`、`auto_release.MANAGED` 与 overlay
+清单必须继续一致；`test_backend_receiver_rejects_client_only_bin_root` 与既有 release ownership
+门禁验证这条边界。最终总计、平台跳过原因和具体执行环境由最终验证回执补录，不把单个
+专项通过记为三端 CI、真实 Agent 或线上验收通过。
+
 跨 Agent 原生历史发现审查见[审查记录](../reviews/2026-11-28-native-history-discovery.md)
 与[运行时契约](../native-provider-runtime.md#native-history-discovery-and-hermes)。新增专项覆盖
 两种 Agy 原生目录、中文/空格自定义根、Codex 归档移动保留原身份和游标、Hermes

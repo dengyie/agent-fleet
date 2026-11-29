@@ -105,6 +105,9 @@ class _Bound:
     _dropped_chunks: int = 0
     # Windows only: kill-on-close Job Object owning the whole spawned tree.
     _job: Any = None
+    # Interactive ConPTY owns this handle through its final drain/close. The
+    # supervisor may prove the tree empty but must not close its borrowed Job.
+    _job_terminal_owned: bool = False
     # Proof for this owned Job, retained after its handle is released. A later
     # global PID snapshot cannot resurrect a fully reaped process incarnation.
     _job_reaped: bool = False
@@ -206,7 +209,7 @@ class HandlesMixin:
     def _owner_path(self, session_id: str) -> Path:
         return self._manifest_dir / "owners" / f"{session_id}{self.MANIFEST_SUFFIX}"
 
-    def _write_owner(self, session_id: str, handle) -> None:
+    def _write_owner(self, session_id: str, handle, *, strict: bool = False) -> None:
         """Best-effort：把 launch 实例的进程身份落到共享 manifest_dir。
 
         owner 记录与 manifest 分目录存放（``recover`` 的 ``*.json`` glob 不会
@@ -217,13 +220,20 @@ class HandlesMixin:
         except Exception:
             ident = None
         if not ident:
+            if strict:
+                raise OSError("owner_identity_unavailable")
             return
         target = self._owner_path(session_id)
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            _atomic_replace_text(target, json.dumps(ident))
+            if strict:
+                from tools.runner_source import atomic_private_json
+                atomic_private_json(target, ident)
+            else:
+                _atomic_replace_text(target, json.dumps(ident))
         except OSError:
-            pass
+            if strict:
+                raise
 
     def _drop_owner(self, session_id: str) -> None:
         try:

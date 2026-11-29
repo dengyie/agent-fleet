@@ -44,6 +44,11 @@ class Profile:
     # Declarative support only: runtime identity and admission still prove use.
     runner_resume_only: bool = False
     model_protocol: str | None = None
+    # Local terminal entrypoint; deliberately distinct from batch/print argv.
+    interactive_terminal: bool = False
+    interactive_command: tuple[str, ...] | None = None
+    interactive_value_options: tuple[str, ...] = ()
+    interactive_switches: tuple[str, ...] = ()
 
 
 PROFILES: dict[str, Profile] = {
@@ -54,18 +59,28 @@ PROFILES: dict[str, Profile] = {
         "--json", "{instruction}"),
         basenames=("codex", "codex-cli", "codex.js"),
         native_session_root="~/.codex/sessions", native_session_depth=3,
-        native_resume=True, resume_verifiable=True, model_protocol="responses"),
+        native_resume=True, resume_verifiable=True, model_protocol="responses",
+        interactive_terminal=True, interactive_command=("codex",),
+        interactive_value_options=("--model", "-m", "--sandbox", "-s", "--ask-for-approval", "-a"),
+        interactive_switches=("--no-alt-screen", "--approve-for-me", "--full-auto")),
     "claude_code": Profile("claude_code", ("claude", "-p", "--verbose",
         "--output-format", "stream-json", "{instruction}"),
         basenames=("claude",),
         native_session_root="~/.claude/projects", native_session_depth=2,
-        native_resume=True, resume_verifiable=True, probe_family="claude", model_protocol="anthropic"),
-    "hermes": Profile("hermes", None, basenames=("hermes",), native_resume=True, runner_resume_only=True),
+        native_resume=True, resume_verifiable=True, probe_family="claude", model_protocol="anthropic",
+        interactive_terminal=True, interactive_command=("claude",),
+        interactive_value_options=("--model", "--permission-mode", "--effort"),
+        interactive_switches=("--verbose",)),
+    "hermes": Profile("hermes", None, basenames=("hermes",), native_resume=True, runner_resume_only=True,
+        interactive_terminal=True, interactive_command=("hermes",),
+        interactive_value_options=("--model",)),
     "pi": Profile("pi", ("pi", "--print", "--mode", "json", "{instruction}"),
         basenames=("pi",),
         native_session_root="~/.pi/agent/sessions",
         native_session_depth=2,
-        native_resume=True, resume_by_session_path=True),
+        native_resume=True, resume_by_session_path=True,
+        interactive_terminal=True, interactive_command=("pi",),
+        interactive_value_options=("--model", "--thinking")),
     # ZCode CLI 非交互 print 模式（-p/--print）。桌面版内嵌 zcode.cjs 的机器
     # 没有 `zcode` shim，runner.yaml 需按本机覆盖 command（如
     # ["node", "<...>/resources/glm/zcode.cjs", "-p", "{instruction}"]）；
@@ -74,7 +89,9 @@ PROFILES: dict[str, Profile] = {
     "zcode": Profile("zcode", ("zcode", "--json", "-p", "{instruction}"),
         basenames=("zcode", "zcode.cjs"),
         native_session_root="~/.zcode/cli/rollout",
-        native_session_depth=1, native_resume=True, runner_resume_only=True),
+        native_session_depth=1, native_resume=True, runner_resume_only=True,
+        interactive_terminal=True, interactive_command=("zcode",),
+        interactive_value_options=("--model",)),
     "agy": Profile("agy", ("agy", "acp"),
         basenames=("agy",), native_resume=True, runner_resume_only=True,
         native_session_root="~/.gemini/antigravity-cli/conversations", native_session_depth=1),

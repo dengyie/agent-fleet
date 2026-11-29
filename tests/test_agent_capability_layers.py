@@ -111,7 +111,7 @@ def test_resume_composition_preserves_node_script_options_and_prompt(family):
 
 def test_layer_modules_keep_io_and_orchestration_out_of_pure_rules():
     allowed = {
-        'hub/domain/session_access.py': {'__future__', 'collections.abc', 'dataclasses', 'typing', 'agent_profiles', 'session_schema', 'hub.domain.agent_session', 'fleet_core.agent_evidence'},
+        'hub/domain/session_access.py': {'__future__', 'collections.abc', 'dataclasses', 'typing', 're', 'agent_profiles', 'session_schema', 'hub.domain.agent_session', 'fleet_core.agent_evidence'},
         'hub/domain/session_ports.py': {'__future__', 'collections.abc', 'dataclasses', 'typing'},
         'fleet_core/agent_evidence.py': {'__future__', 'collections.abc', 'agent_profiles'},
         'tools/adapters/native_resume.py': {'__future__'},

@@ -134,6 +134,15 @@ def load_config(path=DEFAULT_CONFIG_PATH):
             "command": command,
             "timeout_s": _to_int(entry.get("timeout_s"), 1800, f"agents.{agent_type}.timeout_s", allow_zero=False),
         }
+        if 'interactive_command' in entry:
+            interactive = entry['interactive_command']
+            if interactive is not None and not (
+                    isinstance(interactive, list) and 0 < len(interactive) <= 128
+                    and all(isinstance(value, str) and value and len(value) <= 4096
+                            and '\x00' not in value and '{instruction}' not in value
+                            for value in interactive)):
+                _err("interactive_command must be a nonempty argv array or null")
+            agents[str(agent_type)]['interactive_command'] = interactive
         if entry.get('env_file'):
             try:
                 environment = json.loads(Path(entry['env_file']).expanduser().read_text(encoding='utf-8'))

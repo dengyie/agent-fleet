@@ -10,7 +10,9 @@ Rules enforced here:
 - Byte-offset tailing: ``offset`` is the byte position just past the last
   COMPLETE line that was fully read.  A truncated trailing line (no final
   newline) is kept for a later append to complete, never emitted, and never
-  causes the offset to rewind.
+  causes the offset to rewind. Oversized-line discarding may checkpoint a
+  bounded position inside the line; reopening verifies the preceding newline
+  and continues discarding until a complete boundary before decoding again.
 - Checkpointing: ``checkpoint()`` returns the current offset; the caller may
   persist it with ``checkpoint_to(path)``.  On restart, ``tailer(path,
   checkpoint_path=...)`` restores the durable offset so already-consumed
@@ -94,6 +96,23 @@ class JsonlTailer:
             return []
         try:
             handle.seek(self.offset)
+            if self.offset:
+                handle.seek(self.offset - 1)
+                previous = handle.read(1)
+                # A bounded oversized-line drain may have ended mid-record.
+                # The preceding byte proves whether this is a line boundary,
+                # including after reopening an old offset-only checkpoint.
+                # Never decode a discarded line's suffix as a fresh JSON row.
+                if previous != b'\n':
+                    self.last_error = 'nlj_oversized_line'
+                    while consumed < self.read_limit_bytes:
+                        chunk = handle.readline(min(_CHUNK, self.read_limit_bytes - consumed))
+                        if not chunk:
+                            return out
+                        consumed += len(chunk)
+                        self.offset += len(chunk)
+                        if chunk.endswith(b'\n'):
+                            break
             while consumed < self.read_limit_bytes:
                 raw = handle.readline(self.max_line_bytes + 1)
                 if raw == b"":
@@ -105,7 +124,9 @@ class JsonlTailer:
                     self.offset += len(raw)
                     continue
 
-                line_has_newline_end = raw.endswith((b"\n", b"\r"))
+                # Binary ``readline`` uses LF as the physical delimiter;
+                # standalone CR is payload, not a safe checkpoint boundary.
+                line_has_newline_end = raw.endswith(b"\n")
                 oversized = len(stripped) >= self.max_line_bytes
 
                 # A line read with a byte limit may actually be a huge line

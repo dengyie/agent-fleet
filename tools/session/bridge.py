@@ -310,6 +310,9 @@ class SessionBridge:
         self._stream_id = _opaque_opt(config.get("stream_id")) or "stream"
         self._agent_family = _opaque_opt(config.get("agent_family")) or str(
             self._manifest.get("agent") or "claude")
+        self._launch_origin = str(config.get("launch_origin") or "")[:32]
+        self._terminal_kind = str(config.get("terminal_kind") or "")[:16]
+        self._native_identity_state = str(config.get("native_identity_state") or "pending")[:24]
         from tools.session.agy import AgyStream
         self._agy_stream = AgyStream() if self._agent_family == 'agy' else None
 
@@ -389,6 +392,8 @@ class SessionBridge:
         self._active_native_message_id: str | None = None
         self._active_native_text_blocks: set[int] = set()
         self._reported_quality: str | None = None
+        self._native_event_scope = None
+        self._native_event_index = 0
         self.sources = select_sources(self._manifest)
         self.source = self.sources[0] if self.sources else "metadata"
         self._init_adapters()
@@ -405,13 +410,21 @@ class SessionBridge:
         """Emit a ``session_start`` metadata event (idempotent)."""
         if self._started:
             return {}
-        start = self._build("session_start", payload={
+        start_payload = {
             "agent_family": self._agent_family,
             "adapter": self.source or "metadata",
             "client_version": _bounded(self._manifest.get("version"), 96),
             "interactive_questions": self._manifest.get("interactive_questions") is True
                 and self.source in ("hooks", "structured_stream", "native_transcript"),
-        })
+        }
+        # These fields describe only the explicit local ``agf`` launch path;
+        # ordinary Runner/native-sync sessions retain their existing metadata
+        # shape and cannot accidentally claim interactive provenance.
+        if self._launch_origin == "agf":
+            start_payload.update(launch_origin="agf",
+                                 terminal_kind=self._terminal_kind or None,
+                                 native_identity_state=self._native_identity_state)
+        start = self._build("session_start", payload=start_payload)
         self._emit_direct(start)
         self._started = True
         return {}
@@ -508,6 +521,28 @@ class SessionBridge:
         if strict and self._persistence_rejections != before:
             raise RuntimeError('event_not_persisted')
         return accepted
+
+    def emit_terminal(self, data: bytes | str) -> bool:
+        """Ingest one bounded PTY/ConPTY frame through the normal bridge."""
+        return self.ingest_one(data, source="pty")
+
+    def ingest_native_record(self, raw, source_identity: str) -> None:
+        """Persist one exact file row with repeatable producer event IDs.
+
+        The caller holds the bridge lock and identifies a row by its private
+        file identity and byte offset. A crash after append but before the
+        file checkpoint may redeliver under new spool sequences; the Hub's
+        existing delivery receipts deduplicate the original event IDs.
+        """
+        if not isinstance(source_identity, str) or not 1 <= len(source_identity) <= 512:
+            raise ValueError('invalid_source_identity')
+        self._native_event_scope = source_identity
+        self._native_event_index = 0
+        try:
+            self.record_source(raw)
+            self.ingest_one(raw, strict=True)
+        finally:
+            self._native_event_scope = None
 
     def record_user_turn(self, text: str) -> None:
         """Record a Runner-delivered turn and expect at most one native echo.
@@ -635,14 +670,15 @@ class SessionBridge:
 
     def _handle_structured(self, raw) -> bool:
         events = self._normalize(raw)
-        state = self._state_event_from_raw("structured_stream", raw)
+        state = (self._state_event_from_raw("structured_stream", raw)
+                 if self._native_event_scope is None else None)
         if isinstance(events, dict):
             events = [events]
         else:
             events = list(events or [])
         if state is not None and not any(event.get('kind') == 'agent_state_changed' for event in events):
             events.append(state)
-        elif self.managed:
+        elif self.managed and self._native_event_scope is None:
             events.extend(self._states_from_events("structured_stream", events))
         return self._emit_all(events, source="structured_stream")
 
@@ -747,6 +783,10 @@ class SessionBridge:
             event = self._pty_adapter.normalize(raw)
         except Exception:
             return False
+        if event is not None and self._launch_origin == 'agf':
+            # Terminal output includes prompts, echo and UI chrome. It is
+            # observable source data, never an invented assistant turn.
+            event = dict(event, kind='source_record')
         return self._emit_event(event)
 
     def _normalize(self, raw: Mapping) -> dict | None:
@@ -915,6 +955,7 @@ class SessionBridge:
                        "native_started_at", "interactive_questions", "runtime_protocol",
                        "native_resume", "resumed", "desktop_bridge",
                        "model_takeover", "fill_missing")
+            allowed = allowed + ("launch_origin", "terminal_kind", "native_identity_state")
             ev["payload"] = {key: raw[key] for key in allowed if key in raw}
             if rtype == "session_start":
                 ev["payload"].setdefault("agent_family", self._agent_family)
@@ -1058,6 +1099,10 @@ class SessionBridge:
     def _emit_event(self, event: dict | None) -> bool:
         if event is None:
             return False
+        if self._native_event_scope is not None:
+            identity = f'{self._session_id}\0{self._native_event_scope}\0{self._native_event_index}'
+            event = dict(event, event_id='evt_' + hashlib.sha256(identity.encode()).hexdigest()[:40])
+            self._native_event_index += 1
         event = self._clamp_event_quality(self._bind_envelope(event))
         if event is None:
             # the unmanaged clamp rejected the event (e.g. a source-injected
