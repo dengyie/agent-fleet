@@ -309,6 +309,93 @@ def test_invalid_database_inventory_fails_before_maintenance(deployment, path, e
     assert OLD in (manager.live / 'RELEASE_ORIGIN').read_text()
 
 
+@pytest.mark.parametrize('relative', ['state/muse/muse.db', 'var/sessions/transcripts'])
+def test_omitted_existing_domain_database_rejected_before_maintenance(deployment, relative):
+    manager, stage, hooks = deployment
+    target = manager.live / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.exists():
+        with sqlite3.connect(target) as db:
+            db.execute('CREATE TABLE records(value TEXT)')
+    manager.config['databases'] = [p for p in manager.config['databases'] if p != relative]
+    with pytest.raises(release.DeployError, match='database_inventory_incomplete'):
+        manager.apply(stage, NEW, '100')
+    assert hooks.calls == ['preflight']
+
+
+def test_unsnapshotted_transcript_implementation_change_rejected_before_maintenance(deployment):
+    manager, stage, hooks = deployment
+    transcript = manager.live / 'var/sessions/transcripts'
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(transcript) as db:
+        db.execute('CREATE TABLE records(value TEXT)')
+    manager.config['rollback_compatible_databases'] = ['var/sessions/transcripts']
+    for root in (manager.live, stage / 'backend'):
+        path = root / 'hub/infrastructure/transcript_repository.py'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('original schema and readers')
+    (stage / 'backend/hub/infrastructure/transcript_repository.py').write_text('changed migration')
+    with pytest.raises(release.DeployError, match='unsnapshotted_database_code_changed'):
+        manager.apply(stage, NEW, '100')
+    assert hooks.calls == ['preflight']
+
+
+@pytest.mark.parametrize('relative', release.TRANSCRIPT_STORAGE_FILES)
+def test_each_unsnapshotted_storage_dependency_requires_identical_bytes(tmp_path, relative):
+    live, candidate = tmp_path / 'live', tmp_path / 'candidate'
+    for name in release.TRANSCRIPT_STORAGE_FILES:
+        for root in (live, candidate):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('same code')
+    release.validate_unsnapshotted_code(live, candidate, ['var/sessions/transcripts'])
+    (candidate / relative).write_text('changed code')
+    with pytest.raises(release.DeployError, match='unsnapshotted_database_code_changed'):
+        release.validate_unsnapshotted_code(live, candidate, ['var/sessions/transcripts'])
+    # A real full-snapshot policy permits storage changes.
+    release.validate_unsnapshotted_code(live, candidate, [])
+
+
+def test_real_muse_destructive_migration_restores_old_account_and_receipt_schema(deployment):
+    from hub.infrastructure.muse_repository import MuseRepository
+
+    manager, stage, hooks = deployment
+    path = manager.live / 'state/muse/muse.db'
+    with sqlite3.connect(path) as db:
+        db.execute('DROP TABLE accounts')
+        db.executescript('''
+            CREATE TABLE accounts(owner TEXT PRIMARY KEY,login BLOB NOT NULL,
+                revision INTEGER NOT NULL,settings TEXT NOT NULL,updated REAL NOT NULL);
+            CREATE TABLE receipts(owner TEXT NOT NULL,request_id TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,action TEXT NOT NULL,state TEXT NOT NULL,
+                result TEXT NOT NULL,created REAL NOT NULL,PRIMARY KEY(owner,request_id));
+        ''')
+        db.execute('INSERT INTO accounts VALUES (?,?,?,?,?)', ('before', b'opaque', 1, '{}', 1))
+        db.execute('INSERT INTO receipts VALUES (?,?,?,?,?,?,?)',
+                   ('before', 'request', 'fingerprint', 'send', 'unknown', '{}', 1))
+    original_start = hooks.start
+
+    def start_with_muse_migration():
+        original_start()
+        if NEW in (manager.live / 'RELEASE_ORIGIN').read_text():
+            with sqlite3.connect(path) as db:
+                MuseRepository._init_schema(db)
+                assert 'account_id' in [r[1] for r in db.execute('PRAGMA table_info(accounts)')]
+
+    hooks.start = start_with_muse_migration
+    hooks.fail_new = True
+    with pytest.raises(release.DeployError, match='rolled_back'):
+        manager.apply(stage, NEW, '100')
+    with sqlite3.connect(path) as db:
+        assert [r[1] for r in db.execute('PRAGMA table_info(accounts)')] == [
+            'owner', 'login', 'revision', 'settings', 'updated']
+        assert db.execute('SELECT * FROM accounts').fetchall() == [('before', b'opaque', 1, '{}', 1)]
+        assert db.execute('SELECT owner,request_id,state FROM receipts').fetchall() == [
+            ('before', 'request', 'unknown')]
+    saved = next(manager.state.glob('100-*'))
+    assert json.loads((saved / 'result.json').read_text())['restored_databases'] == ['state/muse/muse.db']
+
+
 def test_partial_copy_is_rolled_back(deployment, monkeypatch):
     manager, stage, hooks = deployment
     copy = release.copy_managed
