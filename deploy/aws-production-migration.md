@@ -16,6 +16,11 @@ signing material, account sessions and client identities were preserved.
 - The Hub publishes only `127.0.0.1:8790`. Nginx listens on loopback and mesh port
   `18090`; the dedicated Cloudflare Tunnel forwards the public hostname there.
   Existing services on ports 80 and 443 are unaffected.
+- Execution Nodes use the dedicated AWS mesh TLS ingress on port `18790`. The
+  two Linux Node configurations now select the AWS address and trust its
+  certificate; their credentials, signing key, journals and workspaces stay
+  unchanged. Keep the former mesh endpoint forwarding during transition so an
+  old client configuration cannot reach the stopped Hub.
 - `cloudflared-agent-fleet.service` owns the dedicated connector, using HTTP/2,
   IPv4 and a root-readable token file. Runtime and connector units are enabled
   for boot and restart on failure.
@@ -66,7 +71,8 @@ deployment or replay an uncertain task for a green result.
 
 Hong Kong retains a frozen recovery tree and forwards old DNS traffic to AWS.
 Its application maintenance marker prevents the old guardian from restarting.
-The old CI authorization must be retired after AWS deployment acceptance, while
+The old CI and temporary transfer authorizations were retired after the first
+AWS production deployment passed acceptance, while
 other SSH identities and the independent messaging gateway remain intact.
 
 **Once AWS has accepted writes, the frozen Hong Kong databases are stale.** A

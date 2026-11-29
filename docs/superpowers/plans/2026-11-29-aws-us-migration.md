@@ -40,7 +40,7 @@
 
 - [x] Verify public release assets, login/session continuity, transcript reads, Mac/Windows heartbeats and tool details.
 - [x] Verify single-Hub topology, post-cutover storage/PSI and pre-existing AWS services.
-- [ ] Exercise the production deployment path and independently verify its receipt and resource versions.
+- [x] Exercise the production deployment path and independently verify its receipt and resource versions.
 - [ ] Remove the exact temporary transfer authorization/key after verifying durable recovery copies.
 - [ ] Record the new topology and recovery procedure in the canonical runbook and linked indexes.
 
@@ -52,6 +52,8 @@
 - Public DNS now points to the dedicated Oregon tunnel. Hong Kong forwards stale DNS traffic to the sole AWS Hub and retains its frozen recovery tree.
 - The pre-migration login cookie, all 100 baseline directory entries, and two histories per Mac/Windows node remained readable. Both clients reconnected; the AWS self-report is separately named `aws-oregon`.
 - Independent Chrome checked 36 desktop/mobile pages, tool and reasoning-summary cards, settings dismissal and SSE. Main assistant loaded 7 models and 6 workspaces, with no business write. Existing disabled-memory API 404 remains an expected degraded feature.
-- The production environment's SSH target and pinned host key now point to AWS; the dedicated key's forced command remains restricted. The latest main CI is still running at this checkpoint.
+- The production environment's SSH target and pinned host key now point to AWS; the dedicated key's forced command remains restricted. Main `b952891e187b3b9a13a07a3b15d889c2e6822a33` passed CI46263412585, deployed/succeeded to AWS and created its local rollback snapshot. Independent comparison matched 1,399 backend files and 114 public resources. The two Linux execution Nodes were moved from the old mesh TLS address to AWS; fresh heartbeats and successful polls were verified.
 
 Operational topology and recovery constraints are documented in [the migration runbook](../../../deploy/aws-production-migration.md). Final CI/receipt and acceptance evidence belongs in the private evidence directory and the canonical operations runbook; an in-progress check is never a passing receipt.
+
+The old CI key and the exact temporary read-only transfer authorization have been removed from the source, retaining every unrelated SSH identity. The original source maintenance marker remains; the deployment freeze lock is released only after retirement of those identities.
