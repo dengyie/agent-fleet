@@ -5,7 +5,7 @@
 和[测试入口](../../testing/README.md#本机交互-cli-agf)。
 
 本记录区分 fixture 行为证据、真实平台运行、官方 Agent 接入和生产验收。当前为开发验证
-阶段，不表示已合入 main、发布签名客户端、部署生产或完成全部平台验收。macOS 相关组合已验证；Windows 完整组合、官方 Agent 与发布验收分别记录。
+阶段，不表示已合入 main、发布签名客户端、部署生产或完成全部平台验收。macOS 相关组合和 Windows 原生 fixture 门禁已验证；官方 Agent 与发布验收分别记录。
 
 ## 范围与能力
 
@@ -13,7 +13,7 @@
 |---|---|---|
 | CLI 与配置 | 别名、managed/local-only、注册 cwd、参数允许列表、错误脱敏、只读 doctor、show/stop | 不允许任意可执行文件或本机 session 重绑 |
 | POSIX 终端 | Python fixture 的真实 controlling PTY、UTF-8、输入、resize、Ctrl-C、终端恢复、后代进程清理 | 官方 CLI 的完整 TUI/版本兼容仍待实机验收 |
-| Windows 终端 | ConPTY/Job 实现；跨平台 Win32 故障替身；已执行初轮实际 Windows fixture；CLI 专项 53 通过 | 完整 ConPTY/launcher/Supervisor 修复与最终验证仍待完成；CLI 子集通过不等于全平台通过 |
+| Windows 终端 | ConPTY/Job 实现；Win32 故障替身；实际 Windows 隔离组合 173 通过、13 跳过；PR Windows 门禁通过 | 官方 Agent TUI 仍待操作者验收；最终修改须重跑 CI |
 | 原生绑定 | Claude UUID 与精确 transcript、Pi 精确路径；校验 ID/header/cwd | Codex 新交互会话没有确定 ID；ZCode/Hermes 没有交互绑定 adapter |
 | Agy | 命令入口在启动前有界拒绝，保留既有 ACP/账号系统 | 尚无 `agf agy` 终端前端；不自动登录 |
 | 采集 | 原生 JSONL、加密 spool、Hub HTTP/SQLite、ACK/离线重放、source-byte row 去重 | 不重建源端未暴露的历史 token 或隐藏推理 |
@@ -104,7 +104,7 @@ PYTHONPATH=. python3 -m pytest \
 git diff --check
 ```
 
-Windows 的完整重跑仍须在 Windows 本机执行；短 basetemp 用于兼容未开启长路径的环境：
+Windows 原生回归命令如下；短 basetemp 用于兼容未开启长路径的环境：
 
 ```powershell
 $env:PYTHONPATH = '.'
@@ -156,3 +156,12 @@ POSIX-only 的 launcher/PTY 测试不能用于替代 Windows native 测试。Win
 - 续聊定向回归：`161 passed`，11.62 秒。上述范围交叉，不累加为总测试数。
 - 纯规则架构检查已允许用于身份校验的 Python `re` 模块，保留禁止 I/O 和编排依赖的边界；此前 1 项失败已在集中回归中转绿。
 - Windows 控制面的签名 Hub 存储测试在 POSIX CI 执行；Windows 实机使用 ConPTY launcher 专项验证节点侧，不把 POSIX launcher 跳过当作通过。
+
+## 2026-11-30 追加深度审查与发布门禁修复
+
+- 复现超长 JSONL 的内部丢弃分块以 CR 结尾时，把同一坏行的 JSON 尾段误发为新事件。新增 `test_oversized_inner_drain_cr_does_not_emit_discarded_suffix` 先红后绿，仅把内部边界统一为 LF；保留 byte-offset 与丢弃恢复协议。
+- 复现 Windows Job 关闭/console 恢复失败后，第二次 `close()` 错误返回成功。增加重复关闭断言，持久保留失败结果，避免上层误发成功关闭；成功清理仍幂等且不重复释放句柄。三项复现测试均先失败，修复后相关组合为 **111 passed, 5 skipped**（macOS 跳过 Windows native）。
+- PR #155 的 CI `46303326756`：Windows 和 macOS job 通过；Linux 功能测试无失败/错误，JUnit 有 9472 testcase（9461 成功、11 Windows 平台跳过），48/48 journeys 通过；严格发布证据门禁因 skipped 拒绝。这次运行仍记为失败。
+- Linux CI 精确 deselect 这 11 项 Windows 原生用例，Windows job 保留执行。逐项对照原始 `windows-results.xml` 确认 11 项全通过；本机用同一选择器验证 **41 passed, 11 deselected**。不修改证据、不放宽 `release_evidence`，模块内跨平台故障/契约测试继续纳入 Linux 发布门禁。
+- 实际 Windows 最终隔离 fixture 报告为 **173 passed, 13 skipped**，路径 `C:\Users\mango\AppData\Local\Temp\agf-verify-20261130-a1\windows-agf-final2.xml`，SHA-256 `2228f2947e0ee4d4d18448fb76214c58c10a25c6dc3e87a253cb5f102383de50`。跳过为 POSIX 平台范围，非官方 Agent 验收。
+- 最新修复的 CI、main 合并、生产部署与签名客户端发布在获得真实回执前保持待验收。

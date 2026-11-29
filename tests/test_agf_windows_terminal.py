@@ -333,6 +333,8 @@ def test_cleanup_failure_never_claims_job_is_empty():
     terminal.spawn(['python.exe'], 'C:\\tmp', {})
     with pytest.raises(TerminalError, match='terminal_cleanup_failed'): terminal.close()
     assert not terminal.cleanup_verified
+    with pytest.raises(TerminalError, match='terminal_cleanup_failed'): terminal.close()
+    assert not terminal.cleanup_verified
 
 
 def test_failed_console_restore_is_reported_and_does_not_claim_cleanup_verified():
@@ -344,6 +346,9 @@ def test_failed_console_restore_is_reported_and_does_not_claim_cleanup_verified(
     terminal._prepare_console()
     original = api.SetConsoleMode
     api.SetConsoleMode = lambda handle, mode: False if mode == 7 else original(handle, mode)
+    with pytest.raises(TerminalError, match='terminal_cleanup_failed'): terminal.close()
+    assert not terminal.cleanup_verified
+    assert sorted(api.closed) == sorted(api.allocated)
     with pytest.raises(TerminalError, match='terminal_cleanup_failed'): terminal.close()
     assert not terminal.cleanup_verified
     assert sorted(api.closed) == sorted(api.allocated)

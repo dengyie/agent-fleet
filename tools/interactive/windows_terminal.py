@@ -220,6 +220,7 @@ class WindowsTerminalSession:
         self.child = self.job = None
         self._pseudo_console = self._input_write = self._output_read = None
         self._closed = False
+        self._close_failed = False
         self._last_status = None
         self._input_queue = queue.Queue(maxsize=64)
         self._stop = threading.Event()
@@ -573,8 +574,13 @@ class WindowsTerminalSession:
 
     def close(self):
         if self._closed:
+            if self._close_failed:
+                raise TerminalError("terminal_cleanup_failed")
             return self._last_status if self._last_status is not None else 0
         self._closed = True
+        # Nested owners may call close again after spawn/pump failed. Preserve
+        # an unverified cleanup outcome even if an unexpected handle API raises.
+        self._close_failed = True
         cleanup_failed = self._restore_failed
         try:
             if not self._stop_input():
@@ -615,6 +621,7 @@ class WindowsTerminalSession:
         if cleanup_failed:
             raise TerminalError("terminal_cleanup_failed")
         self.cleanup_verified = self.child is not None and self.child.returncode is not None
+        self._close_failed = False
         return self._last_status if self._last_status is not None else 0
 
     def __enter__(self):

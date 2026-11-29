@@ -64,9 +64,23 @@ jobs:
         run: |
           # Descendant migration stays inside the delegated test subtree.
           echo "$$" | sudo tee "$FLEET_COMMAND_CGROUP_ROOT/cgroup.procs" >/dev/null
+          # Native Windows ConPTY/cmd.exe cases run in the dedicated Windows job.
+          # Deselect them here so the Linux release JUnit contains no platform skips;
+          # all cross-platform agf tests in these modules remain part of this gate.
           FLEET_PLAYWRIGHT_MODULE="$RUNNER_TEMP/fleet-browser/node_modules/playwright" \
           FLEET_SCREENSHOTS="$RUNNER_TEMP/fleet-test-evidence/browser" \
           FLEET_BROWSER_CHANNEL=chromium PYTHONPATH=. python -m pytest tests -q \
+            --deselect=tests/test_agf_packaging.py::test_windows_cmd_wrapper_unicode_spaces_with_native_quoting \
+            --deselect=tests/test_agf_windows_launcher.py::test_windows_launcher_native_chinese_path_output_and_real_spool \
+            --deselect=tests/test_agf_windows_launcher.py::test_windows_launcher_preserves_native_nonzero_exit \
+            '--deselect=tests/test_agf_windows_launcher.py::test_windows_launcher_lost_response_recovers_exact_durable_frames[success]' \
+            '--deselect=tests/test_agf_windows_launcher.py::test_windows_launcher_lost_response_recovers_exact_durable_frames[nonzero]' \
+            --deselect=tests/test_agf_windows_launcher.py::test_windows_launcher_ctrl_c_closes_capture_and_reaps_ignoring_descendant \
+            --deselect=tests/test_agf_windows_terminal.py::test_native_utf8_long_argv_and_real_console \
+            --deselect=tests/test_agf_windows_terminal.py::test_native_input_resize_and_ctrl_c \
+            --deselect=tests/test_agf_windows_terminal.py::test_native_cleanup_kills_descendant_after_leader_exit \
+            --deselect=tests/test_agf_windows_terminal.py::test_native_owner_death_kills_entire_job \
+            --deselect=tests/test_agf_windows_terminal.py::test_native_console_modes_and_codepages_are_restored \
             --junitxml="$RUNNER_TEMP/fleet-test-evidence/results.xml" \
             --require-journeys \
             --journey-report="$RUNNER_TEMP/fleet-test-evidence/journeys.json"

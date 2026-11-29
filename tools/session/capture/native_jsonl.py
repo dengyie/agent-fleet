@@ -148,7 +148,7 @@ class JsonlTailer:
                             break
                         consumed += len(chunk)
                         self.offset += len(chunk)
-                        if chunk.endswith((b"\n", b"\r")):
+                        if chunk.endswith(b"\n"):
                             break
                     continue
 

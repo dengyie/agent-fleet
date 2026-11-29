@@ -215,6 +215,15 @@ class NativeJsonlByteOffsetTests(unittest.TestCase):
         cp = tailer.checkpoint()
         self.assertEqual(cp, {"offset": tailer.offset})
 
+    def test_oversized_inner_drain_cr_does_not_emit_discarded_suffix(self):
+        path = self._path()
+        path.write_bytes(b'x' * 65 + b'x' * (native_jsonl._CHUNK * 4 - 1)
+                         + b'\r' + b'{"suffix": true}\n{"valid": true}\n')
+        reader = native_jsonl.tailer(str(path), max_line_bytes=64)
+        self.assertEqual(reader.read(), [{'valid': True}])
+        self.assertEqual(reader.offset, path.stat().st_size)
+        self.assertEqual(reader.read(), [])
+
 
 class StructuredStreamTests(unittest.TestCase):
     """Structured stream parsing rejects non-JSON noise."""
