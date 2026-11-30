@@ -6,6 +6,7 @@ export function createNativeMessages(host) {
   const nodes = new Map();
   return events => {
     const rows = nativeTranscript(events), keys = new Set(rows.map(row => row.key));
+    const hasMessages = rows.some(row => row.kind === 'user_message' || row.kind === 'assistant_message');
     for (const [key, entry] of nodes) if (!keys.has(key)) { entry.node.remove(); nodes.delete(key); }
     let previous = null;
     for (const row of rows) {
@@ -13,12 +14,16 @@ export function createNativeMessages(host) {
       const signature = JSON.stringify(row);
       if (!entry) {
         const node = el('article', row.kind === 'tool' ? 'native-tool-event' :
-          row.kind === 'notice' ? 'native-notice' : row.kind === 'thinking' ? 'native-thinking' :
+          row.kind === 'notice' ? 'native-notice' : row.kind === 'source_record' ? 'native-terminal-record' : row.kind === 'thinking' ? 'native-thinking' :
             'assistant-message ' + (row.kind === 'user_message' ? 'user' : 'assistant'));
         if (row.kind === 'tool') {
           entry = {node, tool: el('tool-call-badge')};
           entry.tool.setAttribute('default-open', '');
           node.append(entry.tool);
+        } else if (row.kind === 'source_record') {
+          const details = el('details'); details.open = !hasMessages;
+          entry = {node, source: el('pre'), summary: el('summary')};
+          details.append(entry.summary, entry.source); node.append(details);
         } else if (row.kind === 'thinking') {
           entry = {node, thinking:el('thinking-block')};
           node.append(entry.thinking);
@@ -31,6 +36,10 @@ export function createNativeMessages(host) {
           for (const [key, value] of Object.entries({name: row.name, label: row.label, status: row.status, args: row.args, output: row.output})) {
             if (tool.getAttribute(key) !== (value || '')) tool.setAttribute(key, value || '');
           }
+          renderTime(node, row.emitted_at);
+        } else if (row.kind === 'source_record') {
+          entry.summary.textContent = '终端记录 · 尽力采集' + (row.complete ? '' : ' · 续片');
+          entry.source.textContent = row.text;
           renderTime(node, row.emitted_at);
         } else if (row.kind === 'thinking') {
           for (const [key, value] of Object.entries({title:row.title, content:row.content})) {

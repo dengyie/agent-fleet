@@ -28,7 +28,7 @@ import { renderSourceControl } from '../ui/source-control.js';
 import { mountHandoffPanel } from './session-handoff.js';
 import { renderQuestions, disposeQuestions, suspendQuestions } from './session-questions.js';
 import { sessionAccessLabel } from '../ui/session-labels.js';
-import { sessionControls } from '../ui/session-capabilities.js';
+import { sessionControls, sessionProvenance } from '../ui/session-capabilities.js';
 
 var MSG_LOADING = '加载中…';
 var MSG_ERROR = '加载失败：';
@@ -218,6 +218,16 @@ function renderBadges(host, session) {
   }
   if (typeof session.status === 'string' && session.status) {
     badges.appendChild(h('span', 'badge badge-status', session.status));
+  }
+  var provenance = sessionProvenance(session);
+  if (provenance.origin) {
+    badges.appendChild(h('span', 'badge badge-provenance', provenance.origin));
+  }
+  if (provenance.terminal) {
+    badges.appendChild(h('span', 'badge badge-provenance', provenance.terminal));
+  }
+  if (provenance.identity) {
+    host.appendChild(h('p', 'meta session-provenance-note', provenance.identity));
   }
   host.appendChild(badges);
   host.appendChild(h('p', 'session-agent-state',

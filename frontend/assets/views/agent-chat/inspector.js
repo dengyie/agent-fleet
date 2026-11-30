@@ -5,6 +5,7 @@ import {operationStatus, AGENT_LABELS, agentName, sessionTitle} from './state.js
 import {mountNativeOperations, CONTROL_LABELS} from './operations.js';
 import {mountNativeResults} from './results.js';
 import {mountHandoffPanel} from '../session-handoff.js';
+import {sessionProvenance} from '../../ui/session-capabilities.js';
 
 export function mountNativeInspector(root, heading, {api, onControl, service}) {
   const inspector = el('dialog', 'assistant-inspector'); inspector.setAttribute('aria-label', '电脑会话工作面板');
@@ -61,6 +62,10 @@ export function mountNativeInspector(root, heading, {api, onControl, service}) {
       }
       fact('状态', session ? AGENT_LABELS[session.current_state] || session.current_state : task?.state || '等待发送');
       fact('采集质量', {exact: '精确记录', structured: '结构化记录', best_effort: '尽力采集'}[session?.capture_quality]);
+      const provenance = sessionProvenance(session);
+      if (provenance.origin) fact('启动来源', provenance.origin);
+      if (provenance.terminal) fact('交互终端', provenance.terminal);
+      if (provenance.identity) fact('原生绑定', provenance.identity);
       const evidence = session?.agent_evidence;
       if (evidence) {
         fact('接入协议', {acp: 'ACP', cli_json: 'CLI JSON', native_transcript: '原生记录',

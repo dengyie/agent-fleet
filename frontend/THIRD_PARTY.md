@@ -14,6 +14,8 @@ Selected Vanilla components are adapted from the user-requested [dengyie/awesome
 
 The selected awesome-ui revision contains no repository-wide license file; no broader license is inferred here. Reuse was explicitly requested by the repository owner. The original source URLs and revision are retained for audit and updates.
 
+The AGF local launch guide (2026-11-30) follows the same revision's `CodeBlock` pattern: language header, literal command text and clipboard feedback. It uses application DOM helpers and theme tokens without importing Tailwind classes or another component runtime. Terminal source records use native disclosures and literal text independently of Markdown messages.
+
 Markdown dependencies are committed browser ES modules, not runtime CDN calls or a new build framework:
 
 - marked 16.4.2 — MIT; `assets/vendor/marked-LICENSE.md`.
