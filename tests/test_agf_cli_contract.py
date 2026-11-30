@@ -123,7 +123,7 @@ def test_managed_missing_config_and_unregistered_cwd_fail_before_terminal(monkey
 def test_direct_script_help_works_outside_repo_without_pythonpath(tmp_path):
     env = dict(os.environ)
     env.pop('PYTHONPATH', None)
-    result = subprocess.run([sys.executable, str(Path(agf.__file__).resolve()), '--help'],
+    result = subprocess.run([sys.executable, '-X', 'utf8', str(Path(agf.__file__).resolve()), '--help'],
                             cwd=tmp_path, env=env, capture_output=True, text=True, timeout=20, check=False)
     assert result.returncode == 0, result.stderr
     assert 'usage: agf' in (result.stdout or '') + (result.stderr or '')
