@@ -23,6 +23,7 @@ from fleet_core.http_transport import open_http
 from fleet_core.provider_accounts import account_id, authorization_url, client_token, login_response
 
 _MAX_BYTES = 128 * 1024
+_MAX_PROJECTION_BYTES = 2 * 1024 * 1024
 _COMMAND = re.compile(r'cmd_[a-f0-9]{32}\Z')
 _MACHINE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z')
 _ACCOUNT_FIELDS = frozenset({'account_id', 'machine', 'name', 'provider', 'revision', 'state',
@@ -59,6 +60,11 @@ class ProviderAccountClient:
         self.cookie = None
 
     def request(self, path, body=None, *, deadline=None, projection=False):
+        # Four 64 KiB transcript DTOs may expand under JSON ASCII escaping.
+        # Keep account/OAuth responses at the stricter existing 128 KiB limit.
+        projection = bool(projection and body is None and path.startswith('/api/sessions/')
+                          and '/events?' in path)
+        limit = _MAX_PROJECTION_BYTES if projection else _MAX_BYTES
         timeout = min(15.0, deadline - time.monotonic()) if deadline is not None else 15.0
         if timeout <= 0:
             raise AccountCliError('provider_wait_timeout')
@@ -73,8 +79,8 @@ class ProviderAccountClient:
                 # Redirects never dispatch, and even error bodies are not displayed.
                 if response.status not in (200, 201, 202):
                     raise AccountCliError(f'http_{response.status}')
-                raw = response.read(_MAX_BYTES + 1)
-                if len(raw) > _MAX_BYTES:
+                raw = response.read(limit + 1)
+                if len(raw) > limit:
                     raise AccountCliError('response_too_large')
                 value = json.loads(raw)
                 if not isinstance(value, dict):

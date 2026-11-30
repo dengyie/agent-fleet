@@ -235,3 +235,27 @@ def test_sqlite_unavailable_never_leaks_path_or_starts_login(live,monkeypatch,ca
     output = capsys.readouterr()
     assert 'http_503' in output.out and 'PRIVATE_DATABASE' not in output.out + output.err
     assert live[4] == []
+
+
+def test_http_projection_accepts_four_bounded_unicode_events_without_relaxing_auth(capsys):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    rows = [{'cursor':str(i),'session_id':'sess_fixture','kind':'assistant_message',
+             'payload':{'text':'中'*18000}} for i in range(1,5)]
+    body = json.dumps({'events':rows,'next_cursor':'4','has_more':False}).encode()
+    assert len(body) > 128*1024
+    class Peer(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200);self.send_header('Content-Length',str(len(body)));self.end_headers()
+            self.wfile.write(body)
+        def log_message(self,*args): pass
+    server = ThreadingHTTPServer(('127.0.0.1',0),Peer)
+    thread = Thread(target=server.serve_forever,daemon=True);thread.start()
+    try:
+        client = accounts.ProviderAccountClient(f'http://127.0.0.1:{server.server_port}')
+        assert agf_agy._events(client,'sess_fixture',0,agf_agy.time.monotonic()+10) == (4,False)
+        assert len(capsys.readouterr().err.splitlines()) == 4
+        with pytest.raises(accounts.AccountCliError,match='response_too_large'):
+            client.request('/api/machines/mac/provider-accounts',projection=True)
+    finally:
+        server.shutdown();server.server_close();thread.join(timeout=3)
