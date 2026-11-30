@@ -25,11 +25,11 @@
 
 **Interfaces:** `authenticated_client(origin)` remains the read-only token validator. `_browser` must accept a record containing both `token` and stale `pending`, validate `token` first, and return it without network grant creation or browser launch.
 
-- [ ] Write a regression that seeds a valid token plus an expired pending secret, patches `webbrowser.open` and `/api/accounts/cli/start` to fail if called, runs `agf login --json`, and asserts the same user/token is retained and `pending` is removed.
-- [ ] Run the focused test and observe the pre-fix failure.
-- [ ] In `_browser`, try `record.get('token')` before `record.get('pending')`; on success return the cached token and user. When the token is invalid, remove only the stale token and continue with the existing pending recovery path.
-- [ ] Make the final cache write omit `pending` on every successful login.
-- [ ] Run the focused regression plus the existing auth suite.
+- [x] Write and run the regression that seeds a valid token plus a stale pending secret; the test proves no grant or browser is created and the pending record is removed.
+- [x] Reproduce the pre-fix grant creation, then validate the cached token before any pending flow.
+- [x] In `_browser`, try `record.get('token')` before `record.get('pending')`; invalid tokens are cleared and pending recovery remains available.
+- [x] Make the final cache write omit `pending` on every successful login.
+- [x] Run the focused regression plus the existing auth suite.
 
 ### Task 2: Replace confirmation-code UI with one-click account selection
 
@@ -44,14 +44,13 @@
 - `POST /api/accounts/cli/approve` accepts `{grant:<handle>,user_id:<id>}`; the server validates the browser session, grant, and selected account in one SQLite transaction. A normal user may select only itself; an admin may select one visible active account.
 - Existing device-secret polling and cancellation remain unchanged for CLI recovery; the grant handle is never the bearer session token and expires with the grant.
 
-- [ ] Add failing API tests for `start` returning a URL handle, options rejecting signed-out browsers, options returning a single account for a normal user, and admin options returning visible active users without passwords/tokens.
-- [ ] Add failing approval tests for one-click `{grant,user_id}` and reject cross-account selection by non-admins.
-- [ ] Change `CliGrants.start` to return a bounded opaque handle derived from the persisted code, and add `options(handle,browser_token)` plus selected-account validation in `approve`.
-- [ ] Add the route and ensure public-boundary/rate-limit/error behavior remains consistent and all responses are bounded.
-- [ ] Replace the page input/form with a row of accessible account buttons showing initials and display name/email. Fetch options automatically, render the current account as the first choice, and approve on one click. Keep a login link only when the browser is signed out; never ask for a code.
-- [ ] Update `_browser` to open the handle URL, remove confirmation-code validation/output, and poll until authorized.
-- [ ] Update the Playwright fixture to log in the disposable browser, click the account icon, and assert no code input exists.
-- [ ] Run account HTTP, browser fixture, and auth regression tests.
+- [x] Add API and account-selection regressions for URL handles, signed-out rejection, normal-user/admin visibility, one-click approval, and redaction.
+- [x] Return a bounded grant handle from `CliGrants.start`, expose `options(handle,browser_token)`, and validate the selected account inside the approval transaction.
+- [x] Add the route with the existing public boundary, rate limits, and bounded responses.
+- [x] Replace the page input/form with accessible account buttons showing initials, name, and email; no confirmation code is requested.
+- [x] Open the handle URL from `_browser`, then poll the existing device secret until authorized.
+- [x] Update the Playwright fixture to log in the disposable browser, click the account button, and assert no code input exists.
+- [x] Run account HTTP and auth regression tests; Playwright remains opt-in when its module is unavailable.
 
 ### Task 3: Add read-only top-level `agf status`
 
@@ -65,17 +64,17 @@
 - `--user USER_ID_OR_EMAIL` filters visible Fleet/provider account detail where supported; it never changes login state.
 - Human output is concise but detailed enough for diagnosis; JSON is stable and redacted.
 
-- [ ] Add failing parser/help and JSON tests for signed-out and signed-in status, asserting no browser, password prompt, subprocess Agent launch, or network mutation.
-- [ ] Implement `_status` using `authenticated_client` opportunistically; map `fleet_login_required` to `fleet.state="signed_out"` rather than an error. Read client runtime receipts and provider `status`/`accounts` through existing read-only clients only.
-- [ ] Add `status` to the top-level parser and dispatch before provider actions. Keep `agf agy status` unchanged.
-- [ ] Add human formatting with one line per visible user/account and an icon/initial marker, while keeping JSON authoritative.
-- [ ] Run the focused CLI suites and full relevant regression.
+- [x] Add parser/help and JSON/human-output tests for signed-out and signed-in status, including no browser/password/subprocess side effects.
+- [x] Implement `_status` using `authenticated_client` opportunistically; map `fleet_login_required` to `fleet.state="signed_out"` and read only public runtime/provider DTOs.
+- [x] Add `status` to the top-level parser and dispatch before provider actions; `agf agy status` remains unchanged.
+- [x] Add human formatting with one line per visible user/account and an icon marker, while keeping JSON authoritative.
+- [x] Run the focused CLI suites and relevant provider regressions.
 
 ### Task 4: Documentation and release verification
 
 **Files:**
 - Modify: `docs/native-cli-api.md`, `docs/testing/README.md`
 
-- [ ] Document one-click browser authorization, valid-session reuse, account-selection semantics, error/status states, and `agf status` examples.
-- [ ] Run `git diff --check`, UTF-8/BOM scan, compileall, Ruff, focused tests, and the required CI test entry.
-- [ ] Rebase onto latest `main`, push a feature branch, wait for Linux/Windows/macOS CI, merge to `main`, wait for package/deploy, and perform read-only production checks before reporting completion.
+- [x] Document one-click browser authorization, valid-session reuse, account-selection semantics, error/status states, and `agf status` examples.
+- [x] Run `git diff --check`, UTF-8/BOM scan, compileall, Ruff, and focused tests. GitHub PR CI is running on the public `main`-based branch.
+- [ ] Merge to `main`, wait for package/deploy, and perform read-only production checks; this remains pending CI and repository merge permissions.
