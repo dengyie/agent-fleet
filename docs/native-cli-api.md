@@ -9,7 +9,7 @@ RunnerCapture、SessionBridge 和加密 spool。浏览器通过[原生会话 HTT
 当前实现接受 Claude Code、Codex、Pi、ZCode、Hermes 的本机终端启动。
 `agf agy` 保留命令入口，但在启动前返回 `agy_acp_terminal_required`；现有 Agy ACP
 worker 与[用户主动账号登录 SOP](native-provider-accounts.md#用户主动登录-sop网页--fleet-cli)
-继续独立工作。此文档不表示已完成 Windows 实机验收或生产部署。
+继续独立工作。2026-11-30 已完成 Mac/Windows 惰性 fixture 实机验证、生产部署与双端签名客户端 s45 验收；官方 CLI TUI、模型和 OAuth 仍独立验收。详见[最终结果](superpowers/plans/2026-11-29-agent-fleet-cli-acceptance.md#2026-11-30-最终发布与生产验收)。
 
 ## 命令与参数
 

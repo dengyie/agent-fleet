@@ -2,18 +2,19 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Status, 2026-11-30:** Core implementation and fixture suites exist. The macOS
-related aggregate passed **963 tests, with 11 Windows skips and 3 subtests**;
-release/architecture checks passed **363 tests and 47 subtests** (overlapping
-coverage). Actual Windows terminal/launcher checks have passed; the final
-expanded Windows aggregate and PR/main release gates remain pending. The first
-aggregate failures and their fixes are retained in the
-[acceptance record](2026-11-29-agent-fleet-cli-acceptance.md).
+**Status, 2026-11-30:** Implemented and merged through PRs #155/#156. Main
+`5d9f142542901f3120b30b60c9769faf5e69aa2a` passed Linux (9,465 tests, zero
+skips), macOS (1,204 passed, 13 platform skips) and Windows (1,470 passed,
+143 platform skips). Production and both signed node clients (`s45`) were
+verified, including real PTY/ConPTY inert fixtures, lost-response recovery,
+existing session authority and native history preservation. See the
+[final acceptance evidence](2026-11-29-agent-fleet-cli-acceptance.md#2026-11-30-最终发布与生产验收).
 
-Checked implementation/test-creation items below mean the code or test exists;
-unchecked validation, per-task commits, deferred features and release items
-remain outstanding. Agy terminal interaction and local `--session-id` execution
-are explicitly deferred; their command entrypoints currently fail closed.
+Completed work was committed as the reviewed PRs above, rather than one commit
+per original task. The unchecked items now represent actual remaining scope:
+Agy terminal interaction, generation-bound local `--session-id` execution and
+official vendor/model/OAuth acceptance. Their current bounded refusal and
+fixture evidence must not be described as those features being implemented.
 
 **Goal:** Provide a cross-platform `agf claude` style command that starts an allowlisted local Agent with the user's real terminal, records the same session in Agent Fleet, and exposes only the capabilities that can be proved by the native client and the existing Hub/Supervisor contracts.
 
@@ -221,8 +222,8 @@ budget, subject to in-flight transport completion.
 - [x] Implement parser, explicit interactive recipes and provider allowlists. `fleet-client` remains lifecycle/account management and gains only read-only wrapper status/help in Task 7.
 - [x] Document macOS/PowerShell examples, receipt/exit semantics and exact-identity requirements.
 - [x] Run actual Windows `tests/test_agf_cli_contract.py -q`: **53 passed**. macOS CLI plus `test_agent_command.py`: **61 passed**; Ruff and `git diff --check` passed for that change.
-- [ ] Complete final frozen aggregate verification after all integration changes; do not substitute the focused CLI results for it.
-- [ ] Commit `feat: define agf command contract`.
+- [x] Complete final frozen aggregate verification after all integration changes; do not substitute the focused CLI results for it.
+- [x] Commit the reviewed implementation in PRs #155/#156 (combined task commits).
 
 ### Task 2: Add the POSIX terminal data plane
 
@@ -237,8 +238,8 @@ budget, subject to in-flight transport completion.
 - [x] Implement POSIX terminal ownership, foreground checks and restoration without shell execution or Fleet credential inheritance.
 - [x] Implement complete-line redaction and best-effort source capture on RunnerCapture/SessionBridge; discard overlong logical lines and report `source_overflow`.
 - [x] Add capture tests for split UTF-8/secrets, multiline private keys, source overflow and recoverable close intent. Publish close only after owned cleanup is verified; failed final upload remains replayable.
-- [ ] Record the final frozen POSIX/capture aggregate, including `test_agf_posix_terminal.py`, `test_session_bridge.py` and `test_session_capture_sources.py`; official CLI terminal acceptance remains separate.
-- [ ] Commit `feat: add managed posix terminal capture`.
+- [x] Record the final frozen POSIX/capture aggregate, including `test_agf_posix_terminal.py`, `test_session_bridge.py` and `test_session_capture_sources.py`; official CLI terminal acceptance remains separate.
+- [x] Commit the reviewed implementation in PRs #155/#156 (combined task commits).
 
 ### Task 3: Add Supervisor ownership for interactive launches
 
@@ -252,8 +253,8 @@ budget, subject to in-flight transport completion.
 - [x] Add duplicate/conflicting admission, durable owner, cross-instance stop, failed capture reservation and Windows borrowed-Job ownership tests.
 - [x] Implement private terminal handles and atomic admission/owner records; the terminal master remains in the launcher and recovered control uses existing identity guards.
 - [x] Keep active or unknown ownership conservative; no arbitrary stdin action or inferred idle boundary is added.
-- [ ] Complete final frozen Supervisor regressions on macOS and actual Windows, including `test_supervisor_process.py` and `test_review_runner_control.py`.
-- [ ] Commit `feat: persist interactive supervisor ownership`.
+- [x] Complete final frozen Supervisor regressions on macOS and actual Windows, including `test_supervisor_process.py` and `test_review_runner_control.py`.
+- [x] Commit the reviewed implementation in PRs #155/#156 (combined task commits).
 
 ### Task 4: Wire `agf run` to capture and exact native identity
 
@@ -269,9 +270,9 @@ budget, subject to in-flight transport completion.
 - [x] Preserve literal provider argv within the allowlist; no arbitrary profile/account override or implicit login fallback.
 - [x] Add native-bound web-turn source selection: transcript alone emits normalized users/assistant/tools; worker stdout is source-only and no synthetic user echo is added. Tests preserve identical legitimate successive turns and deduplicate late archive/checkpoint replay by event identity, never text/time.
 - [x] Add source/checkpoint/close recovery and oversized-native-line coverage using real spool and Hub HTTP/SQLite.
-- [ ] Complete the final frozen launcher/native-history/upload aggregate after the last fixes.
+- [x] Complete the final frozen launcher/native-history/upload aggregate after the last fixes.
 - [ ] Deferred: implement an owned Agy terminal frontend and a separately admitted local `--session-id` resume flow; current explicit refusal is intentional.
-- [ ] Commit `feat: launch interactive agents through fleet capture`.
+- [x] Commit the reviewed implementation in PRs #155/#156 (combined task commits).
 
 ### Task 5: Add Windows ConPTY and cross-platform parity
 
@@ -284,9 +285,9 @@ budget, subject to in-flight transport completion.
 - [x] Add Win32 boundary fault tests and native-only fixtures for ConPTY, Chinese output/paths, long argv, resize, ETX Ctrl-C, cleanup, console restoration and unsupported-platform refusal.
 - [x] Implement `ctypes` ConPTY with owned Job handles and bounded teardown; keep platform constants/resources private.
 - [x] Execute an initial actual-Windows isolated fixture run and retain its failures; fix CLI ambient-PATH test leakage and oversized pytest IDs, then verify the **53-pass Windows CLI** subset.
-- [ ] Resolve/verify the full actual-Windows ConPTY/launcher/Supervisor suite. Use `test_agf_windows_launcher.py`; the POSIX `test_agf_launcher.py` is not a replacement for it.
-- [ ] Complete macOS/Windows related process regressions and platform parity evidence. Do not mark Windows passed from the CLI subset or Win32 mocks.
-- [ ] Commit `feat: add windows conpty terminal parity`.
+- [x] Resolve/verify the full actual-Windows ConPTY/launcher/Supervisor suite. Use `test_agf_windows_launcher.py`; the POSIX `test_agf_launcher.py` is not a replacement for it.
+- [x] Complete macOS/Windows related process regressions and platform parity evidence. Do not mark Windows passed from the CLI subset or Win32 mocks.
+- [x] Commit the reviewed implementation in PRs #155/#156 (combined task commits).
 
 ### Task 6: Recover and control interactive sessions through the existing ControlClient
 
@@ -301,8 +302,8 @@ budget, subject to in-flight transport completion.
 - [x] Reuse Supervisor recovery/continuation and existing command receipts. Active PTY append is `session_busy`; missing identity is `native_session_unbound`; interactive PTYs do not gain ACP answer authority.
 - [x] Keep local stop distinct from browser operator authorization and signed command delivery.
 - [x] Project bounded provenance and add atomic schema 7 migration with old-row safe defaults, malformed-data rollback and future-version refusal.
-- [ ] Complete final frozen control/native-session/adoption regression aggregate, including current authority and old-route compatibility.
-- [ ] Commit `feat: control agf sessions through existing receipts`.
+- [x] Complete final frozen control/native-session/adoption regression aggregate, including current authority and old-route compatibility.
+- [x] Commit the reviewed implementation in PRs #155/#156 (combined task commits).
 
 ### Task 7: Ship stable macOS/Windows command wrappers and doctor
 
@@ -316,8 +317,8 @@ budget, subject to in-flight transport completion.
 - [x] Add wrappers and `CLIENT_PATHS` entry for `bin`; restore the unchanged backend package/auto-release/overlay closure after its mismatch was detected.
 - [x] Document explicit PATH setup and Windows batch-entry quoting limits; no installer mutates PATH.
 - [x] Implement doctor and status/help; missing/present wrapper fixtures verify no startup, file writes or PATH changes. The status/help additions had a recorded failing run and then **4 passing focused cases**.
-- [ ] Complete final signed-client packaging/backend-closure and native Windows wrapper validation on the frozen tree.
-- [ ] Commit `feat: package agf launcher and doctor`.
+- [x] Complete final signed-client packaging/backend-closure and native Windows wrapper validation on the frozen tree.
+- [x] Commit the reviewed implementation in PRs #155/#156 (combined task commits).
 
 ### Task 8: Document the public API, acceptance matrix, rollout and rollback
 
@@ -342,9 +343,9 @@ py -3 -X utf8 -m pytest tests/test_agf_windows_terminal.py tests/test_agf_window
 
 - [x] Record Agy terminal/local-resume deferral, unbound Codex and read-only ZCode/Hermes interactive sessions, no hidden-reasoning reconstruction and separate official-client/model/OAuth acceptance.
 - [x] Check documentation UTF-8 without BOM, balanced code fences and local links; targeted code grammar/encoding and diff checks have been run during implementation.
-- [ ] Record final frozen-tree aggregate counts, full platform/CI evidence and final release artifact checks.
-- [ ] Rebase onto latest main before any authorized merge; merge/push/deploy and independent production acceptance remain unperformed in this plan record.
-- [ ] Commit `docs: document agf cli acceptance and rollout`.
+- [x] Record final frozen-tree aggregate counts, full platform/CI evidence and final release artifact checks.
+- [x] Rebase onto latest main before any authorized merge; merge/push/deploy and independent production acceptance completed for 5d9f142 / s45; see the final acceptance record.
+- [x] Commit the reviewed implementation in PRs #155/#156 (combined task commits).
 
 ## Rollout and feature gates
 
@@ -379,7 +380,7 @@ rollback mechanism is introduced by this work.
 - [x] Add operator/session-identity, revocation, duplicate-command, response-loss and active-PTY regression cases for the changed control path.
 - [x] Implement POSIX and Windows adapters against one `TerminalSession` contract and bounded errors; native platform acceptance remains below.
 - [x] Keep automated tests on Python fixtures and transport/Win32 substitutes, without real vendor CLI, OAuth or external model invocation.
-- [ ] Record a clean final aggregate for batch Runner, Agy ACP, provider-account login, native history and frontend separation after all integration fixes.
-- [ ] Record full native Windows ConPTY/launcher/Supervisor evidence; the actual 53-pass CLI subset is not full platform acceptance.
-- [ ] Re-run `git diff --check`, UTF-8 without BOM, Python 3.10 parsing, signed client closure and unchanged backend package checks on the frozen tree.
+- [x] Record a clean final aggregate for batch Runner, Agy ACP, provider-account login, native history and frontend separation after all integration fixes.
+- [x] Record full native Windows ConPTY/launcher/Supervisor evidence; the actual 53-pass CLI subset is not full platform acceptance.
+- [x] Re-run `git diff --check`, UTF-8 without BOM, Python 3.10 parsing, signed client closure and unchanged backend package checks on the frozen tree.
 - [ ] Publish only after required checks; verify the installed entrypoint and official Agent behavior separately by family/OS/version, then record production acceptance and rollback evidence.

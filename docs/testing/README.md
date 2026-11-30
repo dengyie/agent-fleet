@@ -6,12 +6,12 @@
 [CLI 验收记录](../superpowers/plans/2026-11-29-agent-fleet-cli-acceptance.md)。本次测试使用
 Python fixture 进程、临时加密 spool 和临时 Hub/SQLite；不启动真实 Agent、模型或 OAuth。
 macOS 上可执行的 Win32 故障替身测试不能替代真实 Windows ConPTY 验收；Windows 原生
-测试只在对应主机运行，当前真实 Windows 与生产验证尚未完成。
+测试只在对应主机运行。2026-11-30 的真实 Windows fixture、三平台 CI 和生产验收已通过，具体数量及未覆盖的官方 Agent 边界见上述验收记录。
 
 ```sh
 PYTHONPATH=. python3 -m pytest \
   tests/test_agf_cli_contract.py tests/test_agf_posix_terminal.py \
-  tests/test_agf_windows_terminal.py tests/test_agf_launcher.py \
+  tests/test_agf_windows_terminal.py tests/test_agf_windows_launcher.py tests/test_agf_launcher.py \
   tests/test_agf_supervisor.py tests/test_agf_control_recovery.py \
   tests/test_agf_packaging.py -q
 ```
@@ -35,13 +35,13 @@ PYTHONPATH=. python3 -m pytest \
   tests/test_boundaries.py -q
 ```
 
-Windows fixture 命令（待 Windows 主机执行并保存独立结果）：
+Windows fixture 命令（必须在真实 Windows 主机执行并保存独立结果）：
 
 ```powershell
 $env:PYTHONPATH = '.'
 py -3 -X utf8 -m pytest --basetemp C:\Temp\agf-tests `
   tests/test_agf_cli_contract.py tests/test_agf_windows_terminal.py `
-  tests/test_agf_supervisor.py tests/test_agf_control_recovery.py `
+  tests/test_agf_supervisor.py tests/test_agf_windows_launcher.py `
   tests/test_agf_packaging.py tests/test_agent_command.py -q
 ```
 

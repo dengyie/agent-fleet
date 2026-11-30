@@ -4,8 +4,11 @@
 [`agf` 命令契约](../../native-cli-api.md)、[平台矩阵](../../testing/agent-platform-acceptance.md)
 和[测试入口](../../testing/README.md#本机交互-cli-agf)。
 
-本记录区分 fixture 行为证据、真实平台运行、官方 Agent 接入和生产验收。当前为开发验证
-阶段，不表示已合入 main、发布签名客户端、部署生产或完成全部平台验收。macOS 相关组合和 Windows 原生 fixture 门禁已验证；官方 Agent 与发布验收分别记录。
+本记录区分 fixture 行为证据、真实平台运行、官方 Agent 接入和生产验收。
+PR #155/#156 已合入 main，2026-11-30 已完成生产部署、Mac/Windows 签名客户端 s45
+升级及真实 PTY/ConPTY fixture 到生产 HTTP 的验证。**最终结果以下方
+[最终发布与生产验收](#2026-11-30-最终发布与生产验收)为准**；中间失败保留为历史证据。
+官方 Agent TUI、真实模型和 OAuth 没有在本轮运行。
 
 ## 范围与能力
 
@@ -13,13 +16,13 @@
 |---|---|---|
 | CLI 与配置 | 别名、managed/local-only、注册 cwd、参数允许列表、错误脱敏、只读 doctor、show/stop | 不允许任意可执行文件或本机 session 重绑 |
 | POSIX 终端 | Python fixture 的真实 controlling PTY、UTF-8、输入、resize、Ctrl-C、终端恢复、后代进程清理 | 官方 CLI 的完整 TUI/版本兼容仍待实机验收 |
-| Windows 终端 | ConPTY/Job 实现；Win32 故障替身；实际 Windows 隔离组合 173 通过、13 跳过；PR Windows 门禁通过 | 官方 Agent TUI 仍待操作者验收；最终修改须重跑 CI |
+| Windows 终端 | ConPTY/Job 实现；Win32 故障替身；实际 Windows 最终专项 70 通过、2 POSIX 跳过；main Windows 1470 通过、143 跳过 | 官方 Agent TUI 仍待操作者验收 |
 | 原生绑定 | Claude UUID 与精确 transcript、Pi 精确路径；校验 ID/header/cwd | Codex 新交互会话没有确定 ID；ZCode/Hermes 没有交互绑定 adapter |
 | Agy | 命令入口在启动前有界拒绝，保留既有 ACP/账号系统 | 尚无 `agf agy` 终端前端；不自动登录 |
 | 采集 | 原生 JSONL、加密 spool、Hub HTTP/SQLite、ACK/离线重放、source-byte row 去重 | 不重建源端未暴露的历史 token 或隐藏推理 |
 | 控制 | operator 拒绝、活动终端 busy、未绑定拒绝、签名拒绝回执重放、已有精确续聊 | 网页不注入任意 stdin；本机 `--session-id` 暂不执行 |
-| 持久化 | session schema 7，旧库迁移、损坏回滚、未来版本拒绝 | 未进行生产数据库升级验收 |
-| 发布 | 签名客户端包含 wrapper/interactive 模块，后端包排除 bin，状态读取不修改 PATH | 未发布本次代码，未验证节点升级/回滚后的真实入口 |
+| 持久化 | session schema 7，旧库迁移、损坏回滚、未来版本拒绝 | 生产 schema 7 与迁移前副本逐列保全已验证 |
+| 发布 | 签名客户端包含 wrapper/interactive 模块，后端包排除 bin，状态读取不修改 PATH | 双端 s45 安装入口验证通过；旧 s44 保留，未执行破坏性的生产回滚演练 |
 
 “只读会话”在本记录中指无法投递新的对话消息，不否认已验证 Supervisor 所有权下的
 生命周期停止能力。既有 Runner 精确续聊、Agy 原生权限回答和 ZCode 桌面桥保持原协议。
@@ -51,7 +54,7 @@
     同版本 `bin/agf.cmd`。版本 bin 的 PATH 固定该版本；稳定 `client/bin` wrapper
     仅适用于存在 `current` 的布局，不声称已自动安装可随升级切换的入口。
 
-## 已有执行证据与待清零结果
+## 历史执行证据（失败保留，最终结果见后文）
 
 - macOS 最近一轮相关组合报告 **961 passed, 11 skipped, 1 failed**。失败是架构文件
   允许列表断言，代码已修正；该历史运行仍是失败结果，最终冻结树组合测试待重跑并补录。
@@ -111,7 +114,7 @@ $env:PYTHONPATH = '.'
 py -3 -X utf8 -m pytest --basetemp C:\Temp\agf-tests `
   tests/test_agf_cli_contract.py tests/test_agf_windows_terminal.py `
   tests/test_agf_windows_launcher.py `
-  tests/test_agf_supervisor.py tests/test_agf_windows_launcher.py `
+  tests/test_agf_supervisor.py `
   tests/test_agf_packaging.py tests/test_agent_command.py -q
 py -3 -X utf8 tools/agf.py --help
 ```
@@ -120,7 +123,7 @@ POSIX-only 的 launcher/PTY 测试不能用于替代 Windows native 测试。Win
 与 ConPTY fixture 若被跳过，报告中必须保留原因，不将跳过计为通过。所有新增/修改文件
 需要 UTF-8 无 BOM 校验；Python 模块需按最低支持的 Python 3.10 语法解析。
 
-## 实机与生产验收清单（待执行）
+## 实机与生产验收项目（执行状态见最终结果）
 
 - 记录主机 OS/版本、架构、Python、Agent 版本和签名客户端版本/sequence。
 - 在单独注册的 fixture 项目检查安装入口、显式 PATH、中文/空格路径、doctor 和本机
@@ -175,3 +178,29 @@ POSIX-only 的 launcher/PTY 测试不能用于替代 Windows native 测试。Win
 ### Windows 实机解释器选择
 
 实机发现 `py -3` 指向未安装 PyYAML 的 Python，`agf.cmd doctor --json` 实际返回 69/`launch_failed`。包装器现支持本地显式 `AGF_PYTHON` 可执行路径，允许复用已经运行 Fleet 的解释器，避免新装或替换全局 Python。原生 Windows 回归放置一个返回 91 的环境 `py.cmd`，确认设置 `AGF_PYTHON` 后正确绕过它且中文/空格/参数无损；测试先红后绿。配置仅影响本机入口，不改变 Hub、Agent 配置或登录态。
+
+## 2026-11-30 最终发布与生产验收
+
+- 实现与五项深度审查修复已通过 [PR #155](https://github.com/dengyie/agent-fleet/pull/155)、[PR #156](https://github.com/dengyie/agent-fleet/pull/156) 合入 main `5d9f142542901f3120b30b60c9769faf5e69aa2a`。追加第五项真实缺陷是直接执行 `tools/agf.py` 时 `tools/platform` 遮蔽标准库 `platform`，导致受管启动在 spawn 前失败；外部 cwd 的真实子进程回归先红后绿。此前四项为 JSONL 超长行 CR 边界、Windows 清理失败被二次 close 吞掉、部署闭包缺 wrapper，以及 Windows Python 选择错误。
+- [main CI 46325555184](https://github.com/dengyie/agent-fleet/actions/runs/46325555184) 最终全部成功：Linux **9465 passed、0 skipped、208 subtests、48/48 journeys**；macOS **1204 passed、13 平台跳过、107 subtests**；Windows **1470 passed、143 平台跳过、4 subtests**。JUnit testcase 与 subtest 计数单列，不累加重叠本机专项。真实 Windows 最终入口专项 **70 passed、2 POSIX skipped**；Mac 对应专项 **107 passed、1 Windows skipped**。
+- 首次 deploy 等待在 20 分钟上限被 GitHub 自动取消，原因是完整约 15.3 GB transcript 快照的索引完整性检查耗时。宿主 systemd 事务独立完成，逐库 integrity/FK 未跳过；仅本次临时运行预算延长，最终 `deployed/succeeded`。随后一次回执重试撞上快照去重锁，正确拒绝 `deployment_busy`；待锁释放后的重试成功。超时、拒绝及最终成功证据分别保留，不将前两次记作通过。部署接收器源码和 workflow 超时设置未修改。
+- 生产 **1428 后端文件、114 公网资源** 与同 run 制品逐项一致，唯一 Hub/guardian、六个核心库 quick/FK、session schema **7**、生产目录 inode 与 hosts/gates 保持均通过。迁移前真实库副本 **3505 行**的原始列摘要一致，旧字段不丢失。完整回滚快照保留；恢复原有 guarded-code 快照策略后只对逐字节相同的静态 Muse 快照共享存储，所有恢复路径保留。
+- Mac/Windows 签名客户端 **`5d9f14254290-s45` / sequence 45**，**222 文件**签名/哈希与源码闭包一致；实际 wrapper `--help`/`doctor`、Runner/ControlClient 进程身份、旧 s44 与启动配置备份均已核对。定时 probe 结束后没有常驻 PID 属正常现象，不将其误报为后台服务死亡。
+- 升级前、Hub 上线后和双端升级后均验证公网 **132 请求、13 条原会话、43 页事件**；每台机器连续 3 页共 150 条目录无重叠，cursor 重放稳定。tail/before/after、非法/重复/越界 cursor、匿名拒绝与登出撤销通过。原有 allowed_actions、managed/native_resume 与此前存在的元数据保持；**9 条原生历史、13 项设置**和验收工作区哈希保持。
+- 真实已安装客户端在 Mac PTY 和 Windows ConPTY 各启动一次惰性 Python fixture，生产分别记录 **21/22 个唯一事件**，包含正文、tool_call/tool_result、terminal source、start/exit/close。已提交的 HTTP 响应被主动丢弃后，原 spool 重放恢复原 ACK 和游标；各只创建一个进程，没有重复事件。终端文本仅为 source，未重复成为 assistant 正文；自定义 fixture 不获得真实 Agent 续聊权限。
+- Mac 首轮验收脚本误用了缺 CA bundle 的另一套 Python，上传保留为 pending；改用节点既有 Homebrew Python 和客户端请求头后从原 spool 恢复，无需重启 fixture。Windows 使用 `AGF_PYTHON` 显式选择既有 Fleet 解释器。没有关闭 TLS 校验或修改 Agent 登录态。
+- 改动范围 **56 文件、0 frontend 产品文件**；UTF-8 无 BOM、44 Python 模块的 3.10 语法解析、Ruff 和 `git diff --check` 通过。上述 fixture 未调用官方 Agent、外部模型或 OAuth。
+
+### 验收入口与未覆盖边界
+
+源码命令使用本文“可复现测试命令”和 workflow 的正式选择器。私有生产验收脚本依次为
+`verify_publication.py`、`fetch_signed_client.py`、`update_mac.py`、`update_windows.py`、
+`configure_interactive.py`、`verify_nodes.py`、`verify_entrypoints.py`、`preserve_state.py after`、
+`public_api_probe.py after`、`installed_fixture.py`、`recover_mac_fixture.py`、
+`verify_live_fixtures.py`；它们读取节点既有凭据，不随公开仓库分发。原始 JUnit、GitHub
+制品摘要、全部生产与双端回执保存在操作者本机 `verification/agf-cli-20261130` 证据目录。
+
+Agy 终端前端、本机 `--session-id` 启动、Codex 新终端精确身份握手以及 ZCode/Hermes
+交互身份绑定仍是明确延期范围；既有 ACP/Runner/桌面路径独立保留。官方 CLI 全版本
+TUI、真实模型/Google OAuth、真实模型续聊与完整生产回滚演练未执行。大库完整校验移出
+维护窗口和发布容量规划属于后续部署专项，不能将本次临时预算处理当作发布逻辑已经优化。

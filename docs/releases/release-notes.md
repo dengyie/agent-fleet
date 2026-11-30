@@ -1,6 +1,8 @@
 # Release notes
 
-### 2026-11-30（开发中，待平台与生产验收）
+### 2026-11-30（已部署，双端 s45）
+
+- PR #155/#156 已合入 main 并部署；Linux 9,465、macOS 1,204、Windows 1,470 项通过。双端真实 PTY/ConPTY fixture、丢响应重放、旧会话权限和历史保全通过；官方 Agent/模型/OAuth 未运行。详细结果见 [CLI 验收记录](../superpowers/plans/2026-11-29-agent-fleet-cli-acceptance.md#2026-11-30-最终发布与生产验收)。
 
 - 新增本机 `agf` 交互入口、只读 doctor、会话查看/停止和显式 PATH 配置 SOP；入口仅加入签名客户端制品，后端部署包保持原闭包。`fleet-client status` 区分固定入口与当前版本入口是否存在。
 - 终端启动复用 PTY/ConPTY、Supervisor 所有权与加密采集。完整逻辑行先脱敏，超界整行丢弃并报告；终端输出作为 best-effort source 记录，原生消息由精确绑定的 transcript 提供。响应未确认时保留离线重放，最终回执区分 Agent 与 CLI 退出码。
