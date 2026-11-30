@@ -44,6 +44,15 @@ management and an AGY task account picker.
 点击「恢复原账号操作」找回原 token 的操作，不能重建账号或另外启动一次登录。
 刷新后若提示「原授权结果」，仅在该字段重新输入同一次提交的原码；网页不会持久化授权结果。
 
+### 简单的 agf 命令
+
+已安装新版客户端时，可直接执行 `agf agy login --profile second`、
+`agf agy status --profile second`、`agf agy accounts`。这些命令复用本页同一套管理员身份、
+独立账号、签名节点登录和幂等回执。profile 是账号标签；第二个账号应使用不同标签。
+命令默认从本机 runner.yaml 仅读取 Hub/节点/项目路由，管理员身份独立提示，不使用节点凭据。
+用法、重试和 `agf agy use` 的任务边界见 [统一 CLI](native-cli-api.md#登录账号和使用)。
+旧 `fleet-client.py provider-accounts` 入口继续兼容。
+
 ### CLI 操作
 
 使用已包含 `provider-accounts` 命令的 Fleet 客户端（Python 3.10+）。源码入口是

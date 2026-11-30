@@ -46,6 +46,8 @@ _ERROR_CODES = frozenset({
     'capture_pending', 'session_id_conflict', 'managed_ownership_unavailable',
     'launch_unknown', 'terminal_cleanup_failed', 'terminal_restore_failed',
     'terminal_foreground_required', 'invalid_terminal_size', 'native_binding_conflict',
+    'invalid_provider_profile', 'provider_executable_missing', 'provider_login_failed',
+    'provider_auth_unsupported', 'provider_status_timeout',
 })
 
 
@@ -77,6 +79,16 @@ class _Parser(argparse.ArgumentParser):
         if family not in PROFILES or not PROFILES[family].executable:
             raise CliError('unknown_agent_family')
         parsed.family = family
+        local_action = parsed.action in {'login', 'status', 'info', 'accounts', 'cancel-login'}
+        agy_use = family == 'agy' and parsed.action in {None, 'use'}
+        if local_action or agy_use:
+            if parsed.mode is not None or parsed.no_capture:
+                raise CliError('local_only_binding_forbidden')
+            parsed.mode = 'local-only'
+        elif (any(getattr(parsed, key) is not None for key in
+                  ('profile', 'hub', 'operator', 'machine', 'account', 'client_token', 'login_command_id'))
+              or parsed.device_auth or parsed.detach):
+            raise CliError('invalid_arguments')
         if parsed.no_capture:
             if parsed.mode == 'managed':
                 raise CliError('no_capture_requires_local_only')
@@ -101,6 +113,16 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument('--session-id')
         command.add_argument('--json', action='store_true')
         command.add_argument('--no-capture', action='store_true')
+        command.add_argument('action', nargs='?', choices=('use', 'login', 'status', 'info', 'accounts', 'cancel-login'))
+        command.add_argument('--profile', help='Agy 独立账号名称；省略时交互选择')
+        command.add_argument('--account', help='已有 Agy account_id；与 --profile 互斥')
+        command.add_argument('--hub', help='Fleet HTTPS 地址；默认读取本机 runner.yaml 的 hub')
+        command.add_argument('--machine', help='目标节点；默认读取本机 runner.yaml 的 machine')
+        command.add_argument('--operator', help='Fleet 管理员邮箱；省略时交互输入')
+        command.add_argument('--client-token', help='响应丢失时用原 token 和原参数恢复')
+        command.add_argument('--login-command-id', help='取消 Agy 授权时的原 command_id')
+        command.add_argument('--device-auth', action='store_true', help='Codex 设备码登录')
+        command.add_argument('--detach', action='store_true', help='Agy 任务受理后返回；默认等待任务结果')
     doctor = sub.add_parser('doctor', help='read-only readiness checks without starting an Agent')
     doctor.add_argument('--config', type=Path, default=DEFAULT_CONFIG_PATH)
     doctor.add_argument('--json', action='store_true')
@@ -128,7 +150,7 @@ def _emit(payload: dict, *, as_json: bool, stream=None) -> None:
     output = stream or (sys.stdout if as_json or payload.get('ok') else sys.stderr)
     if as_json:
         print(json.dumps(payload, ensure_ascii=False, sort_keys=True), file=output, flush=True)
-    elif payload.get('ok') or payload.get('command') == 'doctor':
+    elif payload.get('ok') or payload.get('command') in {'doctor', 'status'}:
         print('agf: ' + json.dumps(payload, ensure_ascii=False, sort_keys=True), file=output, flush=True)
     else:
         print('agf: ' + payload.get('error', 'launch_failed'), file=output, flush=True)
@@ -212,6 +234,39 @@ def _run_launch(ns: argparse.Namespace) -> int:
     _emit(_receipt_payload(receipt, project), as_json=ns.json)
     code = int(receipt.exit_code or 0)
     return 128 + abs(code) if code < 0 else code
+
+
+def _provider_action(ns: argparse.Namespace) -> int:
+    from tools import agf_provider
+    if ns.action == 'info':
+        if (ns.provider_args or any(getattr(ns, key) is not None for key in
+                ('profile', 'account', 'config', 'project', 'session_id', 'hub', 'operator',
+                 'machine', 'client_token', 'login_command_id')) or ns.device_auth or ns.detach):
+            raise CliError('invalid_arguments')
+        payload = agf_provider.info(ns.family)
+        _emit(payload, as_json=ns.json)
+        return 0 if payload['ok'] else EXIT_UNAVAILABLE
+    if ns.family == 'agy':
+        from tools.agf_agy import run
+        return run(ns)
+    if ns.family not in {'claude_code', 'codex'}:
+        raise CliError('provider_auth_unsupported', EXIT_UNAVAILABLE)
+    if (ns.action not in {'login', 'status'} or ns.provider_args
+            or any(getattr(ns, key) is not None for key in ('profile', 'account', 'config', 'project',
+                    'session_id', 'hub', 'operator', 'machine', 'client_token', 'login_command_id')) or ns.detach
+            or ns.device_auth and (ns.family != 'codex' or ns.action != 'login')):
+        raise CliError('invalid_arguments')
+    if ns.action == 'status':
+        payload = agf_provider.status(ns.family)
+        _emit(payload, as_json=ns.json)
+        return 0 if payload['ok'] else 1 if payload['auth_state'] == 'signed_out' else EXIT_UNAVAILABLE
+    terminal = _terminal()
+    if ns.json:
+        terminal.stdout = getattr(sys.stderr, 'buffer', sys.stderr)
+    code = agf_provider.login(ns.family, terminal=terminal, device_auth=ns.device_auth)
+    _emit({'ok': code == 0, 'agent_family': ns.family, 'action': 'login',
+           'exit_code': code, **({'error': 'provider_login_failed'} if code else {})}, as_json=ns.json)
+    return code
 
 
 def _validate_session_id(value: str) -> None:
@@ -333,6 +388,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _doctor(ns)
         if ns.command == 'session':
             return _session(ns)
+        if ns.action in {'login', 'status', 'info', 'accounts', 'cancel-login'} or ns.family == 'agy':
+            return _provider_action(ns)
         return _run_launch(ns)
     except SystemExit as exc:
         return int(exc.code)

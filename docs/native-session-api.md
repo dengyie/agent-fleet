@@ -32,9 +32,10 @@ Their message delivery remains unavailable. Previously verified Runner
 continuation and the independent ZCode desktop bridge retain their contracts.
 
 The local `--session-id` launch option is reserved and currently refuses
-execution. `agf agy` refuses startup with `agy_acp_terminal_required`; it does not
-replace the existing Agy ACP worker or its `request_id/client_token` permission
-answer channel. Interactive PTY sessions do not gain `answer_native_request`.
+execution. `agf agy` now submits an explicitly account-bound native task through
+the public HTTP API and streams retained events using Hub cursors. It reuses the
+existing Agy ACP worker and website permission-answer channel; it does not
+start a second local ACP/TTY session. Interactive PTY sessions do not gain `answer_native_request`.
 
 PTY/ConPTY output is a redacted `source_record` with best-effort capture quality,
 never an inferred `assistant_message`. Verified native JSONL produces the usual

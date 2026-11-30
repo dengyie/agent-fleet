@@ -1,5 +1,11 @@
 # Release notes
 
+### 2026-11-30 统一 CLI 命令
+
+- 增加 Claude/Codex 官方原生登录、认证状态与版本查询，保留本机终端使用。
+- `agf agy login --profile second` 复用网页独立账号与原 ACP 登录，`use` 绑定同一账号执行任务；普通状态查询和帮助不发起 OAuth。
+- 补充实际 HTTP/SQLite 并发及丢响应恢复、原账号保留、独立原生子进程、终端输出脱敏与游标分页测试。
+
 ### 2026-11-30（已部署，双端 s45）
 
 - PR #155/#156 已合入 main 并部署；Linux 9,465、macOS 1,204、Windows 1,470 项通过。双端真实 PTY/ConPTY fixture、丢响应重放、旧会话权限和历史保全通过；官方 Agent/模型/OAuth 未运行。详细结果见 [CLI 验收记录](../superpowers/plans/2026-11-29-agent-fleet-cli-acceptance.md#2026-11-30-最终发布与生产验收)。

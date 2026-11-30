@@ -104,10 +104,10 @@ def test_local_only_rejects_misleading_fleet_binding_flags(capsys):
     assert json.loads(capsys.readouterr().out)['error'] == 'local_only_binding_forbidden'
 
 
-def test_unsupported_agy_does_not_spawn_or_trigger_login(monkeypatch, capsys):
+def test_agy_explicit_local_only_does_not_bypass_account_binding(monkeypatch, capsys):
     monkeypatch.setattr(agf, '_terminal', lambda: pytest.fail('Agy must use ACP, not PTY'))
-    assert agf.main(['agy', '--mode', 'local-only', '--json']) == 69
-    assert json.loads(capsys.readouterr().out)['error'] == 'agy_acp_terminal_required'
+    assert agf.main(['agy', '--mode', 'local-only', '--json']) == 64
+    assert json.loads(capsys.readouterr().out)['error'] == 'local_only_binding_forbidden'
 
 
 def test_managed_missing_config_and_unregistered_cwd_fail_before_terminal(monkeypatch, capsys, tmp_path):
