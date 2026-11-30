@@ -330,6 +330,27 @@ const [origin, scenario, sid, taskId] = process.argv.slice(2);
           assert.deepEqual((await response.json()).rejected,[]);
         }
         await page.goto(origin + '/session/' + sid + '?view=chat');
+        if (scenario === 'agf-terminal') {
+          await page.locator('.native-capture-notice').filter({hasText:'本机交互终端'}).waitFor();
+          const record = page.locator('.native-terminal-record');
+          await record.waitFor();
+          assert.equal(await record.locator('details').evaluate(node => node.open),false,
+            'raw terminal output stays collapsed alongside canonical messages');
+          await record.locator('summary').click();
+          await record.getByText('TERMINAL_RECORD_LITERAL <script>not markup</script>',{exact:false}).waitFor();
+          assert.equal(await record.locator('script').count(),0);
+          if (width < 1100) await page.getByRole('button',{name:'工作面板',exact:true}).click();
+          await page.getByRole('button',{name:'管理会话与本机配置'}).click();
+          await page.getByRole('tab',{name:'会话',exact:true}).click();
+          const context = page.locator('.native-context');
+          await context.getByText('本机交互启动 · agf',{exact:true}).waitFor();
+          await context.getByText('PTY · macOS / Linux',{exact:true}).waitFor();
+          await context.getByText('尚未绑定原生会话',{exact:true}).waitFor();
+          assert.equal(await page.getByText('Native answer from persisted transcript',{exact:true}).count(),1,
+            'terminal records remain distinct from canonical assistant turns');
+          assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),true);
+          assert.deepEqual(errors,[]); await page.close(); continue;
+        }
         if (scenario === 'native-stream-interruption') {
           const generation = width === 1440 ? 1 : 2;
           const message = page.locator('.assistant-message.assistant').filter({hasText:'LIVE_' + generation});
