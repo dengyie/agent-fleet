@@ -859,7 +859,15 @@ class SupervisorTests(unittest.TestCase):
 
         native = self._native_jsonl()
         ops = RecordingPosix(platform="darwin")
-        with mock.patch.object(sup_mod.subprocess, "Popen", _FakePopen):
+        original_popen = sup_mod.subprocess.Popen
+
+        def spawn(argv, **kwargs):
+            # Process-identity probes can also use Popen (e.g. macOS ps).
+            # Only the inert provider spawn belongs to this assertion.
+            return (_FakePopen(argv, **kwargs) if argv[0] == '/opt/codex'
+                    else original_popen(argv, **kwargs))
+
+        with mock.patch.object(sup_mod.subprocess, "Popen", side_effect=spawn):
             sv = self._sv(ops=ops)
             m = sv.launch(
                 agent="codex",

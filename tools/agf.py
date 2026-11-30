@@ -380,6 +380,11 @@ def _doctor(ns) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    # Redirected Windows streams default to a legacy codepage. Help, account
+    # names and JSON receipts have one UTF-8 wire format on every platform.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='strict')
     raw = list(sys.argv[1:] if argv is None else argv)
     as_json = '--json' in (raw[:raw.index('--')] if '--' in raw else raw)
     try:

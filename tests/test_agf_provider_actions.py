@@ -113,9 +113,11 @@ def test_status_timeout_is_bounded(native, monkeypatch, capsys):
 def test_direct_agf_help_describes_actions_outside_checkout(tmp_path):
     env = dict(os.environ)
     env.pop('PYTHONPATH', None)
+    env['PYTHONIOENCODING'] = 'cp1252'
     result = subprocess.run([sys.executable, str(Path(agf.__file__)), 'agy', '--help'], cwd=tmp_path,
                             env=env, capture_output=True, timeout=20)
     assert result.returncode == 0
+    assert '独立账号' in result.stdout.decode('utf-8')
     assert all(word in result.stdout for word in (b'login', b'accounts', b'use', b'status', b'--profile'))
 
 
