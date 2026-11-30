@@ -6,10 +6,72 @@ RunnerCapture、SessionBridge 和加密 spool。浏览器通过[原生会话 HTT
 架构见 [Agent 能力分层](agent-capability-architecture.md)，验证状态见
 [CLI 验收记录](superpowers/plans/2026-11-29-agent-fleet-cli-acceptance.md)。
 
-当前实现接受 Claude Code、Codex、Pi、ZCode、Hermes 的本机终端启动。
-`agf agy` 保留命令入口，但在启动前返回 `agy_acp_terminal_required`；现有 Agy ACP
-worker 与[用户主动账号登录 SOP](native-provider-accounts.md#用户主动登录-sop网页--fleet-cli)
-继续独立工作。2026-11-30 已完成 Mac/Windows 惰性 fixture 实机验证、生产部署与双端签名客户端 s45 验收；官方 CLI TUI、模型和 OAuth 仍独立验收。详见[最终结果](superpowers/plans/2026-11-29-agent-fleet-cli-acceptance.md#2026-11-30-最终发布与生产验收)。
+当前 Claude Code、Codex、Pi、ZCode、Hermes 仍提供本机终端启动。新增统一的登录、状态和版本
+动作；Agy 的 `agf agy` / `agf agy use` 使用现有公开 HTTP API → Runner → ACP 原生任务链，
+账号、历史、审批与网页共用。它不会将 ACP JSON-RPC 服务直接当作 TTY，也不会触碰本机默认 Agy 账号。
+实现与验证计划见 [统一 CLI 实施记录](superpowers/plans/2026-11-30-agf-auth-use.md)。
+
+## 登录、账号和使用
+
+| 命令 | 行为 |
+|---|---|
+| `agf claude login` | 在当前终端运行官方 `claude auth login` |
+| `agf codex login` | 在当前终端运行官方 `codex login`；可加 `--device-auth` |
+| `agf claude status` / `agf codex status` | 有界调用原生认证状态，输出 authenticated / signed_out / unknown，退出码分别为 0 / 1 / 69；不输出凭据或邮箱 |
+| `agf claude info` / `agf codex info` / `agf agy info` | 检查本机可执行文件和版本，不发起授权 |
+| `agf claude` / `agf codex` | 原有本机受管交互；`use` 是显式别名，仍要求已注册项目 |
+| `agf agy login --profile second` | 创建或选择网页同名独立账号，再由节点执行原生 ACP Google 登录 |
+| `agf agy accounts` / `agf agy status` | 查看当前管理员在目标节点的账号目录 |
+| `agf agy status --profile second` | 查看指定独立账号真实状态；目录存在不等于 ready |
+| `agf agy use --profile second -- "检查测试"` | 提交绑定该账号的原生任务；默认等待并向 stderr 输出有游标的事件 JSON |
+| `agf agy use --profile second --detach -- "检查测试"` | 任务受理后返回 task_id，后续在网页跟进 |
+
+Mac / Windows 使用相同参数。`info`、`status`、`login` 均可加 `--json`；stdout 只保留最终
+JSON 回执，认证交互和任务事件写 stderr。所有错误都不回显原始 argv、HTTP 错误正文或配置。
+Claude/Codex 使用当前本机原生登录，保留各自的 `CLAUDE_CONFIG_DIR` / `CODEX_HOME` 选择；
+其 `login` 可能改变该原生账号。本版本只对 Agy 提供多个独立账号，不对其它家族承诺多账号隔离。
+Pi/ZCode/Hermes 可用 `agf run <family>` 和 `agf run <family> info`，未验证的原生登录命令明确拒绝。
+
+### 添加第二个 Agy 账号
+
+在已经安装 Fleet 客户端的本机终端执行：
+
+```sh
+agf agy login --profile second
+agf agy status --profile second
+# 在已注册项目目录中使用；也可显式传 --project <注册项目名>
+agf agy use --profile second -- "检查当前项目的测试，并说明结果"
+```
+
+Hub 地址和目标节点默认从本机 `~/.config/agent-fleet/runner.yaml` 的 `hub`、`machine` 读取；
+只读有界路由元数据，不打开该文件引用的节点凭据或 agent env_file。可用 `--hub`、`--machine`
+覆盖；`--operator` 是 Fleet 管理员邮箱，省略时交互输入，Fleet 密码始终隐藏输入。原生 Google
+授权链接由用户手动打开，选择第二个 Google 账号，再把本次授权结果粘贴回终端隐藏输入。
+不自动打开浏览器、授权、导入默认凭据或调用模型；只有 `use` 显式执行任务。
+
+`--profile` 是网页账号标签，不是本地目录。它在当前管理员、Hub 和节点范围内匹配；重名时返回
+`profile_ambiguous_use_account_id`，改用 `--account pa_...` 精确选择。未指定 profile 的登录会提示
+输入名称；`use` 在仅有一个显式账号时选它，否则提示选择。任何情况下都不回退到原生默认账号。
+已有 ready 账号的普通 `login` 只显示状态；需要重试/重新授权时显式指定新 `--client-token`。
+
+并发创建同名 profile 使用稳定的创建 token，复用现有 SQLite 幂等记录，只创建一个账号。命令在
+写操作前打印 `client_token`，结果未知时用相同管理员、参数和 token 重试。登录和任务不会隐式
+重排队；Google 回执仍绑定原 `login_command_id`，终态失败不会自动新开登录。主动取消示例：
+
+```sh
+agf agy cancel-login --profile second --login-command-id cmd_<原流程ID> --client-token cancel-second-001
+```
+
+`use` 每次创建一个原生任务，提示最多 2000 字。当前目录匹配唯一注册项目，或使用 `--project`。
+默认等待上限 30 分钟；Ctrl-C 退出 130，仅结束本机等待，已接受的任务仍在节点运行。需要审批时
+按终端提示到网页处理；本版本不提供 Agy 原生 TUI 或在终端回答权限问题。完成任务后可以在网页
+继续同一原生会话。CLI 事件按 Hub ingestion cursor 顺序展示，保留相同文本的不同事件；任务终态
+只证明任务结果，不能保证随后到达的所有历史已全部上传。回执 `capture=retained_events_at_read_time`
+明确这一边界。重新执行原参数及 token 可恢复任务，并重新显示保留历史。
+
+`status`/`accounts` 和正常 ready 检查不启动 Google 登录；登录、更新、帮助、版本测试不调用模型。
+真实双账号 Google 授权和真实模型结果需用户主动验收。CLI/网页复用
+[原账号 API、安全隔离与状态语义](native-provider-accounts.md)。
 
 ## 命令与参数
 
@@ -138,7 +200,7 @@ agf 的有效退出结果。只有最终无错误且退出码为 0 时 `ok=true`
 | Agent 成功但采集失败/待确认 | 74；`capture_failed`/`capture_pending`，不把未确认上传描述成成功 |
 | 参数/选项错误 | 64；固定错误码，不含原参数 |
 | managed 配置/项目准入失败 | 65 |
-| 不支持、无法启动或控制 | 69；如 `agy_acp_terminal_required`、`native_session_unbound` |
+| 不支持、无法启动或控制 | 69；如 `provider_executable_missing`、`native_session_unbound` |
 
 启动前错误使用 `{"ok":false,"error":"固定错误码"}`。`--json` 模式 stdout 只有最终
 JSON 结果，不混入 Agent 终端输出。回执不含原始 argv、凭据或原生文件路径。
@@ -151,7 +213,7 @@ JSON 结果，不混入 Agent 终端输出。回执不含原始 argv、凭据或
 | Pi | 预留精确 JSONL 路径；验证原生 session header/cwd | 同上；沿用原生 provider/model |
 | Codex | 新终端没有可靠的原生 ID 握手，保持 unbound | 只读，不以最新文件猜测；既有 Runner 精确续聊不受影响 |
 | ZCode / Hermes | 本版本没有交互终端身份绑定适配器 | 只读；既有 Runner/桌面桥能力沿原独立路径 |
-| Agy | 终端入口在启动前拒绝 | 既有 ACP worker、账号及权限回答协议保留 |
+| Agy | 公开 HTTP 原生任务 → Runner → ACP；显式账号绑定 | 与网页原生任务相同；审批和后续轮次在网页处理 |
 
 此处“只读”指消息投递能力；可确认所有权的进程仍受本机 Supervisor 生命周期管理。
 活动交互终端不接受网页 stdin 注入，消息操作返回 `session_busy`；未绑定身份返回

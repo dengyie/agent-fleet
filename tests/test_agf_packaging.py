@@ -33,6 +33,8 @@ def test_release_closed_over_bin_and_interactive_modules():
     files = cr.iter_client_files(ROOT)
     assert 'bin/agf' in files and 'bin/agf.cmd' in files
     assert 'tools/agf.py' in files
+    assert 'tools/agf_provider.py' in files
+    assert 'tools/agf_agy.py' in files
     assert 'tools/interactive/launcher.py' in files
     assert 'tools/interactive/windows_terminal.py' in files
     assert not any('/.cache/' in path or path.endswith('.db') or 'credentials/' in path.lower()

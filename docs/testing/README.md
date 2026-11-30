@@ -546,3 +546,15 @@ MCP 与 Fleet 身份登记浏览器场景同时验证嵌套弹窗操作；MCP �
 设置异步生命周期回归使用真实 Flask/SQLite，并由浏览器暂扣已经提交的响应：节点接入文件在切换分类、关闭设置、替换编辑器、切换配置所属账号以及设置页／助手工作面板缓存淘汰后仍交付一次，退出账号并销毁身份后不得交付。下载文件再经真实 Node 安装器加载，检查新凭据可认证且旧凭据已撤销；不重复生成凭据。系统参数与 hosts 分别覆盖保存成功／失败的迟到响应，验证新草稿和当前提示不被覆盖，并继续保存读回。集成页验证显式重试、重新进入分类、加载中多次切换和后台完成后恢复，健康子面板不得重复挂载。修复范围与证据见[设置生命周期修复计划](../superpowers/plans/2026-11-19-settings-lifecycle-fixes.md)。
 
 `agf` 的 Linux 发布证据门禁精确排除 11 项 Windows native ConPTY/cmd.exe 用例（选择器见 `.github/workflows/ci.yml`）；同一 workflow 的 Windows job 必须实际执行这些用例。Linux 仍运行相同模块的跨平台故障测试，并要求 JUnit 零跳过及全部 journey 完整。完整证据与追加审查见 [CLI 验收记录](../superpowers/plans/2026-11-29-agent-fleet-cli-acceptance.md#2026-11-30-追加深度审查与发布门禁修复)。
+
+## AGF 统一登录与使用
+
+权威契约：[CLI](../native-cli-api.md)、[账号 API](../native-provider-accounts.md)。
+
+```sh
+python3 -m pytest tests/test_agf_provider_actions.py tests/test_agf_agy.py tests/test_agf_cli_contract.py tests/test_provider_accounts_cli.py -q
+```
+
+原生认证测试只启动独立 Python fixture；Agy 使用真实临时 HTTP/SQLite 和脚本化节点回执，
+覆盖并发同名账号、丢创建/登录/提交回执恢复、原账号保留、绑定账号执行任务与游标事件展示。
+不触发真实 Google/OAuth/模型。Mac/Windows 专项 CI 均包含新入口测试。

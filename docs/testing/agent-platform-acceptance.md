@@ -29,7 +29,7 @@ Windows Hermes 的缺失是安装状态，不记为通过。存在 `.hermes/skil
 | Pi | PTY/ConPTY；预留精确 transcript 路径 | 同上，保留原 provider/model | 待执行 |
 | Codex | PTY/ConPTY；新会话无可靠原生 ID 握手 | 新交互会话消息只读；已有 Runner 精确续聊保留 | 待执行 |
 | ZCode / Hermes | 原生命令或显式交互 recipe | 新交互会话消息只读；已有 Runner/桌面桥独立 | 待执行，未安装不能计通过 |
-| Agy | 启动前返回 `agy_acp_terminal_required` | 现有 ACP worker、账号与权限回答继续独立工作 | 当前不提供 `agf agy` 终端体验 |
+| Agy | `login --profile` 复用独立账号；`use` 提交并跟踪原生 ACP 任务 | 账号、历史、权限回答与网页共用 | fixture 已覆盖新 CLI；真实 OAuth/模型仍由用户主动验收 |
 
 本次 macOS/POSIX 回归使用真实本地 Python fixture 进程及临时 Hub/SQLite。
 Windows 实现使用 ConPTY 与 owned Job Object，Ctrl-C 通过输入 ETX；macOS 上的 Win32

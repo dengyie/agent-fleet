@@ -1,0 +1,299 @@
+"""Human-facing AGY commands over the existing operator HTTP API.
+
+Names select the same node-private accounts as the website. This module never
+launches AGY, reads native credentials, or maintains a parallel profile store.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import secrets
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import quote
+
+from fleet_core.provider_accounts import account_id, client_token
+from tools import provider_accounts_cli as accounts
+
+_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z')
+_COMMAND = re.compile(r'cmd_[a-f0-9]{32}\Z')
+_TASK = re.compile(r't-[a-f0-9]{12,32}\Z')
+_ACCOUNT_FIELDS = ('account_id', 'machine', 'name', 'state', 'enabled', 'login_command_id', 'error')
+_TERMINAL = {'succeeded', 'failed', 'cancelled', 'expired'}
+
+
+def _input(prompt):
+    if not sys.stdin.isatty():
+        raise accounts.AccountCliError('interactive_input_required')
+    print(prompt, file=sys.stderr, end='', flush=True)
+    return input()
+
+
+def _emit(value):
+    print(json.dumps(value, ensure_ascii=False), flush=True)
+
+
+def _public(row):
+    return {key: row[key] for key in _ACCOUNT_FIELDS if key in row}
+
+
+def _configuration(ns):
+    """Read only bounded routing metadata; never load any credential/env file."""
+    data = {}
+    need_file = ns.hub is None or ns.machine is None or (ns.action in (None, 'use') and ns.project is None)
+    if need_file:
+        from tools.runner_config import DEFAULT_CONFIG_PATH
+        import yaml
+        path = (ns.config or DEFAULT_CONFIG_PATH).expanduser()
+        try:
+            with path.open('rb') as stream:
+                raw = stream.read(65537)
+            if len(raw) > 65536:
+                raise ValueError()
+            data = yaml.safe_load(raw.decode('utf-8')) or {}
+            if not isinstance(data, dict):
+                raise ValueError()
+        except (OSError, ValueError, yaml.YAMLError):
+            raise accounts.AccountCliError('fleet_connection_required') from None
+    hub = ns.hub if ns.hub is not None else data.get('hub')
+    machine = ns.machine if ns.machine is not None else data.get('machine')
+    if not isinstance(hub, str) or not isinstance(machine, str) or not _ID.fullmatch(machine):
+        raise accounts.AccountCliError('fleet_connection_required')
+    project = ns.project
+    if ns.action in (None, 'use') and project is None:
+        cwd = Path.cwd().resolve()
+        projects = data.get('projects', {})
+        if not isinstance(projects, dict):
+            raise accounts.AccountCliError('project_unregistered')
+        candidates = []
+        for key, entry in projects.items():
+            if isinstance(entry, dict) and isinstance(entry.get('path'), str):
+                root = Path(entry['path']).expanduser().resolve()
+                if root == cwd or root in cwd.parents:
+                    candidates.append(key)
+        if len(candidates) != 1:
+            raise accounts.AccountCliError('project_unregistered_or_ambiguous')
+        project = candidates[0]
+    if project is not None and (not isinstance(project, str) or not _ID.fullmatch(project)):
+        raise accounts.AccountCliError('invalid_project')
+    return hub, machine, project
+
+
+def _validate(ns):
+    if any(getattr(ns, key) == '' for key in ('hub', 'machine', 'operator', 'project')):
+        raise ValueError()
+    if (ns.device_auth or ns.session_id or ns.account and ns.profile
+            or ns.action not in (None, 'use', 'login', 'status', 'accounts', 'cancel-login')
+            or ns.detach and ns.action not in (None, 'use')
+            or ns.project and ns.action not in (None, 'use')
+            or ns.login_command_id and ns.action != 'cancel-login'):
+        raise ValueError()
+    if ns.profile is not None and (not 1 <= len(ns.profile) <= 80 or ns.profile != ns.profile.strip()
+            or any(ord(c) < 32 or ord(c) == 127 for c in ns.profile)):
+        raise ValueError()
+    if ns.account is not None:
+        account_id(ns.account)
+    if ns.action == 'cancel-login' and (not ns.login_command_id or not _COMMAND.fullmatch(ns.login_command_id)):
+        raise ValueError()
+    if ns.client_token is not None:
+        client_token(ns.client_token)
+    if ns.action not in (None, 'use') and ns.provider_args or len(ns.provider_args) > 1:
+        raise ValueError()
+    if ns.provider_args:
+        text = ns.provider_args[0]
+        if not 1 <= len(text) <= 2000 or '\x00' in text:
+            raise ValueError()
+    if ns.action in {'accounts', 'status'} and ns.client_token:
+        raise ValueError()
+    if ns.action == 'accounts' and (ns.profile or ns.account):
+        raise ValueError()
+
+
+def _list(client, machine):
+    value = client.request('/api/machines/' + quote(machine, safe='') + '/provider-accounts')
+    rows = value.get('accounts')
+    if not isinstance(rows, list) or len(rows) > 200:
+        raise accounts.AccountCliError('invalid_response')
+    for row in rows:
+        if not isinstance(row, dict) or row.get('machine') != machine:
+            raise accounts.AccountCliError('invalid_response')
+        account_id(row.get('account_id'))
+    return rows
+
+
+def _select(client, ns, machine, operator):
+    if ns.account:
+        row = client.request('/api/provider-accounts/' + ns.account).get('account')
+        if not isinstance(row, dict) or row.get('account_id') != ns.account or row.get('machine') != machine:
+            raise accounts.AccountCliError('account_machine_mismatch')
+        return row
+    rows = _list(client, machine)
+    name = ns.profile
+    if name is None:
+        if ns.action in (None, 'use') and len(rows) == 1:
+            return rows[0]
+        for row in rows:
+            print(json.dumps(_public(row), ensure_ascii=False), file=sys.stderr)
+        name = _input('独立账号名称（新账号请用新名称，如 second）: ')
+        if not 1 <= len(name) <= 80 or name != name.strip() or any(ord(c) < 32 or ord(c) == 127 for c in name):
+            raise ValueError()
+    matches = [row for row in rows if row.get('name') == name]
+    if len(matches) > 1:
+        raise accounts.AccountCliError('profile_ambiguous_use_account_id')
+    if matches:
+        return matches[0]
+    if ns.action != 'login':
+        raise accounts.AccountCliError('profile_not_found_run_login')
+    # Concurrent equal creations and response loss recover one Hub account.
+    # This is a non-secret request identity, not a native credential directory.
+    identity = json.dumps([client.origin, operator.lower(), machine, name], ensure_ascii=False).encode()
+    token = 'agf-profile-' + hashlib.sha256(identity).hexdigest()
+    print('create_client_token=' + token, file=sys.stderr, flush=True)
+    value = client.request('/api/machines/' + machine + '/provider-accounts',
+                           {'name': name, 'client_token': token})
+    row = value.get('account')
+    if not isinstance(row, dict) or row.get('machine') != machine or row.get('name') != name:
+        raise accounts.AccountCliError('invalid_response')
+    account_id(row.get('account_id'))
+    return row
+
+
+def _wait_created(client, row):
+    # A login already in flight must be replayed by its original token, not
+    # treated as an unfinished create. Starting without a flow is creation.
+    deadline = time.monotonic() + 30
+    while row.get('state') == 'starting' and not row.get('login_command_id'):
+        if time.monotonic() >= deadline:
+            raise accounts.AccountCliError('profile_creation_pending')
+        time.sleep(.5)
+        row = accounts.get_account(client, row['account_id'], deadline=deadline)
+    return row
+
+
+def _task_view(task):
+    return {key: task[key] for key in ('task_id', 'machine', 'project', 'agent_type',
+            'provider_account_id', 'state', 'session_id') if key in task}
+
+
+def _check_task(value, machine, identifier):
+    task = value.get('task')
+    if (not isinstance(task, dict) or not _TASK.fullmatch(str(task.get('task_id', '')))
+            or task.get('machine') != machine or task.get('agent_type') != 'agy'
+            or task.get('provider_account_id') != identifier):
+        raise accounts.AccountCliError('invalid_response')
+    return task
+
+
+def _events(client, session_id, cursor, deadline):
+    from session_schema import is_valid_session_id
+    if not is_valid_session_id(session_id):
+        raise accounts.AccountCliError('invalid_response')
+    page = client.request('/api/sessions/' + quote(session_id, safe='') +
+        '/events?include_source=0&limit=4&after_cursor=' + str(cursor), deadline=deadline, projection=True)
+    rows = page.get('events')
+    if not isinstance(rows, list) or len(rows) > 4:
+        raise accounts.AccountCliError('invalid_response')
+    for row in rows:
+        if not isinstance(row, dict) or row.get('session_id') != session_id:
+            raise accounts.AccountCliError('invalid_response')
+        current = row.get('cursor')
+        if (not isinstance(current, str) or not current.isascii() or not current.isdecimal()
+                or len(current) > 19 or str(int(current)) != current or not cursor < int(current) <= 2**63-1):
+            raise accounts.AccountCliError('invalid_response')
+        # JSON quoting protects terminals against control sequences. Hub
+        # ingestion cursor is the only event identity, including equal text.
+        print(json.dumps(row, ensure_ascii=False), file=sys.stderr, flush=True)
+        cursor = int(current)
+    if page.get('next_cursor') != str(cursor):
+        raise accounts.AccountCliError('invalid_response')
+    return cursor, page.get('has_more') is True
+
+
+def _use(client, ns, machine, project, row, token):
+    instruction = ns.provider_args[0] if ns.provider_args else _input('Agy 任务（最多 2000 字）: ')
+    if not 1 <= len(instruction) <= 2000 or '\x00' in instruction:
+        raise ValueError()
+    body = {'machine': machine, 'agent_type': 'agy', 'project': project,
+            'instruction': instruction, 'client_token': token, 'provider_account_id': row['account_id']}
+    task = _check_task(client.request('/api/tasks', body), machine, row['account_id'])
+    print('task_id=' + task['task_id'], file=sys.stderr, flush=True)
+    print('任务与审批可在 Fleet 网页查看；Ctrl-C 仅停止本地等待。', file=sys.stderr)
+    if ns.detach:
+        _emit({'ok': True, 'accepted': True, 'task': _task_view(task)})
+        return 0
+    cursor, session = 0, None
+    deadline = time.monotonic() + 1800
+    while time.monotonic() < deadline:
+        current = task.get('session_id')
+        if current:
+            if session is not None and current != session:
+                raise accounts.AccountCliError('task_session_changed')
+            session = current
+            cursor, more = _events(client, session, cursor, deadline)
+            if more:
+                continue
+        if task.get('state') in _TERMINAL or task.get('gate', {}).get('state') == 'pending':
+            ok = task['state'] == 'succeeded'
+            _emit({'ok': ok, 'task': _task_view(task), 'next_cursor': str(cursor),
+                   'capture': 'retained_events_at_read_time',
+                   **({'error': 'task_confirmation_required'} if task.get('gate', {}).get('state') == 'pending' else {})})
+            return 0 if ok else 1
+        time.sleep(.5)
+        task = _check_task(client.request('/api/tasks/' + task['task_id'], deadline=deadline),
+                           machine, row['account_id'])
+    raise accounts.AccountCliError('task_wait_timeout')
+
+
+def run(ns):
+    client = None
+    try:
+        _validate(ns)
+        hub, machine, project = _configuration(ns)
+        # Validate origin before prompting for any operator identity/secret.
+        client = accounts.ProviderAccountClient(hub)
+        operator = ns.operator or _input('Fleet 管理员邮箱: ')
+        if not isinstance(operator, str) or not 1 <= len(operator) <= 254 or any(ord(c) < 33 for c in operator):
+            raise ValueError()
+        password = accounts.private_input('Fleet 管理员密码（隐藏输入）: ')
+        try:
+            client.authenticate(operator, password)
+        finally:
+            password = None
+        if ns.action == 'accounts' or ns.action == 'status' and not (ns.profile or ns.account):
+            _emit({'ok': True, 'accounts': [_public(row) for row in _list(client, machine)]})
+            return 0
+        token = ns.client_token or 'agf-' + secrets.token_hex(16)
+        if ns.action != 'status':
+            print('client_token=' + token, file=sys.stderr, flush=True)
+        row = _select(client, ns, machine, operator)
+        if ns.action == 'status':
+            _emit({'ok': True, 'account': _public(row)})
+            return 0
+        if ns.action == 'login':
+            row = _wait_created(client, row)
+            if row.get('state') != 'ready' or ns.client_token:
+                row = accounts.login_account(client, SimpleNamespace(account=row['account_id']), token,
+                                      emit=False, interactive_stream=sys.stderr)
+            ready = row.get('state') == 'ready' and row.get('enabled') is True
+            _emit({'ok': ready, 'account': _public(row)})
+            return 0 if ready else 1
+        if ns.action == 'cancel-login':
+            value = client.request('/api/provider-accounts/' + row['account_id'] + '/operations',
+                {'operation': 'cancel_login', 'client_token': token, 'login_command_id': ns.login_command_id})
+            accounts.emit_accounts(value)
+            return 0
+        return _use(client, ns, machine, project, row, token)
+    except (KeyboardInterrupt, EOFError):
+        print('agf: 本地等待已中断，远端操作不会自动取消；用原参数和 client_token 恢复。', file=sys.stderr)
+        return 130
+    except (accounts.AccountCliError, ValueError, OSError) as exc:
+        code = str(exc) if isinstance(exc, accounts.AccountCliError) else 'invalid_arguments'
+        _emit({'ok': False, 'error': code})
+        print('agf: 用原参数和 client_token 恢复结果；不要因回执未知而重复发起。', file=sys.stderr)
+        return 1
+    finally:
+        if client is not None:
+            client.close()

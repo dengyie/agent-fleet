@@ -23,6 +23,7 @@ from fleet_core.http_transport import open_http
 from fleet_core.provider_accounts import account_id, authorization_url, client_token, login_response
 
 _MAX_BYTES = 128 * 1024
+_MAX_PROJECTION_BYTES = 2 * 1024 * 1024
 _COMMAND = re.compile(r'cmd_[a-f0-9]{32}\Z')
 _MACHINE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z')
 _ACCOUNT_FIELDS = frozenset({'account_id', 'machine', 'name', 'provider', 'revision', 'state',
@@ -58,7 +59,12 @@ class ProviderAccountClient:
         self.origin = origin.rstrip('/')
         self.cookie = None
 
-    def request(self, path, body=None, *, deadline=None):
+    def request(self, path, body=None, *, deadline=None, projection=False):
+        # Four 64 KiB transcript DTOs may expand under JSON ASCII escaping.
+        # Keep account/OAuth responses at the stricter existing 128 KiB limit.
+        projection = bool(projection and body is None and path.startswith('/api/sessions/')
+                          and '/events?' in path)
+        limit = _MAX_PROJECTION_BYTES if projection else _MAX_BYTES
         timeout = min(15.0, deadline - time.monotonic()) if deadline is not None else 15.0
         if timeout <= 0:
             raise AccountCliError('provider_wait_timeout')
@@ -73,8 +79,8 @@ class ProviderAccountClient:
                 # Redirects never dispatch, and even error bodies are not displayed.
                 if response.status not in (200, 201, 202):
                     raise AccountCliError(f'http_{response.status}')
-                raw = response.read(_MAX_BYTES + 1)
-                if len(raw) > _MAX_BYTES:
+                raw = response.read(limit + 1)
+                if len(raw) > limit:
                     raise AccountCliError('response_too_large')
                 value = json.loads(raw)
                 if not isinstance(value, dict):
@@ -87,7 +93,7 @@ class ProviderAccountClient:
                     if name not in cookies or not cookies[name].value:
                         raise AccountCliError('operator_session_missing')
                     self.cookie = name + '=' + cookies[name].value
-                elif value.get('ok') is not True:
+                elif value.get('ok') is not True and not (projection and body is None and 'ok' not in value):
                     raise AccountCliError('invalid_response')
                 return value
         except (OSError, URLError, http.client.HTTPException):
@@ -111,7 +117,7 @@ class ProviderAccountClient:
                 self.cookie = None
 
 
-def _emit(value):
+def emit_accounts(value):
     """Project only public account/receipt fields; never print auth responses."""
     result = {}
     if 'accounts' in value:
@@ -133,7 +139,7 @@ def _token(args):
     return token
 
 
-def _account(client, identifier, *, deadline):
+def get_account(client, identifier, *, deadline):
     value = client.request('/api/provider-accounts/' + identifier, deadline=deadline)
     row = value.get('account')
     if not isinstance(row, dict) or row.get('account_id') != identifier:
@@ -143,7 +149,7 @@ def _account(client, identifier, *, deadline):
 
 def _wait(client, identifier, flow_id, deadline, *, allow_waiting):
     while True:
-        row = _account(client, identifier, deadline=deadline)
+        row = get_account(client, identifier, deadline=deadline)
         if row.get('login_command_id') != flow_id:
             raise AccountCliError('provider_login_replaced')
         state = row.get('state')
@@ -167,7 +173,7 @@ def _wait(client, identifier, flow_id, deadline, *, allow_waiting):
         time.sleep(min(1, max(0, deadline - time.monotonic())))
 
 
-def _login(client, args, token):
+def login_account(client, args, token, *, emit=True, interactive_stream=None):
     identifier = args.account
     path = '/api/provider-accounts/' + identifier + '/operations'
     result = client.request(path, {'operation': 'login', 'client_token': token})
@@ -180,9 +186,10 @@ def _login(client, args, token):
     deadline = time.monotonic() + 310
     row = _wait(client, identifier, cid, deadline, allow_waiting=True)
     if row['state'] == 'waiting':
-        print('请手动打开 Google 授权页面，选择本次要添加的账号：')
-        print(row['authorization_url'], flush=True)
-        print('剩余授权时间（秒）：' + str(max(0, int(row['expires_at'] - time.time()))), flush=True)
+        stream = interactive_stream or sys.stdout
+        print('请手动打开 Google 授权页面，选择本次要添加的账号：', file=stream)
+        print(row['authorization_url'], file=stream, flush=True)
+        print('剩余授权时间（秒）：' + str(max(0, int(row['expires_at'] - time.time()))), file=stream, flush=True)
         response = private_input('Google 授权码或完整回调 URL（隐藏输入）: ')
         try:
             response = login_response(row['authorization_url'], response)
@@ -198,7 +205,9 @@ def _login(client, args, token):
         finally:
             response = None
         row = _wait(client, identifier, cid, deadline, allow_waiting=False)
-    _emit({'account': row})
+    if emit:
+        emit_accounts({'account': row})
+    return row
 
 
 def run(args):
@@ -224,16 +233,16 @@ def run(args):
             password = None
         action = args.account_action
         if action == 'list':
-            _emit(client.request('/api/machines/' + quote(args.machine, safe='') + '/provider-accounts'))
+            emit_accounts(client.request('/api/machines/' + quote(args.machine, safe='') + '/provider-accounts'))
         elif action == 'show':
-            _emit(client.request('/api/provider-accounts/' + args.account))
+            emit_accounts(client.request('/api/provider-accounts/' + args.account))
         elif action == 'create':
-            _emit(client.request('/api/machines/' + quote(args.machine, safe='') + '/provider-accounts',
+            emit_accounts(client.request('/api/machines/' + quote(args.machine, safe='') + '/provider-accounts',
                                 {'name': args.name.strip(), 'client_token': _token(args)}))
         elif action == 'login':
-            _login(client, args, _token(args))
+            login_account(client, args, _token(args))
         elif action == 'cancel-login':
-            _emit(client.request('/api/provider-accounts/' + args.account + '/operations',
+            emit_accounts(client.request('/api/provider-accounts/' + args.account + '/operations',
                 {'operation': 'cancel_login', 'client_token': _token(args), 'login_command_id': args.login_command_id}))
         return 0
     except (KeyboardInterrupt, EOFError):
