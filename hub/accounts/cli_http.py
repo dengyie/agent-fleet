@@ -11,7 +11,7 @@ from hub.accounts.store import fail
 from hub.http.errors import ApplicationError, error_response
 
 cli_bp = Blueprint('cli_accounts', __name__, url_prefix='/api/accounts/cli')
-PUBLIC = {'cli_accounts.authorize', 'cli_accounts.start', 'cli_accounts.poll', 'cli_accounts.cancel'}
+PUBLIC = {'cli_accounts.authorize', 'cli_accounts.start', 'cli_accounts.options', 'cli_accounts.poll', 'cli_accounts.cancel'}
 
 
 def public_boundary():
@@ -41,8 +41,15 @@ def field(name):
 @cli_bp.post('/start')
 def start():
     result = CliGrants(store()).start(field('device_secret'))
-    result['verification_uri'] = current_app.config['ACCOUNT_ORIGIN'] + '/api/accounts/cli/authorize'
+    result['verification_uri'] = (current_app.config['ACCOUNT_ORIGIN'] +
+                                  '/api/accounts/cli/authorize?grant=' + result['grant'])
     return jsonify(result)
+
+
+@cli_bp.get('/options')
+def options():
+    grant = request.args.get('grant', '')
+    return jsonify(CliGrants(store()).options(grant, request.cookies.get(cookie_name(), '')))
 
 
 @cli_bp.post('/poll')
@@ -58,9 +65,10 @@ def cancel():
 @cli_bp.post('/approve')
 def approve():
     value = body()
-    if set(value) != {'user_code', 'user_id'}:
+    if set(value) not in ({'grant', 'user_id'}, {'user_code', 'user_id'}):
         fail('invalid_arguments', '登录请求字段无效')
-    return jsonify(CliGrants(store()).approve(value['user_code'], request.cookies.get(cookie_name(), ''), value['user_id']))
+    return jsonify(CliGrants(store()).approve(value.get('grant', value.get('user_code')),
+                                               request.cookies.get(cookie_name(), ''), value['user_id']))
 
 
 @cli_bp.get('/authorize')

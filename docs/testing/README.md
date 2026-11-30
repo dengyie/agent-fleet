@@ -11,12 +11,14 @@ macOS 上可执行的 Win32 故障替身测试不能替代真实 Windows ConPTY 
 ```sh
 PYTHONPATH=. python3 -m pytest \
   tests/test_agf_cli_contract.py tests/test_agf_posix_terminal.py \
+  tests/test_agf_auth.py tests/test_account_cli_login.py \
   tests/test_agf_windows_terminal.py tests/test_agf_windows_launcher.py tests/test_agf_launcher.py \
   tests/test_agf_supervisor.py tests/test_agf_control_recovery.py \
   tests/test_agf_packaging.py -q
 ```
 
-专项覆盖命令/参数允许列表、中文/空格/代码文本、local-only 零凭据读取、真实 PTY
+专项覆盖命令/参数允许列表、中文/空格/代码文本、local-only 零凭据读取、Fleet 浏览器账号点击授权、
+有效 CLI session 复用、只读 `agf status` 多用户/节点账号/客户端详情及敏感字段脱敏、真实 PTY
 控制终端与信号、进程树清理、ConPTY 资源失败回收、精确原生绑定、终端 source 与消息分离、
 脱敏及溢出、离线/丢响应重放、原 checkpoint 事件去重、只读 doctor、跨实例停止所有权、
 签名消息/问题回答拒绝回执恢复、Hub operator 鉴权、v6→v7 原子迁移/损坏回滚和发布闭包。

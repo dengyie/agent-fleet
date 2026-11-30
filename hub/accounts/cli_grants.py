@@ -81,8 +81,32 @@ class CliGrants:
                            (key, code, now, now + TTL, 'pending'))
                 row = db.execute('SELECT * FROM cli_auth_grants WHERE secret=?', (key,)).fetchone()
             code = row['code']
-            return {'ok': True, 'user_code': code[:4] + '-' + code[4:],
+            grant = code[:4] + '-' + code[4:]
+            return {'ok': True, 'grant': grant, 'user_code': grant,
                     'expires_in': max(0, int(row['expires'] - now)), 'interval': INTERVAL}
+
+    @staticmethod
+    def _choice(row):
+        return {key: row[key] for key in ('id', 'email', 'name', 'role')}
+
+    def _browser(self, db, browser_token, now):
+        user = self._identity(db, digest(browser_token), now)
+        if not user:
+            fail('unauthorized', '请先登录 Fleet 网页', 401)
+        return user
+
+    def options(self, grant, browser_token):
+        code, now = _code(grant), self.store.clock()
+        with self.store.connect(write=False) as db:
+            row = db.execute('SELECT * FROM cli_auth_grants WHERE code=?', (code,)).fetchone()
+            if not row or row['expires'] <= now:
+                fail('device_authorization_expired', '登录请求已过期，请重新执行 agf login', 410)
+            browser = self._browser(db, browser_token, now)
+            if browser['role'] == 'admin':
+                rows = db.execute('SELECT * FROM users WHERE active=1 ORDER BY name COLLATE NOCASE, id LIMIT 100').fetchall()
+            else:
+                rows = [browser]
+            return {'ok': True, 'accounts': [self._choice(item) for item in rows]}
 
     def poll(self, secret):
         key, now = _secret(secret), self.store.clock()
@@ -107,11 +131,12 @@ class CliGrants:
             fail('invalid_arguments', '登录请求字段无效')
         with self.store.connect() as db:
             # Revalidate inside the same write transaction as activation.
-            user = self._identity(db, digest(browser_token), now)
-            if not user:
-                fail('unauthorized', '请先登录 Fleet 网页', 401)
-            if user['id'] != expected_user:
+            browser = self._browser(db, browser_token, now)
+            if browser['role'] != 'admin' and browser['id'] != expected_user:
                 fail('account_changed', '网页账号已改变，请刷新身份并重新确认', 409)
+            user = db.execute('SELECT * FROM users WHERE id=? AND active=1', (expected_user,)).fetchone()
+            if not user:
+                fail('account_changed', '所选 Fleet 账号已不可用，请刷新页面', 409)
             row = db.execute('SELECT * FROM cli_auth_grants WHERE code=?', (code,)).fetchone()
             if not row or row['expires'] <= now:
                 fail('device_authorization_expired', '确认码无效或已过期', 410)
