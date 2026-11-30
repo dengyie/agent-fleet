@@ -46,18 +46,23 @@ def private_input(prompt):
 
 
 class ProviderAccountClient:
-    def __init__(self, origin):
+    def __init__(self, origin, *, persistent=False):
         try:
+            if not isinstance(origin, str) or len(origin) > 2048:
+                raise ValueError()
             p = urlsplit(origin)
             if (not p.hostname or p.username or p.password or p.path not in ('', '/')
-                    or p.query or p.fragment or any(c.isspace() or ord(c) < 32 for c in origin)
+                    or p.query or p.fragment or '\\' in origin or any(c.isspace() or ord(c) < 32 for c in origin)
                     or p.port == 0 or ('#' in origin or '?' in origin)
                     or (p.scheme != 'https' and not (p.scheme == 'http' and p.hostname in ('127.0.0.1', 'localhost', '::1')))):
                 raise ValueError()
         except (ValueError, TypeError):
             raise AccountCliError('invalid_hub_origin') from None
-        self.origin = origin.rstrip('/')
+        host = '[' + p.hostname.lower() + ']' if ':' in p.hostname else p.hostname.lower()
+        port = p.port if p.port != (443 if p.scheme == 'https' else 80) else None
+        self.origin = p.scheme.lower() + '://' + host + (':' + str(port) if port else '')
         self.cookie = None
+        self.persistent = persistent
 
     def request(self, path, body=None, *, deadline=None, projection=False):
         # Four 64 KiB transcript DTOs may expand under JSON ASCII escaping.
@@ -93,6 +98,9 @@ class ProviderAccountClient:
                     if name not in cookies or not cookies[name].value:
                         raise AccountCliError('operator_session_missing')
                     self.cookie = name + '=' + cookies[name].value
+                elif path == '/api/operator/session':
+                    if value.get('authenticated') is not True or not isinstance(value.get('user'), dict):
+                        raise AccountCliError('invalid_response')
                 elif value.get('ok') is not True and not (projection and body is None and 'ok' not in value):
                     raise AccountCliError('invalid_response')
                 return value
@@ -108,7 +116,7 @@ class ProviderAccountClient:
             raise AccountCliError('administrator_required')
 
     def close(self):
-        if self.cookie:
+        if self.cookie and not self.persistent:
             try:
                 self.request('/api/accounts/logout', {})
             except AccountCliError:

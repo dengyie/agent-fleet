@@ -11,6 +11,69 @@ RunnerCapture、SessionBridge 和加密 spool。浏览器通过[原生会话 HTT
 账号、历史、审批与网页共用。它不会将 ACP JSON-RPC 服务直接当作 TTY，也不会触碰本机默认 Agy 账号。
 实现与验证计划见 [统一 CLI 实施记录](superpowers/plans/2026-11-30-agf-auth-use.md)。
 
+## Fleet 登录（先登录一次）
+
+```sh
+agf login                         # 默认打开 Fleet 网页授权
+agf login --method password       # 改用 Fleet 用户名/邮箱与隐藏密码
+agf login --method password --operator mango
+agf login --no-browser            # SSH/无桌面时显示地址，在另一台设备打开
+agf whoami                        # 向 Hub 验证当前身份
+agf logout                        # 撤销本机 CLI 登录，不退出网页
+```
+
+以上命令均支持 `--hub https://fleet.example.com`、`--config PATH`、`--json`。
+省略 Hub 时读取 runner.yaml 的 hub。浏览器方式显示 8 位确认码，5 分钟有效；在 Fleet
+网页登录后返回授权页，核对账号并输入终端确认码，点击“授权此终端”。网页登录和密码登录
+都使用现有 Fleet account/operator 身份；普通用户可登录，但 Agy 管理仍需管理员。
+
+本机登录态按规范化 Hub origin 隔离，默认目录为 `~/.config/agent-fleet/cli-auth/`，可用
+`AGF_AUTH_DIR` 显式选择另一个私有目录。只保存可撤销的 CLI 会话凭据及未完成授权秘密，
+不保存密码。POSIX 目录/文件要求 0700/0600；Windows 使用私有 NTFS DACL，拒绝重解析点、
+硬链接和非私有凭据文件。损坏或不支持的记录版本返回有界错误，不会悄悄覆盖。
+
+Agy 的 accounts/status/login/use 命令复用此登录态，命令结束不会退出 Fleet。未登录或
+会话失效时返回 `fleet_login_required`，提示 `agf login`，不会再次询问 Fleet 密码。
+Agy 的 `--operator` 仅校验当前 Fleet 邮箱或 user ID；用户名选择请放在 `agf login --method password`。
+`agf claude login`、`agf codex login`、`agf agy login` 仍分别处理原生提供商登录。
+
+浏览器授权前会原子保存 pending secret。Ctrl-C 或网络回执丢失后，重跑 `agf login` 恢复
+原请求；授权已完成时恢复同一个 session，不重复创建。过期/撤销返回
+`fleet_login_expired_run_again`，重新执行命令开启新流程。`agf logout` 同时取消 pending 授权，
+撤销已激活会话；网络结果未知时保留本地记录以便重试。切换账号成功后撤销旧 CLI 会话；
+若旧会话撤销结果未知，明确提示去网页账号设置处理。账号停用、改密、网页撤销对 CLI 同样生效。
+
+### Fleet CLI 授权 HTTP 契约
+
+所有 POST 使用配置的精确 `Origin` 和 JSON；HTTPS 生产入口、loopback HTTP 测试入口。
+runner/node/ingest/supervisor 凭据不接受为账号身份。页面和 API 均 `Cache-Control: no-store`。
+
+| 接口 | 请求 | 响应 |
+|---|---|---|
+| `GET /api/accounts/cli/authorize` | 无 | 独立授权 HTML；严格 CSP、禁止嵌入、无引用来源 |
+| `POST /api/accounts/cli/start` | `{"device_secret":"<32随机字节的43位base64url>"}` | `{"ok":true,"user_code":"ABCD-EFGH","expires_in":300,"interval":2,"verification_uri":"https://fleet.example.com/api/accounts/cli/authorize"}` |
+| `POST /api/accounts/cli/poll` | 同一 device_secret | `{"ok":true,"state":"pending"}` / `authorized`（附公开 user）/ `expired` / `revoked` |
+| `POST /api/accounts/cli/approve` | 已登录网页 Cookie + `{"user_code":"ABCD-EFGH","user_id":"<页面已确认身份>"}` | `{"ok":true,"state":"authorized"}` |
+| `POST /api/accounts/cli/cancel` | 同一 device_secret | `{"ok":true,"state":"revoked"}`；取消 pending 并撤销该 CLI session |
+
+客户端在 start 前生成并私密保存随机 secret；服务端只存 SHA256。pending secret 不可认证；
+approve 在同一 SQLite 写事务内复核网页 session、active user 和 user_id，再激活该 secret
+对应的标准 account session。poll 不生成/返回新 bearer token；authorized 时客户端使用
+已持有 secret 作为已有 Fleet session Cookie。这样 start/approve/poll 丢失回执均可恢复，
+重复批准不会复活已撤销的会话。浏览器 session 与 CLI session 独立。
+
+start 的同 secret 重放保留原确认码和期限；未知 poll、过期 grant 返回 expired；
+取消或会话已撤销返回 revoked。格式错误 400，未登录/混用节点凭据 401，Origin 错误 403，
+网页账号改变或已结束授权 409，无效/过期确认码 410，非 JSON 415，限流 429。
+错误不包含原 secret、凭据或数据库异常。start 每来源 10 次/15 分钟，approve 30 次/15 分钟，
+poll/cancel 各 600 次/15 分钟；最多保存 1000 条未过期 grant，新 start 清理过期记录。
+CLI 每 2 秒轮询，截止时间有界，临时网络错误可在期限内重试。
+
+数据库仅新增 accounts.db 的 `cli_auth_schema`（版本 1）和 `cli_auth_grants` 及索引，
+迁移在现有 BEGIN IMMEDIATE 中原子完成；旧账号、密码和 sessions 结构保留。
+未来版本/错误列结构拒绝启动且回滚该次迁移。旧后端回滚可继续识别已授权标准 session，
+但不提供新 CLI 授权 API。实施记录见 [Fleet 登录计划](superpowers/plans/2026-11-30-agf-login.md)。
+
 ## 登录、账号和使用
 
 | 命令 | 行为 |
@@ -37,6 +100,7 @@ Pi/ZCode/Hermes 可用 `agf run <family>` 和 `agf run <family> info`，未验�
 在已经安装 Fleet 客户端的本机终端执行：
 
 ```sh
+agf login
 agf agy login --profile second
 agf agy status --profile second
 # 在已注册项目目录中使用；也可显式传 --project <注册项目名>
@@ -45,7 +109,7 @@ agf agy use --profile second -- "检查当前项目的测试，并说明结果"
 
 Hub 地址和目标节点默认从本机 `~/.config/agent-fleet/runner.yaml` 的 `hub`、`machine` 读取；
 只读有界路由元数据，不打开该文件引用的节点凭据或 agent env_file。可用 `--hub`、`--machine`
-覆盖；`--operator` 是 Fleet 管理员邮箱，省略时交互输入，Fleet 密码始终隐藏输入。原生 Google
+覆盖；Fleet 身份来自先前的 `agf login`。原生 Google
 授权链接由用户手动打开，选择第二个 Google 账号，再把本次授权结果粘贴回终端隐藏输入。
 不自动打开浏览器、授权、导入默认凭据或调用模型；只有 `use` 显式执行任务。
 

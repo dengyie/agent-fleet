@@ -119,6 +119,8 @@ class AccountStore:
                 db.execute('DROP TABLE invitations')
                 db.execute('ALTER TABLE invitations_new RENAME TO invitations')
                 db.execute('CREATE INDEX IF NOT EXISTS invitations_email ON invitations(email)')
+            from hub.accounts.cli_grants import migrate
+            migrate(db)
         self.path.chmod(0o600)
         self.dummy_hash = generate_password_hash(secrets.token_urlsafe(32), method='scrypt')
 

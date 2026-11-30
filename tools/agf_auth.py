@@ -1,0 +1,199 @@
+"""User-initiated Fleet login, browser approval and reusable session lifecycle."""
+import json
+import secrets
+import sys
+import time
+import webbrowser
+
+from tools.agf_auth_store import AuthStore
+from tools.provider_accounts_cli import AccountCliError, ProviderAccountClient, private_input
+
+
+def _origin(ns):
+    if ns.hub:
+        return ProviderAccountClient(ns.hub).origin
+    from tools.agf import DEFAULT_CONFIG_PATH
+    import yaml
+    try:
+        with (ns.config or DEFAULT_CONFIG_PATH).expanduser().open('rb') as stream:
+            raw = stream.read(65537)
+        if len(raw) > 65536:
+            raise ValueError()
+        data = yaml.safe_load(raw.decode('utf-8'))
+        return ProviderAccountClient(data['hub']).origin
+    except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError):
+        raise AccountCliError('fleet_connection_required') from None
+
+
+def _client(origin, token=None):
+    client = ProviderAccountClient(origin, persistent=True)
+    if token:
+        name = '__Host-fleet_session' if client.origin.startswith('https:') else 'fleet_session'
+        client.cookie = name + '=' + token
+    return client
+
+
+def _user(client):
+    try:
+        value = client.request('/api/operator/session')['user']
+    except AccountCliError as exc:
+        if str(exc) == 'http_401':
+            raise AccountCliError('fleet_login_required') from None
+        raise
+    if (not isinstance(value.get('id'), str) or not 1 <= len(value['id']) <= 128
+            or not isinstance(value.get('email'), str) or not 1 <= len(value['email']) <= 254
+            or value.get('role') not in {'admin', 'user'}):
+        raise AccountCliError('invalid_response')
+    return {key: value[key] for key in ('id', 'email', 'role')}
+
+
+def authenticated_client(origin, *, expected_operator=None):
+    client = _client(origin)
+    with AuthStore(client.origin).reading() as cache:
+        token = cache.read().get('token')
+    if not token:
+        raise AccountCliError('fleet_login_required')
+    client = _client(client.origin, token)
+    user = _user(client)
+    if expected_operator is not None and expected_operator.lower() not in {user['id'], user['email'].lower()}:
+        raise AccountCliError('fleet_identity_mismatch')
+    return client, user
+
+
+def _revoke(origin, token):
+    if not token:
+        return
+    try:
+        _client(origin, token).request('/api/accounts/logout', {})
+    except AccountCliError as exc:
+        if str(exc) != 'http_401':
+            raise
+
+
+def _password(client, ns):
+    from tools.agf_agy import _input
+    identifier = ns.operator or _input('Fleet 用户名或邮箱: ')
+    password = private_input('Fleet 密码（隐藏输入）: ')
+    try:
+        client.request('/api/accounts/login', {'email': identifier, 'password': password})
+    finally:
+        password = None
+    return client.cookie.split('=', 1)[1], _user(client)
+
+
+def _browser(client, cache, record, ns):
+    if ns.operator:
+        raise AccountCliError('operator_requires_password_method')
+    token = record.get('pending') or secrets.token_urlsafe(32)
+    # Persist before the first request. Ctrl-C or response loss can be resumed.
+    record['pending'] = token
+    cache.write(record)
+    # If approval completed before interruption, recover even after grant TTL.
+    try:
+        return token, _user(_client(client.origin, token))
+    except AccountCliError as exc:
+        if str(exc) != 'fleet_login_required':
+            raise
+    try:
+        flow = client.request('/api/accounts/cli/start', {'device_secret': token})
+    except AccountCliError as exc:
+        if str(exc) == 'http_410':
+            record.pop('pending', None)
+            cache.write(record)
+            raise AccountCliError('fleet_login_expired_run_again') from None
+        raise
+    expected = client.origin + '/api/accounts/cli/authorize'
+    from re import fullmatch
+    if (flow.get('verification_uri') != expected or not isinstance(flow.get('user_code'), str)
+            or not fullmatch(r'[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}', flow['user_code'])
+            or type(flow.get('expires_in')) is not int or not 0 < flow['expires_in'] <= 300
+            or flow.get('interval') != 2):
+        raise AccountCliError('invalid_response')
+    print('Fleet 网页授权地址：' + expected, file=sys.stderr, flush=True)
+    print('确认码：' + flow['user_code'] + '（5 分钟内有效，请在网页输入）', file=sys.stderr, flush=True)
+    if not ns.no_browser:
+        try:
+            webbrowser.open(expected, new=2)
+        except (OSError, webbrowser.Error):
+            pass  # Printed URL remains usable on SSH/headless Windows.
+    deadline = time.monotonic() + flow['expires_in']
+    while time.monotonic() < deadline:
+        try:
+            result = client.request('/api/accounts/cli/poll', {'device_secret': token}, deadline=deadline)
+        except AccountCliError as exc:
+            if str(exc) not in {'transport_unknown', 'http_502', 'http_503', 'http_504'}:
+                raise
+        else:
+            if result.get('state') == 'authorized':
+                return token, _user(_client(client.origin, token))
+            if result.get('state') in {'expired', 'revoked'}:
+                record.pop('pending', None)
+                cache.write(record)
+                raise AccountCliError('fleet_login_expired_run_again')
+            if result.get('state') != 'pending':
+                raise AccountCliError('invalid_response')
+        time.sleep(min(2, max(0, deadline - time.monotonic())))
+    raise AccountCliError('fleet_login_wait_timeout')
+
+
+def run(ns):
+    try:
+        origin = _origin(ns)
+        if ns.command == 'whoami':
+            _, user = authenticated_client(origin)
+            result = {'ok': True, 'hub': origin, 'user': user}
+        else:
+            with AuthStore(origin).locked() as cache:
+                record = cache.read()
+                if ns.command == 'logout':
+                    if record.get('pending'):
+                        _client(origin).request('/api/accounts/cli/cancel', {'device_secret': record['pending']})
+                    _revoke(origin, record.get('token'))
+                    cache.write({'schema': 1, 'origin': origin})
+                    result = {'ok': True, 'hub': origin, 'state': 'signed_out'}
+                else:
+                    client = _client(origin)
+                    if ns.method == 'password':
+                        if ns.no_browser:
+                            raise AccountCliError('invalid_arguments')
+                        token, user = _password(client, ns)
+                    else:
+                        token, user = _browser(client, cache, record, ns)
+                    previous = record.get('token')
+                    pending = record.get('pending')
+                    try:
+                        cache.write({'schema': 1, 'origin': origin, 'token': token})
+                    except (AccountCliError, OSError, ValueError):
+                        # Browser pending state can recover the exact token.
+                        # Password login has no pending grant, so revoke an
+                        # unsaved credential instead of leaving it live.
+                        if ns.method == 'password':
+                            try:
+                                _revoke(origin, token)
+                            except AccountCliError:
+                                print('agf: 登录保存失败且撤销结果未知，请在网页账号设置中撤销该会话。', file=sys.stderr)
+                        raise
+                    try:
+                        if pending and pending != token:
+                            client.request('/api/accounts/cli/cancel', {'device_secret': pending})
+                        if previous and previous != token:
+                            _revoke(origin, previous)
+                    except AccountCliError:
+                        print('agf: 新登录已保存；旧 CLI 会话撤销结果未知，可在网页账号设置中撤销。', file=sys.stderr)
+                    result = {'ok': True, 'hub': origin, 'user': user}
+        if ns.json:
+            print(json.dumps(result, ensure_ascii=False), flush=True)
+        elif ns.command == 'logout':
+            print('agf: 已退出 Fleet CLI 登录。', flush=True)
+        else:
+            print('agf: 已登录 Fleet ' + json.dumps(result['user']['email'], ensure_ascii=False) + ' @ ' + origin, flush=True)
+        return 0
+    except (KeyboardInterrupt, EOFError):
+        print('agf: 登录等待已中断；重新执行 agf login 可恢复，agf logout 可撤销。', file=sys.stderr)
+        return 130
+    except (AccountCliError, OSError, ValueError) as exc:
+        code = str(exc) if isinstance(exc, AccountCliError) else 'fleet_login_failed'
+        print(json.dumps({'ok': False, 'error': code}), file=sys.stderr)
+        if code == 'fleet_login_required':
+            print('agf: 请先执行 agf login，或 agf login --method password。', file=sys.stderr)
+        return 1

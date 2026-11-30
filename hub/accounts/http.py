@@ -20,7 +20,7 @@ PUBLIC = {'accounts.options', 'accounts.code', 'accounts.register', 'accounts.lo
 # These handlers already enforce their own distinct machine credential domain.
 MACHINE_BLUEPRINTS = {'commands', 'platform_nodes'}
 # Only audited owner-scoped surfaces are available to ordinary accounts.
-USER_BLUEPRINTS = {'accounts', 'operator', 'platform_conversations', 'platform_artifacts', 'platform_muse'}
+USER_BLUEPRINTS = {'accounts', 'operator', 'platform_conversations', 'platform_artifacts', 'platform_muse', 'cli_accounts'}
 
 
 def store():
@@ -101,6 +101,8 @@ def init_accounts(app, config):
                       ACCOUNT_TURNSTILE_SITEKEY=turnstile_sitekey, ACCOUNT_TURNSTILE_SECRET=turnstile_secret)
     app.extensions['accounts'] = AccountStore(config.root / 'var' / 'accounts' / 'accounts.db')
     app.register_blueprint(bp)
+    from hub.accounts.cli_http import cli_bp
+    app.register_blueprint(cli_bp)
 
     @app.before_request
     def account_boundary():
@@ -120,6 +122,10 @@ def init_accounts(app, config):
                     fail('invalid_origin', '请求来源无效，请刷新页面后重试', 403)
                 if not request.is_json:
                     fail('invalid_json', '请求体必须是 JSON', 415)
+            if request.blueprint == 'cli_accounts':
+                from hub.accounts.cli_http import public_boundary
+                if public_boundary():
+                    return None
             if request.endpoint in PUBLIC:
                 if request.method == 'POST':
                     data = body()

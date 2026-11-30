@@ -12,6 +12,18 @@ from tools import agf, agf_agy
 from tools import provider_accounts_cli as accounts
 
 
+@pytest.fixture(autouse=True)
+def fleet_login(request):
+    if 'live' not in request.fixturenames:
+        return
+    from tools.agf_auth_store import AuthStore
+    origin = request.getfixturevalue('live')[0]
+    client = accounts.ProviderAccountClient(origin, persistent=True)
+    client.request('/api/accounts/login', {'email': EMAIL, 'password': PASSWORD})
+    with AuthStore(origin).locked() as cache:
+        cache.write({'schema': 1, 'origin': origin, 'token': client.cookie.split('=', 1)[1]})
+
+
 def invoke(live, monkeypatch, action, *extra):
     monkeypatch.setattr(getpass, 'getpass', lambda prompt: PASSWORD if 'Fleet' in prompt else CODE)
     return agf.main(['agy', action, '--hub', live[0], '--machine', 'fixture-mac',
@@ -259,3 +271,12 @@ def test_http_projection_accepts_four_bounded_unicode_events_without_relaxing_au
             client.request('/api/machines/mac/provider-accounts',projection=True)
     finally:
         server.shutdown();server.server_close();thread.join(timeout=3)
+
+
+def test_multiple_accounts_commands_reuse_one_fleet_login(live, monkeypatch, capsys):
+    monkeypatch.setattr(getpass, 'getpass', lambda _: pytest.fail('Fleet password requested'))
+    args = ['agy','accounts','--hub',live[0],'--machine','fixture-mac']
+    assert agf.main(args) == 0
+    assert agf.main(args) == 0
+    assert sum(path == '/api/accounts/login' for _,path,_ in live[3]) == 1
+    assert not any(path == '/api/accounts/logout' for _,path,_ in live[3])

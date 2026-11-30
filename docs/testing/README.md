@@ -558,3 +558,21 @@ python3 -m pytest tests/test_agf_provider_actions.py tests/test_agf_agy.py tests
 原生认证测试只启动独立 Python fixture；Agy 使用真实临时 HTTP/SQLite 和脚本化节点回执，
 覆盖并发同名账号、丢创建/登录/提交回执恢复、原账号保留、绑定账号执行任务与游标事件展示。
 不触发真实 Google/OAuth/模型。Mac/Windows 专项 CI 均包含新入口测试。
+
+
+## Fleet CLI 持久登录与网页设备授权
+
+契约：[Fleet 登录](../native-cli-api.md#fleet-登录先登录一次)。
+
+```sh
+python3 -m pytest tests/test_account_cli_login.py tests/test_agf_auth.py tests/test_agf_agy.py tests/test_provider_accounts_cli.py tests/test_account_http.py tests/test_agf_packaging.py -q
+FLEET_PLAYWRIGHT_MODULE=/path/to/node_modules/playwright python3 -m pytest tests/test_agf_auth.py::test_fleet_cli_browser_approval -q
+```
+
+真实 HTTP/SQLite 测试覆盖密码登录跨进程复用、一次浏览器批准一个 session、并发批准、
+确认身份切换、回执丢失/Ctrl-C 恢复、过期/未知/取消、grant GC 后撤销、权限撤销、
+原网页 session 保持、Origin/节点凭据隔离、限流、SQL 故障脱敏、旧库原子迁移及损坏/未来版本拒绝。
+所有测试设置隔离 AGF_AUTH_DIR，不读写操作者实际登录态。Windows/macOS CI 均执行
+`test_agf_auth.py` 的原生文件权限、硬链接/符号链接拒绝、并发锁与原子替换测试；
+真实浏览器用例由 Linux 带 Playwright 的全量发布门禁执行，Windows/macOS 未设置浏览器时跳过。
+测试不会运行原生 Agent、真实 Google OAuth 或模型任务。
