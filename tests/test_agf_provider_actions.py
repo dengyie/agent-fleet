@@ -51,10 +51,11 @@ def test_status_projects_native_auth_without_secrets(native, capsys, family):
 
 def test_native_login_uses_auth_subcommand_no_capture(native, monkeypatch):
     if os.name == 'nt':
-        pytest.skip('real ConPTY auth integration is covered by Windows terminal tests')
-    from tools.interactive.posix_terminal import PosixTerminalSession
+        from tools.interactive.windows_terminal import WindowsTerminalSession as Terminal
+    else:
+        from tools.interactive.posix_terminal import PosixTerminalSession as Terminal
     with open(os.devnull, 'rb') as source, open(os.devnull, 'wb') as sink:
-        terminal = PosixTerminalSession(stdin=source, stdout=sink)
+        terminal = Terminal(stdin=source, stdout=sink)
         assert provider.login('claude_code', terminal=terminal) == 0
     trace = json.loads(native.read_text())
     assert trace['argv'] == ['auth', 'login']
