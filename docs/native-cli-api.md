@@ -18,14 +18,17 @@ agf login                         # 默认打开 Fleet 网页授权
 agf login --method password       # 改用 Fleet 用户名/邮箱与隐藏密码
 agf login --method password --operator mango
 agf login --no-browser            # SSH/无桌面时显示地址，在另一台设备打开
+agf status                        # Fleet 多用户、节点账号与本机客户端详情
+agf status --json                 # 稳定机器可读 DTO
+agf status --user user@example.com # 过滤管理员可见的一个用户
 agf whoami                        # 向 Hub 验证当前身份
 agf logout                        # 撤销本机 CLI 登录，不退出网页
 ```
 
 以上命令均支持 `--hub https://fleet.example.com`、`--config PATH`、`--json`。
-省略 Hub 时读取 runner.yaml 的 hub。浏览器方式显示 8 位确认码，5 分钟有效；在 Fleet
-网页登录后返回授权页，核对账号并输入终端确认码，点击“授权此终端”。网页登录和密码登录
-都使用现有 Fleet account/operator 身份；普通用户可登录，但 Agy 管理仍需管理员。
+省略 Hub 时读取 runner.yaml 的 hub。浏览器方式打开一次 Fleet 授权页，5 分钟有效；在 Fleet
+网页登录后，授权页显示当前用户可用的账号图标，点击目标账号即可完成授权，不要求输入确认码。
+网页登录和密码登录都使用现有 Fleet account/operator 身份；普通用户可登录，但 Agy 管理仍需管理员。
 
 本机登录态按规范化 Hub origin 隔离，默认目录为 `~/.config/agent-fleet/cli-auth/`，可用
 `AGF_AUTH_DIR` 显式选择另一个私有目录。只保存可撤销的 CLI 会话凭据及未完成授权秘密，
@@ -50,10 +53,11 @@ runner/node/ingest/supervisor 凭据不接受为账号身份。页面和 API 均
 
 | 接口 | 请求 | 响应 |
 |---|---|---|
-| `GET /api/accounts/cli/authorize` | 无 | 独立授权 HTML；严格 CSP、禁止嵌入、无引用来源 |
-| `POST /api/accounts/cli/start` | `{"device_secret":"<32随机字节的43位base64url>"}` | `{"ok":true,"user_code":"ABCD-EFGH","expires_in":300,"interval":2,"verification_uri":"https://fleet.example.com/api/accounts/cli/authorize"}` |
+| `GET /api/accounts/cli/authorize?grant=<opaque-grant>` | 无 | 独立授权 HTML；严格 CSP、禁止嵌入、无引用来源 |
+| `POST /api/accounts/cli/start` | `{"device_secret":"<32随机字节的43位base64url>"}` | `{"ok":true,"expires_in":300,"interval":2,"verification_uri":"https://fleet.example.com/api/accounts/cli/authorize?grant=<opaque-grant>"}` |
+| `GET /api/accounts/cli/options?grant=<opaque-grant>` | 已登录网页 Cookie | `{"ok":true,"accounts":[{"id":"acct_...","email":"user@example.com","name":"User","role":"user"}]}` |
 | `POST /api/accounts/cli/poll` | 同一 device_secret | `{"ok":true,"state":"pending"}` / `authorized`（附公开 user）/ `expired` / `revoked` |
-| `POST /api/accounts/cli/approve` | 已登录网页 Cookie + `{"user_code":"ABCD-EFGH","user_id":"<页面已确认身份>"}` | `{"ok":true,"state":"authorized"}` |
+| `POST /api/accounts/cli/approve` | 已登录网页 Cookie + `{"grant":"<opaque-grant>","user_id":"<页面点击的身份>"}` | `{"ok":true,"state":"authorized"}` |
 | `POST /api/accounts/cli/cancel` | 同一 device_secret | `{"ok":true,"state":"revoked"}`；取消 pending 并撤销该 CLI session |
 
 客户端在 start 前生成并私密保存随机 secret；服务端只存 SHA256。pending secret 不可认证；
@@ -62,7 +66,7 @@ approve 在同一 SQLite 写事务内复核网页 session、active user 和 user
 已持有 secret 作为已有 Fleet session Cookie。这样 start/approve/poll 丢失回执均可恢复，
 重复批准不会复活已撤销的会话。浏览器 session 与 CLI session 独立。
 
-start 的同 secret 重放保留原确认码和期限；未知 poll、过期 grant 返回 expired；
+start 的同 secret 重放保留原 grant 和期限；未知 poll、过期 grant 返回 expired；
 取消或会话已撤销返回 revoked。格式错误 400，未登录/混用节点凭据 401，Origin 错误 403，
 网页账号改变或已结束授权 409，无效/过期确认码 410，非 JSON 415，限流 429。
 错误不包含原 secret、凭据或数据库异常。start 每来源 10 次/15 分钟，approve 30 次/15 分钟，
@@ -145,6 +149,7 @@ agf codex  [Fleet options] [--] [Codex options]
 agf agy    [Fleet options] [--] [AGY options]
 agf run <family> [Fleet options] [--] [provider options]
 agf doctor [--config PATH] [--json]
+agf status [--hub URL] [--config PATH] [--machine NAME] [--user ID_OR_EMAIL] [--json]
 agf session show <session-id> [--config PATH] [--json]
 agf session stop <session-id> [--config PATH] [--json]
 ```
@@ -309,6 +314,11 @@ checkpoint 写入失败后重读仍由原事件 ID 与 Hub receipt 去重。超�
 `pending_upload`，后续现有 replay 仅上传保存事件，不重新启动 Agent。
 
 ## 诊断、停止与恢复
+
+`agf status` 只读汇总 Fleet 登录身份、多用户目录、目标节点 provider account、客户端版本与
+常驻进程回执。它不会打开浏览器、提示密码、启动 Agent、读取节点凭据或发起 provider login。
+未登录时仍返回 `fleet.state=signed_out`；`--user` 按公开 ID/邮箱筛选用户。返回 DTO 只保留
+账号名称、状态、版本和时间等公开字段，不含 token、密码、credential、命令行或本地路径。
 
 `agf doctor` 只读检查配置、cwd 注册、命令是否可解析、终端能力、原生目录、spool key
 权限和客户端回执文件。回执文件“存在”不代表进程存活；诊断不启动 Agent、不登录、

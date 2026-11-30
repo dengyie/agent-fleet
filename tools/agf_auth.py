@@ -84,6 +84,18 @@ def _password(client, ns):
 def _browser(client, cache, record, ns):
     if ns.operator:
         raise AccountCliError('operator_requires_password_method')
+    # A valid cached Fleet session is authoritative.  A stale pending grant
+    # can remain after a lost response or an interrupted older client; it must
+    # never force a second browser flow or replace the working session.
+    cached = record.get('token')
+    if cached:
+        try:
+            return cached, _user(_client(client.origin, cached))
+        except AccountCliError as exc:
+            if str(exc) != 'fleet_login_required':
+                raise
+            record.pop('token', None)
+            cache.write(record)
     token = record.get('pending') or secrets.token_urlsafe(32)
     # Persist before the first request. Ctrl-C or response loss can be resumed.
     record['pending'] = token
@@ -103,17 +115,19 @@ def _browser(client, cache, record, ns):
             raise AccountCliError('fleet_login_expired_run_again') from None
         raise
     expected = client.origin + '/api/accounts/cli/authorize'
-    from re import fullmatch
-    if (flow.get('verification_uri') != expected or not isinstance(flow.get('user_code'), str)
-            or not fullmatch(r'[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}', flow['user_code'])
+    if (not isinstance(flow.get('verification_uri'), str)
+            or not flow['verification_uri'].startswith(expected + '?grant=')
+            or len(flow['verification_uri']) > len(expected) + 32
             or type(flow.get('expires_in')) is not int or not 0 < flow['expires_in'] <= 300
             or flow.get('interval') != 2):
         raise AccountCliError('invalid_response')
-    print('Fleet 网页授权地址：' + expected, file=sys.stderr, flush=True)
-    print('确认码：' + flow['user_code'] + '（5 分钟内有效，请在网页输入）', file=sys.stderr, flush=True)
+    print('Fleet 网页授权地址：' + flow['verification_uri'], file=sys.stderr, flush=True)
     if not ns.no_browser:
         try:
-            webbrowser.open(expected, new=2)
+            # Open the opaque grant URL directly. The authorize page cannot
+            # render account choices without its grant and must never fall
+            # back to a second page or a confirmation-code prompt.
+            webbrowser.open(flow['verification_uri'], new=2)
         except (OSError, webbrowser.Error):
             pass  # Printed URL remains usable on SSH/headless Windows.
     deadline = time.monotonic() + flow['expires_in']

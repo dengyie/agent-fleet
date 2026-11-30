@@ -13,6 +13,9 @@ def test_browser_grant_creates_independent_revocable_session(account_app):
     assert start.status_code == 200
     code = start.json['user_code']
     assert post(device, 'cli/poll', {'device_secret': secret}).json['state'] == 'pending'
+    options = browser.get('/api/accounts/cli/options?grant=' + code, base_url=ORIGIN)
+    assert options.status_code == 200 and options.json['accounts'][0]['email'] == 'cli@example.test'
+    assert 'password' not in options.text and secret not in options.text
     assert post(browser, 'cli/approve', {'user_code': code, 'user_id': user['id']}).status_code == 200
     assert post(device, 'cli/poll', {'device_secret': secret}).json['user'] == user
     assert app.extensions['accounts'].identity(secret) == user
@@ -172,6 +175,22 @@ def test_browser_account_switch_between_display_and_approval_fails(account_app):
     assert response.status_code == 409 and response.json['error'] == 'account_changed'
     assert app.extensions['accounts'].identity(secret) is None
     assert post(browser, 'cli/approve', {'user_code': code, 'user_id': other['id']}).status_code == 200
+
+
+def test_admin_can_choose_one_visible_account_without_exposing_credentials(account_app):
+    app, mail = account_app
+    app.extensions['accounts'].bootstrap_admin('admin@example.test', PASSWORD)
+    browser, device = app.test_client(), app.test_client()
+    assert post(browser, 'login', {'email': 'admin@example.test', 'password': PASSWORD}).status_code == 200
+    person = signup(device, mail, 'person@example.test').json['user']
+    secret = secrets.token_urlsafe(32)
+    grant_response = post(app.test_client(), 'cli/start', {'device_secret': secret})
+    code = grant_response.json['grant']
+    options = browser.get('/api/accounts/cli/options?grant=' + code, base_url=ORIGIN)
+    assert options.status_code == 200
+    assert {row['id'] for row in options.json['accounts']} >= {person['id']}
+    assert all(set(row) <= {'id', 'email', 'name', 'role'} for row in options.json['accounts'])
+    assert post(browser, 'cli/approve', {'grant': code, 'user_id': person['id']}).status_code == 200
 
 
 def test_expired_grant_gc_does_not_block_cancel_of_activated_session(account_app):

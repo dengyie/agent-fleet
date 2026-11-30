@@ -69,6 +69,29 @@ def test_password_persists_across_process_and_logout_only_cli(auth_server, monke
     assert 'agf login' in capsys.readouterr().err
 
 
+def test_login_reuses_valid_token_even_with_stale_pending(auth_server, monkeypatch, capsys):
+    origin, app = auth_server
+    password_login(origin, monkeypatch, capsys)
+    with AuthStore(origin).locked() as cache:
+        record = cache.read()
+        token = record['token']
+        cache.write({**record, 'pending': secrets.token_urlsafe(32)})
+
+    original = ProviderAccountClient.request
+    def no_new_grant(self, path, body=None, **kwargs):
+        if path == '/api/accounts/cli/start':
+            pytest.fail('valid Fleet CLI token must not start a browser grant')
+        return original(self, path, body, **kwargs)
+
+    monkeypatch.setattr(ProviderAccountClient, 'request', no_new_grant)
+    monkeypatch.setattr(agf_auth.webbrowser, 'open', lambda *args, **kwargs: pytest.fail('browser reopened'))
+    assert agf.main(['login', '--hub', origin, '--json']) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result['user']['email'] == EMAIL
+    with AuthStore(origin).locked() as cache:
+        assert cache.read() == {'schema': 1, 'origin': origin, 'token': token}
+
+
 def test_unauthenticated_agy_never_prompts(monkeypatch, capsys):
     monkeypatch.setattr(getpass, 'getpass', lambda _: pytest.fail('password prompt'))
     monkeypatch.setattr('tools.agf_agy._input', lambda _: pytest.fail('email prompt'))
@@ -95,7 +118,7 @@ def test_browser_login_approval_response_loss_and_resume(auth_server, monkeypatc
     assert app.extensions['accounts'].identity(pending)
     monkeypatch.setattr(agf_auth.webbrowser, 'open', lambda *a, **kw: pytest.fail('already approved'))
     assert agf.main(['login', '--hub', origin, '--json']) == 0
-    assert len(opened) == 1 and '?' not in opened[0]
+    assert len(opened) == 1 and '?grant=' in opened[0]
     with AuthStore(origin).locked() as cache:
         assert cache.read()['token'] == pending and 'pending' not in cache.read()
     output = capsys.readouterr()
