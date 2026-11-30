@@ -152,7 +152,7 @@ def test_real_wrapper_help_outside_checkout(tmp_path):
     env = dict(os.environ)
     env.pop('PYTHONPATH', None)
     result = subprocess.run([sys.executable, '-X', 'utf8', str(WRAPPERS / 'agf'), '--help'],
-                            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=20, check=False)
+                            cwd=tmp_path, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=20, check=False)
     assert result.returncode == 0, result.stderr
     assert 'usage: agf' in (result.stdout or '') + (result.stderr or '')
 
