@@ -59,8 +59,9 @@ def test_password_persists_across_process_and_logout_only_cli(auth_server, monke
     assert PASSWORD not in json.dumps(state)
     monkeypatch.setattr(getpass, 'getpass', lambda _: pytest.fail('must reuse login'))
     result = subprocess.run([sys.executable, str(ROOT/'tools/agf.py'), 'whoami', '--hub', origin, '--json'],
-                            capture_output=True, text=True, timeout=15)
+                            capture_output=True, encoding='utf-8', timeout=15)
     assert result.returncode == 0 and json.loads(result.stdout)['user']['email'] == EMAIL
+    assert json.loads(result.stdout)['user']['name'] == state['accounts'][0]['user']['name']
     assert state['token'] not in result.stdout + result.stderr
     assert agf.main(['logout', '--hub', origin, '--json']) == 0
     assert app.extensions['accounts'].identity(state['token']) is None
@@ -218,7 +219,7 @@ def test_fleet_cli_browser_approval(auth_server):
     client = ProviderAccountClient(origin)
     flow = client.request('/api/accounts/cli/start', {'device_secret': secret})
     result = subprocess.run(['node', str(ROOT/'tests/fixtures/frontend/cli_login_browser.cjs'), origin, flow['user_code']],
-                            capture_output=True, text=True, timeout=45)
+                            capture_output=True, encoding='utf-8', timeout=45)
     assert result.returncode == 0, result.stdout + result.stderr
     assert client.request('/api/accounts/cli/poll', {'device_secret': secret})['state'] == 'authorized'
 
