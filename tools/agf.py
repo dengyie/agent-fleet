@@ -71,7 +71,7 @@ class _Parser(argparse.ArgumentParser):
         split = raw.index('--') if '--' in raw else len(raw)
         parsed = super().parse_args(raw[:split], namespace)
         parsed.provider_args = raw[split + 1:] if split < len(raw) else []
-        if parsed.command in {'doctor', 'session'}:
+        if parsed.command in {'doctor', 'session', 'login', 'logout', 'whoami'}:
             if split < len(raw):
                 raise CliError('invalid_arguments')
             return parsed
@@ -118,11 +118,20 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument('--account', help='已有 Agy account_id；与 --profile 互斥')
         command.add_argument('--hub', help='Fleet HTTPS 地址；默认读取本机 runner.yaml 的 hub')
         command.add_argument('--machine', help='目标节点；默认读取本机 runner.yaml 的 machine')
-        command.add_argument('--operator', help='Fleet 管理员邮箱；省略时交互输入')
+        command.add_argument('--operator', help='校验已登录 Fleet 邮箱；请先执行 agf login')
         command.add_argument('--client-token', help='响应丢失时用原 token 和原参数恢复')
         command.add_argument('--login-command-id', help='取消 Agy 授权时的原 command_id')
         command.add_argument('--device-auth', action='store_true', help='Codex 设备码登录')
         command.add_argument('--detach', action='store_true', help='Agy 任务受理后返回；默认等待任务结果')
+    for action in ('login', 'logout', 'whoami'):
+        auth = sub.add_parser(action, help='Fleet 账号登录、退出或查看当前身份')
+        auth.add_argument('--hub', help='Fleet HTTPS origin；默认读取 runner.yaml')
+        auth.add_argument('--config', type=Path, default=None)
+        auth.add_argument('--json', action='store_true')
+        if action == 'login':
+            auth.add_argument('--method', choices=('browser', 'password'), default='browser', help='默认使用浏览器授权')
+            auth.add_argument('--operator', help='密码登录时的 Fleet 用户名或邮箱')
+            auth.add_argument('--no-browser', action='store_true', help='显示授权地址，在另一台设备浏览器打开')
     doctor = sub.add_parser('doctor', help='read-only readiness checks without starting an Agent')
     doctor.add_argument('--config', type=Path, default=DEFAULT_CONFIG_PATH)
     doctor.add_argument('--json', action='store_true')
@@ -389,6 +398,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     as_json = '--json' in (raw[:raw.index('--')] if '--' in raw else raw)
     try:
         ns = build_parser().parse_args(raw)
+        if ns.command in {'login', 'logout', 'whoami'}:
+            from tools.agf_auth import run
+            return run(ns)
         if ns.command == 'doctor':
             return _doctor(ns)
         if ns.command == 'session':

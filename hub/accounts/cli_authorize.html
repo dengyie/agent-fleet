@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登录 Fleet CLI · Agent Fleet</title>
+<style nonce="{{nonce}}">
+:root { color-scheme: light dark; font: 16px/1.6 system-ui, sans-serif; }
+body { margin: 0; background: light-dark(#f6f7f9,#16181c); color: light-dark(#232830,#eef0f4); }
+main { max-width: 460px; margin: 8vh auto; padding: 32px; background: light-dark(white,#21252b); border: 1px solid light-dark(#ddd,#444); border-radius: 16px; }
+h1 { font-size: 26px; margin: 0 0 16px; } label { display:block; margin:24px 0 8px; }
+input { box-sizing: border-box; width: 100%; padding: 14px; font: 24px monospace; letter-spacing: .12em; border: 1px solid #888; border-radius: 8px; text-transform:uppercase; }
+button, a { font: inherit; } button { cursor:pointer; padding:10px 18px; border-radius:8px; border:1px solid #888; margin:16px 8px 0 0; }
+button:disabled { opacity:.5; cursor:default; } a { color:light-dark(#2159b7,#9bbfff); }
+#approve { background:#285ec4; color:white; border-color:#285ec4; } #message { min-height:3em; overflow-wrap:anywhere; }
+@media(max-width:520px) { main { margin:24px 16px; padding:24px; } }
+</style>
+<main>
+<p>Agent Fleet</p><h1>登录 Fleet CLI</h1>
+<p>仅授权你刚刚执行 <code>agf login</code> 的终端。CLI 将以你的 Fleet 身份访问服务，可随时在账号设置中撤销。</p>
+<p id="identity">正在检查网页登录状态…</p>
+<p><a href="/login" target="_blank" rel="noopener noreferrer">打开 Fleet 网页登录</a> · 登录完成后返回此页。</p>
+<button id="refresh" type="button">刷新登录状态</button>
+<form id="authorization">
+<label for="code">输入你自己终端显示的确认码</label>
+<input id="code" name="code" maxlength="9" pattern="[A-Za-z2-9]{4}-?[A-Za-z2-9]{4}" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="ABCD-EFGH" required>
+<button id="approve" type="submit" disabled>授权此终端</button>
+</form>
+<p id="message" role="status" aria-live="polite"></p>
+</main>
+<script nonce="{{nonce}}">
+'use strict';
+const identity = document.getElementById('identity');
+const approve = document.getElementById('approve');
+const message = document.getElementById('message');
+let expectedUser = null, finished = false, busy = false;
+async function currentUser() {
+  const response = await fetch('/api/operator/session', {cache:'no-store', redirect:'error'});
+  if (!response.ok) throw new Error('signed_out');
+  const result = await response.json();
+  if (!result.authenticated || !result.user?.id) throw new Error('signed_out');
+  return result.user;
+}
+async function refresh() {
+  if (busy || finished) return;
+  approve.disabled = true; expectedUser = null;
+  try {
+    const user = await currentUser();
+    expectedUser = user.id;
+    identity.textContent = '当前 Fleet 账号：' + user.email;
+    approve.disabled = false;
+  } catch (_) { identity.textContent = '请先在 Fleet 网页登录，再返回此页刷新。'; }
+}
+document.getElementById('refresh').onclick = refresh;
+window.addEventListener('focus', refresh);
+document.getElementById('authorization').onsubmit = async event => {
+  event.preventDefault();
+  if (!expectedUser || busy || finished) return;
+  busy = true; approve.disabled = true;
+  try {
+    const user = await currentUser();
+    if (user.id !== expectedUser) {
+      message.textContent = '网页账号已改变，请刷新身份并重新确认。'; expectedUser = null; return;
+    }
+    const response = await fetch('/api/accounts/cli/approve', {method:'POST', redirect:'error',
+      headers:{'Content-Type':'application/json'}, body:JSON.stringify({user_code:document.getElementById('code').value.trim(), user_id:expectedUser})});
+    if (!response.ok) {
+      message.textContent = response.status === 401 ? '请先登录并刷新身份。' : response.status === 429 ? '请求过多，请稍后重试。' : '确认码无效、已过期或已撤销，请回到终端重新执行 agf login。';
+      return;
+    }
+    finished = true;
+    document.getElementById('code').disabled = true;
+    message.textContent = '已授权，请返回终端。此页面可以关闭。';
+  } catch (_) { message.textContent = '暂时无法确认结果，可以使用同一确认码重试。'; }
+  finally { busy = false; approve.disabled = finished || !expectedUser; }
+};
+refresh();
+</script>
+</html>

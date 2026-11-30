@@ -252,16 +252,11 @@ def run(ns):
     try:
         _validate(ns)
         hub, machine, project = _configuration(ns)
-        # Validate origin before prompting for any operator identity/secret.
-        client = accounts.ProviderAccountClient(hub)
-        operator = ns.operator or _input('Fleet 管理员邮箱: ')
-        if not isinstance(operator, str) or not 1 <= len(operator) <= 254 or any(ord(c) < 33 for c in operator):
-            raise ValueError()
-        password = accounts.private_input('Fleet 管理员密码（隐藏输入）: ')
-        try:
-            client.authenticate(operator, password)
-        finally:
-            password = None
+        from tools.agf_auth import authenticated_client
+        client, user = authenticated_client(hub, expected_operator=ns.operator)
+        if user['role'] != 'admin':
+            raise accounts.AccountCliError('administrator_required')
+        operator = user['id']
         if ns.action == 'accounts' or ns.action == 'status' and not (ns.profile or ns.account):
             _emit({'ok': True, 'accounts': [_public(row) for row in _list(client, machine)]})
             return 0
@@ -292,7 +287,10 @@ def run(ns):
     except (accounts.AccountCliError, ValueError, OSError) as exc:
         code = str(exc) if isinstance(exc, accounts.AccountCliError) else 'invalid_arguments'
         _emit({'ok': False, 'error': code})
-        print('agf: 用原参数和 client_token 恢复结果；不要因回执未知而重复发起。', file=sys.stderr)
+        if code == 'fleet_login_required':
+            print('agf: 请先执行 agf login；账号密码登录可用 agf login --method password。', file=sys.stderr)
+        else:
+            print('agf: 用原参数和 client_token 恢复结果；不要因回执未知而重复发起。', file=sys.stderr)
         return 1
     finally:
         if client is not None:
