@@ -105,6 +105,7 @@ class ReleaseLayoutTests(unittest.TestCase):
                         'assets/views/session-search.js', 'assets/views/usage.js'})
         allowed.update({'assets/views/agent-chat.js', 'assets/views/conversation-target.js',
                         'assets/views/sessions.js', 'assets/views/agent-chat/dom.js',
+                        'assets/views/agent-chat/launch-guide.js',
                         'assets/views/agent-chat/paths.js', 'assets/views/agent-chat/state.js',
                         'assets/views/agent-chat/directory.js',
                         'assets/views/agent-chat/service.js', 'assets/views/agent-chat/live.js',
