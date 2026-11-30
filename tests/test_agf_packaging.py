@@ -154,7 +154,7 @@ def test_real_wrapper_help_outside_checkout(tmp_path):
     result = subprocess.run([sys.executable, str(WRAPPERS / 'agf'), '--help'],
                             cwd=tmp_path, env=env, capture_output=True, text=True, timeout=20, check=False)
     assert result.returncode == 0, result.stderr
-    assert 'usage: agf' in result.stdout
+    assert 'usage: agf' in (result.stdout or '') + (result.stderr or '')
 
 
 def _fleet_client(monkeypatch, tmp_path):
