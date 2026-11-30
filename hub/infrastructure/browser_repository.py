@@ -3,17 +3,19 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import math
 import secrets
 import sqlite3
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 from platform_schema import validate_id, validate_owner_id
 
-from hub.domain.browser_submit import APPROVAL_TTL_S, submit_selector, utc_timestamp, opaque_browser_id
+from fleet_core.browser_submit import APPROVAL_TTL_S, submit_selector, utc_timestamp, opaque_browser_id
+from hub.infrastructure.sqlite import connect as sqlite_connect
 
 
 class BrowserRepositoryError(RuntimeError):
@@ -31,6 +33,8 @@ _APPROVAL_TTL_S = APPROVAL_TTL_S
 _MAX_ACTIVE_APPROVALS_PER_SESSION = 4
 _MAX_ACTIVE_APPROVALS_PER_RUN = 16
 _MAX_APPROVALS_PER_WORKSPACE_HOUR = 64
+_STALE_NODE_AFTER_S = 300
+_STALE_SESSION_BATCH = 128
 
 
 def _bounded(value: Any, field: str, limit: int = 128) -> str:
@@ -51,10 +55,8 @@ class BrowserRepository:
         self.approval_id_factory = approval_id_factory
 
     def _connect(self):
-        conn = sqlite3.connect(str(self.db_path), timeout=10, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys=ON")
-        return conn
+        # 该库历史上未切换 WAL；保持原日志模式。
+        return sqlite_connect(self.db_path, timeout=10, wal=False)
 
     def init(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -79,6 +81,8 @@ class BrowserRepository:
                     ON browser_sessions(owner_id, updated_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_browser_sessions_run
                     ON browser_sessions(owner_id, run_id, state);
+                CREATE INDEX IF NOT EXISTS idx_browser_sessions_node_state
+                    ON browser_sessions(owner_id, node_id, state, updated_at);
                 CREATE TABLE IF NOT EXISTS browser_artifact_tickets (
                     ticket_id TEXT PRIMARY KEY,
                     token_digest BLOB NOT NULL,
@@ -282,6 +286,63 @@ class BrowserRepository:
                 except sqlite3.Error:
                     pass
             raise BrowserRepositoryError("browser_store") from None
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def reconcile_stale_sessions(self, *, now: float | None = None,
+                                 limit: int = _STALE_SESSION_BATCH) -> int:
+        """Fence sessions whose enabled Node has missed its heartbeat.
+
+        This records an indeterminate remote state only. It neither claims the
+        browser process exited nor queues/replays any command.
+        """
+        if type(limit) is not int or not 1 <= limit <= _STALE_SESSION_BATCH:
+            raise BrowserRepositoryError("invalid_reconciliation_limit")
+        try:
+            timestamp = float(self.clock() if now is None else now)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise BrowserRepositoryError("invalid_reconciliation_time") from exc
+        if not math.isfinite(timestamp):
+            raise BrowserRepositoryError("invalid_reconciliation_time")
+        cutoff = timestamp - _STALE_NODE_AFTER_S
+        conn = None
+        try:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            node_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(nodes)")
+            }
+            if not {"owner_id", "node_id", "enabled", "last_seen_at"} <= node_columns:
+                conn.execute("COMMIT")
+                return 0
+            candidates = conn.execute(
+                "SELECT s.session_id FROM browser_sessions AS s "
+                "JOIN nodes AS n ON n.owner_id=s.owner_id AND n.node_id=s.node_id "
+                "WHERE n.enabled=1 AND n.last_seen_at IS NOT NULL AND n.last_seen_at<? "
+                "AND s.state IN ('open','closing') "
+                "ORDER BY n.last_seen_at ASC,s.updated_at ASC,s.session_id ASC LIMIT ?",
+                (cutoff, limit),
+            ).fetchall()
+            if not candidates:
+                conn.execute("COMMIT")
+                return 0
+            session_ids = [row["session_id"] for row in candidates]
+            placeholders = ",".join("?" for _ in session_ids)
+            cursor = conn.execute(
+                f"UPDATE browser_sessions SET state='unknown',updated_at=? "
+                f"WHERE state IN ('open','closing') AND session_id IN ({placeholders})",
+                (timestamp, *session_ids),
+            )
+            conn.execute("COMMIT")
+            return cursor.rowcount
+        except sqlite3.Error as exc:
+            if conn is not None:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            raise BrowserRepositoryError("browser_store") from exc
         finally:
             if conn is not None:
                 conn.close()

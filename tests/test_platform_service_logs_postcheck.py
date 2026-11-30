@@ -1,11 +1,12 @@
 from pathlib import Path
+import json
 import sqlite3
 
 import pytest
 
 from hub.bootstrap import create_app
 from hub.config import FleetConfig
-from hub.domain.platform_command import PlatformCommand
+from fleet_core.platform_command import PlatformCommand
 from tools.platform.journal import NodeJournal
 from tools.platform.node_client import NodeClient
 from tools.platform.node_executor import NodeToolExecutor
@@ -31,7 +32,7 @@ class _Transport:
         return response.status_code, response.get_json()
 
 
-def _unknown_logs(app, *, command_id="logs-1"):
+def _unknown_logs(app, *, command_id="logs-1", native=False):
     repo = app.extensions["fleet"]["platform_repository"]
     commands = app.extensions["fleet"]["platform_commands"]
     repo.upsert_node(OWNER, {"node_id": "node-a", "label": "A"})
@@ -42,19 +43,36 @@ def _unknown_logs(app, *, command_id="logs-1"):
         "allowed_actions": ["inspect"],
     })
     service = health.repository.get_service(OWNER, "api")
+    arguments = {
+        "window_s": 60, "max_bytes": 1024, "adapter": service["adapter"],
+        "target_alias": service["target_alias"], "service_version": service["version"],
+    }
+    arguments.update({"action": "logs"} if native else {"service_id": "api"})
     command = PlatformCommand.create(
         command_id=command_id, target_node="node-a", owner_id=OWNER,
-        action="tool.service.read_logs", resource_id="workspace",
-        arguments={
-            "service_id": "api", "window_s": 60, "max_bytes": 1024,
-            "adapter": service["adapter"], "target_alias": service["target_alias"],
-            "service_version": service["version"],
-        },
+        action="service.logs" if native else "tool.service.read_logs",
+        resource_id="api" if native else "workspace", arguments=arguments,
         retry_class="read_only", expires_at=9_999_999_999,
     )
     commands.enqueue(command, idempotency_key=command_id)
     commands.mark_unknown(command_id, reason="receipt_timeout")
     return commands, service
+
+
+def test_native_service_log_postcheck_uses_original_service_identity_without_replay(tmp_path):
+    app = _app(tmp_path)
+    commands, _ = _unknown_logs(app, native=True)
+    client = app.test_client()
+    requested = client.post('/api/platform/v1/commands/logs-1/postcheck')
+    assert requested.status_code == 202
+    check_id = requested.get_json()['postcheck']['check_command_id']
+    node = _node(app, tmp_path, lambda _: {'text': 'current-log-evidence'})
+    assert node.poll_once()['commands'] == 1
+    result = client.get('/api/platform/v1/commands/logs-1/postcheck').get_json()['postcheck']
+    assert result['state'] == 'matched' and result['result']['text'] == 'current-log-evidence'
+    assert commands.get('logs-1')['status'] == 'unknown'
+    assert client.post('/api/platform/v1/commands/logs-1/postcheck').get_json()['postcheck']['check_command_id'] == check_id
+    assert node.poll_once()['commands'] == 0
 
 
 def _node(app, tmp_path, reader):
@@ -129,6 +147,27 @@ def test_service_logs_postcheck_truncates_multibyte_payload_to_byte_limit(tmp_pa
     payload = result.get_json()["postcheck"]["result"]
     assert payload["truncated"] is True
     assert len(payload["text"].encode("utf-8")) <= 1024
+
+
+@pytest.mark.parametrize('text', ['x', '日志', '🙂', '\n"\\'])
+def test_service_logs_receipt_includes_envelope_in_json_limit(tmp_path, text):
+    from tools.platform.node_executor import SERVICE_LOGS_POSTCHECK_ACTION
+    from hub.infrastructure.command_repository import CommandRepository
+
+    command = PlatformCommand.create(command_id='large-logs', target_node='node-a',
+        action=SERVICE_LOGS_POSTCHECK_ACTION, resource_id='workspace', retry_class='read_only',
+        expires_at=9_999_999_999, arguments={'adapter': 'systemd', 'target_alias': 'api.service',
+            'service_version': 1, 'action': 'logs', 'window_s': 60, 'max_bytes': 65536})
+    repository = CommandRepository(tmp_path / 'commands.db')
+    repository.init()
+    repository.enqueue(command)
+    repository.claim_for_node('node-a', 'worker')
+    result = NodeToolExecutor(None, log_reader=lambda _: {'text': text * 80000})(command.as_dict())
+    assert len(json.dumps(result, sort_keys=True, separators=(',', ':')).encode()) <= 65536
+    assert result['result']['truncated'] is True
+    assert result['result']['text'] and (text * 80000).startswith(result['result']['text'])
+    saved = repository.record_receipt(command.command_id, 'succeeded', result=result, worker_id='worker')
+    assert saved['result'] == result
 
 
 def test_service_logs_postcheck_rejects_forged_envelope_and_keeps_unknown(tmp_path):

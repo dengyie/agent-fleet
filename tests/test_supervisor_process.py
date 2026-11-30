@@ -167,10 +167,6 @@ class FakeOps(sup_mod.GroupOps):
         proc.alive = False
         return proc.exit_code if proc.exit_code is not None else 0
 
-    def group_id(self, proc):
-        # mirrors POSIX: internally the leader pid (never used for the manifest)
-        return f"grp_{proc.pid}"
-
     def group_alive(self, proc):
         if getattr(proc, "alive_unknown", False):
             raise RuntimeError("liveness unknown")
@@ -225,6 +221,41 @@ class FakeOps(sup_mod.GroupOps):
         if handle.stdio:
             return "line" if delivered else "timeout"
         return "timeout"
+
+
+class WindowsTaskkillOps(FakeOps):
+    """Windows taskkill model with independently observable tree liveness."""
+
+    def __init__(self, *, force_removes_tree):
+        super().__init__(platform="windows")
+        self.force_removes_tree = force_removes_tree
+        self.taskkill_calls = []
+        self.close_calls = 0
+        self.events = []
+
+    def group_alive(self, proc):
+        self.events.append("liveness")
+        return super().group_alive(proc)
+
+    def group_terminate(self, proc, sig):
+        if sig != signal.SIGTERM:
+            return False
+        self.events.append("graceful")
+        self.taskkill_calls.append((proc.pid, False))
+        return False  # taskkill /T returned nonzero during graceful stop
+
+    def group_kill(self, proc, sig):
+        if sig != signal.SIGKILL:
+            return False
+        self.events.append("forced")
+        self.taskkill_calls.append((proc.pid, True))
+        if self.force_removes_tree:
+            proc.alive = False
+            proc.exit_code = -sig
+        return True  # taskkill /T /F returned zero
+
+    def close(self, proc):
+        self.close_calls += 1
 
 
 # --------------------------------------------------------------------------- #
@@ -317,7 +348,8 @@ class SupervisorTests(unittest.TestCase):
             set(sup_mod.CONTROL_ACTIONS),
             {"pause_session", "resume_session", "terminate_session",
              "quarantine_session", "cancel_attempt", "adopt", "detach",
-             "append_user_turn", "apply_local_profile"},
+             "append_user_turn", "apply_local_profile", "configure_model", "answer_native_request",
+             "manage_provider_account"},
         )
 
     def test_append_user_turn_never_spawns_sibling(self):
@@ -827,7 +859,15 @@ class SupervisorTests(unittest.TestCase):
 
         native = self._native_jsonl()
         ops = RecordingPosix(platform="darwin")
-        with mock.patch.object(sup_mod.subprocess, "Popen", _FakePopen):
+        original_popen = sup_mod.subprocess.Popen
+
+        def spawn(argv, **kwargs):
+            # Process-identity probes can also use Popen (e.g. macOS ps).
+            # Only the inert provider spawn belongs to this assertion.
+            return (_FakePopen(argv, **kwargs) if argv[0] == '/opt/codex'
+                    else original_popen(argv, **kwargs))
+
+        with mock.patch.object(sup_mod.subprocess, "Popen", side_effect=spawn):
             sv = self._sv(ops=ops)
             m = sv.launch(
                 agent="codex",
@@ -963,6 +1003,118 @@ class SupervisorTests(unittest.TestCase):
         handle = sv._ops.children[0]
         self.assertIn(signal.SIGKILL, handle.signals)
 
+    def test_windows_force_command_success_is_not_tree_exit_evidence(self):
+        ops = WindowsTaskkillOps(force_removes_tree=False)
+        sv = self._sv(ops=ops)
+        m = self._launch(sv)
+        handle = sv._handle_of(m.session_id)
+
+        outcome = sv.terminate_session(m.session_id, grace_s=0.0)
+
+        self.assertEqual(outcome, "escape_unverified")
+        self.assertEqual(ops.taskkill_calls, [(handle.pid, False), (handle.pid, True)])
+        self.assertIs(sv._handle_of(m.session_id), handle)
+        self.assertEqual(sv.get(m.session_id).state, "running")
+        self.assertEqual(ops.close_calls, 0)
+        forced_at = ops.events.index("forced")
+        self.assertIn("liveness", ops.events[forced_at + 1:])
+
+    def test_windows_forced_success_waits_for_tree_liveness(self):
+        ops = WindowsTaskkillOps(force_removes_tree=True)
+        sv = self._sv(ops=ops)
+        m = self._launch(sv)
+
+        outcome = sv.terminate_session(m.session_id, grace_s=0.0)
+
+        self.assertEqual(outcome, "terminated_forced")
+        self.assertEqual(ops.taskkill_calls[0][1], False)
+        self.assertEqual(ops.taskkill_calls[1][1], True)
+        forced_at = ops.events.index("forced")
+        self.assertIn("liveness", ops.events[forced_at + 1:])
+        self.assertIsNone(sv._handle_of(m.session_id))
+        self.assertEqual(ops.close_calls, 1)
+
+    def test_windows_unknown_pid_liveness_is_conservatively_alive(self):
+        ops = sup_mod.WindowsGroupOps()
+        handle = sup_mod._AttachedHandle(
+            pid=1234, pgid=1234, started_at="", exe_path="")
+
+        with mock.patch.object(sup_mod.WindowsGroupOps, "_tree_pids",
+                               return_value=[1234]), \
+                mock.patch.object(sup_mod.WindowsGroupOps, "_pid_alive",
+                                  return_value=None):
+            self.assertTrue(ops.group_alive(handle))
+
+        with mock.patch.object(sup_mod.WindowsGroupOps, "_tree_pids",
+                               return_value=None):
+            self.assertTrue(ops.group_alive(handle))
+
+    def test_windows_pid_access_denial_is_unknown_not_exit(self):
+        import ctypes
+
+        kernel32 = mock.Mock()
+        kernel32.OpenProcess.return_value = None
+        with mock.patch.object(sup_mod.os, "name", "nt"), \
+                mock.patch.object(ctypes, "WinDLL", return_value=kernel32,
+                                  create=True), \
+                mock.patch.object(ctypes, "get_last_error", return_value=5,
+                                  create=True):
+            self.assertIsNone(sup_mod.WindowsGroupOps._pid_alive(1234))
+
+        with mock.patch.object(sup_mod.os, "name", "nt"), \
+                mock.patch.object(ctypes, "WinDLL", return_value=kernel32,
+                                  create=True), \
+                mock.patch.object(ctypes, "get_last_error", return_value=87,
+                                  create=True):
+            self.assertFalse(sup_mod.WindowsGroupOps._pid_alive(1234))
+
+    def test_windows_tree_enumeration_failure_is_unknown(self):
+        import ctypes
+
+        with mock.patch.object(ctypes, "WinDLL", side_effect=OSError,
+                               create=True):
+            self.assertIsNone(sup_mod.WindowsGroupOps._tree_pids(1234))
+
+        with mock.patch.object(sup_mod.WindowsGroupOps, "_tree_pids",
+                               return_value=None):
+            self.assertFalse(sup_mod.WindowsGroupOps._suspend_tree(1234))
+            self.assertFalse(sup_mod.WindowsGroupOps._resume_tree(1234))
+
+        ops = sup_mod.WindowsGroupOps()
+        with mock.patch.object(sup_mod.WindowsGroupOps, "_tree_pids",
+                               return_value=None):
+            with self.assertRaises(sup_mod.GroupError) as error:
+                ops.attach(1234, "", "")
+        self.assertEqual(error.exception.code, "no_permission")
+
+        with mock.patch.object(sup_mod.WindowsGroupOps, "_tree_pids",
+                               return_value=[]):
+            with self.assertRaises(sup_mod.GroupError) as error:
+                ops.attach(1234, "", "")
+        self.assertEqual(error.exception.code, "pid_reused")
+
+        with mock.patch.object(sup_mod.WindowsGroupOps, "_tree_pids",
+                               return_value=[1234]), \
+                mock.patch.object(sup_mod.WindowsGroupOps, "_pid_alive",
+                                  return_value=False):
+            with self.assertRaises(sup_mod.GroupError) as error:
+                ops.attach(1234, "", "")
+        self.assertEqual(error.exception.code, "pid_reused")
+
+        with mock.patch.object(sup_mod.WindowsGroupOps, "_tree_pids",
+                               return_value=[1234]), \
+                mock.patch.object(sup_mod.WindowsGroupOps, "_pid_alive",
+                                  return_value=None):
+            with self.assertRaises(sup_mod.GroupError) as error:
+                ops.attach(1234, "", "")
+        self.assertEqual(error.exception.code, "no_permission")
+
+        with mock.patch.object(sup_mod.WindowsGroupOps, "_tree_pids",
+                               return_value=[1234]), \
+                mock.patch.object(sup_mod.WindowsGroupOps, "_pid_alive",
+                                  return_value=True):
+            self.assertEqual(ops.attach(1234, "", "").pid, 1234)
+
     def test_terminate_escape_degrades(self):
         ops = FakeOps()
         sv = self._sv(ops=ops)
@@ -1085,7 +1237,9 @@ class SupervisorTests(unittest.TestCase):
         sv2 = self._sv()
         sv2.recover()
         outcome = sv2.terminate_session(m.session_id, grace_s=0.0)
-        self.assertEqual(outcome, "no_live_process")
+        # 无 owner 记录可校验：既不能发信号也不能宣称已结束。
+        self.assertEqual(outcome, "liveness_unknown")
+        self.assertNotEqual(sv2.get(m.session_id).state, "terminated")
 
     # ---- public status --------------------------------------------------------
 
@@ -1245,6 +1399,85 @@ class SupervisorTests(unittest.TestCase):
         self.assertIn("tail", joined)
         self.assertEqual(sv.get(m.session_id).reason, "completed")
 
+    def test_completion_requires_reap_and_tree_absence_before_release(self):
+        for failure in ("reap_false", "reap_error", "tree_alive", "tree_unknown"):
+            with self.subTest(failure=failure):
+                class UnconfirmedOps(FakeOps):
+                    allow_cleanup = False
+
+                    def group_reap(self, proc, timeout=None):
+                        if failure == "reap_error":
+                            raise OSError("PRIVATE process cleanup detail")
+                        return failure != "reap_false"
+
+                    def group_alive(self, proc):
+                        if self.allow_cleanup:
+                            return proc.alive
+                        if failure == "tree_unknown":
+                            raise OSError("PRIVATE process table detail")
+                        return failure == "tree_alive"
+
+                ops = UnconfirmedOps()
+                sv = self._sv(ops=ops)
+                m = self._launch(sv, capability_manifest={"resume": True})
+                self._bind_native_identity(
+                    sv, m.session_id, native_file_path=self._native_jsonl(),
+                    cwd="/srv/jobs", env={"HOME": "/srv/jobs"},
+                    resume_token="cleanup-fence", exe_path="/opt/codex")
+                handle = ops.children[0]
+                handle.alive = False
+                handle.exit_code = 0
+                owner = sv._owner_path(m.session_id)
+                owner.parent.mkdir(exist_ok=True)
+                owner.write_text('{"fixture":"retained ownership"}', encoding="utf-8")
+                result = sv.wait_session(m.session_id, timeout_s=.2)
+                self.assertEqual(result.outcome, "escape_unverified")
+                self.assertEqual(result.exit_code, 125)
+                self.assertNotIn(m.state, sup_mod.TERMINAL_STATES)
+                self.assertEqual(m.reason, "escape_unverified")
+                self.assertIs(sv._handle_of(m.session_id), handle)
+                self.assertTrue(owner.exists())
+                self.assertNotIn("PRIVATE", m.to_json())
+                for action in (sv.pause_session, sv.resume_session, sv.quarantine_session):
+                    self.assertEqual(action(m.session_id), "escape_unverified")
+                self.assertEqual(sv.apply_local_profile(m.session_id, "fixture"),
+                                 "escape_unverified")
+                self.assertEqual(sv.append_user_turn(m.session_id, "do not overlap"),
+                                 "escape_unverified")
+                self.assertEqual(len(ops.create_calls), 1)
+                restored = self._sv(ops=ops)
+                restored.recover()
+                self.assertEqual(restored.get(m.session_id).reason,
+                                 "escape_unverified")
+                self.assertEqual(restored.append_user_turn(m.session_id, "after restart"),
+                                 "escape_unverified")
+                self.assertEqual(len(ops.create_calls), 1)
+                # A later signed stop can still operate on the same handle.
+                ops.allow_cleanup = True
+                self.assertEqual(sv.terminate_session(m.session_id, grace_s=0),
+                                 "already_finished")
+                self.assertIsNone(sv._handle_of(m.session_id))
+                self.assertFalse(owner.exists())
+
+    def test_tail_timeout_retains_unconfirmed_tree_for_later_stop(self):
+        class UnconfirmedOps(FakeOps):
+            def group_reap(self, proc, timeout=None):
+                return False
+
+        ops = UnconfirmedOps()
+        sv = self._sv(ops=ops)
+        m = self._launch(sv)
+        handle = ops.children[0]
+        handle.alive = False
+        handle.exit_code = 0
+        handle.hold_stdout = True
+        with mock.patch.object(sup_mod, "_FLUSH_BUDGET", .02):
+            result = sv.wait_session(m.session_id, timeout_s=.2)
+        self.assertEqual(result.outcome, "escape_unverified")
+        self.assertEqual(result.exit_code, 125)
+        self.assertNotIn(m.state, sup_mod.TERMINAL_STATES)
+        self.assertIs(sv._handle_of(m.session_id), handle)
+
     # ---- review round 2 hardening: _wait_gone (finding 3 optional) ---------
 
     def test_wait_gone_exception_is_unknown_not_gone(self):
@@ -1307,6 +1540,7 @@ class RealPipePumpBoundsTests(unittest.TestCase):
                 os.close(w)
             except OSError:
                 pass
+            h.proc.stdout.close()
             tw.join(timeout=3)
             ts.join(timeout=3)
         # pr is a bounded status; _abuf must never have grown past the cap
@@ -1361,6 +1595,41 @@ class RealProcessGroupTests(unittest.TestCase):
         )
         outcome = sv.terminate_session(m.session_id, grace_s=1.0)
         self.assertIn(outcome, ("terminated", "terminated_forced"))
+
+    def test_control_client_default_grace_allows_real_cleanup(self):
+        from fleet_core.control import generate_ed25519_keypair
+        from tools.supervisor.control_client import ControlClient
+
+        ready = self.dir / "grace-ready"
+        cleaned = self.dir / "grace-cleaned"
+        script = (
+            "import pathlib,signal,time,sys\n"
+            "def shutdown(*args):\n"
+            "    time.sleep(0.2)\n"
+            f"    pathlib.Path({str(cleaned)!r}).write_text('cleaned')\n"
+            "    sys.exit(0)\n"
+            "signal.signal(signal.SIGTERM,shutdown)\n"
+            f"pathlib.Path({str(ready)!r}).write_text('ready')\n"
+            "time.sleep(30)\n"
+        )
+        sv = self._real_sv("client-grace")
+        m = sv.launch(agent="codex", command=_py(script), cwd=str(self.dir),
+                      env_allowlist={}, session_id=_sid(), attempt_id=None)
+        _, public = generate_ed25519_keypair()
+        client = ControlClient(hub_url="https://unused.invalid", machine_id="host",
+                               credential="test-only", hub_public_key=public,
+                               public_supervisor=sv)
+        try:
+            deadline = time.monotonic() + 5
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(ready.exists())
+            status, reason = client._execute("terminate_session", "test-grace", m.session_id)
+            self.assertEqual((status, reason), ("succeeded", "terminated"))
+            self.assertEqual(cleaned.read_text(), "cleaned")
+        finally:
+            if sv._handle_of(m.session_id) is not None:
+                sv.terminate_session(m.session_id, grace_s=0)
 
     def test_real_forced_terminate_after_grace(self):
         sv = self._real_sv("real")

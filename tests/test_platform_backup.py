@@ -1,13 +1,18 @@
 import json
-import os
 import sqlite3
 from pathlib import Path
 
 import pytest
 
-from hub.infrastructure.platform_backup import BackupError, PlatformBackupService
+from hub.infrastructure.platform_backup import (
+    BackupError,
+    PlatformBackupService,
+    _rename_directory_no_replace,
+    _publish_new_directory,
+    _fsync_path,
+)
 from hub.infrastructure.platform_db import PlatformRepository
-from tools.platform.artifacts import ArtifactStore
+from hub.platform.artifacts import ArtifactStore
 
 
 OWNER = "owner@example.test"
@@ -130,6 +135,110 @@ def test_create_backup_never_overwrites_existing_target(tmp_path):
     assert marker.read_text(encoding="utf-8") == "keep"
 
 
+@pytest.mark.parametrize("suffix", [b"", b"\x1a", b"\r\n\x1a"])
+def test_staged_backup_file_flush_preserves_complete_bytes(tmp_path, suffix):
+    payload = tmp_path / "payload.bin"
+    original = b"backup\x00\xff" * 1024 + suffix
+    payload.write_bytes(original)
+    _fsync_path(payload)
+    assert payload.read_bytes() == original
+
+
+def test_publish_flush_failure_keeps_stage_and_target_absent(tmp_path, monkeypatch):
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    (stage / "payload").write_bytes(b"preserve staged evidence")
+    target = tmp_path / "backup"
+
+    def failed_flush(descriptor):
+        raise OSError("injected flush failure")
+
+    monkeypatch.setattr("hub.infrastructure.platform_backup.os.fsync", failed_flush)
+    with pytest.raises(BackupError, match="publish_failed"):
+        _publish_new_directory(stage, target)
+    assert not target.exists()
+    assert (stage / "payload").read_bytes() == b"preserve staged evidence"
+
+
+def test_publish_parent_flush_failure_reports_published_destination(tmp_path, monkeypatch):
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    (stage / "payload").write_text("complete backup", encoding="utf-8")
+    target = tmp_path / "backup"
+    original_fsync_path = _fsync_path
+
+    def fail_parent_flush(path):
+        if Path(path) == target.parent:
+            raise OSError("injected parent durability failure")
+        return original_fsync_path(path)
+
+    monkeypatch.setattr("hub.infrastructure.platform_backup._fsync_path", fail_parent_flush)
+    with pytest.raises(BackupError, match="publish_durability_unconfirmed") as failure:
+        _publish_new_directory(stage, target)
+
+    assert str(failure.value) == "publish_durability_unconfirmed"
+    assert str(target) not in str(failure.value)
+    assert target.is_dir()
+    assert (target / "payload").read_text(encoding="utf-8") == "complete backup"
+    assert not stage.exists()
+
+
+@pytest.mark.parametrize("operation", ["backup", "restore"])
+def test_plain_backup_and_restore_keep_destination_after_parent_flush_failure(
+        tmp_path, monkeypatch, operation):
+    db_path, artifact_root, _artifact = _source_pair(tmp_path)
+    service = PlatformBackupService()
+    if operation == "backup":
+        target = tmp_path / "backup"
+        callback = lambda: service.create_backup(db_path, artifact_root, target)
+        inspect = service.inspect_backup
+    else:
+        backup = tmp_path / "backup"
+        service.create_backup(db_path, artifact_root, backup)
+        target = tmp_path / "restored"
+        callback = lambda: service.restore_backup(backup, target)
+        inspect = service.inspect_backup
+    original_fsync_path = _fsync_path
+
+    def fail_parent_flush(path):
+        if Path(path) == target.parent:
+            raise OSError("injected parent durability failure")
+        return original_fsync_path(path)
+
+    monkeypatch.setattr("hub.infrastructure.platform_backup._fsync_path", fail_parent_flush)
+    with pytest.raises(BackupError, match="publish_durability_unconfirmed"):
+        callback()
+
+    assert inspect(target)["artifact_count"] == 1
+
+
+def test_publish_does_not_replace_empty_target_created_after_check(
+        tmp_path, monkeypatch):
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    (stage / "payload").write_text("new", encoding="utf-8")
+    target = tmp_path / "restored"
+    original_rename = _rename_directory_no_replace
+    target_inode = None
+
+    def create_empty_target_then_rename(source, destination):
+        nonlocal target_inode
+        target.mkdir()
+        target_inode = target.stat().st_ino
+        original_rename(source, destination)
+
+    monkeypatch.setattr("hub.infrastructure.platform_backup._rename_directory_no_replace",
+                        create_empty_target_then_rename)
+
+    with pytest.raises(BackupError) as exc:
+        _publish_new_directory(stage, target)
+
+    assert exc.value.code == "destination_exists"
+    assert target.stat().st_ino == target_inode
+    assert list(target.iterdir()) == []
+    assert (stage / "payload").read_text(encoding="utf-8") == "new"
+
+
 def test_database_corruption_fails_inspection_before_restore_target_creation(tmp_path):
     db_path, artifact_root, _artifact = _source_pair(tmp_path)
     service = PlatformBackupService()
@@ -238,7 +347,7 @@ def _publish_in_process(root, source, attempted, published):
 
 def test_artifact_backup_barrier_excludes_separate_process_publication(tmp_path):
     import multiprocessing
-    from tools.platform.artifact_lock import artifact_snapshot_barrier
+    from hub.platform.artifact_lock import artifact_snapshot_barrier
 
     context = multiprocessing.get_context('spawn')
     attempted, published = context.Event(), context.Event()
@@ -258,3 +367,44 @@ def test_artifact_backup_barrier_excludes_separate_process_publication(tmp_path)
         if child.is_alive():
             child.terminate()
             child.join(5)
+
+
+def test_backup_skips_dot_prefixed_staging_quarantine_and_host_entries(tmp_path):
+    db_path, artifact_root, artifact = _source_pair(tmp_path)
+    quarantine = artifact_root / ".gc-leftover"
+    quarantine.mkdir()
+    (quarantine / "content").write_bytes(b"partial")
+    staging = artifact_root / f".{artifact['artifact_id']}.tmp1234"
+    staging.mkdir()
+    (staging / "content").write_bytes(b"half written")
+    (artifact_root / ".DS_Store").write_bytes(b"")
+    (artifact_root / ".dangling").symlink_to(tmp_path / "missing")
+
+    summary = PlatformBackupService().create_backup(db_path, artifact_root, tmp_path / "backup")
+
+    assert summary["artifact_count"] == 1
+    assert sorted(p.name for p in (tmp_path / "backup" / "artifacts").iterdir()) == [
+        artifact["artifact_id"]
+    ]
+    assert PlatformBackupService().restore_backup(tmp_path / "backup", tmp_path / "restored")[
+        "artifact_count"
+    ] == 1
+
+
+@pytest.mark.parametrize("kind", ["file", "directory", "symlink"])
+def test_backup_still_fails_closed_on_unsafe_non_dot_entries(tmp_path, kind):
+    # Non-dot names share the artifact id namespace. Skipping them could drop
+    # a damaged real artifact from the backup, so they keep failing hard.
+    db_path, artifact_root, _artifact = _source_pair(tmp_path)
+    stray = artifact_root / "stray"
+    if kind == "file":
+        stray.write_bytes(b"")
+    elif kind == "directory":
+        stray.mkdir()
+        (stray / "content").write_bytes(b"x")
+    else:
+        stray.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(BackupError) as exc:
+        PlatformBackupService().create_backup(db_path, artifact_root, tmp_path / "backup")
+    assert exc.value.code in {"unsafe_path", "invalid_artifact_path"}
+    assert not (tmp_path / "backup").exists()

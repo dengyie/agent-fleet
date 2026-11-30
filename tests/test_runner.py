@@ -77,8 +77,8 @@ class RunnerConfigTests(unittest.TestCase):
         # 默认值补齐；hermes 无 default_command 保持 None。
         cfg = runner_config.load_config(self._write())
         self.assertEqual(cfg.agents["claude_code"]["command"],
-                         ["claude", "-p", "{instruction}"])
-        self.assertEqual(cfg.agents["pi"]["command"], ["pi", "-p", "{instruction}"])
+                         ["claude", "-p", "--verbose", "--output-format", "stream-json", "{instruction}"])
+        self.assertEqual(cfg.agents["pi"]["command"], ["pi", "--print", "--mode", "json", "{instruction}"])
         self.assertIsNone(cfg.agents["hermes"]["command"])
         self.assertEqual(cfg.agents["pi"]["timeout_s"], 1800)
 
@@ -121,7 +121,7 @@ class RunnerConfigTests(unittest.TestCase):
         cred = cred_dir / "runner-credential"
         cred.write_text("tilde-secret\n")
         path = self._write(credential_file="~/.config/agent-fleet/runner-credential")
-        with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+        with mock.patch.dict(os.environ, {"HOME": str(fake_home), "USERPROFILE": str(fake_home)}):
             with mock.patch.object(Path, "home", return_value=fake_home):
                 cfg = runner_config.load_config(path)
         self.assertEqual(cfg.credential, "tilde-secret")
@@ -132,7 +132,7 @@ class RunnerConfigTests(unittest.TestCase):
         proj = fake_home / "work" / "proj"
         proj.mkdir(parents=True)
         path = self._write(projects={"p": {"path": "~/work/proj"}})
-        with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+        with mock.patch.dict(os.environ, {"HOME": str(fake_home), "USERPROFILE": str(fake_home)}):
             with mock.patch.object(Path, "home", return_value=fake_home):
                 cfg = runner_config.load_config(path)
         self.assertEqual(cfg.projects["p"], proj)
@@ -143,7 +143,7 @@ class RunnerConfigTests(unittest.TestCase):
         cache = fake_home / ".cache" / "agent-fleet"
         cache.mkdir(parents=True)
         path = self._write(cache_dir="~/.cache/agent-fleet")
-        with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+        with mock.patch.dict(os.environ, {"HOME": str(fake_home), "USERPROFILE": str(fake_home)}):
             with mock.patch.object(Path, "home", return_value=fake_home):
                 cfg = runner_config.load_config(path)
         self.assertEqual(cfg.cache_dir, cache)
@@ -454,16 +454,16 @@ class AdapterTests(unittest.TestCase):
 
 
 class AdapterDefaultsTests(unittest.TestCase):
-    def test_default_commands(self):
+    @mock.patch('tools.agent_command.resolve_command', side_effect=lambda family, command, env: list(command))
+    def test_default_commands(self, _resolve):
         self.assertEqual(adapters.create("codex").build_argv("修 bug"),
-                         ["codex", "exec", "--approve-for-me", "--ephemeral",
-                          "--ignore-user-config", "--json", "修 bug"])
+                         ["codex", "exec", "--approve-for-me", "--json", "修 bug"])
         self.assertEqual(adapters.create("claude_code").build_argv("修 bug"),
-                         ["claude", "-p", "修 bug"])
+                         ["claude", "-p", "--verbose", "--output-format", "stream-json", "修 bug"])
         self.assertEqual(adapters.create("pi").build_argv("修 bug"),
-                         ["pi", "-p", "修 bug"])
+                         ["pi", "--print", "--mode", "json", "修 bug"])
         self.assertEqual(adapters.create("zcode").build_argv("修 bug"),
-                         ["zcode", "-p", "修 bug"])
+                         ["zcode", "--json", "-p", "修 bug"])
         self.assertIsNone(adapters.create("hermes").command)
 
     def test_argv_without_placeholder_appends_instruction(self):
@@ -514,13 +514,16 @@ class AgentRunnerTests(unittest.TestCase):
         def fake_urlopen(req, timeout):
             captured["cred"] = req.headers.get("X-runner-credential")
             captured["ua"] = req.headers.get("User-agent")
+            captured["client"] = req.headers.get("X-fleet-client")
             return FakeResponse(200, {"ok": True})
 
         with _patch_open(fake_urlopen):
             status, data = self.runner.post_json(self.cfg, "/api/commands/poll", {})
         self.assertEqual(status, 200)
         self.assertEqual(captured["cred"], "mac-local:s3")
-        self.assertEqual(captured["ua"], "agent-fleet-runner/1.0")
+        # Round 7: UA 携带客户端版本（未经 updater 安装的源码树为 legacy）
+        self.assertEqual(captured["ua"], "agent-fleet-runner/legacy")
+        self.assertEqual(captured["client"], "version=legacy; seq=0; channel=stable")
 
     def test_post_json_network_error_returns_zero_status(self):
         self.cfg.transport = transport_mod.Transport(
@@ -546,6 +549,61 @@ class AgentRunnerTests(unittest.TestCase):
         self.assertEqual(calls["n"], 2)
         self.assertEqual(status, 200)
         self.assertTrue(data.get("ok"))
+
+    def test_post_json_never_follows_redirect_with_credential(self):
+        """runner 出站走加固 Transport：3xx 原样返回，凭据头绝不发往 Location。"""
+        import http.server
+
+        hits = {"target": 0}
+
+        class _Target(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                hits["target"] += 1
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *args):
+                return None
+
+        target = http.server.HTTPServer(("127.0.0.1", 0), _Target)
+        target_url = f"http://127.0.0.1:{target.server_address[1]}/steal"
+
+        class _Redirector(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.send_response(307)
+                self.send_header("Location", target_url)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                return None
+
+        hub = http.server.HTTPServer(("127.0.0.1", 0), _Redirector)
+        threads = [threading.Thread(target=srv.serve_forever, daemon=True)
+                   for srv in (target, hub)]
+        for t in threads:
+            t.start()
+        try:
+            self.cfg.hub = f"http://127.0.0.1:{hub.server_address[1]}"
+            self.cfg.transport = transport_mod.Transport(
+                mode="direct", attempts=1, retry_sleep_s=0, timeout=5)
+            status, _ = self.runner.post_json(self.cfg, "/api/commands/poll", {})
+        finally:
+            for srv in (target, hub):
+                srv.shutdown()
+                srv.server_close()
+        self.assertEqual(status, 307)
+        self.assertEqual(hits["target"], 0)
+
+    def test_post_json_refuses_plain_http_non_loopback_hub(self):
+        """非 loopback 的 http hub：不发出任何请求，按传输失败 (0) 返回。"""
+        self.cfg.hub = "http://hub.example.com"
+        with mock.patch.object(transport_mod.Transport, "_open") as opened:
+            status, data = self.runner.post_json(self.cfg, "/api/commands/poll", {})
+        opened.assert_not_called()
+        self.assertEqual(status, 0)
+        self.assertEqual(data.get("error"), "insecure_transport_url")
 
     def test_post_json_does_not_retry_http_error(self):
         calls = {"n": 0}
@@ -587,6 +645,77 @@ class AgentRunnerTests(unittest.TestCase):
         self.assertEqual(result_posts[0][1]["nonce"], "n1")
         self.assertEqual(result_posts[0][1]["log_summary"], "done")
         # worktree 已清理
+        self.assertFalse((self.temp / "proj.fleet-worktrees" / "t-1").exists())
+
+    def test_capture_failure_does_not_abort_or_override_exit_code(self):
+        """会话采集逐行失败只降级：adapter 不被中止，真实 exit_code 原样提交。"""
+        from tools.session.runner_capture import RunnerCapture
+
+        posts = []
+        abort_seen = []
+
+        def fake_urlopen(req, timeout):
+            posts.append((req.full_url, json.loads(req.data.decode()) if req.data else None))
+            return FakeResponse(200, {"ok": True, "task_id": "t-1",
+                                      "lease_expires_at": "..."})
+
+        def fake_run(instruction, wt, on_line, should_abort):
+            on_line("plain output that capture fails to persist")
+            abort_seen.append(should_abort())
+            return adapters.AdapterResult(exit_code=0, log_tail="done")
+
+        def broken_line(self, line, *, strict=False):
+            self.failed_lines += 1
+            self.degraded = "RuntimeError"
+            return False
+
+        with _patch_open(fake_urlopen), \
+             mock.patch.object(RunnerCapture, "line", broken_line), \
+             mock.patch.object(self.runner.adapters, "create",
+                               return_value=mock.Mock(run=fake_run)):
+            out = self.runner.run_task(self.cfg, self._task())
+        self.assertEqual(abort_seen, [False])
+        self.assertEqual(out["exit_code"], 0)
+        result_posts = [p for p in posts if p[0].endswith("/result")]
+        self.assertEqual(result_posts[0][1]["exit_code"], 0)
+        self.assertEqual(result_posts[0][1]["log_summary"], "done")
+
+    def test_capture_init_failure_does_not_fail_task(self):
+        """RunnerCapture 构造失败（磁盘满/spool key 读写失败）只降级，任务照常执行。"""
+        from tools.session.runner_capture import RunnerCapture
+
+        posts = []
+        abort_seen = []
+        lines_seen = []
+
+        def fake_urlopen(req, timeout):
+            posts.append((req.full_url, json.loads(req.data.decode()) if req.data else None))
+            return FakeResponse(200, {"ok": True, "task_id": "t-1",
+                                      "lease_expires_at": "..."})
+
+        def fake_run(instruction, wt, on_line, should_abort):
+            on_line("output while capture is unavailable")
+            lines_seen.append(True)
+            abort_seen.append(should_abort())
+            return adapters.AdapterResult(exit_code=0, log_tail="done")
+
+        def broken_init(self, *args, **kwargs):
+            raise OSError(28, "No space left on device")
+
+        with _patch_open(fake_urlopen), \
+             mock.patch.object(RunnerCapture, "__init__", broken_init), \
+             mock.patch.object(self.runner.adapters, "create",
+                               return_value=mock.Mock(run=fake_run)), \
+             self.assertLogs("agent-fleet.runner", level="WARNING") as logs:
+            out = self.runner.run_task(self.cfg, self._task())
+        self.assertEqual(lines_seen, [True])
+        self.assertEqual(abort_seen, [False])
+        self.assertEqual(out["exit_code"], 0)
+        result_posts = [p for p in posts if p[0].endswith("/result")]
+        self.assertEqual(len(result_posts), 1)
+        self.assertEqual(result_posts[0][1]["exit_code"], 0)
+        self.assertEqual(result_posts[0][1]["log_summary"], "done")
+        self.assertTrue(any("Conversation capture degraded" in m for m in logs.output))
         self.assertFalse((self.temp / "proj.fleet-worktrees" / "t-1").exists())
 
     def test_result_post_failure_cached_to_pending(self):
@@ -993,6 +1122,45 @@ class ManagedRunnerTests(unittest.TestCase):
         result_posts = [u for u in posts if u.endswith("/result")]
         self.assertEqual(len(result_posts), 1)
 
+    def test_managed_capture_init_failure_does_not_kill_task(self):
+        """托管路径 RunnerCapture 构造失败只降级：进程组不被终止，真实 exit_code 原样提交。"""
+        from tools.session.runner_capture import RunnerCapture
+
+        cfg = self._cfg(managed=True)
+        cfg.agents["codex"] = {
+            "command": [sys.executable, "-c",
+                        "import time; time.sleep(0.3); print('managed-alive', flush=True); "
+                        "import os; os._exit(3)"],
+            "timeout_s": 30,
+        }
+        supervisor = self.runner._bf_supervisor().Supervisor(
+            manifest_dir=cfg.supervisor_manifest_dir, machine_id=cfg.machine)
+        posts = []
+
+        def fake_urlopen(req, timeout):
+            body = json.loads(req.data.decode())
+            if req.full_url.endswith("/heartbeat"):
+                return FakeResponse(200, {"ok": True, "task": None})
+            posts.append((req.full_url, body))
+            return FakeResponse(200, {"ok": True})
+
+        def broken_init(self, *args, **kwargs):
+            raise PermissionError(13, "spool.key unreadable")
+
+        with _patch_open(fake_urlopen), \
+             mock.patch.object(RunnerCapture, "__init__", broken_init), \
+             mock.patch.object(supervisor, "terminate_session",
+                               wraps=supervisor.terminate_session) as term, \
+             self.assertLogs("agent-fleet.runner", level="WARNING") as logs:
+            out = self.runner.run_task_managed(cfg, self._task(), supervisor)
+        self.assertEqual(out["exit_code"], 3)
+        term.assert_not_called()
+        result_posts = [b for u, b in posts if u.endswith("/result")]
+        self.assertEqual(len(result_posts), 1)
+        self.assertEqual(result_posts[0]["exit_code"], 3)
+        self.assertIn("managed-alive", result_posts[0]["log_summary"])
+        self.assertTrue(any("Conversation capture degraded" in m for m in logs.output))
+
     def test_poll_once_dispatch_uses_managed_when_enabled(self):
         cfg = self._cfg(managed=True)
         cfg.agents["codex"] = {
@@ -1032,62 +1200,57 @@ class EndToEndRunnerTests(unittest.TestCase):
 
     def test_hub_runner_full_cycle(self):
         from werkzeug.serving import make_server
-        from hub import web, events, state as store, task_store
+        from support.hub_env import HubStores
 
         temp = Path(tempfile.mkdtemp())
-        old = (store.STATE_DIR, events.EVENT_LOG, task_store.DB_PATH)
-        store.STATE_DIR = temp
-        events.EVENT_LOG = temp / "events.jsonl"
-        task_store.DB_PATH = temp / "fleet.db"
-        task_store.init_db()
-        try:
-            store.save_snapshot("mac-local", {"machine": "mac-local", "source": "ingest",
+        hub = HubStores(temp)
+        hub.store.save_snapshot("mac-local", {"machine": "mac-local", "source": "ingest",
                                               "reachable": True, "agents": {}, "system": {}})
-            app = web.make_app(
-                ingest_token="it", dev_operator="op@example.com",
-                runner_credentials={"mac-local": "rs"},
-                project_whitelist={"mac-local": ["proj"]})
-            server = make_server("127.0.0.1", 0, app)
-            port = server.server_address[1]
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
-                # operator 建任务
-                import urllib.request as ur
-                req = ur.Request(f"http://127.0.0.1:{port}/api/tasks",
-                                 data=json.dumps({"machine": "mac-local",
-                                                  "agent_type": "codex", "project": "proj",
-                                                  "instruction": "写个文件"}).encode(),
-                                 headers={"Content-Type": "application/json",
-                                          "Cf-Access-Authenticated-User-Email": "op@e.com"},
-                                 method="POST")
-                created = json.loads(ur.urlopen(req, timeout=10).read())
-                task_id = created["task"]["task_id"]
+        app = hub.make_app(
+            ingest_token="it", dev_operator="op@example.com",
+            runner_credentials={"mac-local": "rs"},
+            session_repositories_enabled=False, supervisor_enabled=False,
+            adoption_repositories_enabled=False, platform_enabled=False,
+            project_whitelist={"mac-local": ["proj"]})
+        server = make_server("127.0.0.1", 0, app)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # operator 建任务
+            import urllib.request as ur
+            req = ur.Request(f"http://127.0.0.1:{port}/api/tasks",
+                             data=json.dumps({"machine": "mac-local",
+                                              "agent_type": "codex", "project": "proj",
+                                              "instruction": "写个文件"}).encode(),
+                             headers={"Content-Type": "application/json",
+                                      "Cf-Access-Authenticated-User-Email": "op@e.com"},
+                             method="POST")
+            created = json.loads(ur.urlopen(req, timeout=10).read())
+            task_id = created["task"]["task_id"]
 
-                # runner 单轮（假 codex 命令：真实子进程写文件到 worktree）
-                runner = load_agent_runner()
-                project = temp / "proj"
-                project.mkdir()
-                subprocess.run(["git", "init"], cwd=project, capture_output=True)
-                subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t",
-                                "commit", "--allow-empty", "-m", "init"],
-                               cwd=project, capture_output=True)
-                cfg = runner_config.RunnerConfig(
-                    hub=f"http://127.0.0.1:{port}", machine="mac-local",
-                    credential="rs", runner_id="r1", projects={"proj": project},
-                    agents={"codex": {"command": [
-                        sys.executable, "-c",
-                        "import pathlib; pathlib.Path('out.txt').write_text('hi');"
-                        " print('wrote out.txt')"], "timeout_s": 30}},
-                    poll_interval_s=1, heartbeat_interval_s=1,
-                    cache_dir=temp / "cache")
-                self.assertTrue(runner.poll_once(cfg))
+            # runner 单轮（假 codex 命令：真实子进程写文件到 worktree）
+            runner = load_agent_runner()
+            project = temp / "proj"
+            project.mkdir()
+            subprocess.run(["git", "init"], cwd=project, capture_output=True)
+            subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t",
+                            "commit", "--allow-empty", "-m", "init"],
+                           cwd=project, capture_output=True)
+            cfg = runner_config.RunnerConfig(
+                hub=f"http://127.0.0.1:{port}", machine="mac-local",
+                credential="rs", runner_id="r1", projects={"proj": project},
+                agents={"codex": {"command": [
+                    sys.executable, "-c",
+                    "import pathlib; pathlib.Path('out.txt').write_text('hi');"
+                    " print('wrote out.txt')"], "timeout_s": 30}},
+                poll_interval_s=1, heartbeat_interval_s=1,
+                cache_dir=temp / "cache")
+            self.assertTrue(runner.poll_once(cfg))
 
-                task = task_store.get_task(task_id)
-                self.assertEqual(task["state"], "succeeded")
-                self.assertIn("wrote out.txt", task["result"]["log_summary"])
-                self.assertIn("out.txt", task["result"]["diff_stat"])
-            finally:
-                server.shutdown()
+            task = hub.tasks.get_task(task_id)
+            self.assertEqual(task["state"], "succeeded")
+            self.assertIn("wrote out.txt", task["result"]["log_summary"])
+            self.assertIn("out.txt", task["result"]["diff_stat"])
         finally:
-            store.STATE_DIR, events.EVENT_LOG, task_store.DB_PATH = old
+            server.shutdown()

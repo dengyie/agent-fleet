@@ -27,6 +27,7 @@ Coverage (from the Task 5 brief):
 
 import json  # noqa: F401 (kept for parity with sibling test files)
 import os
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -80,8 +81,8 @@ class TranscriptRepositoryBasicTests(unittest.TestCase):
         self.repo.init()
 
     def test_schema_version_recorded(self):
-        self.assertEqual(SCHEMA_VERSION, 1)
-        self.assertEqual(self.repo.schema_version(), 1)
+        self.assertEqual(SCHEMA_VERSION, 2)
+        self.assertEqual(self.repo.schema_version(), 2)
 
     def test_ingest_accepts_valid_event(self):
         result = self.repo.ingest(_event(seq=1))
@@ -151,9 +152,10 @@ class TranscriptRepositoryRedactedStreamTests(unittest.TestCase):
         no_key = TranscriptRepository(self.tmp / "tr.db", key=None)
         rows = no_key.read_redacted("sess_r")
         self.assertEqual(len(rows), 1)
-        # Live path is passthrough: operator query keeps agent text.
-        self.assertEqual(rows[0]["payload"]["text"], secret)
-        self.assertNotIn("[REDACTED:", rows[0]["payload"]["text"])
+        # Live path keeps agent text, but secret patterns are redacted
+        # before storage (secrets never persist on the Hub).
+        self.assertEqual(rows[0]["payload"]["text"],
+                         "token=[REDACTED:credential]")
 
     def test_redacted_stream_is_bounded(self):
         for seq in range(1, 11):
@@ -176,7 +178,9 @@ class TranscriptRawStreamTests(unittest.TestCase):
         self.repo.ingest(_event(seq=1, text=secret_text,
                                 event_id="evt_raw_1"))
         raw = self.repo.read_raw("sess_t5_tr1", "evt_raw_1", actor="operator-1")
-        self.assertEqual(raw["payload"]["text"], secret_text)
+        # raw 行同样先做 secret 脱敏再加密落库。
+        self.assertEqual(raw["payload"]["text"], "password=[REDACTED:password]")
+        self.assertNotIn("horse battery", json.dumps(raw))
 
     def test_raw_read_requires_restricted_key(self):
         self.repo.ingest(_event(seq=1, text="password=secret-value",
@@ -250,6 +254,53 @@ class TranscriptRetentionAndQuotaTests(unittest.TestCase):
             self.repo.read_raw("sess_ret", "evt_old", actor="op")
         self.assertEqual(
             self.repo.read_raw("sess_ret", "evt_new", actor="op")["sequence"], 2)
+
+    def test_retention_purge_processes_only_one_bounded_batch(self):
+        for seq in range(1, 4):
+            event_id = f"evt_batch_{seq}"
+            self.repo.ingest(_event(seq=seq, session_id="sess_batch",
+                                    event_id=event_id, text="old"))
+            self._backdate_raw(self.repo, event_id, "2000-01-01T00:00:00Z")
+
+        first = self.repo.purge_expired_raw(
+            now="2026-01-01T00:00:00Z", limit=2)
+        second = self.repo.purge_expired_raw(
+            now="2026-01-01T00:00:00Z", limit=2)
+
+        self.assertEqual(first, ["evt_batch_1", "evt_batch_2"])
+        self.assertEqual(second, ["evt_batch_3"])
+
+    def test_retention_purge_rejects_unbounded_or_invalid_batch_sizes(self):
+        for limit in (0, 10**9, True, "2"):
+            with self.subTest(limit=limit):
+                with self.assertRaises(TranscriptError) as error:
+                    self.repo.purge_expired_raw(
+                        now="2026-01-01T00:00:00Z", limit=limit)
+                self.assertEqual(error.exception.code, "invalid_purge_limit")
+
+    def test_retention_purge_rolls_back_delete_when_audit_write_fails(self):
+        self.repo.ingest(_event(seq=1, event_id="evt_purge_failure", text="retained"))
+        self._backdate_raw(
+            self.repo, "evt_purge_failure", "2000-01-01T00:00:00Z")
+        append_audit = self.repo._append_audit
+
+        def fail_audit(*args, **kwargs):
+            raise sqlite3.OperationalError("private database detail")
+
+        self.repo._append_audit = fail_audit
+        try:
+            with self.assertRaises(TranscriptError) as error:
+                self.repo.purge_expired_raw(now="2026-01-01T00:00:00Z")
+        finally:
+            self.repo._append_audit = append_audit
+
+        self.assertEqual(error.exception.code, "transcript_store")
+        self.assertIsInstance(error.exception.__cause__, sqlite3.OperationalError)
+        self.assertNotIn("private database detail", str(error.exception))
+        self.assertEqual(
+            self.repo.read_raw("sess_t5_tr1", "evt_purge_failure", actor="op")["sequence"],
+            1,
+        )
 
     def test_retention_audit_carries_counts_not_content(self):
         self.repo.ingest(_event(seq=1, event_id="evt_ret_aud",

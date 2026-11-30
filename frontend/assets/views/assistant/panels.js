@@ -1,11 +1,11 @@
 import { renderRequestMetadata, tickRequestMetadata } from './request-metadata.js';
+import { renderProgress } from './progress.js';
 import { uiIcon, pagePath } from '../../routes.js';
-import { getPlatformArtifactContentUrl, getExecutionWindowFrameUrl } from '../../api/platform.js';
 
 export function el(tag, className, text) { var node = document.createElement(tag); if (className) node.className = className; if (text !== undefined) node.textContent = text; return node; }
 export function clear(node) { while (node && node.firstChild) node.removeChild(node.firstChild); }
 export function showError(host, error) { var text = (error && (error.detail || error.message || error.code)) || '平台请求失败'; if (error && error.requestId) text += ' · 请求编号 ' + error.requestId; host.appendChild(el('div', 'err', text)); }
-export function renderMessages(host, messages, runs = []) {
+export function renderMessages(host, messages, runs = [], options = {}) {
   if (!host._messageRows) host._messageRows = new Map();
   const source = Array.isArray(messages) ? messages : [];
   const replies = new Map(source.filter(m => m.role !== 'user').map(m => [m.message_id, m]));
@@ -28,28 +28,48 @@ export function renderMessages(host, messages, runs = []) {
     if (!row) {
       row = el('article', 'assistant-message ' + (message.role === 'user' ? 'user' : 'assistant'));
       row.appendChild(el('span', 'assistant-message-role', message.role === 'user' ? '你' : 'Agent Fleet'));
+      const activity = el('div', 'assistant-message-activity'); row.appendChild(activity);
       const body = el('stream-markdown'); row.appendChild(body);
       const copy = el('button', 'message-copy'); copy.type = 'button'; copy.title = '复制消息'; copy.setAttribute('aria-label', '复制消息'); copy.appendChild(uiIcon('copy', {size: 14}));
       copy.addEventListener('click', async function () { try { await navigator.clipboard.writeText(row._content || ''); copy.setAttribute('aria-label', '已复制'); copy.title = '已复制'; } catch (_) { copy.title = '复制失败，请手动选择文本'; } });
       row.appendChild(copy);
       const requests = el('div', 'message-requests'); row.appendChild(requests);
-      row._parts = {body, copy, requests}; host._messageRows.set(key, row);
+      const progress = el('p', 'assistant-message-progress meta'); progress.setAttribute('role', 'status'); progress.hidden = true; row.appendChild(progress);
+      row._parts = {body, copy, requests, progress, activity}; host._messageRows.set(key, row);
     }
-    row._runId = run?.run_id;
     const content = message.content || '';
     if (row._content !== content) {
       row._content = content; row._parts.body.textContent = content; row._parts.body.setAttribute('content', content);
     }
     row._parts.copy.hidden = !content;
-    if (run) renderRequestMetadata(row._parts.requests, run.requests);
+    if (run) {
+      const activityStatus = renderProgress(row._parts.activity, run);
+      const active = !['succeeded','failed','unknown','cancelled'].includes(run.state);
+      row.setAttribute('aria-busy',String(active));
+      row._parts.body.toggleAttribute('is-streaming',active);
+      renderRequestMetadata(row._parts.requests, run.requests, run.request_totals, run.requests_omitted);
+      const states = {submitting: '正在发送…', submission_unknown: '原消息已保留，提交结果待确认', queued: '已发送，等待助手…', running: '助手正在处理…', waiting_node: '正在等待执行节点…', waiting_approval: '等待审批', waiting_task: '任务执行中…', cancelling: '正在取消…', unknown: '运行结果待确认，原请求不会自动重发', failed: '运行失败', cancelled: '已取消'};
+      row._parts.progress.textContent = activityStatus || states[run.state] || '';
+      row._parts.progress.hidden = !(activityStatus || states[run.state]);
+      row._parts.progress.setAttribute('data-state', run.state);
+      if (run.state === 'unknown' && typeof options.onRefresh === 'function') {
+        if (!row._parts.refresh) {
+          row._parts.refresh = document.createElement('button');
+          row._parts.refresh.type = 'button';
+          row._parts.refresh.className = 'button-secondary assistant-run-refresh';
+          row._parts.refresh.textContent = '重新读取状态';
+          row._parts.refresh.addEventListener('click', async function () {
+            row._parts.refresh.disabled = true;
+            try { await options.onRefresh(run); } finally { row._parts.refresh.disabled = false; }
+          });
+          row.appendChild(row._parts.refresh);
+        }
+        row._parts.refresh.hidden = false;
+      } else if (row._parts.refresh) row._parts.refresh.hidden = true;
+    }
     if (host.children[index] !== row) host.insertBefore(row, host.children[index] || null);
   });
   host._messageRows.forEach((row, key) => { if (!keep.has(key)) { host.removeChild(row); host._messageRows.delete(key); } });
-}
-export function updateRunRequests(host, run) {
-  host._messageRows?.forEach(row => {
-    if (row._runId === run.run_id) renderRequestMetadata(row._parts.requests, run.requests);
-  });
 }
 export function tickMessageRequests(host) {
   let active = false;
@@ -58,15 +78,16 @@ export function tickMessageRequests(host) {
 }
 export function renderEvents(host, events) {
   (Array.isArray(events) ? events : []).forEach(function (event) {
-    if (event.kind === 'provider_request_started' || event.kind === 'provider_request_finished') return;
+    if (['provider_request_started','provider_request_finished','assistant_text_delta','assistant_activity','assistant_response','provider_retry_scheduled'].includes(event.kind)) return;
     var payload = event.payload || {};
     if (event.kind === 'tool_call' || event.kind === 'tool_result') {
       var card = Array.from(host.children).find(function (node) { return node.getAttribute('data-command-id') === payload.command_id; });
       if (!card) { card = el('tool-call-badge'); card.setAttribute('data-command-id', payload.command_id || String(event.sequence)); host.appendChild(card); }
       card.setAttribute('name', payload.tool || payload.command_id || '工具执行');
       card.setAttribute('status', event.kind === 'tool_call' ? 'running' : payload.state === 'succeeded' ? 'success' : payload.state === 'unknown' ? 'unknown' : 'error');
-      if (event.kind === 'tool_call') card.setAttribute('args', JSON.stringify(payload.argument_keys || []));
-      if (event.kind === 'tool_result') card.setAttribute('output', JSON.stringify(payload));
+      for (const [attribute, value] of [['label', payload.title], ['args', payload.input], ['output', payload.output], ['error', payload.error_code]]) {
+        if (typeof value === 'string' && value) card.setAttribute(attribute, value);
+      }
     } else {
       var labels = {run_started: '开始运行', run_finished: '运行结束', run_failed: '运行失败', run_unknown: '运行结果待确认', memory_context_selected: '已载入记忆上下文'};
       var text = labels[event.kind] || event.kind;
@@ -134,7 +155,7 @@ export function renderExecutionWindow(host, state, actions) {
       var retry = document.createElement('button'); retry.type = 'button'; retry.className = 'button-secondary';
       retry.textContent = '重试加载'; retry.addEventListener('click', actions.onRetryFrame); frame.appendChild(retry);
     } else {
-      var frameSrc = getExecutionWindowFrameUrl(
+      var frameSrc = actions.getFrameUrl(
         state.window.window_id, state.frame.artifact_id, state.frameRetryKey,
       );
       var reuseImage = previousSrc === frameSrc && previousImage;
@@ -161,7 +182,7 @@ function formatArtifactSize(size) {
 function previewableContentType(contentType) {
   return ['text/plain', 'text/markdown', 'text/csv', 'application/json'].indexOf(contentType) !== -1;
 }
-export function renderArtifacts(host, state, onPreview) {
+export function renderArtifacts(host, state, onPreview, getContentUrl) {
   clear(host);
   if (state.loading) { host.appendChild(el('div', 'assistant-artifact-status meta', '加载中')); return; }
   if (state.error) { host.appendChild(el('div', 'assistant-artifact-status err', state.error)); return; }
@@ -176,7 +197,7 @@ export function renderArtifacts(host, state, onPreview) {
   artifacts.forEach(function (artifact) {
     if (!artifact || typeof artifact !== 'object' || typeof artifact.artifact_id !== 'string' || !artifact.artifact_id || typeof artifact.name !== 'string' || !artifact.name) return;
     var href;
-    try { href = getPlatformArtifactContentUrl(artifact.artifact_id, state.workspaceId); } catch (error) { return; }
+    try { if (typeof getContentUrl !== 'function') return; href = getContentUrl(artifact.artifact_id, state.workspaceId); } catch (error) { return; }
     var row = el('div', 'assistant-artifact');
     var copy = el('div', 'assistant-artifact-copy');
     var artifactTitle = el('div', 'assistant-artifact-title'); artifactTitle.appendChild(uiIcon('code', {size: 16})); artifactTitle.appendChild(el('strong', null, artifact.name)); copy.appendChild(artifactTitle);

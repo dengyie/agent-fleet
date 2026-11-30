@@ -79,7 +79,7 @@ if (fixture === 'session_parsers') {
   // 1) managed session DTO
   assertModel(() => contracts.parseSession({ session: {
     machine_id: 'mac-1', session_id: 's-1', managed: true,
-    capture_quality: 'exact', control_capability: 'available',
+    capture_quality: 'exact', control_capability: 'available', allowed_actions: ['pause_session'],
     attempt_id: 'att-1', process_group_id: 'grp-1',
     agent_family: 'codex', status: 'running' } }),
     (m) => m.session.managed === true &&
@@ -88,6 +88,21 @@ if (fixture === 'session_parsers') {
       m.session.attempt_id === 'att-1' &&
       !Object.prototype.hasOwnProperty.call(m.session, 'nonce'),
     'session_parsers.managed');
+  assertModel(() => contracts.parseSession({ session: {
+    machine_id: 'mac-1', session_id: 's-1', managed: true,
+    control_capability: 'available' } }),
+    m => m.session.allowed_actions.length === 0 && m.session.control_capability === 'unavailable',
+    'session_parsers.no_inferred_actions');
+  assertModel(() => contracts.parseSession({ session: {
+    machine_id: 'mac-1', session_id: 'adopt_old', managed: true, adoption_status: 'revoked',
+    control_capability: 'available', allowed_actions: ['pause_session'] } }),
+    m => m.session.allowed_actions.length === 0 && m.session.adoption_status === 'revoked' &&
+      m.session.control_capability === 'unavailable', 'session_parsers.revoked');
+  assertModel(() => contracts.parseSession({ session: {
+    machine_id: 'mac-1', session_id: 'adopt_new', managed: false, adoption_status: 'adopted',
+    control_capability: 'available', allowed_actions: ['pause_session', 'shell', 'pause_session'] } }),
+    m => JSON.stringify(m.session.allowed_actions) === '["pause_session"]' &&
+      m.session.control_capability === 'available', 'session_parsers.adoption_without_capture');
   // 2) unmanaged forced to best_effort and control unavailable
   assertModel(() => contracts.parseSession({ session: {
     machine_id: 'mac-2', session_id: 's-2', managed: false,
@@ -108,21 +123,26 @@ if (fixture === 'session_parsers') {
   // 4) list surface allow-lists to the same row shape
   assertModel(() => contracts.parseSessionList({ sessions: [
     { machine_id: 'm', session_id: 's-4', managed: false,
-      capture_quality: 'best_effort', control_capability: 'unavailable' } ] }),
+      capture_quality: 'best_effort', control_capability: 'unavailable' } ],
+      has_more: true, next_cursor: 'directory-next' }),
     (m) => Array.isArray(m.sessions) && m.sessions.length === 1 &&
-      m.sessions[0].session_id === 's-4' && m.sessions[0].managed === false,
+      m.sessions[0].session_id === 's-4' && m.sessions[0].managed === false &&
+      m.has_more && m.next_cursor === 'directory-next',
     'session_parsers.list');
+  assertModel(() => contracts.parseSessionList({sessions:[{machine_id:'m',session_id:'live',managed:false}]},
+    {liveSlice:true}), m => m.sessions.length === 1 && !m.has_more && m.next_cursor === null,
+    'session_parsers.live_slice');
   // 5) events surface keeps payload text but drops unknown and secret keys
   assertModel(() => contracts.parseSessionEvents({ events: [
     { schema_version: 1, event_id: 'e1', stream_id: 'st', machine_id: 'm',
-      session_id: 's', sequence: 1, kind: 'user_message',
+      session_id: 's', sequence: 1, cursor: '10', kind: 'user_message',
       capture_quality: 'structured', emitted_at: '2026-08-26T00:00:00Z',
       payload: { text: 'hello', is_complete: true, raw_log: 'x' } },
     { schema_version: 1, event_id: 'e2', stream_id: 'st', machine_id: 'm',
-      session_id: 's', sequence: 2, kind: 'capture_gap',
+      session_id: 's', sequence: 2, cursor: '11', kind: 'capture_gap',
       capture_quality: 'structured', emitted_at: '2026-08-26T00:00:01Z',
       payload: { start_sequence: 2, end_sequence: 4, reason: 'degraded',
-                 quality: 'best_effort' } } ] }),
+                 quality: 'best_effort' } } ], after_cursor: '0', before_cursor: '10', next_cursor: '11', has_more: false }),
     (m) => m.events.length === 2 && m.events[0].kind === 'user_message' &&
       m.events[0].payload.text === 'hello' &&
       !Object.prototype.hasOwnProperty.call(m.events[0].payload, 'raw_log') &&
@@ -131,7 +151,7 @@ if (fixture === 'session_parsers') {
     'session_parsers.events_bounded');
   // 6) events surface rejects a top-level nonce / token
   assertThrows(() => contracts.parseSessionEvents({ events: [
-    { event_id: 'e3', session_id: 's', sequence: 1, kind: 'user_message',
+    { event_id: 'e3', session_id: 's', sequence: 1, cursor: '10', kind: 'user_message',
       nonce: 'n-2' } ] }), 'session_parsers.events_reject_nonce');
   // 7) policy signals keep only the bounded index
   assertModel(() => contracts.parseSessionSignals({ signals: [
@@ -225,7 +245,8 @@ if (fixture === 'session_parsers') {
     session_id: 's-oo', sequence: 1, event_seq: 2, ts: 11 } });
   const oo = storeOutOfOrder.getState();
   if (oo.sessionSummaries['s-oo'] &&
-      oo.sessionSummaries['s-oo'].sequence === 2) {
+      oo.sessionSummaries['s-oo'].sequence === 2 &&
+      oo.sessionSummaries['s-oo'].event_seq === 2) {
     ok('store.summary_sequence_monotonic');
   } else {
     fail('store.summary_sequence_monotonic',
@@ -276,10 +297,11 @@ class SessionFrontendModuleTests(unittest.TestCase):
 
     def test_session_view_exports_mount_session(self):
         source = SESSION_JS.read_text()
-        self.assertIn('export function mountSession(root, sessionId, store, client)',
+        self.assertIn('export function mountSession(root, sessionId, store, client, routeSequence)',
                       source)
-        # The teardown contract mirrors task/machine views.
-        self.assertIn('return function teardown', source)
+        self.assertIn('function teardown()', source)
+        self.assertIn('teardown.suspend', source)
+        self.assertIn('teardown.resume', source)
         self.assertIn('disposed', source)
 
     def test_session_view_has_explicit_states(self):
@@ -407,7 +429,9 @@ class SessionFrontendModuleTests(unittest.TestCase):
                    'revokeAdoption', 'retryAdoption', 'controlSession'):
             self.assertIn(f'export async function {fn}(', source)
         self.assertIn("'/sessions'", source)
-        self.assertIn("'/adoption/'", source)
+        # Canonical plural path (inside the Access-protected /api/adoptions*).
+        self.assertNotIn("'/adoption/'", source)
+        self.assertIn("API.adoptions + '/' + encodeURIComponent(sessionId) + '/source/control'", source)
         self.assertIn("'/source/control'", source)
 
     def test_session_view_wires_five_actions_without_stdin(self):

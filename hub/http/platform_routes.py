@@ -5,6 +5,7 @@ from flask import Blueprint, current_app, g, jsonify, request
 
 from hub.auth import require_operator
 from hub.http.errors import ApplicationError, error_response, get_request_id
+from hub.http._common import json_object as _json_object, request_json
 from hub.infrastructure.platform_db import PlatformRepositoryError
 from platform_schema import PlatformValidationError
 
@@ -30,13 +31,6 @@ def _postcheck():
     if service is None:
         raise ApplicationError("platform_store", "命令 post-check 不可用", 503)
     return service
-
-
-def _json_object():
-    body = request.get_json(silent=True)
-    if not isinstance(body, dict):
-        raise ApplicationError("invalid_json", "请求体必须是 JSON 对象", 400)
-    return body
 
 
 def _expected_revision(body=None) -> int:
@@ -85,7 +79,14 @@ def get_readiness():
 @bp.get("/defaults")
 @require_operator
 def get_defaults():
-    return _invoke(lambda: jsonify(_service().get_defaults(g.operator)))
+    def read():
+        result = _service().get_defaults(g.operator)
+        if current_app.config.get("PLATFORM_WORKFLOWS_ENABLED", False):
+            from hub.domain.workflow_identity import canonical_digest
+
+            result["workflows"] = {"enabled": True, "scope": canonical_digest({"operator": g.operator})}
+        return jsonify(result)
+    return _invoke(read)
 
 
 @bp.put("/defaults")
@@ -105,6 +106,19 @@ def put_defaults():
 @require_operator
 def get_models():
     return _invoke(lambda: jsonify(_service().list_models(g.operator)))
+
+
+@bp.get("/usage")
+@require_operator
+def get_usage():
+    def _get():
+        service = current_app.extensions.get("fleet", {}).get("services", {}).get("usage_summary")
+        if service is None:
+            raise ApplicationError("usage_unavailable", "用量数据暂时不可用", 503)
+        if any(len(request.args.getlist(key)) != 1 for key in request.args):
+            raise ApplicationError("invalid_usage_query", "用量查询参数不合法", 400)
+        return jsonify(service.summary(g.operator, request.args.to_dict()))
+    return _invoke(_get)
 
 
 @bp.get("/workspaces")
@@ -168,7 +182,7 @@ def get_command_postcheck(command_id):
 def provision_node_credential(node_id):
     """Issue or rotate a node credential; plaintext is returned once."""
     def _provision():
-        body = request.get_json(silent=True)
+        body = request_json()
         if body is None:
             body = {}
         if not isinstance(body, dict):

@@ -22,16 +22,24 @@ import logging
 import threading
 import time
 from collections.abc import Mapping
+from itertools import islice
 from typing import Any
+
+from hub.application.errors import ApplicationError
+from hub.application.event_emit import safe_emit
+from hub.domain.handoff import HandoffConflict
 
 from hub.domain.task import (
     DEFAULT_AGENT_TYPES,
+    DomainError,
+    MACHINE_RE,
+    TaskStopObservation,
     public_task,
     validate_task_input,
 )
-from hub.domain.task_result import PATCH_TRUNCATION_SUFFIX
+from fleet_core.task_result import PATCH_TRUNCATION_SUFFIX
 from session_schema import is_valid_session_id
-from tools.result_files import (
+from fleet_core.result_files import (
     MAX_BYTES_PER_WINDOW,
     PathRejected,
     READ_WINDOW_S,
@@ -49,24 +57,6 @@ TASK_STATES = (
     "succeeded", "failed", "cancelled", "expired",
 )
 
-#: Bounded scan when projecting attempt_id → session_id (same cap as ControlRouter).
-_SESSION_SCAN = 1000
-
-
-class ApplicationError(Exception):
-    """Stable, bounded application error.
-
-    ``code`` is the public error key; ``detail`` is a user-visible bounded
-    description; ``status`` is the HTTP status mapped by the adapter layer.
-    """
-
-    def __init__(self, code: str, detail: str = "", status: int = 400) -> None:
-        self.code = code
-        self.detail = str(detail)[:200]
-        self.status = int(status)
-        super().__init__(self.detail)
-
-
 class TaskHostPolicy:
     """Deployment policy for the task project whitelist.
 
@@ -80,12 +70,24 @@ class TaskHostPolicy:
         self._hosts = list(hosts or ())
 
     def project_allowed(self, machine: str, project: str) -> bool:
+        return project in self.projects_for(machine)
+
+    def projects_for(self, machine: str) -> list[str]:
+        """Project identifiers only; runner paths stay on the target machine."""
         if self._whitelist is not None:
-            return project in (self._whitelist.get(machine) or [])
+            return list(self._whitelist.get(machine) or [])
         for host in self._hosts:
             if host.get("name") == machine:
-                return project in (host.get("projects") or [])
-        return False
+                return list(host.get("projects") or [])
+        return []
+
+    def handoff_targets(self, project: str) -> list[dict[str, Any]]:
+        """Registered same-project targets, bounded for the operator picker."""
+        rows = (self._whitelist.items() if self._whitelist is not None else
+                ((host.get("name"), host.get("projects") or []) for host in self._hosts))
+        matches = (machine for machine, projects in rows if project in (projects or ()))
+        return [{"machine": machine, "project": project, "agents": list(DEFAULT_AGENT_TYPES)}
+                for machine in islice(matches, 200)]
 
 
 class TaskService:
@@ -95,6 +97,7 @@ class TaskService:
     #: behaviour byte-identical to the pre-Task-10 surface; wired additively in
     #: bootstrap only when supervisor/session control is enabled.
     cancel_router = None
+    provider_accounts = None
 
     def __init__(self, task_repo, observation_repo, event_publisher,
                  host_policy: TaskHostPolicy, session_repo=None) -> None:
@@ -110,16 +113,34 @@ class TaskService:
 
     # -- helpers ------------------------------------------------------------
 
-    def _machine_online(self, machine: str) -> bool:
-        """True when the machine has a reachable observation snapshot."""
+    def _online_snapshot(self, machine: str):
+        """Reachable observation snapshot of ``machine``, or ``None``."""
         current = self.observation_repo.read_current(machine)
-        return bool(current and current.get("reachable", True))
+        return current if current and current.get("reachable", True) else None
+
+    @staticmethod
+    def _agent_installation(snapshot, agent_type: str) -> bool | None:
+        """Share installation evidence between discovery and task admission."""
+        agents = snapshot.get("agents") if isinstance(snapshot, dict) else None
+        if not isinstance(agents, dict) or not agents:
+            return None
+        state = agents.get(agent_type)
+        if state is None:
+            return False
+        if not isinstance(state, dict) or state.get("error"):
+            return None
+        installed = state.get("installed")
+        return installed if type(installed) is bool else None
+
+    @classmethod
+    def _agent_reported_unavailable(cls, snapshot, agent_type: str) -> bool:
+        """Only explicit absence rejects dispatch; missing/error reports are unknown."""
+        return cls._agent_installation(snapshot, agent_type) is False
 
     def _emit(self, event: str, machine=None, task_id=None, state=None) -> None:
-        try:
-            self.publisher.emit(event, machine=machine, task_id=task_id, state=state)
-        except (TypeError, ValueError, RuntimeError):
-            pass
+        # 提交后副作用：统一走 safe_emit（记日志、绝不抛出）。
+        safe_emit(self.publisher, event, machine=machine, task_id=task_id,
+                  state=state)
 
     def _task_op(self, fn, *args, **kwargs):
         """Run a task-repository operation, converting infra failures to 503.
@@ -132,7 +153,11 @@ class TaskService:
         """
         try:
             return fn(*args, **kwargs)
-        except ApplicationError:
+        except DomainError as exc:
+            if exc.code in {"workflow_control_required", "idempotency_conflict"}:
+                raise ApplicationError(exc.code, exc.detail, 409) from exc
+            raise
+        except (ApplicationError, HandoffConflict):
             raise
         except Exception as exc:
             logger.exception("task repository operation failed: %r", exc)
@@ -144,7 +169,7 @@ class TaskService:
 
     # -- write use case ------------------------------------------------------
 
-    def create(self, data: Any, actor: str) -> dict:
+    def create(self, data: Any, actor: str, *, handoff: dict | None = None, legacy_origin: dict | None = None) -> dict:
         """Validate, apply policy, persist, and announce a new task.
 
         Returns ``{"ok": True, "created": bool, "task": <public>}``. Raises
@@ -153,31 +178,76 @@ class TaskService:
         """
         validated = validate_task_input(
             data, agent_types=DEFAULT_AGENT_TYPES)
+        submission = {**validated, "requested_by": actor}
+        if handoff is not None:
+            submission["handoff"] = handoff
+        if legacy_origin is not None:
+            submission["legacy_origin"] = legacy_origin
+        if validated.get("client_token"):
+            existing = self._task_op(self.task_repo.find_task_submission, **submission)
+            if existing is not None:
+                return {"ok": True, "created": False, "task": self._public_task(existing)}
         machine = validated["machine"]
         project = validated["project"]
-        if not self._machine_online(machine):
+        snapshot = self._online_snapshot(machine)
+        if snapshot is None:
             raise ApplicationError("machine_offline", f"{machine} 不在线")
+        if self._agent_reported_unavailable(snapshot, validated["agent_type"]):
+            raise ApplicationError(
+                "agent_unavailable",
+                f"{machine} 最近一次上报未包含可用的 {validated['agent_type']}")
         if not self.hosts.project_allowed(machine, project):
             raise ApplicationError(
                 "project_not_allowed", f"{machine} 未注册项目 {project}")
-        task, created = self._task_op(
-            self.task_repo.create_task,
-            machine=machine, agent_type=validated["agent_type"],
-            project=project, instruction=validated["instruction"],
-            requested_by=actor,
-            client_token=validated.get("client_token"),
-            confirm=bool(validated.get("confirm")))
+        self._assert_provider_account(submission, actor)
+        task, created = self._task_op(self.task_repo.create_task, **submission)
         if created:
             self._emit("task_queued", task["machine"], task["task_id"], "queued")
         return {"ok": True, "created": created, "task": self._public_task(task)}
 
+    def _assert_provider_account(self, task, actor):
+        if not task.get("provider_account_id"):
+            return
+        if task.get("requested_by") != actor:
+            raise ApplicationError("forbidden", "", 403)
+        if self.provider_accounts is None:
+            raise ApplicationError("provider_accounts_unavailable", "", 409)
+        self.provider_accounts.assert_ready(task["provider_account_id"], task["machine"], actor)
+
+    def _assert_existing_provider_account(self, task_id, actor):
+        task = self._task_op(self.task_repo.get_task, task_id)
+        if task is not None:
+            self._assert_provider_account(task, actor)
+
     # -- read use cases ------------------------------------------------------
 
-    def get(self, task_id: str) -> dict:
+    def targets(self, machine: str) -> dict:
+        """Discover dispatch policy and observed installation, not CLI health."""
+        if not isinstance(machine, str) or not MACHINE_RE.fullmatch(machine):
+            raise ApplicationError('invalid_machine', 'machine 名不合法', 400)
+        snapshot = self.observation_repo.read_current(machine)
+        return {'machine': machine, 'projects': self.hosts.projects_for(machine),
+                'observed_at': snapshot.get('timestamp') if snapshot else None,
+                'agents': {family: {'installed': self._agent_installation(snapshot, family)}
+                           for family in DEFAULT_AGENT_TYPES}}
+
+    def get(self, task_id: str, *, wait_seconds: int = 0) -> dict:
         """Public detail of one task, with its result when available."""
+        if type(wait_seconds) is not int or not 0 <= wait_seconds <= 30:
+            raise ApplicationError('invalid_arguments', 'wait_seconds 必须在 0 到 30 秒之间', 400)
         task = self._task_op(self.task_repo.get_task, task_id)
         if not task:
             raise ApplicationError("not_found", "任务不存在", 404)
+        state = task['state']
+        deadline = time.monotonic() + wait_seconds
+        while state in {'queued', 'leased', 'running'} and task['state'] == state:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.5, remaining))
+            task = self._task_op(self.task_repo.get_task, task_id)
+            if not task:
+                raise ApplicationError('not_found', '任务不存在', 404)
         return {"ok": True, "task": self._public_task(task, with_result=True)}
 
     def list(self, machine=None, state=None, limit=50) -> dict:
@@ -238,6 +308,21 @@ class TaskService:
 
     # -- lifecycle mutations --------------------------------------------------
 
+    def cancel_submission(self, client_token: str, actor: str, *, now: float) -> TaskStopObservation:
+        try:
+            task = self.task_repo.fence_submission(client_token, actor, now=now)
+            if task is not None:
+                self.cancel(task["task_id"], actor)
+            result = self.task_repo.submission_stop(client_token, actor)
+        except (DomainError, ApplicationError):
+            raise
+        except Exception as exc:
+            raise ApplicationError("tasks_unavailable", "取消存储不可用", 503) from exc
+        if result is None:
+            raise ApplicationError("tasks_unavailable", "取消记录不可用", 503)
+        return result
+
+
     def cancel(self, task_id: str, actor: str) -> dict:
         """Cancel a queued/leased/running task; emit ``task_cancelled``.
 
@@ -269,6 +354,7 @@ class TaskService:
 
     def retry(self, task_id: str, actor: str) -> dict:
         """Requeue a terminal task; emit ``task_queued``."""
+        self._assert_existing_provider_account(task_id, actor)
         row, changed = self._task_op(self.task_repo.retry_task, task_id, actor)
         if row is None:
             raise ApplicationError("not_found", "任务不存在", 404)
@@ -287,6 +373,7 @@ class TaskService:
         return {"ok": True, "changed": changed, "task": self._public_task(row)}
 
     def continue_task(self, task_id: str, actor: str) -> dict:
+        self._assert_existing_provider_account(task_id, actor)
         row, changed = self._task_op(self.task_repo.continue_task, task_id, actor)
         if row is None:
             raise ApplicationError("not_found", "任务不存在", 404)
@@ -296,6 +383,7 @@ class TaskService:
         return {"ok": True, "changed": True, "task": self._public_task(row)}
 
     def confirm(self, task_id: str, actor: str) -> dict:
+        self._assert_existing_provider_account(task_id, actor)
         row, changed = self._task_op(self.task_repo.confirm_task, task_id, actor)
         if row is None:
             raise ApplicationError("not_found", "任务不存在", 404)
@@ -382,24 +470,22 @@ class TaskService:
         """Map (machine, attempt_id) → session_id from existing session rows.
 
         Fail-closed: missing repo, scan errors, or invalid ids omit the field.
-        Does not create, write, or invent bindings. One bounded list per machine.
+        Does not create, write, or invent bindings. One exact lookup per machine.
         """
         index: dict[tuple, str] = {}
         if self.session_repo is None:
             return index
-        machines: list[str] = []
-        seen: set[str] = set()
+        machines: dict[str, set[str]] = {}
         for task in tasks:
             if not isinstance(task, Mapping):
                 continue
             machine = task.get("machine")
-            if isinstance(machine, str) and machine and machine not in seen:
-                seen.add(machine)
-                machines.append(machine)
-        for machine in machines:
+            attempt = task.get('attempt_id')
+            if isinstance(machine, str) and machine and isinstance(attempt, str) and attempt:
+                machines.setdefault(machine, set()).add(attempt)
+        for machine, attempts in machines.items():
             try:
-                rows = self.session_repo.list_sessions(
-                    machine_id=machine, limit=_SESSION_SCAN)
+                rows = self.session_repo.sessions_for_attempts(machine, sorted(attempts))
             except (TypeError, ValueError, RuntimeError):
                 continue
             if not isinstance(rows, list):

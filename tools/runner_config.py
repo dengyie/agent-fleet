@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import base64
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -133,6 +134,24 @@ def load_config(path=DEFAULT_CONFIG_PATH):
             "command": command,
             "timeout_s": _to_int(entry.get("timeout_s"), 1800, f"agents.{agent_type}.timeout_s", allow_zero=False),
         }
+        if 'interactive_command' in entry:
+            interactive = entry['interactive_command']
+            if interactive is not None and not (
+                    isinstance(interactive, list) and 0 < len(interactive) <= 128
+                    and all(isinstance(value, str) and value and len(value) <= 4096
+                            and '\x00' not in value and '{instruction}' not in value
+                            for value in interactive)):
+                _err("interactive_command must be a nonempty argv array or null")
+            agents[str(agent_type)]['interactive_command'] = interactive
+        if entry.get('env_file'):
+            try:
+                environment = json.loads(Path(entry['env_file']).expanduser().read_text(encoding='utf-8'))
+            except (OSError, ValueError, TypeError):
+                _err(f'agents.{agent_type}.env_file 无法读取')
+            if not isinstance(environment, dict) or not all(
+                    isinstance(k, str) and isinstance(v, str) for k, v in environment.items()):
+                _err(f'agents.{agent_type}.env_file 必须为字符串映射')
+            agents[str(agent_type)]['environment'] = environment
 
     # 注册表默认回退:runner.yaml 完全缺省的可执行家族用内置默认值补齐。
     # 部分指定(含显式 command: null)的家族保持原样,尊重操作者意图。
@@ -174,8 +193,9 @@ def load_config(path=DEFAULT_CONFIG_PATH):
         supervisor_manifest_dir=supervisor_manifest_dir,
         supervisor_credential=supervisor_credential,
         supervisor_public_key=supervisor_public_key,
-        poll_interval_s=_to_int(data.get("poll_interval_s"), 15, "poll_interval_s", allow_zero=True),
-        heartbeat_interval_s=_to_int(data.get("heartbeat_interval_s"), 30, "heartbeat_interval_s", allow_zero=True),
+        # 间隔下限 1s：0/负数会让 poll / heartbeat 循环空转打满 hub。
+        poll_interval_s=max(1, _to_int(data.get("poll_interval_s"), 15, "poll_interval_s", allow_zero=True)),
+        heartbeat_interval_s=max(1, _to_int(data.get("heartbeat_interval_s"), 30, "heartbeat_interval_s", allow_zero=True)),
         cache_dir=Path(str(data.get("cache_dir") or DEFAULT_CACHE_DIR)).expanduser(),
         transport=_build_transport(transport_cfg),
     )

@@ -45,13 +45,14 @@ from __future__ import annotations
 import json
 import math
 import os
-import re
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Pattern, Sequence
 
+from agent_profiles import RESUME_VERIFIABLE_PROBE_FAMILIES
 from tools.session.probes import claude, codex, hermes, pi
+from fleet_core.process.bounded_process import run_bounded
 
 DEFAULT_TIMEOUT_S = 8.0
 MIN_TIMEOUT_S = 0.1
@@ -64,7 +65,9 @@ MAX_PROBE_READ = 65536
 
 # Minimal neutral PATH used when the *probed CLI itself* spawns a helper.  The
 # probe never resolves the probed executable through PATH.
-_PROBE_SYSTEM_PATH = ":".join(("/usr/local/bin", "/usr/bin", "/bin"))
+_PROBE_SYSTEM_PATH = (os.pathsep.join(("/usr/local/bin", "/usr/bin", "/bin"))
+                      if os.name != 'nt' else
+                      os.path.join(os.environ.get('SystemRoot', r'C:\Windows'), 'System32'))
 
 # Bounds for the optional local PATH-additions config.
 MAX_PATH_ADDITIONS = 4
@@ -82,7 +85,9 @@ DIAG_HELP_FAILED = "probe_help_failed"
 DIAG_RUNTIME_UNAVAILABLE = "probe_runtime_unavailable"
 DIAG_RESUME_UNVERIFIED = "resume_unverified"
 
-_RESUME_VERIFIABLE_FAMILIES = frozenset({"claude", "codex"})
+# Families whose resume claim needs an explicit resume probe, derived from
+# agent_profiles (``resume_verifiable``, mapped to probe family keys).
+_RESUME_VERIFIABLE_FAMILIES = frozenset(RESUME_VERIFIABLE_PROBE_FAMILIES)
 
 
 def _family_defs() -> dict[str, dict[str, Any]]:
@@ -150,6 +155,7 @@ class CapabilityManifest:
     structured_stream: bool = False
     hooks: bool = False
     pty: bool = False
+    interactive_questions: bool = False
     supported_event_kinds: tuple[str, ...] = ()
     quality_by_kind: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     diagnostics: list[str] = field(default_factory=list)
@@ -219,6 +225,7 @@ def _build_manifest(
         structured_stream=bool(caps.get("structured_stream", False)),
         hooks=bool(caps.get("hooks", False)),
         pty=bool(caps.get("pty", False)),
+        interactive_questions=caps.get("interactive_questions") is True,
         supported_event_kinds=tuple(kinds),
         quality_by_kind=dict(qualities or {}),
         diagnostics=list(diagnostics or [])[:MAX_DIAGNOSTICS],
@@ -262,8 +269,26 @@ def _env_for(exe_path: str, path_adds: Sequence[str] = ()) -> dict[str, str]:
         parts.append(exe_dir)
     parts.extend(path_adds)
     parts.append(_PROBE_SYSTEM_PATH)
-    env["PATH"] = ":".join(parts)
+    env["PATH"] = os.pathsep.join(parts)
     return env
+
+
+def _spawn_probe(argv: Sequence[str], *, cwd: str, env: Mapping[str, str],
+                 timeout: float) -> subprocess.CompletedProcess[str]:
+    """Bounded spawn seam: one deadline that also covers pipe drain/reap.
+
+    ``subprocess.run(capture_output=True, timeout=...)`` can hang on Windows
+    after the timeout while a descendant holds the pipe open; ``run_bounded``
+    owns the whole tree (process group / Job Object) and caps retained bytes.
+    stdout keeps at most ``MAX_PROBE_READ`` characters (4 bytes per char
+    budget, so the decoded prefix is never short); stderr is drained, unused.
+    """
+    result = run_bounded(list(argv), cwd=cwd, timeout_s=timeout,
+                         stdout_limit=MAX_PROBE_READ * 4, stderr_limit=0,
+                         env=env)
+    text = (result.stdout or b"").decode("utf-8", errors="replace")
+    return subprocess.CompletedProcess(result.args, result.returncode,
+                                       text[:MAX_PROBE_READ], "")
 
 
 def _run_binary(
@@ -289,17 +314,8 @@ def _run_binary(
     timeout_s = _sanitize_timeout(timeout_s)
     env = _env_for(argv[0], path_adds)
     try:
-        result = subprocess.run(
-            argv,
-            capture_output=True,
-            stdin=subprocess.DEVNULL,
-            close_fds=True,
-            cwd=_probe_cwd(),
-            env=env,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
+        result = _spawn_probe(argv, cwd=_probe_cwd(), env=env,
+                              timeout=timeout_s)
     except FileNotFoundError:
         return "missing", ""
     except subprocess.TimeoutExpired:
@@ -356,7 +372,10 @@ def _validate_command(
         canonical = os.path.realpath(exe)
     except (OSError, ValueError):
         canonical = exe
-    if os.path.basename(canonical) not in family["aliases"]:
+    basename = os.path.basename(canonical)
+    if basename.lower().endswith('.exe'):
+        basename = basename[:-4].lower()
+    if basename not in family["aliases"]:
         return None, DIAG_EXECUTABLE_INVALID
     return canonical, None
 
@@ -390,7 +409,7 @@ def _validate_path_adds(raw: Any) -> list[str]:
         canonical = os.path.realpath(item)
         if canonical in out:
             continue
-        if canonical in _PROBE_SYSTEM_PATH.split(":"):
+        if canonical in _PROBE_SYSTEM_PATH.split(os.pathsep):
             continue
         out.append(canonical)
         if len(out) >= MAX_PATH_ADDITIONS:
@@ -526,6 +545,7 @@ def as_dict(manifest: CapabilityManifest) -> dict[str, Any]:
         "structured_stream": manifest.structured_stream,
         "hooks": manifest.hooks,
         "pty": manifest.pty,
+        "interactive_questions": manifest.interactive_questions,
         "supported_event_kinds": sorted(manifest.supported_event_kinds),
         "quality_by_kind": {
             kind: sorted(quals)

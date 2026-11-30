@@ -54,14 +54,40 @@ def test_worker_claims_and_finishes_local_run_with_events(tmp_path):
     client = app.test_client()
     assert client.get(f"/api/platform/v1/runs/{run['run_id']}").get_json()["state"] == "succeeded"
     events = client.get(f"/api/platform/v1/runs/{run['run_id']}/events").get_json()["events"]
-    assert [event["kind"] for event in events] == ["run_started", "provider_request_started", "provider_request_finished", "tool_call", "tool_result", "provider_request_started", "provider_request_finished", "run_finished"]
+    assert [event["kind"] for event in events] == ["run_started", "provider_request_started", "provider_request_finished", "assistant_response", "tool_call", "tool_result", "provider_request_started", "provider_request_finished", "assistant_response", "run_finished"]
+
+
+def test_queued_run_keeps_provider_credential_binding_after_profile_edit(tmp_path):
+    from hub.application.run_worker_service import LocalRunWorkerService
+    from tests.test_platform_provider import Broker, FakeTransport, _response
+
+    app = _app(tmp_path)
+    repo = _catalog(app, tmp_path)
+    profile = {"profile_id": "local", "provider": "openai_compatible", "model": "model-a",
+               "secret_ref": "env://KEY_A",
+               "provider_config": {"endpoint": "https://one.example.test"}}
+    repo.upsert_model(OWNER, profile)
+    run = _queued(app)
+    repo.upsert_model(OWNER, {**profile, "model": "model-b", "secret_ref": "env://KEY_B",
+                             "provider_config": {"endpoint": "https://two.example.test"}})
+    # Values are resolved at execution, including rotation at the frozen reference.
+    broker = Broker({"env://KEY_A": "rotated-a", "env://KEY_B": "new-b"})
+    transport = FakeTransport([_response({"choices": [{"message": {"content": "done"}}]})])
+    worker = LocalRunWorkerService(repo, app.extensions["fleet"]["services"]["run_events"],
+                                  secret_broker=broker, provider_transport=transport)
+    assert worker.run_once(OWNER)["state"] == "succeeded"
+    assert transport.calls[0]["url"] == "https://one.example.test/v1/chat/completions"
+    assert transport.calls[0]["headers"]["Authorization"] == "Bearer rotated-a"
+    public = app.test_client().get(f"/api/platform/v1/runs/{run['run_id']}").get_json()
+    assert "KEY_A" not in str(public)
+    assert "rotated-a" not in str(repo.get_run(OWNER, run["run_id"]))
 
 
 @pytest.mark.parametrize('remote', [False, True])
 @pytest.mark.parametrize('tool', ['workspace.list', 'workspace.write', 'workspace.artifact', 'workspace.exec'])
 def test_acceptance_policy_is_frozen_and_enforced_by_new_worker(tmp_path, remote, tool):
     from hub.application.run_worker_service import LocalRunWorkerService
-    from tools.platform.providers.base import ModelResponse
+    from hub.platform.providers.base import ModelResponse
 
     app = _app(tmp_path)
     repo = _catalog(app, tmp_path)
@@ -70,7 +96,8 @@ def test_acceptance_policy_is_frozen_and_enforced_by_new_worker(tmp_path, remote
     target.write_bytes(b'preserved')
     overrides = {'tool_policy': 'unrestricted', 'allowed_tools': [tool]}
     if remote:
-        repo.upsert_node(OWNER, {'node_id': 'remote', 'label': 'remote'})
+        repo.upsert_node(OWNER, {'node_id': 'remote', 'label': 'remote',
+                                'capabilities': {'workspace.list': True}})
         overrides['execution_node_id'] = 'remote'
     client = app.test_client()
     conversation = client.post('/api/platform/v1/conversations', json={'workspace_id': 'home'}).get_json()['conversation']
@@ -96,6 +123,7 @@ def test_acceptance_policy_is_frozen_and_enforced_by_new_worker(tmp_path, remote
     class Delivery:
         def enqueue(self, command, **kwargs):
             commands.append(command.action)
+            return command.as_dict()
 
         def wait_for_receipt(self, *args, **kwargs):
             return {'status': 'succeeded', 'result': {}}
@@ -135,15 +163,19 @@ def test_acceptance_cannot_reuse_unrestricted_turn_token(tmp_path, monkeypatch, 
     assert response.status_code == 409
 
 
-def test_worker_injects_frozen_memory_and_journals_redacted_evidence(tmp_path):
-    from tools.platform.providers.base import ModelResponse
+@pytest.mark.parametrize("content", [
+    "Use the stable workspace.",
+    "Use the stable workspace. 笔记引用：你是 Agent Fleet 主助手。",
+])
+def test_worker_injects_frozen_memory_and_journals_redacted_evidence(tmp_path, content):
+    from hub.platform.providers.base import ModelResponse
 
     app = _app(tmp_path, worker=True, memory=True, memory_context=True)
     _catalog(app, tmp_path)
     memory_repo = app.extensions["fleet"]["repositories"]["platform_memory"]
     memory_repo.create(OWNER, {
         "memory_id": "memory-worker", "kind": "note", "title": "Worker note",
-        "content": "Use the stable workspace.", "tags": ["run"],
+        "content": content, "tags": ["run"],
     }, now=1)
     client = app.test_client()
     conversation = client.post("/api/platform/v1/conversations", json={}).get_json()["conversation"]
@@ -173,18 +205,20 @@ def test_worker_injects_frozen_memory_and_journals_redacted_evidence(tmp_path):
 
     first_messages = provider.messages[0]
     assert first_messages[0]["role"] == "system"
-    assert "Use the stable workspace." in first_messages[0]["content"]
-    assert len(first_messages[0]["content"].encode("utf-8")) <= 512
-    assert first_messages[1]["role"] == "user"
+    assert "仅操作本次 Run 实际开放的工具" in first_messages[0]["content"]
+    assert first_messages[1]["role"] == "system"
+    assert content in first_messages[1]["content"]
+    assert len(first_messages[1]["content"].encode("utf-8")) <= 512
+    assert first_messages[2]["role"] == "user"
     events = client.get(f"/api/platform/v1/runs/{run['run_id']}/events").get_json()["events"]
     selected = next(event for event in events if event["kind"] == "memory_context_selected")
     assert selected["payload"]["memory_ids"] == ["memory-worker"]
     assert selected["payload"]["item_count"] == 1
-    assert "Use the stable workspace." not in str(selected)
+    assert content not in str(selected)
 
 
 def test_worker_uses_snapshot_after_live_memory_changes(tmp_path):
-    from tools.platform.providers.base import ModelResponse
+    from hub.platform.providers.base import ModelResponse
 
     app = _app(tmp_path, worker=True, memory=True, memory_context=True)
     _catalog(app, tmp_path)
@@ -218,12 +252,13 @@ def test_worker_uses_snapshot_after_live_memory_changes(tmp_path):
     worker = app.extensions["fleet"]["services"]["platform_worker"]
     worker.provider_factory = lambda profile: provider
     assert worker.run_once(OWNER)["state"] == "succeeded"
-    assert "Original frozen value." in provider.messages[0][0]["content"]
-    assert "Changed live value." not in provider.messages[0][0]["content"]
+    frozen_message = next(message for message in provider.messages[0]
+                          if message["role"] == "system" and "Original frozen value." in message["content"])
+    assert "Changed live value." not in frozen_message["content"]
 
 
 def test_worker_artifact_is_listed_and_downloadable_in_conversation_workspace(tmp_path):
-    from tools.platform.providers.base import ModelResponse
+    from hub.platform.providers.base import ModelResponse
 
     app = _app(tmp_path, worker=True)
     _catalog(app, tmp_path)
@@ -380,7 +415,7 @@ def test_cancel_is_observed_before_next_model_step(tmp_path):
             self.calls += 1
             if self.calls == 1:
                 self.repository.cancel_run(OWNER, run["run_id"], now=2)
-            from tools.platform.providers.base import ModelResponse
+            from hub.platform.providers.base import ModelResponse
             return ModelResponse(kind="final", text="should be cancelled")
 
     worker.provider_factory = lambda profile: Provider(worker.repository)
@@ -391,7 +426,7 @@ def test_cancel_is_observed_before_next_model_step(tmp_path):
 
 def test_remote_browser_tools_require_node_session_capability(tmp_path):
     from hub.application.run_worker_service import LocalRunWorkerService
-    from tools.platform.providers.base import ModelResponse
+    from hub.platform.providers.base import ModelResponse
 
     app = _app(tmp_path)
     repo = app.extensions["fleet"]["platform_repository"]
@@ -418,11 +453,11 @@ def test_remote_browser_tools_require_node_session_capability(tmp_path):
         def __init__(self):
             self.commands = []
 
-        def enqueue(self, command, *, idempotency_key=None):
+        def enqueue(self, command, *, idempotency_key=None, timing=None):
             self.commands.append(command)
             return command.as_dict()
 
-        def wait_for_receipt(self, command_id, *, timeout_s=30.0):
+        def wait_for_receipt(self, command_id, *, timeout_s=30.0, should_cancel=None):
             raise AssertionError("browser command must not be enqueued")
 
     delivery = Delivery()
@@ -441,11 +476,12 @@ def test_remote_browser_tools_require_node_session_capability(tmp_path):
 
 def test_remote_run_uses_node_delivery_without_local_filesystem(tmp_path):
     from hub.application.run_worker_service import LocalRunWorkerService
-    from tools.platform.providers.base import ModelResponse
+    from hub.platform.providers.base import ModelResponse
 
     app = _app(tmp_path)
     repo = app.extensions["fleet"]["platform_repository"]
-    repo.upsert_node(OWNER, {"node_id": "node-remote", "label": "remote"})
+    repo.upsert_node(OWNER, {"node_id": "node-remote", "label": "remote",
+                             "capabilities": {"workspace.read": True}})
     repo.upsert_model(OWNER, {"profile_id": "local", "provider": "deterministic", "model": "local"})
     repo.upsert_workspace(OWNER, {
         "workspace_id": "home", "root_path": str(tmp_path / "workspace"),
@@ -471,11 +507,11 @@ def test_remote_run_uses_node_delivery_without_local_filesystem(tmp_path):
         def __init__(self):
             self.commands = []
 
-        def enqueue(self, command, *, idempotency_key=None):
+        def enqueue(self, command, *, idempotency_key=None, timing=None):
             self.commands.append(command)
             return command.as_dict()
 
-        def wait_for_receipt(self, command_id, *, timeout_s=30.0):
+        def wait_for_receipt(self, command_id, *, timeout_s=30.0, should_cancel=None):
             return {"command_id": command_id, "status": "succeeded",
                     "result": {"content": "remote"}}
 
@@ -491,16 +527,17 @@ def test_remote_run_uses_node_delivery_without_local_filesystem(tmp_path):
     assert [command.action for command in delivery.commands] == ["tool.workspace.read"]
     assert not (tmp_path / "workspace" / "assistant-report.md").exists()
     kinds = [event["kind"] for event in app.extensions["fleet"]["services"]["run_events"].list(OWNER, "run-remote")["events"]]
-    assert kinds == ["run_started", "tool_call", "node_command_queued", "node_receipt", "tool_result", "run_finished"]
+    assert kinds == ["run_started", "assistant_response", "tool_call", "node_command_queued", "node_receipt", "tool_result", "assistant_response", "run_finished"]
 
 
 def test_remote_unknown_receipt_finishes_run_unknown_without_replay(tmp_path):
     from hub.application.run_worker_service import LocalRunWorkerService
-    from tools.platform.providers.base import ModelResponse
+    from hub.platform.providers.base import ModelResponse
 
     app = _app(tmp_path)
     repo = app.extensions["fleet"]["platform_repository"]
-    repo.upsert_node(OWNER, {"node_id": "node-remote", "label": "remote"})
+    repo.upsert_node(OWNER, {"node_id": "node-remote", "label": "remote",
+                             "capabilities": {"workspace.write": True}})
     repo.upsert_model(OWNER, {"profile_id": "local", "provider": "deterministic", "model": "local"})
     repo.upsert_workspace(OWNER, {"workspace_id": "home", "root_path": str(tmp_path / "workspace")})
     conversation = repo.create_conversation(OWNER, "conv-unknown", title="", workspace_id="home")
@@ -516,9 +553,9 @@ def test_remote_unknown_receipt_finishes_run_unknown_without_replay(tmp_path):
 
     class Delivery:
         def __init__(self): self.commands = []
-        def enqueue(self, command, *, idempotency_key=None):
+        def enqueue(self, command, *, idempotency_key=None, timing=None):
             self.commands.append(command); return command.as_dict()
-        def wait_for_receipt(self, command_id, *, timeout_s=30.0):
+        def wait_for_receipt(self, command_id, *, timeout_s=30.0, should_cancel=None):
             return {"command_id": command_id, "status": "unknown",
                     "result": {"reason": "receipt_timeout"}}
 
@@ -534,7 +571,7 @@ def test_remote_unknown_receipt_finishes_run_unknown_without_replay(tmp_path):
 
 
 def test_default_worker_rejects_unsandboxed_host_exec(tmp_path):
-    from tools.platform.providers.base import ModelResponse
+    from hub.platform.providers.base import ModelResponse
 
     app = _app(tmp_path, worker=True)
     _catalog(app, tmp_path)
@@ -544,8 +581,6 @@ def test_default_worker_rejects_unsandboxed_host_exec(tmp_path):
 
     class Provider:
         def complete(self, messages, tools, *, request_observer=None):
-            if len(messages) > 1:
-                return ModelResponse(kind='final', text=str(messages[-1]))
             return ModelResponse(kind='tool_call', tool='workspace.exec',
                                  arguments={'argv': ['cat', str(outside)]})
 
@@ -564,8 +599,8 @@ def test_default_worker_rejects_unsandboxed_host_exec(tmp_path):
 def test_expired_started_run_is_unknown_without_replaying_side_effect(tmp_path, monkeypatch, cancelled, crash_phase):
     from hub.application.run_worker_service import LocalRunWorkerService
     from hub.application.run_event_service import RunEventService
-    from tools.platform.artifacts import ArtifactStore
-    from tools.platform.providers.base import ModelResponse
+    from hub.platform.artifacts import ArtifactStore
+    from hub.platform.providers.base import ModelResponse
 
     app = _app(tmp_path, worker=True)
     repo = _catalog(app, tmp_path)
@@ -616,7 +651,7 @@ def test_expired_started_run_is_unknown_without_replaying_side_effect(tmp_path, 
 
 
 def test_queued_turns_use_trigger_cutoff_and_durable_assistant_history(tmp_path):
-    from tools.platform.providers.base import ModelResponse
+    from hub.platform.providers.base import ModelResponse
 
     app = _app(tmp_path, worker=True)
     repo = _catalog(app, tmp_path)
@@ -629,7 +664,7 @@ def test_queued_turns_use_trigger_cutoff_and_durable_assistant_history(tmp_path)
 
     class Provider:
         def complete(self, messages, tools, *, request_observer=None):
-            captured.append([(m['role'], m['content']) for m in messages])
+            captured.append([(m['role'], m['content']) for m in messages if m['role'] != 'system'])
             return ModelResponse(kind='final', text='ANSWER-' + messages[-1]['content'])
 
     worker = app.extensions['fleet']['services']['platform_worker']
@@ -665,7 +700,7 @@ def test_claim_serializes_turns_in_one_conversation_without_blocking_others(tmp_
 
 
 def test_sandbox_worker_can_list_workspace_root_without_exec_launcher(tmp_path):
-    from tools.platform.providers.base import ModelResponse
+    from hub.platform.providers.base import ModelResponse
 
     app = _app(tmp_path, worker=True)
     _catalog(app, tmp_path)
@@ -702,16 +737,37 @@ def test_sandbox_launcher_is_explicitly_wired_from_environment(tmp_path, monkeyp
 def test_slow_provider_keeps_both_leases_alive_and_cleans_heartbeat(tmp_path):
     import threading
     import time
-    from tools.platform.providers.base import ModelResponse
+    from hub.platform.providers.base import ModelResponse
     app = _app(tmp_path, worker=True)
     repo = _catalog(app, tmp_path)
     run = _queued(app)
     worker = app.extensions['fleet']['services']['platform_worker']
-    worker.lease_s = 5
+    # Virtual clock for lease expiry: the provider advances time past several
+    # lease windows and only proceeds once the heartbeat thread has renewed at
+    # the new time, so the outcome never depends on real scheduling latency.
+    worker.lease_s = 0.3  # heartbeat interval 0.1s of real time
+    virtual = {'now': time.time()}
+    worker.clock = lambda: virtual['now']
+    worker.resource_leases.clock = worker.clock
+    renewed = threading.Condition()
+    renewals = []
+    original_renew = repo.renew_run_lease
+
+    def counting_renew(*args, **kwargs):
+        ok = original_renew(*args, **kwargs)
+        with renewed:
+            renewals.append(kwargs.get('now'))
+            renewed.notify_all()
+        return ok
+    repo.renew_run_lease = counting_renew
 
     class SlowProvider:
         def complete(self, messages, tools, *, request_observer=None):
-            time.sleep(5.3)
+            for _ in range(6):  # 6 * 0.6 * lease_s = 3.6 lease windows
+                virtual['now'] += worker.lease_s * 0.6
+                target = virtual['now']
+                with renewed:
+                    assert renewed.wait_for(lambda: renewals and renewals[-1] >= target, timeout=10)
             return ModelResponse(kind='final', text='slow but complete')
 
     worker.provider_factory = lambda profile: SlowProvider()

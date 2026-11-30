@@ -15,8 +15,8 @@ from contextvars import ContextVar
 from collections.abc import Iterator
 from urllib.parse import quote_plus, urldefrag, urljoin, urlsplit
 
-from tools.platform.browser_url import canonical_url, normalize_origin
-from hub.domain.browser_submit import SENSITIVE_MARKERS
+from fleet_core.browser_url import canonical_url, normalize_origin
+from fleet_core.browser_submit import SENSITIVE_MARKERS
 
 
 class BrowserTransportError(RuntimeError):
@@ -620,8 +620,9 @@ class PinnedBrowserTransport:
                         self._charge_header_bytes(header_bytes)
                     locations = [value for name, value in response_headers
                                  if name.lower() == "location"]
-                    if response.status in _REDIRECTS:
-                        if not follow_redirects:
+                    if 300 <= response.status < 400:
+                        if (response.status not in _REDIRECTS
+                                or not follow_redirects):
                             # The approved POST is never replayed or rewritten:
                             # no 307/308 body resend, no 301/302/303 method change.
                             raise BrowserTransportError("redirect_denied")

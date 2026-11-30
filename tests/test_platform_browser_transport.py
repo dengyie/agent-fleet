@@ -641,6 +641,22 @@ def test_redirect_requires_exactly_one_location(transport_factory, location):
     assert len(transport.test_requests) == 1
 
 
+@pytest.mark.parametrize("status,headers", [
+    (300, [("Location", "https://two.example/next")]),
+    (304, []),
+    (305, [("Location", "https://two.example/next")]),
+    (306, [("Location", "https://two.example/next")]),
+])
+def test_unsupported_redirect_status_is_denied_without_returning_body(
+        transport_factory, status, headers):
+    transport = transport_factory([_Response(status, headers, b"not a page")])
+
+    with pytest.raises(BrowserTransportError, match="redirect_denied"):
+        transport.request("https://one.example/start")
+
+    assert len(transport.test_requests) == 1
+
+
 @pytest.mark.parametrize("value", [
     "https://one.example:abc/path",
     "https://one.example:65536/path",

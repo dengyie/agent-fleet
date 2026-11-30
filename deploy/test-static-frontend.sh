@@ -32,9 +32,24 @@ REQUIRED_PATHS=(
   assets/views/machine.js
   assets/views/task.js
   assets/views/session.js
+  assets/views/session-handoff.js
+  assets/views/session-questions.js
+  assets/views/session-search.js
+  assets/views/usage.js
   assets/views/monitoring.js
   assets/views/assistant.js
   assets/views/assistant/panels.js
+  assets/views/muse.js
+  assets/views/muse/cards.js
+  assets/views/muse/model.js
+  assets/api/muse.js
+  assets/styles/muse.css
+  assets/api/plugins.js
+  assets/views/plugins.js
+  assets/plugins/registry.js
+  assets/plugins/dom.js
+  assets/plugins/github-cli.js
+  assets/styles/plugins.css
   assets/styles/app.css
   assets/shell/navigation.js
   assets/shell/theme.js

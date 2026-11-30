@@ -28,7 +28,7 @@ Account mode can instead explicitly select a configured TLS SMTP transport. The 
 
 No mail sender means verification requests return an explicit service-unavailable error for every email address. With a configured sender, the public response acknowledges the request without asserting delivery. Public registration and real mail delivery are not activated by adding these files.
 
-The durable store is `<root>/var/accounts/accounts.db`. It contains scrypt password/code hashes, SHA-256 hashes of random session tokens, invitations and persistent rate counters. Protect this directory as credential material. First-administrator creation uses `tools/account-admin.py --root <root> --email <email>` and hidden interactive password entry. `--username` can assign an optional, case-insensitive login name (3–32 letters, digits, underscores or hyphens); both username and email authenticate the same immutable account and share credential limits. Registration and recovery still require an email address. It refuses to create a second bootstrap administrator. Administrators can promote verified users through account settings. Creating an invitation grants registration eligibility for seven days; it does not send an invitation email. The invited person opens the registration page and requests a verification code.
+The durable store is `<root>/var/accounts/accounts.db`. It contains scrypt password/code hashes, SHA-256 hashes of random session tokens, invitations and persistent rate counters. Protect this directory as credential material. First-administrator creation uses `hub/cli/account_admin.py --root <root> --email <email>` and hidden interactive password entry. `--username` can assign an optional, case-insensitive login name (3–32 letters, digits, underscores or hyphens); both username and email authenticate the same immutable account and share credential limits. Registration and recovery still require an email address. It refuses to create a second bootstrap administrator. Administrators can promote verified users through account settings. Creating an invitation grants registration eligibility for seven days; it does not send an invitation email. The invited person opens the registration page and requests a verification code.
 
 ## Health checks
 
@@ -36,7 +36,7 @@ Guardians and release startup probes use credential-free `GET /healthz`, which r
 
 ## Authentication and authorization
 
-- Production sessions use host-bound Secure, HttpOnly, SameSite=Lax cookies. Password reset/change and disabling/role-changing a user revoke sessions at the server. Sessions expire after seven days.
+- Production sessions use host-bound Secure, HttpOnly, SameSite=Lax cookies. Password reset/change and disabling/role-changing a user revoke sessions at the server. Sessions remain valid until explicitly revoked (logout, device revocation, password reset/change, or administrator access-policy changes). Login cookies use the browser-supported 400-day maximum. Session checks never write cookies: a delayed response from a previous account must not replace a newer login. Browser data clearing or reaching the browser's cookie retention limit still requires signing in again. Existing unexpired server sessions upgrade in place; expired or revoked credentials are never restored. Existing seven-day browser cookies retain their original browser expiration until the next explicit login.
 - Changing a password atomically revokes pending password-reset codes as well as login sessions. An earlier code cannot overwrite the new password, including when its email is delivered late or its reset request is already in flight. A newly issued code can still recover the account.
 - Successful password reset/change also clears that account's login and password-change attempt counters in the credential transaction, allowing the new password to work after an account-level lockout. Failed verification or a transaction rollback does not clear them. IP limits, mail delivery quotas and other accounts' counters remain independent.
 - Browser mutations require JSON and an exact configured Origin. Forwarded headers never override browser Origin; client IP is resolved only through the explicitly trusted proxy policy described below.
@@ -71,3 +71,34 @@ Production review regressions in `tests/test_account_review_regressions.py` cove
 `tests/test_account_recovery.py` covers password rotation with pending/in-flight reset grants, delayed mail, ineligible registration attempts, concurrent deliveries and quota rollover. The account assistant browser fixture exercises ordinary and administrator sessions against a real disposable Hub: task completion, reload recovery, artifact preview, cancellation, and the absence of administrator requests/controls for ordinary users.
 
 `tests/test_account_public_responses.py` compares registration/reset responses across known, unknown, disabled and invited addresses, including cooldown, daily quota and sender failures; it also verifies safe diagnostics and independent IP/configuration errors. `tests/test_account_credential_limits.py` covers reset/change after login lockout, isolation of unrelated limits, failed/expired verification and complete credential-transaction rollback.
+
+## Central settings
+
+The console's **设置** entry opens `/settings`. Configuration lives in ten sections:
+
+| Section | What can be configured |
+| --- | --- |
+| Models and API | OpenAI compatible model name, API Base URL or chat-completions endpoint, API Key, timeout (1–600 seconds), retry count (0–5), streaming, ordinary headers, pricing and capability flags; local deterministic test models are also supported |
+| Defaults | Default model, workspace and execution node for future resolution |
+| VM and execution nodes | Register existing VM/physical execution nodes, edit labels and capability declarations, enable/disable, view heartbeat and issue/rotate a one-time node credential |
+| Workspaces and storage | Directory backend, absolute path on the execution node, default node and enabled state |
+| Node display and heartbeat | Existing `hosts.yaml`: display order, descriptions and stale TTL; saving does not launch or create VMs |
+| Integrations and workflows | Existing MCP connections, Fleet integration identities and Workflow summaries, including explicit summary generation |
+| Plugins | Existing plugin enablement, node enrollment and plugin contributions |
+| System and runtime | Explicit feature gates, worker concurrency/interval/lease, history retention, Komari URL/sync, probe settings, allowed origins, sandbox argv and registration file locations |
+| Account and access | Profile, password, sessions, invitations, account policy and account IDs |
+| Appearance | Per-browser theme, synchronized with the sidebar picker |
+
+`/account` opens the account section of the same settings shell. Ordinary users see account and appearance only. Catalog and system administration retain administrator authentication. An administrator can explicitly select another account ID in catalog sections to provision that user's resources/defaults; it never copies the administrator's catalog automatically. Account IDs are shown in account administration.
+
+### Persistence and application
+
+`GET /api/platform/v1/settings` returns the caller's catalogs with edit digests. `PUT /settings/{models|workspaces|nodes}/{id}` requires `expected_digest` (empty for a new entry), `value`, and an optional model `api_key`. A compare-and-write transaction rejects concurrent edits with 409. A successful edit updates the existing platform database, rather than a second UI-only store. Catalog and default saves refresh the cached assistant's selectors on return; per-conversation choices and submitted Runs retain their existing binding.
+
+Keys entered in settings are immutable files in `<state_dir>/model-secrets/`; references alone are stored in model records and private Run snapshots. Empty Key inputs preserve the existing binding. Rotation creates a new file so previously queued snapshots continue resolving the earlier key. Key values and references are omitted from settings responses. Existing `env://` bindings continue resolving through the existing environment broker. Include this directory with platform database backups and migrations; do not delete old credential files merely because a newer credential exists. No provider request is made by loading or saving a model. Registered Workflow templates keep their own frozen provider snapshots and must be republished to adopt a new binding.
+
+The first managed credential binding raises the platform database reader version to 5 in the same transaction as the model edit. Earlier releases refuse that database instead of starting a worker that cannot resolve its credentials. Existing databases keep their version until this feature is used. MCP initialization preserves version 5 and its catalog-presence marker; backup/restore recognizes both features. Downgrading after use requires a compatible code version or a coordinated database/credential restore, with newer writes preserved separately according to the deployment rollback procedure.
+
+`GET/PUT /settings/runtime` and `/settings/hosts` use SHA preconditions and a shared file lock. Saving creates a private exact-file backup and atomically replaces `fleet-gates.conf` or `hosts.yaml`, preserving unrelated gate-file lines. The UI shows current effective values separately from saved values and marks environment overrides. These writes **require a controlled Hub restart**; they never mutate live workers or restart production automatically. Explicit startup arguments and environment overrides remain higher priority. Registration paths identify existing manifests; changing a path does not create a manifest. Root/database/artifact paths are shown as read-only deployment information because changing them requires data migration. Arbitrary cloud VM lifecycle operations are not implemented.
+
+`tests/test_settings.py` exercises key persistence and rotation, real worker broker resolution, owner boundaries, concurrent writes, runtime startup consumption, host validation and file conflict handling. `tests/test_settings_browser.py` exercises desktop/mobile model and directory save/reload, stale-write recovery, assistant catalog refresh and restart-time settings using disposable local stores and no external models.

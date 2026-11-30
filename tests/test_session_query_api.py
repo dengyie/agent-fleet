@@ -15,11 +15,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from hub import events
-from hub import state as store
-from hub import task_store
 from hub.bootstrap import create_app
 from hub.config import FleetConfig
+from support.hub_env import HubStores
 
 
 def _event(seq, session_id="sess_q_1", kind="user_message",
@@ -40,7 +38,7 @@ def _event(seq, session_id="sess_q_1", kind="user_message",
         "source": "bridge",
         "emitted_at": emitted,
     }
-    if kind in ("user_message", "assistant_message"):
+    if kind in ("user_message", "assistant_message", "source_record"):
         evt["payload"] = {"text": text, "is_complete": True}
     elif kind == "session_start":
         evt["payload"] = {"agent_family": "codex", "adapter": "codex_stream"}
@@ -56,7 +54,7 @@ def _key():
            b"\x01\x12\x23\x34\x45\x56\x67\x78\x89\x9a\xab\xbc\xcd\xde\xef\x01"
 
 
-def _config(root, dev_operator="op@example.com"):
+def _config(root, dev_operator="op@example.com", **paths):
     return FleetConfig.from_root(
         root,
         ingest_token="ingest-secret",
@@ -67,6 +65,7 @@ def _config(root, dev_operator="op@example.com"):
         session_db=root / "var" / "sessions" / "meta.db",
         session_transcript_root=root / "var" / "sessions" / "transcripts",
         session_encryption_raw=_key(),
+        **paths,
     )
 
 
@@ -75,18 +74,12 @@ class SessionQueryTestBase(unittest.TestCase):
 
     def setUp(self):
         self.temp_dir = Path(tempfile.mkdtemp())
-        self.old_state = store.STATE_DIR
-        self.old_events = events.EVENT_LOG
-        self.old_db = task_store.DB_PATH
-        store.STATE_DIR = self.temp_dir
-        events.EVENT_LOG = self.temp_dir / "events.jsonl"
-        task_store.DB_PATH = self.temp_dir / "fleet.db"
-        task_store.init_db()
-        store.save_snapshot("mac-q-1", {
+        self.hub = HubStores(self.temp_dir)
+        self.hub.store.save_snapshot("mac-q-1", {
             "machine": "mac-q-1", "source": "ingest", "reachable": True,
             "agents": {}, "system": {},
         })
-        self.app = create_app(_config(self.temp_dir, self.dev_operator))
+        self.app = create_app(_config(self.temp_dir, self.dev_operator, **self.hub.paths()))
         self.client = self.app.test_client()
         self._seed()
 
@@ -107,12 +100,6 @@ class SessionQueryTestBase(unittest.TestCase):
             self.temp_dir / "var" / "sessions" / "transcripts", key=_key())
         tr.append_policy_signal("sess_q_2", "warn", "llm_uncertain")
         tr.append_policy_signal("sess_q_2", "info", "supervisor_orphan")
-
-    def tearDown(self):
-        store.STATE_DIR = self.old_state
-        events.EVENT_LOG = self.old_events
-        task_store.DB_PATH = self.old_db
-
 
 class SessionQueryAuthTests(SessionQueryTestBase):
     dev_operator = None  # no DEV fallback: all session queries require identity
@@ -169,7 +156,55 @@ class SessionQueryDtoTests(SessionQueryTestBase):
         self.assertNotIn("/", session.get("session_id", ""))
         self.assertNotIn("/", session.get("machine_id", ""))
         self.assertEqual(session["capture_quality"], "structured")
-        self.assertEqual(session["control_capability"], "available")
+        self.assertEqual(session["control_capability"], "unavailable")
+        self.assertEqual(session['allowed_actions'], [])  # Supervisor is disabled.
+
+    def test_list_projects_native_display_metadata_only(self):
+        metadata = _event(5, kind="session_metadata", event_id="evt_session_metadata")
+        metadata["payload"] = {
+            "title": "VM native session",
+            "model": "model-x",
+            "provider": "provider-y",
+            "client_version": "client-1.2",
+            "native_started_at": "2026-08-26T00:00:00Z",
+            "cwd": "/private/workspace",
+            "api_key": "never-return-this",
+        }
+        result = self.client.post(
+            "/api/session-events", json=[metadata],
+            headers={"X-Agent-Fleet-Token": "ingest-secret"})
+        self.assertEqual(result.status_code, 200)
+        sessions = self.client.get("/api/sessions").get_json()["sessions"]
+        session = next(row for row in sessions if row["session_id"] == "sess_q_1")
+        self.assertEqual(session["native_title"], "VM native session")
+        self.assertEqual(session["model"], "model-x")
+        self.assertEqual(session["provider"], "provider-y")
+        self.assertEqual(session["client_version"], "client-1.2")
+        self.assertEqual(session["native_started_at"], "2026-08-26T00:00:00Z")
+        self.assertNotIn("cwd", session)
+        self.assertNotIn("api_key", session)
+
+    def test_native_titles_and_first_message_previews_are_redacted(self):
+        title = _event(5, kind="session_metadata", session_id="sess_redacted_title",
+                       event_id="evt_redacted_title")
+        title["payload"] = {"title": "Review Bearer hunter2-secret-value"}
+        preview = _event(1, session_id="sess_redacted_preview",
+                         text="Inspect token=sk-abcdefghijklmnopqrstuvwxyz123456",
+                         event_id="evt_redacted_preview")
+        for event in (title, preview):
+            response = self.client.post(
+                "/api/session-events", json=[event],
+                headers={"X-Agent-Fleet-Token": "ingest-secret"})
+            self.assertEqual(response.status_code, 200)
+
+        title_row = self.client.get("/api/sessions/sess_redacted_title").get_json()["session"]
+        preview_row = self.client.get("/api/sessions/sess_redacted_preview").get_json()["session"]
+        self.assertEqual(title_row["native_title"],
+                         "Review Bearer [REDACTED:credential]")
+        self.assertEqual(preview_row["title_preview"],
+                         "Inspect token=[REDACTED:credential]")
+        self.assertNotIn("hunter2-secret-value", str(title_row))
+        self.assertNotIn("sk-abcdefghijklmnopqrstuvwxyz123456", str(preview_row))
 
     def test_active_filter_excludes_terminal_and_idle_sessions(self):
         repo = self.app.extensions["fleet"]["services"]["sessions"].session_repo
@@ -194,7 +229,8 @@ class SessionQueryDtoTests(SessionQueryTestBase):
         self.assertEqual(session["session_id"], "sess_q_1")
         self.assertEqual(session["machine_id"], "mac-q-1")
         self.assertTrue(session["managed"])
-        self.assertEqual(session["control_capability"], "available")
+        self.assertEqual(session["control_capability"], "unavailable")
+        self.assertEqual(session['allowed_actions'], [])
 
     def test_detail_404_bounded(self):
         resp = self.client.get("/api/sessions/no-such-session")
@@ -231,6 +267,29 @@ class SessionQueryDtoTests(SessionQueryTestBase):
         resp = self.client.get("/api/sessions/sess_q_1/events?limit=2")
         events_ = resp.get_json()["events"]
         self.assertLessEqual(len(events_), 2)
+
+    def test_source_records_are_explicit_and_can_be_excluded_from_chat_reads(self):
+        source = _event(5, kind="source_record", text="hidden reasoning sentinel",
+                        event_id="evt_source_005")
+        accepted = self.client.post(
+            "/api/session-events", json=[source],
+            headers={"X-Agent-Fleet-Token": "ingest-secret"})
+        self.assertEqual(accepted.status_code, 200)
+
+        default_page = self.client.get("/api/sessions/sess_q_1/events?tail=1")
+        self.assertIn("source_record", [row["kind"]
+                                         for row in default_page.get_json()["events"]])
+        chat_page = self.client.get(
+            "/api/sessions/sess_q_1/events?tail=1&include_source=0")
+        self.assertEqual(chat_page.status_code, 200)
+        events = chat_page.get_json()["events"]
+        self.assertNotIn("source_record", [row["kind"] for row in events])
+        self.assertNotIn("hidden reasoning sentinel", str(events))
+
+        invalid = self.client.get(
+            "/api/sessions/sess_q_1/events?include_source=maybe")
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(invalid.get_json()["error"], "invalid_include_source")
 
     def test_corrupt_event_sequence_degrades_to_bounded_skeleton(self):
         service = self.app.extensions["fleet"]["services"]["sessions"]
@@ -291,8 +350,9 @@ class SessionQueryDtoTests(SessionQueryTestBase):
         self.client.post("/api/session-events", json=[evt],
                          headers={"X-Agent-Fleet-Token": "ingest-secret"})
         body = self.client.get("/api/sessions/sess_q_3/events").get_json()
-        self.assertIn("sk-ABCDEF", str(body))
-        self.assertNotIn("[REDACTED:", str(body))
+        # 正文透传给 operator，但 token= 赋值属 secret 形态，入库前已脱敏。
+        self.assertNotIn("sk-ABCDEF", str(body))
+        self.assertIn("token=[REDACTED:credential]", str(body))
 
     def test_unmanaged_session_dto_best_effort(self):
         evt = _event(1, session_id="sess_unmanaged", group=None, attempt=None,
@@ -355,8 +415,8 @@ if __name__ == "__main__":
 class SessionPaginationTests(SessionQueryTestBase):
     def test_cursor_reads_later_events_without_repeating_first_page(self):
         first = self.client.get('/api/sessions/sess_q_1/events?limit=2').get_json()
-        second = self.client.get('/api/sessions/sess_q_1/events?limit=2&after_sequence=2').get_json()
+        second = self.client.get('/api/sessions/sess_q_1/events', query_string={'limit': 2, 'after_cursor': first['next_cursor']}).get_json()
         self.assertEqual([e['sequence'] for e in first['events']], [1, 2])
         self.assertEqual([e['sequence'] for e in second['events']], [3, 4])
-        empty = self.client.get('/api/sessions/sess_q_1/events?after_sequence=4').get_json()
+        empty = self.client.get('/api/sessions/sess_q_1/events', query_string={'after_cursor': second['next_cursor']}).get_json()
         self.assertEqual(empty['events'], [])

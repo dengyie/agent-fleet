@@ -27,7 +27,7 @@ def _repo(tmp_path: Path) -> PlatformRepository:
 
 def test_platform_store_isolated_and_wal(tmp_path):
     repo = _repo(tmp_path)
-    assert repo.schema_version() == 2
+    assert repo.schema_version() == 3
     assert repo.path == tmp_path / "platform.db"
     with sqlite3.connect(repo.path) as conn:
         assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"

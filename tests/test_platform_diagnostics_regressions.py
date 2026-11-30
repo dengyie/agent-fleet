@@ -8,7 +8,7 @@ import pytest
 
 from hub.bootstrap import create_app
 from hub.config import FleetConfig
-from tools.platform.providers.openai_compatible import OpenAICompatibleProvider, TransportResponse, ProviderError
+from hub.platform.providers.openai_compatible import OpenAICompatibleProvider, TransportResponse, ProviderError
 
 OWNER = 'diagnostics@example.test'
 SECRET = 'never-log-provider-secret'
@@ -98,12 +98,12 @@ def test_scheduler_failure_is_logged_and_loop_recovers(tmp_path, caplog):
     recovered = threading.Event()
     scheduler = RunSchedulerService(None, None, interval_s=.1)
     calls = []
-    def tick():
+    def tick(**kwargs):
         calls.append(1)
         if len(calls) == 1:
             raise OSError(SECRET)
         recovered.set(); stop.set()
-    scheduler.run_once = tick
+    scheduler._admit = tick
     shutdown = scheduler.start(stop_event=stop)
     try:
         assert recovered.wait(3)
@@ -128,7 +128,7 @@ def test_unhandled_http_exception_logs_location_and_request_id_without_message(t
 @pytest.mark.parametrize('provider_fails', [True, False])
 def test_accounting_failure_preserves_original_boundary(provider_fails, caplog):
     from types import SimpleNamespace
-    from tools.platform.runtime.native import NativeAssistantRuntime, ProviderBoundaryUnknown
+    from hub.platform.runtime.native import NativeAssistantRuntime, ProviderBoundaryUnknown
     class Provider:
         def complete(self, *_, request_observer=None):
             if provider_fails:
@@ -168,7 +168,8 @@ def test_heartbeat_exception_marks_lease_lost_and_releases_slot(caplog):
         for thread in threading.enumerate():
             if thread.name == 'platform-run-heartbeat': thread.join(2)
         return {'state': 'succeeded'}
-    worker = SimpleNamespace(lease_s=1.5, worker_id='worker', execute_claim=execute)
+    worker = SimpleNamespace(lease_s=1.5, worker_id='worker', execute_claim=execute,
+                             configure_workspace_concurrency=lambda capacity: None)
     scheduler = RunSchedulerService(Repository(), worker)
     result = scheduler._execute({'owner_id':OWNER,'run_id':'run-test','lease_id':'run-lease','attempt':1}, {}, {'lease_id':'slot'})
     assert result['state'] == 'lease_lost'

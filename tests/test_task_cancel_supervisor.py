@@ -18,17 +18,15 @@ Signing keys are test-only placeholders; their VALUES never appear in output.
 from __future__ import annotations
 
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 
-from hub import events
-from hub import state as store
-from hub import task_store
 from hub.application import control_router as cr
 from hub.application.supervisor_service import SupervisorService
 from hub.application.task_service import TaskService
-from hub.domain import control as ctrl
+from fleet_core import control as ctrl
 from hub.infrastructure.session_repository import SessionRepository
 from hub.infrastructure.task_repository import SqliteTaskRepository
 
@@ -76,15 +74,8 @@ def _start_managed_session(session_repo, machine, attempt_id, session_id=None):
 class ManagedCancelTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="fleet-cancel-"))
-        self.old_state = store.STATE_DIR
-        self.old_events = events.EVENT_LOG
-        self.old_db = task_store.DB_PATH
-        store.STATE_DIR = self.tmp
-        events.EVENT_LOG = self.tmp / "events.jsonl"
-        task_store.DB_PATH = self.tmp / "fleet.db"
-        task_store.init_db()
-
         self.task_repo = SqliteTaskRepository(self.tmp / "fleet.db")
+        self.task_repo.init()
         self.session_repo = _session_repo(self.tmp / "sessions" / "meta.db")
         self.priv, _pub = _keypair()
         self.supervisor = SupervisorService(signing_key=self.priv)
@@ -100,11 +91,6 @@ class ManagedCancelTests(unittest.TestCase):
             host_policy=_Hosts(),
         )
         self.service.cancel_router = self.router
-
-    def tearDown(self):
-        store.STATE_DIR = self.old_state
-        events.EVENT_LOG = self.old_events
-        task_store.DB_PATH = self.old_db
 
     # ---------------------------------------------------------------- #
     # helpers
@@ -188,7 +174,7 @@ class ManagedCancelTests(unittest.TestCase):
 
     def test_terminal_task_cancel_is_noop_no_command(self):
         task = self._create()
-        conn = task_store._connect()
+        conn = self.task_repo._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute("UPDATE tasks SET state='succeeded' WHERE task_id=?",
@@ -265,6 +251,72 @@ class ManagedCancelTests(unittest.TestCase):
             replay = self.router.on_supervisor_receipt(cmd_id, status="failed")
             self.assertEqual(replay, {"command_id": cmd_id,
                                       "outcome": expected, "first": False})
+
+    def test_successful_receipt_closes_managed_session_summary(self):
+        task, lease, cmd_id = self._lease_command()
+        session_id = self.router.tracked(cmd_id)["session_id"]
+
+        self.assertEqual(self.session_repo.get_session(session_id)["status"], "running")
+        result = self.router.on_supervisor_receipt(cmd_id, status="succeeded")
+
+        self.assertEqual(result["outcome"], "terminated")
+        closed = self.session_repo.get_session(session_id)
+        self.assertEqual(closed["status"], "closed")
+        self.assertTrue(closed["finished_at"])
+        self.assertEqual(closed["current_state"], "stopped")
+
+    def test_failed_receipt_keeps_managed_session_active(self):
+        _task, _lease, cmd_id = self._lease_command()
+        session_id = self.router.tracked(cmd_id)["session_id"]
+
+        self.router.on_supervisor_receipt(cmd_id, status="failed")
+
+        active = self.session_repo.get_session(session_id)
+        self.assertEqual(active["status"], "running")
+        self.assertIsNone(active["finished_at"])
+
+    def test_unverified_termination_success_receipt_does_not_close_session(self):
+        _task, _lease, cmd_id = self._lease_command()
+        session_id = self.router.tracked(cmd_id)["session_id"]
+
+        result = self.router.on_supervisor_receipt(
+            cmd_id, status="succeeded", reason="escape_unverified")
+
+        self.assertEqual(result["outcome"], "failed")
+        active = self.session_repo.get_session(session_id)
+        self.assertEqual(active["status"], "running")
+        self.assertIsNone(active["finished_at"])
+
+    def test_projection_failure_keeps_receipt_retryable_without_partial_close(self):
+        _task, _lease, cmd_id = self._lease_command()
+        session_id = self.router.tracked(cmd_id)["session_id"]
+        conn = sqlite3.connect(str(self.session_repo.db_path))
+        conn.execute(
+            "CREATE TRIGGER fail_stopped_projection "
+            "BEFORE UPDATE OF current_state ON sessions "
+            "BEGIN SELECT RAISE(ABORT, 'state projection failed'); END",
+        )
+        conn.commit()
+        conn.close()
+
+        first = self.router.on_supervisor_receipt(cmd_id, status="succeeded")
+
+        self.assertIsNone(first)
+        active = self.session_repo.get_session(session_id)
+        self.assertEqual(active["status"], "running")
+        self.assertIsNone(active["finished_at"])
+        self.assertIsNone(self.router.outcome_of(cmd_id))
+
+        conn = sqlite3.connect(str(self.session_repo.db_path))
+        conn.execute("DROP TRIGGER fail_stopped_projection")
+        conn.commit()
+        conn.close()
+
+        retry = self.router.on_supervisor_receipt(cmd_id, status="succeeded")
+        self.assertEqual(retry["outcome"], "terminated")
+        closed = self.session_repo.get_session(session_id)
+        self.assertEqual(closed["status"], "closed")
+        self.assertEqual(closed["current_state"], "stopped")
 
     def test_non_terminal_status_does_not_finalize(self):
         task, lease, cmd_id = self._manual_command()

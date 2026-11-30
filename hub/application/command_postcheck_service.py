@@ -4,9 +4,11 @@ from __future__ import annotations
 import hashlib
 import time
 from collections.abc import Mapping
+from typing import Any
 
 from hub.application.task_service import ApplicationError
-from hub.domain.platform_command import PlatformCommand
+from hub.domain.capability_execution import CAPABILITY_ARGUMENT, CapabilityExecutionContext
+from fleet_core.platform_command import PlatformCommand
 from platform_schema import validate_id, validate_owner_id
 
 
@@ -90,7 +92,16 @@ class CommandPostcheckService:
         if original.get("action") != "tool.workspace.write":
             raise ApplicationError("postcheck_not_supported", "该命令没有可用的确定性 post-check", 409)
         arguments = original.get("arguments")
-        if not isinstance(arguments, Mapping) or set(arguments) != {"path", "content"}:
+        if not isinstance(arguments, Mapping):
+            raise ApplicationError("postcheck_not_supported", "该命令没有可用的确定性 post-check", 409)
+        if set(arguments) == {"path", "content", CAPABILITY_ARGUMENT}:
+            try:
+                capability_context = CapabilityExecutionContext.from_command(original)
+            except (TypeError, ValueError) as exc:
+                raise ApplicationError("postcheck_not_supported", "该命令没有可用的确定性 post-check", 409) from exc
+            if capability_context.binding.node_id != original.get("target_node"):
+                raise ApplicationError("postcheck_not_supported", "该命令没有可用的确定性 post-check", 409)
+        elif set(arguments) != {"path", "content"}:
             raise ApplicationError("postcheck_not_supported", "该命令没有可用的确定性 post-check", 409)
         path = arguments.get("path")
         content = arguments.get("content")
@@ -100,9 +111,12 @@ class CommandPostcheckService:
         check_id = self._check_command_id(command_id)
         return original, path, expected, check_id
 
-    def _refresh(self, owner_id: str, row: dict):
+    def _refresh(self, owner_id: str, row: dict[str, Any]) -> dict[str, Any]:
         if row.get("state") != "pending":
-            return row
+            return self.repository.finish_postcheck(
+                owner_id, row["command_id"], kind=KIND, state=row["state"], result=row.get("result"),
+                evidence_id=row.get("evidence_id"), now=float(self.clock()),
+            )
         check = self.repository.get_for_owner(owner_id, row["check_command_id"])
         if not check or check.get("status") not in {"succeeded", "failed", "unknown", "expired"}:
             return row
@@ -114,16 +128,13 @@ class CommandPostcheckService:
         expected = row.get("expected_sha256")
         if check.get("status") == "succeeded" and observed.get("sha256") == expected:
             state = "matched"
-            outcome = "confirmed_succeeded"
         elif check.get("status") == "succeeded":
             state = "mismatch"
-            outcome = "remains_unknown"
         else:
             # A failed read proves only that the post-check could not observe
             # the current state; it does not prove whether the original write
             # happened. Keep the original side effect unknown.
             state = "remains_unknown"
-            outcome = "remains_unknown"
         # The check command id is deterministic, so the evidence id is too.
         # This makes concurrent/repeated reads converge on one audit record.
         evidence_id = "postcheck-" + row["check_command_id"]
@@ -131,19 +142,12 @@ class CommandPostcheckService:
             key: observed[key] for key in ("path", "sha256", "size")
             if key in observed and isinstance(observed[key], (str, int, float))
         }
-        saved = self.repository.finish_postcheck(
+        return self.repository.finish_postcheck(
             owner_id, row["command_id"], kind=KIND, state=state,
             result=evidence | ({"error_code": observed.get("error_code")}
                                if check.get("status") != "succeeded" and isinstance(observed.get("error_code"), str) else {}),
             evidence_id=evidence_id, now=float(self.clock()),
         )
-        self.repository.record_reconciliation(
-            owner_id, row["command_id"], actor="postcheck",
-            outcome=outcome, evidence_source="workspace_check",
-            evidence_reference=evidence_id,
-            reconciliation_id=evidence_id, now=float(self.clock()),
-        )
-        return saved
 
     @staticmethod
     def _service_check_command_id(command_id: str) -> str:
@@ -199,9 +203,12 @@ class CommandPostcheckService:
             "created_at": row.get("created_at"), "updated_at": row.get("updated_at"),
         }
 
-    def _refresh_service(self, owner_id: str, row: dict):
+    def _refresh_service(self, owner_id: str, row: dict[str, Any]) -> dict[str, Any]:
         if row.get("state") != "pending":
-            return row
+            return self.repository.finish_service_postcheck(
+                owner_id, row["command_id"], kind=SERVICE_KIND, state=row["state"], result=row.get("result"),
+                evidence_id=row.get("evidence_id"), now=float(self.clock()),
+            )
         check = self.repository.get_for_owner(owner_id, row["check_command_id"])
         if not check or check.get("status") not in {"succeeded", "failed", "unknown", "expired"}:
             return row
@@ -221,13 +228,13 @@ class CommandPostcheckService:
         observed_state = observed.get("state")
         deterministic_state = observed_state in {"healthy", "unhealthy", "degraded", "unsupported"}
         if not version_matches:
-            state, outcome = "remains_unknown", "remains_unknown"
+            state = "remains_unknown"
             observed = {"error_code": "service_version_conflict"}
             deterministic_state = False
         elif check.get("status") == "succeeded" and deterministic_state:
-            state, outcome = "matched", "confirmed_succeeded"
+            state = "matched"
         else:
-            state, outcome = "remains_unknown", "remains_unknown"
+            state = "remains_unknown"
         evidence_id = "postcheck-" + row["check_command_id"]
         evidence = {key: observed[key] for key in ("state", "returncode", "duration_s", "error_code")
                     if key in observed and isinstance(observed[key], (str, int, float, bool))}
@@ -241,16 +248,10 @@ class CommandPostcheckService:
                     if key in observed and isinstance(observed[key], (int, float))
                 },
             })
-        saved = self.repository.finish_service_postcheck(
+        return self.repository.finish_service_postcheck(
             owner_id, row["command_id"], kind=SERVICE_KIND, state=state,
             result=evidence, evidence_id=evidence_id, now=float(self.clock()),
         )
-        self.repository.record_reconciliation(
-            owner_id, row["command_id"], actor="postcheck", outcome=outcome,
-            evidence_source="service_check", evidence_reference=evidence_id,
-            reconciliation_id=evidence_id, now=float(self.clock()),
-        )
-        return saved
 
     @staticmethod
     def _service_logs_public(row):
@@ -288,14 +289,17 @@ class CommandPostcheckService:
             raise ApplicationError("command_not_found", "命令不存在", 404)
         if original.get("status") != "unknown":
             raise ApplicationError("reconcile_requires_unknown", "只有 unknown 命令可以执行 post-check", 409)
-        if original.get("action") != "tool.service.read_logs":
+        native_logs = original.get("action") == "service.logs"
+        if not native_logs and original.get("action") != "tool.service.read_logs":
             raise ApplicationError("postcheck_not_supported", "该命令没有可用的服务日志 post-check", 409)
         args = original.get("arguments")
-        allowed = {"service_id", "window_s", "max_bytes", "adapter", "target_alias", "service_version"}
-        if not isinstance(args, Mapping) or set(args) - allowed:
+        allowed = {"window_s", "max_bytes", "adapter", "target_alias", "service_version"}
+        allowed.add("action" if native_logs else "service_id")
+        if (not isinstance(args, Mapping) or set(args) - allowed
+                or native_logs and (set(args) != allowed or args.get("action") != "logs")):
             raise ApplicationError("postcheck_not_supported", "服务日志参数不是固定合同", 409)
         try:
-            service_id = validate_id(args.get("service_id"), "service_id")
+            service_id = validate_id(original.get("resource_id") if native_logs else args.get("service_id"), "service_id")
             window_s = float(args.get("window_s", 300.0))
             max_bytes = int(args.get("max_bytes", 16 * 1024))
             original_version = int(args["service_version"]) if "service_version" in args else None
@@ -349,15 +353,19 @@ class CommandPostcheckService:
             and check.get("resource_id") == row.get("service_id")
             and check.get("action") == SERVICE_LOGS_POSTCHECK_ACTION
             and arguments.get("action") == "logs"
-            and original_arguments.get("service_id") == row.get("service_id")
+            and (original.get("resource_id") if original.get("action") == "service.logs"
+                 else original_arguments.get("service_id")) == row.get("service_id")
             and current.get("adapter") == arguments.get("adapter")
             and current.get("target_alias") == arguments.get("target_alias")
             and identity_matches
         )
 
-    def _refresh_service_logs(self, owner_id: str, row: dict):
+    def _refresh_service_logs(self, owner_id: str, row: dict[str, Any]) -> dict[str, Any]:
         if row.get("state") != "pending":
-            return row
+            return self.repository.finish_service_postcheck(
+                owner_id, row["command_id"], kind=SERVICE_LOGS_KIND, state=row["state"], result=row.get("result"),
+                evidence_id=row.get("evidence_id"), now=float(self.clock()),
+            )
         check = self.repository.get_for_owner(owner_id, row["check_command_id"])
         if not check or check.get("status") not in {"succeeded", "failed", "unknown", "expired"}:
             return row
@@ -368,26 +376,20 @@ class CommandPostcheckService:
         observed = raw.get("result") if isinstance(raw.get("result"), Mapping) else raw
         observed = dict(observed) if isinstance(observed, Mapping) else {}
         if not version_matches:
-            state, outcome, observed = "remains_unknown", "remains_unknown", {"error_code": "service_version_conflict"}
+            state, observed = "remains_unknown", {"error_code": "service_version_conflict"}
         elif check.get("status") == "succeeded" and isinstance(observed.get("text"), str):
-            state, outcome = "matched", "confirmed_succeeded"
+            state = "matched"
             observed["text"] = observed["text"][:16 * 1024]
         else:
-            state, outcome = "remains_unknown", "remains_unknown"
+            state = "remains_unknown"
         evidence_id = "postcheck-" + row["check_command_id"]
         evidence = {key: observed[key] for key in ("text", "truncated", "redaction", "observed_at", "error_code") if key in observed}
-        saved = self.repository.finish_service_postcheck(
+        return self.repository.finish_service_postcheck(
             owner_id, row["command_id"], kind=SERVICE_LOGS_KIND, state=state,
             result=evidence, evidence_id=evidence_id, now=float(self.clock()),
         )
-        self.repository.record_reconciliation(
-            owner_id, row["command_id"], actor="postcheck", outcome=outcome,
-            evidence_source="service_logs_check", evidence_reference=evidence_id,
-            reconciliation_id=evidence_id, now=float(self.clock()),
-        )
-        return saved
 
-    def request(self, owner_id: str, command_id: str):
+    def request(self, owner_id: str, command_id: str) -> dict[str, Any]:
         try:
             owner_id = validate_owner_id(owner_id)
             command_id = validate_id(command_id, "command_id")
@@ -409,9 +411,9 @@ class CommandPostcheckService:
         except ApplicationError:
             raise
         except Exception as exc:
-            raise self._translate(exc) from None
+            raise self._translate(exc) from exc
 
-    def get(self, owner_id: str, command_id: str):
+    def get(self, owner_id: str, command_id: str) -> dict[str, Any]:
         try:
             owner_id = validate_owner_id(owner_id)
             command_id = validate_id(command_id, "command_id")
@@ -422,9 +424,9 @@ class CommandPostcheckService:
         except ApplicationError:
             raise
         except Exception as exc:
-            raise self._translate(exc) from None
+            raise self._translate(exc) from exc
 
-    def request_service(self, owner_id: str, command_id: str):
+    def request_service(self, owner_id: str, command_id: str) -> dict[str, Any]:
         try:
             owner_id = validate_owner_id(owner_id)
             command_id = validate_id(command_id, "command_id")
@@ -449,9 +451,9 @@ class CommandPostcheckService:
         except ApplicationError:
             raise
         except Exception as exc:
-            raise self._translate(exc) from None
+            raise self._translate(exc) from exc
 
-    def request_service_logs(self, owner_id: str, command_id: str):
+    def request_service_logs(self, owner_id: str, command_id: str) -> dict[str, Any]:
         try:
             owner_id = validate_owner_id(owner_id)
             command_id = validate_id(command_id, "command_id")
@@ -480,9 +482,9 @@ class CommandPostcheckService:
         except ApplicationError:
             raise
         except Exception as exc:
-            raise self._translate(exc) from None
+            raise self._translate(exc) from exc
 
-    def request_any(self, owner_id: str, command_id: str):
+    def request_any(self, owner_id: str, command_id: str) -> dict[str, Any]:
         """Dispatch only to a server-selected post-check policy."""
         try:
             owner_id = validate_owner_id(owner_id)
@@ -490,15 +492,15 @@ class CommandPostcheckService:
             original = self.repository.get_for_owner(owner_id, command_id)
             if original is not None and original.get("action") == "service.inspect":
                 return self.request_service(owner_id, command_id)
-            if original is not None and original.get("action") == "tool.service.read_logs":
+            if original is not None and original.get("action") in {"service.logs", "tool.service.read_logs"}:
                 return self.request_service_logs(owner_id, command_id)
             return self.request(owner_id, command_id)
         except ApplicationError:
             raise
         except Exception as exc:
-            raise self._translate(exc) from None
+            raise self._translate(exc) from exc
 
-    def get_service(self, owner_id: str, command_id: str):
+    def get_service(self, owner_id: str, command_id: str) -> dict[str, Any]:
         try:
             owner_id = validate_owner_id(owner_id)
             command_id = validate_id(command_id, "command_id")
@@ -509,9 +511,9 @@ class CommandPostcheckService:
         except ApplicationError:
             raise
         except Exception as exc:
-            raise self._translate(exc) from None
+            raise self._translate(exc) from exc
 
-    def get_service_logs(self, owner_id: str, command_id: str):
+    def get_service_logs(self, owner_id: str, command_id: str) -> dict[str, Any]:
         try:
             owner_id = validate_owner_id(owner_id)
             command_id = validate_id(command_id, "command_id")
@@ -522,9 +524,9 @@ class CommandPostcheckService:
         except ApplicationError:
             raise
         except Exception as exc:
-            raise self._translate(exc) from None
+            raise self._translate(exc) from exc
 
-    def get_any(self, owner_id: str, command_id: str):
+    def get_any(self, owner_id: str, command_id: str) -> dict[str, Any]:
         try:
             owner_id = validate_owner_id(owner_id)
             command_id = validate_id(command_id, "command_id")
@@ -538,7 +540,7 @@ class CommandPostcheckService:
         except ApplicationError:
             raise
         except Exception as exc:
-            raise self._translate(exc) from None
+            raise self._translate(exc) from exc
 
 
 __all__ = ["CommandPostcheckService", "KIND", "POSTCHECK_ACTION", "SERVICE_KIND", "SERVICE_POSTCHECK_ACTION", "SERVICE_LOGS_KIND", "SERVICE_LOGS_POSTCHECK_ACTION"]

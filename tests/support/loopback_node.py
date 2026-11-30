@@ -1,7 +1,7 @@
 """Real socket poll/receipt fixture; only node placement is simulated."""
 from threading import Event, Thread
 
-from tools.platform.backends.directory import DirectoryBackend
+from fleet_core.backends.directory import DirectoryBackend
 from tools.platform.journal import NodeJournal
 from tools.platform.node_client import NodeClient
 from tools.platform.node_executor import NodeToolExecutor
@@ -16,7 +16,8 @@ class LoopbackNode:
         self.failures = []
         self.stopped = Event()
         repo = hub.app.extensions['fleet']['platform_repository']
-        repo.upsert_node(hub.owner, {'node_id': 'loopback-node', 'label': 'Disposable node'})
+        repo.upsert_node(hub.owner, {'node_id': 'loopback-node', 'label': 'Disposable node',
+            'capabilities': {'workspace.list': True, 'workspace.read': True, 'workspace.write': True}})
         repo.provision_node_credential(hub.owner, 'loopback-node', secret='n' * 40)
         repo.upsert_workspace(hub.owner, {
             'workspace_id': 'remote', 'root_path': str(hub.workspace),
@@ -24,7 +25,7 @@ class LoopbackNode:
         })
         self.journal = NodeJournal(hub.root / 'node-journal.db')
         self.journal.init()
-        executor = NodeToolExecutor(DirectoryBackend(self.workspace))
+        executor = NodeToolExecutor(DirectoryBackend(self.workspace), workspace_id='remote')
 
         def execute(command):
             self.commands.append(command)

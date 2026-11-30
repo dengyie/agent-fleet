@@ -14,11 +14,13 @@ def test_heartbeat_failure_is_fenced_and_thread_joins():
             renewed.set()
         else:
             failed.set()
-            raise RuntimeError('store unavailable')
+            raise RunLeaseLost('lease_mismatch')
     heartbeat = LeaseHeartbeat(renew, interval=.01, name='failure-test')
     heartbeat.start()
     try:
         assert renewed.wait(1) and failed.wait(1)
+        with pytest.raises(RunLeaseLost):
+            heartbeat.check()
         with pytest.raises(RunLeaseLost):
             heartbeat.pulse()
         assert len(calls) == 2, 'lost ownership never renews again'

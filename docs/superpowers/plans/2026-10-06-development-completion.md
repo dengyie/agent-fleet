@@ -67,7 +67,7 @@ Contract: finite safe JSON scalars, bounded UTF-8 strings including their JSON e
 ## Task 3: Finish the remaining specification and implementation audit
 
 - [x] Read each current replacement specification and map its named artifacts/acceptance cases to current code and executable evidence. See [`current-spec-audit.md`](../../testing/current-spec-audit.md); external and conditional items remain explicitly open there.
-- [x] Close any further reproducible gaps with one attributable failing test and repair cycle per root cause. The current clean gate and audit matrix contain no newly reproducible local gap; any remaining item is an external boundary or an unapproved product decision.
+- [x] Close further reproducible gaps with one attributable failing test and repair cycle per root cause. The 2026-10-09 continuation repaired the exact-ingest trust boundary, unsupported browser 3xx handling, backup no-overwrite publication race, reused frontend release output, and deterministic browser-driver capability failures for initial open and later actions, including stable mapping of driver exceptions raised during open. Focused red/green evidence and selector bindings are recorded in `current-spec-audit.md`; a fresh clean full gate is still required for the rebased revision. Remaining open items are external boundaries or unapproved product decisions.
 - [ ] Resolve and write the real-browser/observation/takeover/notification contracts without silently removing their roadmap requirements; implement every approved contract and test its true runtime boundary.
 - [ ] Verify the production-environment requirements only against their actual configured environment. Record unavailable prerequisites precisely; never substitute fixture success for external proof.
 
@@ -702,6 +702,12 @@ signed probe-side exact-capture upgrade remain open. This checkpoint closes
 the stale audit baseline and local committed-main gate only; Tasks 3 and 4
 remain open.
 
+## Continuation audit: browser checkpoint and outstanding gates (2026-10-08)
+
+The current branch already implements the bounded `browser.frame` ticket/event/read path, Assistant rendering, and transactional writer-lease fencing. Fresh focused execution-window, browser submit-approval, Node HTTP E2E and frontend contract verification passed **96 tests**. The separate committed browser-foundation checkpoint `0a742838872067a614511209b60c559014d82d73` was checked in an isolated clean detached worktree; its capture domain/repository/store/ingest, Chromium and lifecycle slice passed **99 tests**. Its source branch has additional changes and uncommitted work; no files were transplanted, and this result is not evidence for the current branch's production browser runtime.
+
+This Darwin host has no Docker, Podman or bubblewrap executable. Linux `/proc` cases, process-level browser socket isolation and real Chromium integration with the T3.7 pinned transport are therefore still unverified. Observation, credential, Browserbase and notification policy remain an unapproved proposal. Exact capture remains a control-plane label until an approved signed probe-side source-upgrade contract proves subsequent exact capture and its AEAD/quota/retention/raw-read audit behavior. `MODEL-LIVE`, `MAIL-LIVE`, `NODE-LIVE` and `DEPLOY-LIVE` are `not_run` without their configured external environments. No production gate, deployment or external capability was enabled. Tasks 3 and 4 remain open.
+
 ## Audit repair AK: Use DOM readiness for the full-flow SPA entry (2026-10-07)
 
 The first full gate after the current audit state reproduced one real local
@@ -1095,3 +1101,657 @@ existing invalid-escape deprecation warning remains in
 its conditions. This is Linux test evidence for the public-baseline candidate,
 not CI evidence for the final development revision or live production
 acceptance; re-run against the final development snapshot after integration.
+
+## Final development snapshot verification (2026-10-08)
+
+The clean development commit `447738557f4b03a2174885186ef79bee61b85fe6`
+passed the full local Python 3.10 + Chrome gate: **3080 passed, five expected
+Darwin `/proc`/pidfd skips, 156 subtests, 29/29 journeys, and 404 selectors**.
+The report binds the commit with `working_tree_dirty=false`, `ci_status=passed`,
+and matrix SHA-256
+`2a9f73a02e1774b10c9d5803ace9d072f74f77ee58006a964cf0b91eae65923b`. JUnit
+has zero failures/errors and five platform skips; the local release evidence
+validator correctly returns `junit_incomplete` on Darwin. Release-layout and
+auto-deploy regressions passed **73 tests and 2 subtests**. Python 3.10 archive
+compile and Hub app construction passed. Evidence is under
+`/tmp/agent-fleet-final-4477385-clean/`, `/tmp/agent-fleet-final-4477385.tgz`, and
+`/tmp/agent-fleet-frontend-4477385/`.
+
+The final code tree was reproduced on public history as `dd20f7f` and pushed
+only to `codex/public-ci-candidate`; its tree is identical to `4477385`. Ubuntu CI
+run [37699398337](https://github.com/dengyie/agent-fleet/actions/runs/37699398337)
+passed with **3085 tests, zero skips, 156 subtests, 29 journeys, 404 selectors,
+and 3085 JUnit cases** in 442.87 seconds. Its report binds `dd20f7f`, a clean
+checkout, and the expected journey matrix SHA; the release evidence verifier
+passed. The evidence artifact is ID `11517625094`. The `package` and `deploy` jobs
+were skipped by their conditions. Only audit documentation changed after
+that CI snapshot; production packaging/deployment and MODEL-LIVE, MAIL-LIVE,
+NODE-LIVE, DEPLOY-LIVE, backup/restore pilots, Linux install rollback, and
+three-layer browser network isolation remain unverified.
+
+## Local main integration and fresh verification (2026-10-08)
+
+After confirming `origin/main` remained `f6c35f9`, the clean development branch
+was rebased against local `main` (already up to date) and fast-forwarded into
+local `main` in the isolated integration worktree. The protected primary
+worktree stayed on `feat/t3.7-offline-browser-boundary`; no push or deployment
+occurred. Integrated HEAD is `42485d639e79a7a04a5d54122953c68a72bbaa52`.
+
+Fresh Python 3.10 + Chrome verification on that clean revision passed **3080
+tests, with 5 Darwin Linux-only skips, 156 subtests, and 29/29 journeys**. The
+report binds the revision, records `working_tree_dirty=false`,
+`ci_status=passed`, matrix digest
+`2a9f73a02e1774b10c9d5803ace9d072f74f77ee58006a964cf0b91eae65923b`, 404
+selector definitions and 901/901 parameter instances. The fresh local report
+is `/tmp/agent-fleet-main-42485-V2JRgh/journeys.json`; the Darwin release
+evidence verifier correctly rejects its five platform skips as
+`junit_incomplete`. Guardian/deployment/release-layout regression passed
+**159 tests, 5 platform skips, and 4 subtests**. Python 3.10 compileall, shell
+syntax and whitespace checks passed. A tracked backend release archive was
+extracted and compiled; Hub app construction passed with a local-only token;
+the frontend manifest matched all 42 output files.
+
+The canonical isolated pxed test host is Linux x86_64 with Python 3.10 and
+Chromium. An existing acceptance venv has pytest 9.1.1, Flask and cryptography
+but lacks jsonschema and Playwright. Docker CLI exists but its daemon is
+unavailable; an unprivileged user/network namespace can be created, while a
+regular network namespace is denied by the host. No code copy, dependency
+installation, service mutation or process signal was made. Current-revision
+Linux pidfd TERM/KILL, installer rollback and three-layer browser isolation
+therefore remain unverified.
+
+A follow-up namespace probe confirmed that the user/network namespace can bring
+up loopback and create a veth pair, while direct TCP to `1.1.1.1:53` fails with
+`ENETUNREACH`. This proves only that a blank namespace has no direct route; it
+does not verify an egress adapter, Chromium interception or the required
+three-layer policy together.
+
+Task 3/4 remain open. Browser observation/takeover/credentials/Browserbase and
+notification behavior still need owner-approved product rules; exact capture
+still needs an approved signed probe-side source/capability transition and its
+AEAD/quota/retention/raw-read audit evidence. MODEL-LIVE, MAIL-LIVE, NODE-LIVE,
+DEPLOY-LIVE, Komari/test-node, off-host backup, key escrow, production restore
+and rollback also remain open until their own environments produce acceptance
+evidence. The completed local merge and green local gate do not close these
+requirements.
+
+## Continued NODE-01 and BROWSER-02 verification (2026-10-08)
+
+On clean HEAD `42899e081d96602a68b246fa73873f25071caa44`, the exact 48 selectors
+for `NODE-01` and `BROWSER-02` from `docs/testing/journeys.json` passed locally:
+**97 passed** on Python 3.10.20. The matrix SHA-256 remains
+`2a9f73a02e1774b10c9d5803ace9d072f74f77ee58006a964cf0b91eae65923b`; the
+checkout was clean before and after execution. Evidence is under
+`/tmp/agent-fleet-focused-node-browser-42899e0-20261008/`.
+
+The prior Linux disposable snapshot recorded passing Guardian/deployment and
+rollback slices (107 tests, 2 subtests), Linux pidfd signaling (8 tests), exact
+capture/adoption/session bridge (116 tests), and browser policy/transport/result
+(179 tests). Its archived source digest and temporary checkout identity are
+recorded in `docs/testing/current-spec-audit.md`. A read-only probe now finds
+that temporary checkout has been removed. The host's recurring global OOM
+still rules out another Chromium run there; no browser retry or host change was
+made. A resource-isolated Linux browser runtime remains required.
+
+The earlier malformed pytest path selected no tests and is superseded by the
+97-pass selector-driven run. This is a local regression checkpoint, not closure
+of Task 3/4. Current-commit Linux installer rollback, real browser lifecycle,
+three-layer network isolation, live acceptance and approval-dependent product
+work remain open. A sensitive tunnel credential value appeared in prior OOM
+diagnostic output; it is omitted from this plan. No remote credential or config
+was changed, and the missing credential-exposure response procedure remains an
+operator follow-up.
+
+After fast-forwarding local `main` and the development branch to `d98b835`, a
+fresh full non-browser pytest run passed **3068 tests, 17 skips, and 156
+subtests** in 267.07 seconds. The clean-checkout evidence is under
+`/tmp/agent-fleet-main-d98b835-nobrowser-20261008/`. Twelve skips require the
+unavailable Playwright module and five require Darwin-missing `/proc`/pidfd;
+this is not browser-enabled or Linux release evidence. The open Task 3/4 and
+live acceptance boundaries are unchanged.
+
+## Final browser and package gate (2026-10-08)
+
+On clean HEAD `9c8872ac4f336533376d79beb14d2515ed97ed7c`, the complete Python
+3.10.20 + Chrome/Playwright 1.63.0 required gate passed **3080 tests, 5 Darwin
+Linux-only skips, 156 subtests, 29/29 journeys, 404 selector definitions and
+901/901 selector instances** in 310.69 seconds. The report binds the revision,
+`working_tree_dirty=false`, and matrix SHA-256
+`2a9f73a02e1774b10c9d5803ace9d072f74f77ee58006a964cf0b91eae65923b`; JUnit
+has zero failures/errors and five `/proc`/pidfd skips. Evidence is under
+`/tmp/agent-fleet-main-9c8872a-browser-20261008/`. The release evidence checker
+returns the expected `junit_incomplete` on Darwin; the four external checks
+remain `not_run`.
+
+Focused regression results on the same revision: **86 Guardian/deployment/
+release-layout tests, 3 expected skips and 2 subtests**; **218 Node journal/
+submit/transport tests**; and **54 release-evidence/journey-gate tests**. Python
+3.10 compilation, shell syntax and whitespace checks passed. The backend release
+archive includes `deploy/hk-web-process-control.py`, excludes runtime/credential
+paths, and passes extracted compile/import with a local-only smoke token; the
+frontend manifest accounts for all 42 output files. The archive digest and
+location are in `docs/testing/current-spec-audit.md`.
+
+This is the strongest local committed checkpoint, not Task 3/4 closure. Linux
+pidfd and installation rollback on a current isolated Linux release, real
+browser lifecycle, three-layer network isolation, owner-approved product
+contracts, exact-capture source upgrade, and MODEL-LIVE/MAIL-LIVE/NODE-LIVE/
+DEPLOY-LIVE still require their own runtimes, approvals or evidence.
+
+## 2026-10-09 Linux pidfd checkpoint
+
+The clean current development snapshot `540c0f46c1591c1a621fdfc9293fe5c573f7e7bc`
+was archived (tar SHA-256 `5c22fdac4af9ea6f437ef10789942768f417cc8f1e605cf795c1dee7c06dab98`)
+to `/tmp/agent-fleet-accept-540c0f4-20261009` on isolated Linux x86_64 / Python
+3.10.12. `tests/test_deploy_pidfd.py` passed **8/8** and
+`tests/test_guardian_process_control.py` passed **8/8** under the standard
+library `unittest` runner. Linux actually exercised TERM, KILL escalation, and
+parent-identity refusal against only test-owned child processes. The source
+hashes matched the archived checkout. No dependencies, services, or production
+processes were changed.
+
+The Linux rollback slice passed **57/57** with a disposable venv containing the
+project-declared pytest range. `tests/test_release_layout.py` then passed
+**35 tests and 2 subtests** after reconstructing temporary Git metadata whose
+tree exactly matched the source HEAD; the first archive-only attempt exposed
+four expected Git-metadata failures, not code failures.
+
+The Linux package command produced a 573-member archive (SHA-256
+`ed66690b88e986783f55a53166011699d856b20494383f4e9258a33629b1e582`) containing
+the pidfd helper, Hub entrypoint, and Node runtime, with no credentials/state/var
+paths. Extracted `deploy/`, `hub/`, and `tools/` passed Python 3.10 compileall.
+All temporary Linux source, environment, archive, and extraction paths were
+removed after verification.
+
+This evidence covers current-revision Linux process signaling, disposable
+rollback regression, and release layout/package compilation. It does not cover
+a privileged full container installation rollback, real browser runtime and
+three-layer egress proof, unapproved observation/takeover/notification and
+exact-capture contracts, or the external acceptance environments; Task 3/4
+remain open.
+
+The current exact-capture safety boundary was rechecked with its operator route,
+adoption/control, bridge, probe, ingest, transcript, and CLI suites: **328 tests
+and 101 subtests passed**. The route remains a Hub label/audit transition; the
+probe bridge still forces `best_effort=True`, and no signed quality-upgrade
+action exists. Exact source capability negotiation stays deferred until its
+source/version contract and end-to-end evidence are provided.
+
+The same code snapshot's local disposable rollback regressions also passed:
+`tests/test_auto_deploy.py tests/test_review_rollback.py tests/test_deploy_pidfd.py
+tests/test_guardian_process_control.py` reported **54 passed, 3 expected Darwin
+Linux-only skips**. These tests cover deployment transaction/overlay behavior
+and real local listener restoration with injected privilege adapters; they do
+not substitute for installing and rolling back on isolated Linux.
+
+### 2026-10-09 isolated overlay installer rollback investigation
+
+An initial isolated-Linux run did not reach cutover: `su` reset `PATH`, so the
+preflight import used system Python and failed to find Flask. A corrected
+disposable fixture reached cutover, injected candidate probe startup failure,
+and entered the `ERR` rollback trap. The backup-to-LIVE rsync emitted no stderr
+and returned **0** in the instrumented trace; the restored release files and
+runtime sentinel matched their pre-install values. However, the uninstrumented
+`fleet_overlay_restore_tree` call was observed returning **1** in that trap,
+and the original Hub was consequently not restarted. Suppressing that helper
+status for diagnosis allowed the trap to start the prior CLI, and its built-in
+health wait succeeded; the diagnostic run did not preserve a separate
+process-count check. A direct replay of the same helper and rsync commands
+returned **0**, so the trap-only status discrepancy is not explained.
+No product code had changed at this investigation checkpoint. The disposable
+Linux fixture, venv, and local package were moved to trash after process
+cleanup. The following regression checkpoint records the subsequent fix.
+
+### 2026-10-09 isolated overlay installer rollback regression
+
+The ambiguous helper status was resolved in `deploy/hk-overlay-sync.sh` by
+checking rsync inside an `if` branch, explicitly returning zero on success, and
+printing the captured nonzero status with source and target paths on failure.
+`tests/test_review_rollback.py` now injects rsync exit 23 and verifies status,
+diagnostic, and unchanged target content. The deployment/rollback/process
+control slice passes **55 tests, 3 expected Darwin Linux-only skips**.
+
+The updated helper was exercised by the actual installer on isolated Linux
+x86_64 / Python 3.10.12 in overlay mode. With a live old Hub and a held probe
+singleton lock, candidate Hub health succeeded and probe startup failed as
+injected. The installer exited 1, restored the prior release files and runtime
+sentinel, restarted the previous CLI, and returned `/healthz`=200. Process
+inspection found exactly one Python Hub and zero probe loops (plus the Hub's
+Bash launch wrapper). The Linux fixture used `FLEET_USER=root` because that
+container restricts `/proc` visibility across users; this is isolated rollback
+evidence, not production-user or privileged-container acceptance. Test-owned
+processes and temporary files were cleaned after the run.
+
+## 2026-10-09 reject unverified exact-ingest claims
+
+The ingest endpoint accepted an event marked `exact` when the caller had only
+the general ingest token and supplied no source-capability proof. The
+regression now verifies the bounded `capture_source_unverified` rejection and
+that the request creates no session row, redacted event, or raw event. The
+service rejects this claim before session binding or transcript writes. The
+selector is bound to `SESSION-01`, and `docs/testing/test-chains.md` records
+that signed probe-side upgrade remains unimplemented.
+
+Fresh verification passed **163 tests** across session ingest, transcript
+retention/encryption, exact-capture upgrade, adoption service, journey-gate,
+and release-evidence suites. `journeys.json` parses and `git diff --check`
+passes. This closes the ingest-side trust-boundary regression only; source
+capability negotiation, signed upgrade/receipt, and end-to-end exact-capture
+acceptance remain deferred. Tasks 3/4 and the live acceptance gates remain
+open.
+
+## 2026-10-09 additional local contract repairs
+
+The browser transport audit found that statuses outside the approved redirect
+set were returned as ordinary responses. A new parameterized regression first
+failed for 300, 304, 305, and 306, then passed after the transport rejected
+every 3xx status except 301/302/303/307/308 before reading its body. The four
+regressions pass, and the browser transport/policy/results/remote-delivery
+slice passed **197 tests**.
+
+The backup publisher's pre-check plus `os.rename` allowed POSIX to replace an
+empty target created between the check and rename. A deterministic injected
+race reproduced a successful overwrite. Publication now uses Darwin
+`renamex_np(RENAME_EXCL)`, Linux `renameat2(RENAME_NOREPLACE)`, or Windows
+`os.rename` semantics that reject an existing destination; unsupported
+platforms fail closed. The race regression passes, and plain/encrypted backup
+tests passed **19 tests**.
+
+The frontend package script also reused an existing output directory, leaving
+unmanifested files in what it reported as a release. A test seeded a synthetic
+credential in that directory and first observed exit code zero. The packager
+now creates the output directory exclusively after completing its source
+preflight; the synthetic credential remains untouched and no manifest is
+written when the destination exists. The exact regression and neighboring
+package tests passed **4 tests**; the release-layout suite passed **36 tests
+and 2 subtests**, and `bash -n deploy/package-frontend-release.sh` passed.
+
+All three regressions are bound to `BROWSER-01`, `BACKUP-01`, and `RELEASE-01`
+in `docs/testing/journeys.json`; `docs/testing/test-chains.md` states the
+corresponding boundaries. The fresh Python 3.10 + Chrome required journey gate
+on current HEAD `540c0f46c1591c1a621fdfc9293fe5c573f7e7bc` then passed **3088
+tests, 5 Darwin Linux-only skips, 156 subtests, 29/29 journeys, 408 selectors,
+and 908/908 selector instances** in 320.02 seconds. JUnit contains 3093 cases,
+zero failures/errors and five skips; 17 browser PNG screenshots have valid
+signatures. The report binds matrix SHA-256
+`b0af50adea1dd33656efc2b1d996bba835e2d03e798b21469455a9c7a6c1c54f` and records
+`working_tree_dirty=true`. The release evidence verifier correctly rejected
+this worktree report as `dirty_checkout`; the Darwin skips also mean it is not
+Linux release evidence. `MODEL-LIVE`, `MAIL-LIVE`, `NODE-LIVE`, and
+`DEPLOY-LIVE` remain `not_run`. Real browser lifecycle and process-level
+egress, owner-approved browser/notification contracts, and live external
+acceptance remain open.
+
+## 2026-10-09 Linux rerun unavailable
+
+The remaining platform-specific check is a fresh Linux execution of the
+backup publisher's `renameat2(RENAME_NOREPLACE)` path. The documented
+Freestyle `sandbox-sm` already existed in `paused` state, but the provider
+rejected its start with an account security hold. A follow-up VM inventory
+confirmed the instance remains paused and no command ran. The Darwin
+`renamex_np(RENAME_EXCL)` and deterministic race tests remain verified; this
+does not verify Linux behavior. Resume the Linux check when an approved
+isolated Linux environment is available. No production host was used.
+
+## 2026-10-09 committed gate and package checkpoint
+
+Commit `9d56e1715e9bd39fe8057d92d31db7c45a8f3e73` passed the full Python 3.10.21
+Chrome 155 / Playwright 1.63.0 journey gate from a clean worktree: **3088
+passed, 5 Darwin Linux-only skips, 156 subtests, 29/29 journeys, 408 selectors,
+and 908/908 selector instances** in 334.41 seconds. JUnit has 3093 cases, zero
+failures/errors, and five skips; all 17 browser PNG signatures are valid. The
+report records `working_tree_dirty=false` and matrix SHA-256
+`b0af50adea1dd33656efc2b1d996bba835e2d03e798b21469455a9c7a6c1c54f`. The
+release verifier returns `junit_incomplete` because Darwin cannot run the five
+Linux-only tests; this report is not Linux release evidence.
+
+Packaging from that committed revision produced a 573-member backend archive
+with SHA-256 `12895ddaa1ed20c19df01d730fa82b1ed50ca25f5664c8fbed7e4daf8d4a03ae`
+and no forbidden paths. The frontend release contains 42 files and exactly
+matches its manifest for version `9d56e17` (manifest SHA-256
+`bc693c1dc85182fd3149904ba3224ed65884e18234dfe51baa58613ca0c5a9bd`). The
+four live checks remain `not_run`; real-browser isolation and the Linux
+`renameat2` check remain open.
+
+## 2026-10-09 current Linux evidence and next gates
+
+The read-only pxed inventory identifies a Linux x86_64 / Python 3.10.12 host
+with Chrome for Testing 149 and system Playwright. The existing project venv
+lacks pytest and jsonschema; the Docker daemon is unavailable, while an
+unprivileged user/network namespace can be created. libc exports `renameat2`,
+but no rename syscall or Linux test has run. No source or dependency has been
+copied or installed. See [`current-spec-audit.md`](../../testing/current-spec-audit.md)
+for the probe details.
+
+The most recent public Ubuntu zero-skip CI is not evidence for current `9d56e17`
+code: CI tree `2c1713d999880a9fd442a423b079c2e40bc483c4` differs from the
+current implementation tree `947ba81cf30bd98334713902ecbe763cdc6fe03d`. Since
+that CI snapshot, the implementation added atomic no-replace backup publication,
+additional browser redirect status rejection, exact-ingest source-claim fencing,
+overlay rollback error reporting, and exclusive frontend release creation. The
+current implementation has Darwin browser-gate evidence only; matching Linux
+verification is pending.
+
+Remaining product-dependent observation/takeover/credential/Browserbase and
+notification rules remain a draft in
+[`browser-notification-proposal.md`](../../testing/browser-notification-proposal.md).
+No behavior is inferred from that proposal. A temporary Linux source checkout
+and test dependency installation on pxed also remain pending explicit operator
+consent under `user-environment/SKILL.md`; no remote mutation, push, or deploy
+was performed.
+
+## Audit repair AN: Wait for the authenticated SPA document, not all resources (2026-10-07)
+
+The complete gate after the evidence-only `78dff35` commit exposed a second
+SPA navigation race in `ASSIST-01`: after login the browser reached
+`/assistant` and emitted `domcontentloaded`, while
+`account_assistant_browser.cjs:22` waited for the full `load` event and timed
+out. This made `RUN-01` and `MEMORY-01` incomplete. The server had returned the
+assistant document and its static assets; the later semantic `就绪` assertion
+is the actual application readiness check.
+
+Changed only the authenticated URL wait to use `domcontentloaded`, retaining
+the `就绪`, permission, memory, run, artifact, recovery and cancellation
+assertions. The user/admin browser module passed **4 tests** and the fixture's
+Node syntax check passed. The full Python 3.10.21 browser-enabled gate then
+passed **3063 tests, 2 Darwin `/proc` skips, 156 subtests and 29/29 journeys**
+in 321.48 seconds; JUnit recorded 3221 cases, zero failures/errors and two
+expected platform skips. All 404 selector definitions and 901 selector
+instances passed; matrix digest remained
+`2a9f73a02e1774b10c9d5803ace9d072f74f77ee58006a964cf0b91eae65923b`.
+Evidence is under `/tmp/agent-fleet-browser-wait-fix/`; it is correctly marked
+dirty because it predates the fix commit. Linux release evidence and all four
+external checks remain open/not_run.
+
+The clean fix commit `da4039575b53503cd53426549449cecd4b53ba71` passed the
+same Python 3.10.21 browser-enabled required gate: **3063 passed, 2 Darwin
+`/proc` skips, 156 subtests and 29/29 journeys** in 324.78 seconds. JUnit has
+3221 cases, zero failures/errors and two expected platform skips; all 404
+selectors and 901 selector instances passed. The report binds clean HEAD to
+matrix SHA-256
+`2a9f73a02e1774b10c9d5803ace9d072f74f77ee58006a964cf0b91eae65923b`; all four
+external checks are `not_run`. Evidence is under
+`/tmp/agent-fleet-final-da40395/`. The release validator returned
+`junit_incomplete`, as required on Darwin. Python 3.10 compileall, fixture JS
+syntax, package script syntax, and diff checks passed. Release/auto-deploy
+regressions passed **73 tests and 2 subtests**. The backend package had 571
+members with no state/credentials/databases/frontend and the matching
+`RELEASE_ORIGIN`; frontend manifest matched all 42 files with no forbidden
+paths. Package artifacts are under `/tmp/agent-fleet-package-da40395/`.
+
+## Latest documentation revision gate and audit follow-up (2026-10-08)
+
+The documentation record commit `c89c444760c4cd9d264b1741ebf96f6c9d8bb734`
+passed the full Python 3.10.21 browser-enabled required gate: **3063 passed,
+2 Darwin `/proc` skips, 156 subtests and 29/29 journeys** in 320.29 seconds.
+JUnit has 3221 cases, zero failures/errors and two expected platform skips.
+The report binds clean HEAD to matrix SHA-256
+`2a9f73a02e1774b10c9d5803ace9d072f74f77ee58006a964cf0b91eae65923b`; all 404
+selector definitions and 901 instances passed, while MODEL-LIVE, MAIL-LIVE,
+NODE-LIVE and DEPLOY-LIVE remain `not_run`. Evidence is under
+`/tmp/agent-fleet-final-c89c444/`. The release evidence validator correctly
+rejected the report as `junit_incomplete` because Darwin cannot run the two
+Linux `/proc` tests.
+
+The schedule numeric-string concern from an independent review was checked
+against the current implementation: `_finite()` accepts only exact `int` or
+`float` JSON values (excluding `bool` and strings), and the request regression
+cases reject `"10"` for `interval_s` and `"100"` for `next_run_at`. The focused
+schedule/memory validation module passed **38 tests**. No additional code
+change was needed for that finding.
+
+Task 3 and Task 4 remain open: Linux zero-skip CI, isolated real Chromium and
+OS/container egress enforcement, approved observation/takeover/credential/
+Browserbase/notification contracts, and the four live acceptance checks have
+not been satisfied. The local branch has not been pushed or deployed.
+
+## Latest complete local verification (2026-10-08)
+
+The clean revision `26c677d18a81a474cccd07ad7851da2acaa23962` passed the required journey gate in both Python 3.14.7 and an isolated Python 3.10.21 environment. Each run reported **3063 passed, 2 Darwin `/proc` skips, 156 subtests and 29/29 journeys**, with 404 selector definitions and 901/901 parameter instances. The reports bind clean HEAD and matrix SHA-256 `2a9f73a02e1774b10c9d5803ace9d072f74f77ee58006a964cf0b91eae65923b`; each JUnit has 3065 testcases, zero failures/errors, two expected skips and 17 valid PNG screenshots. Evidence is under `/tmp/agent-fleet-completion-20261008/` and `/tmp/agent-fleet-completion-py310-20261008/evidence/`.
+
+Python 3.10 compileall, syntax checks for all 39 frontend/fixture JavaScript files, release/auto-deploy regression (**73 tests, 2 subtests**) and `git diff --check` passed. `tools.testing.release_evidence` returned `junit_incomplete` for both Darwin reports because the Linux `/proc` tests were skipped. This verifies the latest local code/test state but does not satisfy Linux zero-skip CI, process-level browser egress isolation, approved product contracts, or MODEL-LIVE/MAIL-LIVE/NODE-LIVE/DEPLOY-LIVE. Tasks 3/4 remain open.
+
+The evidence-record commit `9636e4a156693befa2f6e53d369f146fe30f36d7` then passed the same full required gate on Python 3.10.21: **3063 passed, 2 Darwin `/proc` skips, 156 subtests and 29/29 journeys**. The report binds the exact clean revision, matrix SHA-256 `2a9f73a02e1774b10c9d5803ace9d072f74f77ee58006a964cf0b91eae65923b`, all 404 selector definitions and 901/901 instances. JUnit has 3065 testcases, zero failures/errors and two expected skips; 17 browser screenshots were emitted. Evidence is under `/tmp/agent-fleet-completion-final-20261008/`. The release validator returned `junit_incomplete` for those skips. The only difference from the earlier Python 3.14.7 full run was documentation; no runtime or matrix file changed.
+
+## Audit repair AG: Run bounded raw transcript retention (2026-10-08)
+
+The session supervision specification defines 14-day raw retention. The repository had the deletion primitive, but it fetched every expired row without a batch limit and no process entrypoint invoked it. A failing focused regression reproduced both conditions before implementation (`TypeError` for a requested batch and no retention job in the enabled app's job map).
+
+The repository now validates a strict bounded limit, deletes at most 500 rows per default call, and commits deletion plus count-only audit rows atomically; SQLite failures roll back and retain the typed cause. A stoppable five-minute `transcript-retention` worker runs one batch immediately and is wired only when the session or adoption transcript gate is enabled. The journey matrix binds batch, invalid-limit, rollback, enabled-job, and disabled-gate selectors to SESSION-01.
+
+Focused transcript/retention tests passed **29 tests and 4 subtests**, lifecycle tests passed **5 tests**, and Python 3.10 compileall plus whitespace checks passed. Clean code commit `a966307b901b3efc2d77d2e9dd1b2e68a86d3a5b` passed the full Python 3.14 required gate: **3068 passed, 2 Darwin `/proc` skips, 160 subtests and 29/29 journeys**, with 409 selector definitions and 906/906 instances. The report records clean HEAD, `ci_status=passed`, and matrix SHA-256 `4364ab42ba70122004f3c058a7f43936bd9f388b35e38f3eb596556c8f1b7c39`; JUnit has 3070 cases, zero failures/errors and two expected skips. Evidence: `/tmp/agent-fleet-retention-committed-20261008/`. The release validator returned `junit_incomplete` for the Darwin skips. External production retention, off-host backup, key escrow and restore/rollback remain open.
+
+The same session specification also sets 90-day metadata retention without naming affected tables, the age clock, or deletion/cascade rules across session, cursor, dedupe, redacted-event, policy-signal and audit records. This is recorded as a requirements clarification; no destructive metadata purge is inferred while its data scope remains ambiguous.
+
+## Audit repair AI: Reconcile stale browser sessions (2026-10-08)
+
+The canonical Obsidian browser plan records a T3.6d Hub stale-node session sweep, but this completion branch did not contain it. BrowserRepository now atomically marks at most 128 open/closing sessions unknown when their enabled, previously observed Node missed the strict 300-second freshness window. Missing liveness rows/columns, never-observed and disabled Nodes are not inferred stale. The worker runs one sweep immediately and every 60 seconds only when browser, remote execution and command-signature gates are enabled through the explicit process entrypoint. It does not claim the remote browser exited and does not replay commands.
+
+The focused browser reconciliation and submit-approval regression passed **37 tests**. Python compileall and git diff --check passed. The new selectors are bound to RELEASE-01. The subsequent clean committed gate is recorded below; the prior HEAD gate before this repair was **3085 passed, 5 Darwin pidfd/proc skips, 160 subtests**. RELEASE-01 was incomplete only for three Linux pidfd selectors and the release evidence validator returned journey_incomplete. That report binds revision 681da3d95b18ce3394c32a76c041f28923013d99, matrix SHA-256 17b16778fc969bb758a8282a6db02ebe651c06de01b339ff343a8de952c5f980, 428 selector definitions and 925 instances (922 passed). Evidence is under /tmp/agent-fleet-pidfd-matrix-681da3d/.
+
+At the time of this audit entry, the Obsidian T3.6d published capture GC and owned Node bridge process cleanup were documented on a separate worktree with uncommitted changes and remained outside this branch. The bounded ArtifactStore staging cleanup was integrated and tested against the repository's fixed 256 KiB platform contract; its entrypoint worker was still default-off with the browser ingest gates. The separate capture proposal's 1–2 MiB upload ceiling conflicts with the repository platform document's 256 KiB screenshot contract and is not adopted. The later AK entry implements the published capture GC; browser runtime, Node/bridge cleanup, process-level egress isolation, Linux pidfd evidence, owner-approved observation/notification contracts and MODEL/MAIL/NODE/DEPLOY live checks remain open.
+
+The committed revision `aa55e3b6e1506b0a08d58fe0a4fbdc4d3d59d38f` was then re-run through the complete browser-enabled required gate. It passed **3097 tests, 5 Darwin `/proc`/pidfd skips, 160 subtests and 28/29 journeys**; JUnit has 3262 cases with zero failures and zero errors. The report is under `/tmp/agent-fleet-stale-reconciliation-committed/`, with 434 selector definitions, 937 instances and 934 passed instances; matrix SHA-256 is `4590667378c6816c22aea8c723523b9e59161731b7dcc92ea97c5206b537fdd7`. The release evidence validator correctly returned `journey_incomplete` for the three Linux pidfd selectors skipped on Darwin.
+
+## Audit repair AH: Fence guardian signals with pidfds (2026-10-08)
+
+Guardian and deployment shutdown paths previously inspected a numeric PID and signaled that number later, leaving a PID-reuse window. `deploy/hk-web-process-control.py` now binds Linux validation and TERM/KILL to one pidfd after checking UID, cwd and command identity. The Python and shell guardians, container installer and automatic deployer use the helper or equivalent pinned pidfds; unsupported APIs and unreadable live identities fail closed. The numeric PID-file format remains unchanged, and the concurrent release-staging fix remains in this branch.
+
+The source-line focused run completed with **27 passed, 3 skipped** on Darwin; the skips require Linux pidfd and `/proc`. On the integrated commit `d26bcf41aee88a7af60deadf4d376838ac21bb9c`, the combined Guardian/deploy/release-layout slice passed **101 tests, 3 Linux-only skips, 2 subtests**. `git archive HEAD` contains the helper; both archive/provenance tests passed, and the extracted package imported `hub.web`, `create_app` and the helper successfully.
+
+The full browser-enabled required gate on that clean commit passed **3085 tests, 5 Darwin `/proc`/pidfd skips, 160 subtests and 29/29 journeys** in 330.55 seconds. JUnit recorded 3250 cases, zero failures/errors, five expected platform skips and 17 PNG screenshots. The report binds clean revision `d26bcf41aee88a7af60deadf4d376838ac21bb9c`, 410 selectors, 907 instances and matrix SHA-256 `c42ef03952779ff6ca07719b02fb3923c1ea6e4759fef15ca65bb758de88e805`; all four live checks remain `not_run`. The release evidence validator correctly returned `junit_incomplete` because this Darwin host cannot execute the five Linux `/proc`/pidfd cases. This is local regression and package-import evidence, not Linux signal-delivery evidence. Linux CI, browser isolation, undecided product contracts and live external acceptance remain open; Tasks 3/4 are not complete.
+
+## Audit repair AJ: Bounded ArtifactStore staging cleanup (2026-10-08)
+
+The interrupted-release cleanup path now removes only staging directories created by `ArtifactStore`. It applies a one-hour age threshold, a maximum batch of 128 entries, symlink rejection and the existing artifact snapshot barrier; unrelated paths and published artifacts are left untouched. Bootstrap starts the stoppable worker only when the browser, remote-execution and command-signature gates are simultaneously enabled, so the default-off lifecycle is preserved. The repository's fixed 256 KiB artifact contract remains unchanged. Two cleanup selectors are included in RELEASE-01.
+
+Focused staging cleanup and browser reconciliation regressions passed **39 tests**. The clean commit `219d84800673c79566a32ec7af9ace6d6017da83` then ran the complete browser-enabled required gate and reported **3099 passed, 5 Darwin `/proc`/pidfd skips, 160 subtests and 28/29 journeys**, with 436 selector definitions and 936/939 selector instances passing. JUnit has 3264 cases, zero failures and zero errors; the report is under `/tmp/agent-fleet-staging-cleanup/` and binds a clean checkout to matrix SHA-256 `2ba4be47b623ff74e1fde0d6f8cfedc7b068b59241471d14bfcd373c5cc296b4`. The release evidence validator returned `journey_incomplete` because the three Linux pidfd selectors in RELEASE-01 cannot execute on Darwin. This does not provide Linux pidfd, real browser isolation, external live acceptance or production deployment evidence.
+
+## Audit repair AK: Published browser capture retention/GC (2026-10-08)
+
+The completion branch now implements the locally actionable T3.6d published capture retention contract against the repository's existing 256 KiB `ArtifactStore` and `browser_artifact_tickets` schema. A default 30-day retention pass selects at most 128 consumed PNG captures per cycle. Before any candidate is marked, it scans `execution_window_events`, `run_events`, `platform_commands.result`, and every direct `artifact_id` column in the SQLite database. The scan is globally bounded at 4096 rows/references; malformed JSON, invalid reference values, schema surface mismatch, lock/SQLite failure, or invalid manifest/content/hash fails the whole cycle closed.
+
+The worker persists a `browser_capture_gc` tombstone before touching files. Deletion holds `BEGIN IMMEDIATE` and the shared `artifact_snapshot_barrier`, validates workspace scope, manifest, PNG content, hash and directory structure, atomically renames the artifact to `.gc-<artifact_id>`, removes only its manifest/content, then clears the tombstone. A process stop after quarantine is resumable on the next bounded cycle. Deletion does not alter browser lifetime quota or ticket history. Bootstrap starts the worker only with the existing browser, remote-execution and command-signature ingest gates; default-off behavior is unchanged.
+
+The journey matrix binds eleven GC selectors to RELEASE-01. Focused GC/staging/reconciliation tests passed **25 tests** and the combined GC plus browser node HTTP/API slice passed **51 tests**. Python 3.14 compileall, JSON validation and whitespace checks passed. This local implementation does not provide real Chromium evidence, Linux process-level egress isolation, remote Node/bridge termination proof, or any live deployment acceptance.
+
+The fresh browser-enabled required gate on the dirty completion worktree then ran **3110 passed, 5 Darwin `/proc`/pidfd skips, 160 subtests** in 332.62 seconds. It collected **447 selector definitions and 950 parameter instances**, with **947 instances passing**; **28/29 journeys** passed and RELEASE-01 remained incomplete only for its three Linux pidfd selectors. The report is under `/tmp/agent-fleet-gc-gate-20261008-2/{results.xml,journeys.json,browser/}` and binds revision `62035048b8e0437c413c9084ff675a98d3978a1c`, matrix SHA-256 `dcc7c5c93fbc22d395483cc42110760819abf6552ddef5f7456527679909e66b`, and `working_tree_dirty=true`. The release evidence validator correctly rejected this pre-commit report as `dirty_checkout`; a clean committed rerun remains required. The five skips and all external MODEL/MAIL/NODE/DEPLOY checks remain unverified.
+
+The clean commit `5e9640a242fa39bffe1604933d3f9f34f45a6a12` was then rerun through the same browser-enabled required gate. It reported **3110 passed, 5 Darwin `/proc`/pidfd skips, 160 subtests and 28/29 journeys** in 340.86 seconds, with **447 selector definitions, 950 parameter instances and 947 passed instances**. Evidence is `/tmp/agent-fleet-gc-committed-20261008/{results.xml,journeys.json,browser/}`; the report binds `working_tree_dirty=false` and the same matrix SHA-256 `dcc7c5c93fbc22d395483cc42110760819abf6552ddef5f7456527679909e66b`. `tools.testing.release_evidence` returned `journey_incomplete` solely for the three Linux pidfd selectors skipped on Darwin. External MODEL-LIVE, MAIL-LIVE, NODE-LIVE and DEPLOY-LIVE remain `not_run`.
+
+The follow-up GC regression then exposed candidate starvation when the first 128 expired tickets were all referenced: the old Python-side reference skip prevented later unreferenced captures from entering a bounded batch. The candidate query now excludes the temporary, transaction-local reference table before applying its limit. The regression is the twelfth GC selector bound to RELEASE-01. Focused GC tests passed **12 tests**; the dirty browser-enabled run completed with **3111 tests passing, 5 Darwin `/proc`/pidfd skips, 160 subtests and 28/29 journeys** with **448 selector definitions and 951 instances** (948 passed). Evidence is `/tmp/agent-fleet-gc-starvation-20261008/`; Python 3.10 compileall, JSON validation and whitespace checks passed. The worktree report is not release evidence; a clean committed rerun remains required.
+
+The clean commit `960f4b84c2893c99296a210276ae1d085d530090` completed the follow-up browser-enabled gate run with **3111 tests passing, 5 Darwin `/proc`/pidfd skips, 160 subtests and 28/29 journeys**. JUnit contains **3276 cases, zero failures, zero errors and five expected skips**; the report records clean HEAD, 448 selector definitions, 951 instances (948 passed), 17 PNG screenshots and matrix SHA-256 `27a63e2203cd368c39b7aa542ce811fc51ecd0d17d4c381032af5868fab54567`. Evidence: `/tmp/agent-fleet-gc-starvation-committed-20261008/`. The overall required journey gate remains incomplete because the release evidence validator returned `journey_incomplete` for Darwin's Linux pidfd skips. This closes the local GC regression verification only; Linux zero-skip CI, real browser/process isolation, approved product contracts and MODEL/MAIL/NODE/DEPLOY live acceptance remain open.
+
+## Audit repair AL: Probe PID-file lifecycle races (2026-10-08)
+
+Two deployment probe PID-file races were reproduced from the installer source contract. The stop path could unlink the advisory file after taking an older snapshot, leaving a check/unlink race; it now leaves PID-file cleanup to the owning loop's EXIT trap. The start path could delete a newly written PID file when `/proc` identity was temporarily unreadable during its readiness poll; launch-time stale-file cleanup remains, while the readiness poll preserves the file and keeps retrying.
+
+The focused deployment/guardian slice passed **14 tests, 3 Darwin `/proc`/pidfd skips**; Python 3.10 compileall, Bash syntax and `git diff --check` passed. Both source-level regressions are bound to RELEASE-01. On clean commit `bc74e13fa187aea9a45d4bc44cc13762d44d6fec`, the browser-enabled required gate reported **3113 passed, 5 skipped, 160 subtests and 28/29 journeys**, with 450 selector definitions and 953 instances (950 passed). JUnit had 3118 cases, zero failures/errors and five Darwin `/proc` skips; evidence is `/tmp/agent-fleet-pidfile-races-committed-20261008/`. The report's `ci_status=failed` and RELEASE-01 incompleteness are expected because Darwin cannot execute three Linux pidfd selectors; the release validator returned `journey_incomplete`.
+
+The commit was also tested from a temporary archive on the isolated Linux host: Guardian pidfd **8/8**, deployment pidfd **9/9**, and Supervisor real process pause/resume suite **65/65** passed under Python 3.10.12. This is Linux process behavior evidence only, not the complete pytest journey gate or browser network-isolation proof. The node's Docker daemon was unavailable and user-network namespaces could not provide direct host networking; three-layer Chromium egress, live integrations and product decisions remain open.
+
+The final required gate exposed one more current-tree Python 3.10 source problem despite broad test success: `python3.10 -Werror::DeprecationWarning -m py_compile tools/probe/discovery.py` failed on a backslash in a Chinese docstring. Replacing the literal separator with words preserved behavior; the same strict compile now passes, along with the discovery suite (**11 passed**) and complete Python 3.10 `compileall`. This repair is on top of the preceding full-gate evidence and needs a fresh full gate on its resulting clean commit.
+
+After recording those results, the exact clean documentation revision `bbad088ab65eba7c94d8f8c6ccf9cdb43694c891` was re-run with the browser-enabled required gate: **3113 passed, 5 Darwin `/proc`/pidfd skips, 160 subtests and 28/29 journeys**; 450 selectors and 953 parameter instances were collected, with 950 passing. JUnit has 3118 cases, zero failures/errors and five expected skips; 17 valid browser screenshots were emitted. Evidence is `/tmp/agent-fleet-pidfile-races-final-20261008/`. The report is clean and matrix-matched, but the release evidence validator returns `journey_incomplete` because the three Linux pidfd selectors in RELEASE-01 cannot run on Darwin. This final gate changed no implementation or journey matrix.
+
+The strict Python 3.10 docstring issue discovered by that gate was repaired in commit `8d7d8572a0e9bc640f94e69a8038c7c0f9c0cda6`. That exact clean revision passed a fresh browser-enabled required gate: **3113 passed, 5 Darwin `/proc`/pidfd skips, 160 subtests and 28/29 journeys**; 450 selector definitions, 953 instances (950 passed), 3118 JUnit cases, zero failures/errors, and 17 valid screenshots. Evidence is `/tmp/agent-fleet-completion-final-20261008/`, matrix SHA-256 `e01d9aa0ed918a51c1364d960ce15ee124044f3b4013e67a625ff13d203ad912`. The release verifier remains `journey_incomplete` solely for the three Linux pidfd selectors unavailable on Darwin.
+
+The exact clean evidence-record revision `cd6df75bb2fdf66a553ae54a3ade813bb5d98ae2` then passed a fresh browser-enabled required gate: **3113 passed, 5 Darwin `/proc`/pidfd skips, 160 subtests and 28/29 journeys**; 450 selectors, 953 instances (950 passed), 3118 JUnit cases and 17 valid screenshots. Evidence: `/tmp/agent-fleet-completion-audit-final-20261008/`; matrix SHA-256 is unchanged. The release validator returns `journey_incomplete` only for the three Darwin-skipped Linux pidfd selectors.
+
+The current clean revision `d80c36e5996b6e309b875fe7c4bb05e67809ee28` passed the fresh browser-enabled required gate recorded at `/tmp/agent-fleet-final-clean-20261008/`: **3113 passed, 5 Darwin `/proc`/pidfd skips, 160 subtests and 28/29 journeys**; 450 selectors, 953 parameter instances (950 passed), 3278 JUnit cases with zero failures/errors, and 17 PNG screenshots. The report binds this exact clean revision and matrix SHA-256 `e01d9aa0ed918a51c1364d960ce15ee124044f3b4013e67a625ff13d203ad912`. `tools.testing.release_evidence` returns `journey_incomplete` for the three Linux pidfd selectors unavailable on Darwin. Linux full-gate evidence, browser egress isolation, approved product decisions and MODEL/MAIL/NODE/DEPLOY live acceptance remain open; this checkpoint does not complete Tasks 3/4.
+
+Documentation-only commit `c3dc06f741a82248f80628efc38da26ca802d0e2` was rerun with the full browser-enabled required gate. It reported **3113 passed, 5 Darwin `/proc`/pidfd skips, 160 subtests and 28/29 journeys**, 450 selectors, 953 instances (950 passed), and 3278 JUnit cases with zero failures/errors; 17 screenshots were produced. Evidence: `/tmp/agent-fleet-c3dc06f/`, matrix SHA-256 `e01d9aa0ed918a51c1364d960ce15ee124044f3b4013e67a625ff13d203ad912`. Python 3.10 strict compile/AST checks passed. The release validator returned `journey_incomplete` for the three Linux pidfd selectors. This remains local Darwin evidence, not the Linux full gate or proof of process-level browser egress isolation.
+
+## 2026-10-08 Browser driver capability dispatch
+
+A new regression reproduced a deterministic unsupported action being misclassified as `unknown`: a driver declared the fixed supported browser operations but did not implement `click`; `LocalBrowserBackend` called the missing method, and Node journaled `backend_interrupted` even though no driver action ran. The backend now checks an optional driver's declared `supported_tools` and verifies the mapped method is callable before dispatch. Missing actions return stable `unsupported_tool`; malformed capability declarations return `invalid_backend_capability`. The new selector is bound to BROWSER-01.
+
+The red reproduction failed with `AttributeError` wrapped as `BrowserExecutionError("backend_interrupted")`; after the fix it passed as a deterministic `BrowserBackendError("unsupported_tool")`. The focused browser policy/backend, bounded result and signed Node HTTP slice passed **60 tests**. Python 3.10.21 compiled the changed modules, the journey JSON parsed, and `git diff --check` passed. The prior 0812d51 full gate predates this repair; run a fresh gate on the final clean commit.
+
+The clean revision `0812d51b311afdeebd8c12c0e50bab3f163fd63e` was independently rerun with the browser-enabled required gate. It reported **3113 passed, 5 Darwin `/proc`/pidfd skips, 160 subtests and 28/29 journeys**, 450 selector definitions and 953 instances (950 passed); JUnit recorded 3278 cases, zero failures/errors and five skips, and all 17 PNG screenshots had valid signatures. Evidence is `/tmp/agent-fleet-followup-current-gate/{journeys.json,results.xml,browser/}`; the report binds the clean revision and matrix SHA-256 `e01d9aa0ed918a51c1364d960ce15ee124044f3b4013e67a625ff13d203ad912`. `tools.testing.release_evidence` returned `journey_incomplete` for the three Linux pidfd selectors unavailable on Darwin. MODEL-LIVE, MAIL-LIVE, NODE-LIVE and DEPLOY-LIVE remain `not_run`. This checkpoint confirms the local regression gate only; Linux zero-skip CI, real Chromium lifecycle/three-layer egress isolation, approved observation/credential/Browserbase/notification contracts and live external acceptance remain open.
+
+The corrected matrix was then exercised with the browser-enabled required gate from the dirty development checkout. It passed **3118 tests, 5 Darwin `/proc`/pidfd skips, 160 subtests and 28/29 journeys**; the report contains **453 selector definitions and 958 parameter instances (955 passed)**, **3283 JUnit cases with zero failures/errors and five skips**, and 17 valid PNG screenshots. Evidence is `/tmp/agent-fleet-followup-capability-gate-final/`, matrix SHA-256 `cada8458b55c8eacfb960d61b0371928a74378650bdf47b1885b0f30438a988f`. The release validator correctly returns `dirty_checkout` until these changes are committed; a clean committed-revision run remains required. Linux pidfd coverage, real browser process egress isolation, approved observation/credential/Browserbase/notification contracts and MODEL/MAIL/NODE/DEPLOY live acceptance remain open.
+
+## 2026-10-08 Browser driver capability verification
+
+The browser driver capability repair passed the focused browser policy/backend, bounded result and signed Node HTTP regressions (**65 passed**). The final code revision `27ea5cea491238f9e36e843f10fa584fceb87473` passed the browser-enabled required gate with **3119 passed, 5 Darwin `/proc`/pidfd skips, 160 subtests, and 28/29 journeys**; 454 selector definitions cover 959 parameter instances (956 passed). JUnit contains 3284 cases with zero failures/errors and five platform skips; 17 PNG signatures are valid. Evidence is `/tmp/agent-fleet-followup-open-dispatch-committed/`, matrix SHA-256 `c4aa791c47797e157852e7fb9235c6f1acafb535536fcc666dca332bf87bc195`. Python 3.10 strict compile passed. Release evidence is correctly rejected as `journey_incomplete` for three Linux pidfd selectors skipped on Darwin.
+
+Both release artifacts were built from this code revision. The backend archive contains 579 members, includes required runtime modules and `RELEASE_ORIGIN`, and has no runtime store, credential, key, example `hosts.yaml`, temporary test data, or frontend members. The independent frontend package contains 42 files, all exactly represented in its manifest, with version bound to the code revision. The local package/layout/auto-deploy regression slice passed **74 tests and 2 subtests**. These are package-content checks, not production deployment, rollback, or live integration evidence.
+
+## Audit repair AM: Test-only real Chromium fixture (2026-10-09)
+
+Added `tests/test_platform_browser_chromium_fixture.py` and its private
+`tests/fixtures/browser/chromium_loopback_fixture.cjs` helper. The opt-in test
+starts disposable literal-loopback HTTP servers and a standalone Chromium
+process. It verifies the computed page background, decoded image dimensions,
+omits the input value from DOM text, samples the masked input center in the PNG,
+and prevents a second-origin request and redirect destination from reaching
+their server. It checks the PNG signature/256 KiB budget and exits after closing
+the browser context. It is not imported or configured
+by Hub/Node runtime code; its loopback origin exists only in the test process.
+
+Fresh focused verification on Darwin passed **242 browser/Node/transport
+tests**, including the real Chromium fixture using Node v26.9.0, the Codex
+runtime's Playwright package, and installed Chrome. The full required gate then
+finished with **3121 passed, 5 Darwin `/proc`/pidfd skips and 160 subtests**;
+BROWSER-01 passed and RELEASE-01 remained incomplete only for its three Linux
+pidfd selectors. JUnit has 3126 cases, zero failures/errors and five skips; all
+17 PNG screenshots have valid signatures. Evidence is
+`/tmp/agent-fleet-chromium-fixture-final2-20261009/{journeys.json,results.xml,browser/}`.
+The report binds revision `cf68f55d23c7be832d04aa022b51a49c69d98541`,
+`working_tree_dirty=true`, and matrix SHA-256
+`d2c356d774dfcdf459aadb5141aa6f00ae3a05acc3367251171b447cdc8a2479`, matching
+the checked-in journey file. Both new BROWSER-01 selectors collected and passed
+1/1. Release evidence validation rejected the report as `dirty_checkout`.
+Python 3.10.21 compile/strict compile, Node syntax, journey JSON, and
+`git diff --check` passed.
+
+The test does not prove direct-socket prevention, process/container egress
+isolation, integration with the fixed-address T3.7 transport, Linux lifecycle
+cleanup, or production browser capability. Task 3/4 remain open.
+
+Review follow-up: the fixture now asserts Chromium's computed background and
+decoded image dimensions, and samples the input center from the masked PNG.
+The prior assertion-only revision failed on the absent render result; after the
+helper change, the fixture passed 1 test and the BROWSER-01 matrix passed 52.
+The full required gate on this working tree reported **3121 passed, 5 Darwin
+platform skips, 160 subtests, and 28/29 journeys**; only RELEASE-01 remained
+incomplete because its three pidfd selectors require Linux. JUnit recorded
+3126 cases with zero failures/errors and five skips. Evidence is
+`/tmp/agent-fleet-chromium-render-mask-20261009/`; its report binds the
+pre-commit `6634f629880b118ae4dbc48d56cf9881afa77f25`, a dirty worktree, and the
+current matrix digest. This follow-up does not establish Linux release
+evidence or process-level browser isolation.
+
+The clean implementation commit `788fd2b09e760f8a006887ed04382a2fbc0aab30`
+was rerun with the full required gate: **3121 passed, 5 Darwin platform skips,
+160 subtests, and 28/29 journeys**. BROWSER-01 passed; RELEASE-01 remained
+incomplete for its three Linux pidfd selectors. JUnit recorded 3126 cases with
+zero failures/errors and five skips, and all 17 PNG signatures were valid.
+The report at
+`/tmp/agent-fleet-chromium-render-mask-committed-788fd2b/` binds that clean
+revision and the current matrix digest. The release evidence validator returned
+`journey_incomplete`; Linux zero-skip evidence is still required.
+
+## 2026-10-09 Freestyle Linux zero-skip gate
+
+The clean commit `7219ee2e75b21c81f6a3c947cbeb9a76f63c0644` passed the full
+required gate on a Freestyle Ubuntu 24.04 Linux VM using Python 3.12, Node 24,
+and Playwright Chromium 1.63.0. The run completed with **3126 passed, zero
+skips, 160 subtests, and 29/29 journeys**; all **456 selector definitions**
+passed, including RELEASE-01's Linux pidfd selectors. JUnit contains 3126
+cases with no failures, errors, or skips. The report binds a clean checkout and
+matrix SHA-256 `d2c356d774dfcdf459aadb5141aa6f00ae3a05acc3367251171b447cdc8a2479`.
+Evidence was pulled back to
+`/tmp/agent-fleet-linux-7219ee2-evidence/{journeys.json,results.xml,browser/}`.
+`tools.testing.release_evidence` verified the report against both the Linux
+checkout and the local checkout: 29 journeys, 456 selectors, and 3126 JUnit
+cases. The VM was paused after artifact transfer.
+
+This closes the Linux zero-skip required-gate evidence for this exact commit.
+External MODEL/MAIL/NODE/DEPLOY acceptance remains `not_run`; this sandbox run
+does not prove a GitHub workflow/package/deployment, production browser
+lifecycle, or process-level three-layer egress isolation.
+
+## 2026-10-09 User-browser smoke and live acceptance workflow
+
+The existing Chrome on `127.0.0.1:9222` was used for a read-only production UI
+smoke in a new tab. The login route returned HTTP 200, the authenticated
+redirect rendered without overflow, console errors, or failed requests, and
+the temporary tab was closed without closing the browser. This does not test a
+model Run or establish browser process network isolation.
+
+Added `.github/workflows/live-acceptance.yml` for manual, main-only MODEL-LIVE
+verification using the bounded acceptance CLI and a separate GitHub
+`live-acceptance` environment. It validates the deployed release SHA, tests
+each enabled model with the fixed `workspace.list` policy, checks logout
+revocation, and keeps a bounded evidence report. The job has not run: the GitHub
+`live-acceptance` environment is restricted to `main` but has no acceptance
+account/workspace values. GitHub has five production deployment SSH secrets;
+the workflow does not use them. MAIL-LIVE needs designated inbox access;
+NODE-LIVE needs a configured test Node; DEPLOY-LIVE rollback requires isolated
+staging. These remain `not_run`, as do real Chromium process isolation and the
+undecided Browserbase/credential/notification contracts. The workflow remains
+on the local feature branch and is not yet available to dispatch from GitHub.
+
+`actionlint` v1.7.7 passed for the workflow and the focused acceptance client
+suite passed 64 tests with Python 3.10. The live workflow was not dispatched
+because its acceptance variables and secrets are not configured; no production
+model Run was submitted. Freestyle execution is currently blocked by a temporary
+account security hold, and its existing `sandbox-sm` VM remains paused.
+
+The same 64 acceptance tests were then run on the download-site VPS `pxed` from
+a private temporary source snapshot of commit `12ab0a1`: **64 passed in 119.20
+seconds** on Python 3.10.12 with a 360-second timeout and 1.5 GiB address-space
+limit. The tests used local fixtures only. All six production Supervisor PIDs
+and states were unchanged before and after; available memory remained about
+2.9 GiB, and the temporary archive, source tree, and virtualenv were cleaned.
+This does not replace the full required journey gate or any live external check.
+
+## Audit repair AO: Do not advertise submit without T3.7 egress proof (2026-10-10)
+
+The Node runtime already forces browser network access off because no driver
+proves T3.7's browser-wide interception, owned adapter, and process/socket
+isolation. A separate configuration path still passed
+`browser_submit_enabled=True` into `LocalBrowserBackend` and exposed
+`browser.submit` in the executor allowlist and manifest. That advertised a
+state-changing capability without the network boundary required by the submit
+contract.
+
+The runtime assembly now derives submit availability from the actual backend
+network proof state. Until a proven driver is wired, both network and submit
+remain disabled and `browser.submit` is omitted even when requested in config.
+No gate, transport, or production behavior is enabled by this repair. The
+new regression failed against the old assembly and passes after the minimal
+fix; focused Node/browser/transport/submit verification is **261 passed**.
+The local full gate on the repair branch is **3145 passed, 5 Darwin
+`/proc`/pidfd skips, 160 subtests, 28/29 journeys**, with only the Linux-only
+RELEASE-01 journey incomplete. Linux CI must provide zero-skip release evidence
+for the eventual merged revision; real browser lifecycle/egress, Browserbase,
+credentials, notification policy, and live external acceptance remain open.
+
+## Audit repair AN: Keep operator takeover fenced by unknown browser mutations (2026-10-10)
+
+The writer-acquisition transaction previously rejected browser mutations in `leased`, `accepted`, and `running` states but omitted `unknown`. A deterministic regression claimed a `tool.browser.click`, marked it `unknown` through the same durable command repository path used after a receipt timeout, and showed that `acquire_writer()` incorrectly returned a writer lease. Because a missing receipt does not prove the Node has stopped executing, this could allow operator input to overlap an unresolved browser side effect.
+
+The minimal repair includes unknown in the in-flight browser mutation query. The transaction therefore continues returning lease_conflict; no reconciliation result is inferred and no command is replayed. The regression is required by WINDOW-01. Before the fix it failed because no ExecutionWindowRepositoryError was raised; after the fix the execution-window, Node HTTP, submit approval and delivery suites passed 108 tests. PR #13 merged as main SHA f4a8178e3ac2ecfa69a5ba420c9b4ce62b53ed75. Main CI run 37968458252 passed 3149 tests and 160 subtests; all 29/29 journeys and 461 selectors passed, release evidence verified 3149 JUnit cases with zero failures/errors/skips, and package/deploy succeeded. The deployment receipt is deployed / succeeded; the public manifest matches f4a8178e3ac2ecfa69a5ba420c9b4ce62b53ed75, /healthz is 200, anonymous operator session is 401, and rollback backup is /var/lib/agent-fleet-deploy/37968458252-f6ysx8j_. Browser/submit gates remain default-off; the control-plane fix does not prove real Chromium process termination.
+
+## Post-merge evidence for repairs AO and AN (2026-10-10)
+
+Repairs AO and AN are present on main at
+`50c1b1d80d35c2a608572df3a521427fb10c4e53` after PR [#16](https://github.com/dengyie/agent-fleet/pull/16).
+Main CI [37984348242](https://github.com/dengyie/agent-fleet/actions/runs/37984348242)
+completed Linux test, release-evidence, package, and deploy successfully. The
+clean report contains **3310 passed, 0 failures, 0 errors, 0 skips, and 29/29
+journeys**; the receiver returned `deployed/succeeded` and stored backup
+`/var/lib/agent-fleet-deploy/37984348242-5b9_jbc1`. The public manifest matches
+the full revision, `/healthz` returns 200, and anonymous operator session returns
+401. This is release/deployment evidence for the merged repairs, not evidence
+that a real browser driver or three-layer process/socket egress boundary exists.
+
+The remaining completion work is external or requires a new approved contract:
+dedicated Linux runtime proof for real Chromium lifecycle and process-level
+egress isolation; observation, takeover, credential, Browserbase, notification,
+and metadata-retention decisions; signed exact-capture source upgrade; and the
+separately credentialed MODEL-LIVE, MAIL-LIVE, NODE-LIVE, and DEPLOY-LIVE checks.

@@ -120,7 +120,7 @@ def test_managed_session_message_queues_for_its_machine_without_adoption(tmp_pat
         supervisor_credentials={'pxed':'secret'}))
     sessions=app.extensions['fleet']['services']['sessions']
     sessions.session_repo.upsert_session({'session_id':'s1','machine_id':'pxed',
-        'process_group_id':'g1','managed':True,'capture_quality':'structured'})
+        'process_group_id':'g1','managed':True,'capture_quality':'structured', 'agent_family':'codex'})
     client=app.test_client()
     response=client.post('/api/sessions/s1/messages',json={'text':'continue'})
     assert response.status_code==202,response.get_json()
@@ -147,7 +147,12 @@ def test_source_archive_preserves_values_rewritten_in_preview(tmp_path):
     capture.line(json.dumps(source));capture.finish(0)
     rows=client.get('/api/sessions/'+capture.session_id+'/events?limit=100').get_json()['events']
     texts=[e['payload']['text'] for e in rows if e['kind']=='source_record']
-    assert json.dumps(source) in texts
+    # 完整归档保留路径与正文，但密钥形态（password=）在节点侧已脱敏
+    archived=[json.loads(t) for t in texts if 'agent_message' in t]
+    assert archived and archived[0]['type']=='item.completed'
+    text=archived[0]['item']['text']
+    assert text.startswith('Inspect /home/example/private/project.py; password=[REDACTED:')
+    assert 'fixture-only-value' not in json.dumps(rows)
 
 
 def test_natural_completion_retains_native_identity_and_distinct_reason(tmp_path):

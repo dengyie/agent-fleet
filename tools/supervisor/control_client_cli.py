@@ -20,12 +20,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import json
 import os
+import signal
 import sys
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 
@@ -47,7 +45,8 @@ def _bootstrap_direct_imports():
 _bootstrap_direct_imports()
 
 from tools import runner_config  # noqa: E402
-from tools.transport import Transport as _OutboundTransport
+from tools.client_update import runtime as client_runtime  # noqa: E402
+from tools.transport import Transport as _OutboundTransport  # noqa: E402
 
 
 DEFAULT_INTERVAL_S = 15
@@ -56,7 +55,10 @@ MAX_BACKOFF_S = 60
 DEFAULT_INGEST_TOKEN = Path.home() / ".config" / "agent-fleet" / "ingest-token"
 DEFAULT_SPOOL_KEY = Path.home() / ".config" / "agent-fleet" / "session-spool.key"
 DEFAULT_SPOOL_ROOT = Path.home() / ".cache" / "agent-fleet" / "session-spool"
-USER_AGENT = "agent-fleet-control-client/1.0"
+ROLE = "control-client"
+USER_AGENT = client_runtime.client_headers(ROLE)["User-Agent"]
+#: 另一个 control-client 已持有单实例锁
+EXIT_ALREADY_RUNNING = 75
 
 
 class CliError(Exception):
@@ -65,6 +67,15 @@ class CliError(Exception):
 
 def _load_or_create_spool_key(path: Path) -> bytes:
     path = Path(path).expanduser()
+    from fleet_core.locking import OwnedLock, LockBusy
+    try:
+        with OwnedLock(path.with_name(path.name + '.init.lock'), 'session-key-init').acquire(timeout=5):
+            return _load_or_create_spool_key_locked(path)
+    except (OSError, LockBusy) as exc:
+        raise CliError("无法初始化 session spool key") from exc
+
+
+def _load_or_create_spool_key_locked(path: Path) -> bytes:
     if path.exists():
         try:
             data = path.read_bytes()
@@ -113,7 +124,7 @@ def _make_session_events_post(hub_url: str, ingest_token: str):
             {
                 "Content-Type": "application/json",
                 "X-Agent-Fleet-Token": ingest_token,
-                "User-Agent": USER_AGENT,
+                **client_runtime.client_headers(ROLE),
             },
             timeout=30,
         )
@@ -202,7 +213,17 @@ def _build_client(cfg, *, ingest_token: str, spool_key: bytes,
     spool_root = Path(spool_root).expanduser()
     spool_root.mkdir(parents=True, exist_ok=True)
 
+    from tools.supervisor.continuation_capture import ContinuationCapture
+    from tools.supervisor.desktop_control import DesktopControl
+    from tools.providers.agy_auth import AgyAccountControl
+    try:
+        provider_accounts = AgyAccountControl(cfg, supervisor=supervisor)
+    except (OSError, ValueError):
+        provider_accounts = None
     return ControlClient(
+        continuation=ContinuationCapture(cfg, supervisor),
+        desktop=DesktopControl(cfg),
+        provider_accounts=provider_accounts,
         hub_url=cfg.hub,
         machine_id=cfg.machine,
         credential=cfg.supervisor_credential,
@@ -227,6 +248,8 @@ def main(argv=None):
                         default=str(DEFAULT_INGEST_TOKEN))
     parser.add_argument("--spool-key-file", default=str(DEFAULT_SPOOL_KEY))
     parser.add_argument("--spool-root", default=str(DEFAULT_SPOOL_ROOT))
+    parser.add_argument('--no-native-sync', action='store_true',
+                        help='关闭默认的原生会话历史/日志同步；保留已纳管会话采集')
     args = parser.parse_args(argv)
 
     try:
@@ -248,10 +271,55 @@ def main(argv=None):
         return 2
 
     interval = args.interval or DEFAULT_INTERVAL_S
+    lock = _acquire_instance_lock(cfg)
+    if lock is None:
+        return EXIT_ALREADY_RUNNING
+    archives = None
+    try:
+        if not args.once and not args.no_native_sync:
+            from tools.session.sync import NativeArchiveSync
+            archives = NativeArchiveSync(cfg)
+            archives.start()
+        return _run(client, args, interval)
+    finally:
+        if archives is not None:
+            archives.close()
+        lock.release()
+
+
+def _acquire_instance_lock(cfg):
+    from fleet_core.locking import LockBusy, OwnedLock
+
+    lock = OwnedLock(cfg.cache_dir / "control-client.lock", "control-client",
+                     {"version": client_runtime.client_info()["version"]})
+    try:
+        return lock.acquire()
+    except LockBusy as exc:
+        print(f"[control-client] 已有实例在运行 pid={(exc.owner or {}).get('pid')}",
+              file=sys.stderr)
+        return None
+
+
+class _Stop(Exception):
+    pass
+
+
+def _run(client, args, interval):
+    announced = False
 
     def _tick():
+        nonlocal announced
         result = client.poll_once()
+        desktop = getattr(client, 'desktop', None)
+        if desktop is not None:
+            for cid, status, reason in desktop.receipts():
+                if client._receipt(cid, status, reason):
+                    desktop.acknowledge(cid)
         _pump_bridges(client)
+        if (not announced and result.get("ok")
+                and getattr(client, "adoption_recovery_complete", True)):
+            client_runtime.announce(ROLE)
+            announced = True
         return result
 
     if args.once:
@@ -266,10 +334,33 @@ def main(argv=None):
                   file=sys.stderr)
         return 0 if ok else 1
 
+    # SIGTERM 在睡眠期间到达才立即退出；poll/pump 中只置标志，本轮结束再退。
+    state = {"stop": False, "busy": False}
+
+    def _on_term(signum, frame):
+        state["stop"] = True
+        if not state["busy"] and not bool(getattr(getattr(client, 'continuation', None), 'active', False)):
+            raise _Stop()
+
+    try:
+        signal.signal(signal.SIGTERM, _on_term)
+    except ValueError:
+        pass
     backoff = MIN_BACKOFF_S
     while True:
+        continuing = bool(getattr(getattr(client, "continuation", None), "active", False))
+        if (state["stop"] or client_runtime.drain_requested(ROLE)) and not continuing:
+            print("[control-client] 退出（SIGTERM 或客户端已切换新版本）", file=sys.stderr)
+            return 0
+        if continuing and (state['stop'] or client_runtime.drain_requested(ROLE)):
+            time.sleep(1)
+            continue
         try:
-            result = _tick()
+            state["busy"] = True
+            try:
+                result = _tick()
+            finally:
+                state["busy"] = False
             if result.get("ok"):
                 backoff = MIN_BACKOFF_S
             else:
@@ -277,11 +368,14 @@ def main(argv=None):
                       file=sys.stderr)
                 backoff = min(max(backoff, MIN_BACKOFF_S) * 2, MAX_BACKOFF_S)
             time.sleep(interval if result.get("ok") else backoff)
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, _Stop):
             return 0
         except Exception as exc:
             print(f"[control-client] {type(exc).__name__}", file=sys.stderr)
-            time.sleep(backoff)
+            try:
+                time.sleep(backoff)
+            except _Stop:
+                return 0
             backoff = min(backoff * 2, MAX_BACKOFF_S)
 
 

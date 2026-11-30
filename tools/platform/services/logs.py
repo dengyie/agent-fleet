@@ -8,6 +8,8 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from fleet_core.process.local_process import run as run_local
+
 
 class ServiceLogReaderError(RuntimeError):
     def __init__(self, code: str):
@@ -81,7 +83,7 @@ class FixedServiceLogReader:
             raise ServiceLogReaderError("invalid_timeout") from None
         if not math.isfinite(timeout) or timeout <= 0 or timeout > 300:
             raise ServiceLogReaderError("invalid_timeout")
-        self.runner = runner or subprocess.run
+        self.runner = runner or run_local
         self.timeout_s = timeout
         self.clock = clock
         normalized_prefix: list[str] = []
@@ -119,7 +121,14 @@ class FixedServiceLogReader:
             raise ServiceLogReaderError("permission_denied") from None
         except OSError:
             raise ServiceLogReaderError("reader_failed") from None
-        text, truncated = _bounded_text(getattr(result, "stdout", ""), max_bytes)
+        if result.returncode != 0:
+            raise ServiceLogReaderError("reader_failed")
+        output = result.stdout or ""
+        # Docker preserves the application's stderr on the CLI's stderr even
+        # when reading logs succeeds. Other adapters use it for diagnostics.
+        if arguments.get("adapter") == "docker":
+            output += result.stderr or ""
+        text, truncated = _bounded_text(output, max_bytes)
         return {"text": text, "truncated": truncated,
                 "observed_at": float(self.clock()),
                 "duration_s": round(max(0.0, float(self.clock()) - started), 3)}

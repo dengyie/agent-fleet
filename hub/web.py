@@ -6,7 +6,6 @@ legacy CLI, helper functions, and ``make_app`` signature stable for callers.
 """
 import json
 import os
-import time
 from pathlib import Path
 
 # Direct ``python hub/web.py`` execution has no package import context. Keep
@@ -45,92 +44,18 @@ if __package__ in (None, ""):
     schema_spec.loader.exec_module(schema_module)
 else:
     FLEET_HOME = Path(__file__).resolve().parent.parent
-STATE_DIR = FLEET_HOME / "state"
 HOSTS_FILE = FLEET_HOME / "hosts.yaml"
 INGEST_TOKEN_FILE = FLEET_HOME / "credentials" / "ingest-token"
 INGEST_TOKEN_ENV = "AGENT_FLEET_INGEST_TOKEN"
 
 try:
-    from flask import Flask
+    from flask import Flask  # noqa: F401 — 仅探测 Flask 可用性，供 HAVE_FLASK 兼容旧调用方
     HAVE_FLASK = True
 except ImportError:
     HAVE_FLASK = False
 
-from hub.auth import MACHINE_RE, resolve_ingest_token
-
-
-def load_hosts():
-    """Load display metadata from the configured hosts file."""
-    try:
-        import yaml
-
-        data = yaml.safe_load(HOSTS_FILE.read_text()) if HOSTS_FILE.exists() else {}
-    except (OSError, ImportError, ValueError):
-        data = {}
-    hosts = []
-    for host in (data or {}).get("hosts", []):
-        if not isinstance(host, dict) or "name" not in host:
-            continue
-        hosts.append({
-            "name": host["name"],
-            "desc": host.get("desc", ""),
-            "transport": host.get("transport", "ingest"),
-        })
-    return hosts
-
-
-def collect_all():
-    """Trigger ingest stale reconciliation; no machine commands are executed."""
-    try:
-        from hub import scan
-
-        scan.scan_all()
-    except Exception:
-        pass
-    return True
-
-
-def start_reconciliation(interval_s=60):
-    """Legacy daemon: periodic ingest stale-reconciliation.
-
-    Compatibility wrapper around the push-only daemon runner in
-    :mod:`hub.application.reconciliation_service`. Keeps the legacy
-    ``interval_s``-only signature; the running app should use
-    ``hub.bootstrap.start_background_jobs`` instead.
-    """
-    interval_s = max(10, int(interval_s))
-    from hub.application.reconciliation_service import (
-        start_reconciliation as _start_reconciliation,
-    )
-    return _start_reconciliation(collect_all, interval_s=interval_s)
-
-
-def reconcile_leases_once(now=None):
-    """单轮 lease/任务过期处理；返回重派的 task_id 列表。"""
-    from hub import events as ev
-    from hub import task_store
-
-    requeued = task_store.expire_leases(now=now)
-    for task_id in requeued:
-        try:
-            ev.emit("task_update", task_id=task_id, state="queued")
-        except Exception:
-            pass
-    task_store.expire_tasks(now=now)
-    return requeued
-
-
-def start_lease_reconciler(interval_s=60):
-    """Legacy daemon: periodic lease expiry / requeue.
-
-    Compatibility wrapper over :mod:`hub.application.reconciliation_service`;
-    running apps should use ``hub.bootstrap.start_background_jobs``.
-    """
-    interval_s = max(10, int(interval_s))
-    from hub.application.reconciliation_service import (
-        start_lease_reconciler as _start_lease_reconciler,
-    )
-    return _start_lease_reconciler(reconcile_leases_once, interval_s=interval_s)
+# 兼容旧调用方的模块级再导出（hub.web.MACHINE_RE / hub.web.resolve_ingest_token）
+from hub.auth import MACHINE_RE, resolve_ingest_token  # noqa: F401
 
 
 #: Runtime feature gates for the additive Task 6/9 adoption + supervision
@@ -143,6 +68,7 @@ def start_lease_reconciler(interval_s=60):
 #: ``<FLEET_HOME>/var`` (persistent in the release dir); no key on the host
 #: means raw capture is fail-closed while redacted/audit surfaces work.
 _SESSION_ENABLE_ENV = "AGENT_FLEET_SESSION_REPOSITORIES_ENABLED"
+_SESSION_SEARCH_ENABLE_ENV = "AGENT_FLEET_SESSION_SEARCH_ENABLED"
 _SUPERVISOR_ENABLE_ENV = "AGENT_FLEET_SUPERVISOR_ENABLED"
 _ADOPTION_ENABLE_ENV = "AGENT_FLEET_ADOPTION_REPOSITORIES_ENABLED"
 _APPEND_TURN_ENABLE_ENV = "AGENT_FLEET_APPEND_USER_TURN_ENABLED"
@@ -178,6 +104,7 @@ _PLATFORM_BROWSER_ENABLE_ENV = "AGENT_FLEET_PLATFORM_BROWSER_ENABLED"
 _PLATFORM_BROWSER_NETWORK_ENABLE_ENV = "AGENT_FLEET_PLATFORM_BROWSER_NETWORK_ENABLED"
 _PLATFORM_BROWSER_SUBMIT_ENABLE_ENV = "AGENT_FLEET_PLATFORM_BROWSER_SUBMIT_ENABLED"
 _PLATFORM_BROWSER_ORIGINS_ENV = "AGENT_FLEET_PLATFORM_BROWSER_ALLOWED_ORIGINS"
+_HISTORY_RETENTION_DAYS_ENV = "AGENT_FLEET_HISTORY_RETENTION_DAYS"
 
 #: Optional per-release gate file, ``<FLEET_HOME>/fleet-gates.conf``, with
 #: ``AGENT_FLEET_*_ENABLED=1`` lines.  It is ONLY consulted when the matching
@@ -197,7 +124,7 @@ def _gate_conf_text(env: str) -> str:
     ``#``/``;``-commentable and ``KEY=VALUE``-split on the first ``=``.
     """
     try:
-        raw = (FLEET_HOME / _FEATURE_GATE_FILE).read_text()
+        raw = (FLEET_HOME / _FEATURE_GATE_FILE).read_text(encoding="utf-8")
     except OSError:
         return ""
     for line in raw.splitlines():
@@ -210,19 +137,19 @@ def _gate_conf_text(env: str) -> str:
     return ""
 
 
-def _feature_on(value: bool | None, *, env: str) -> bool:
+def _feature_on(value: bool | None, *, env: str, default: bool = False) -> bool:
     """Resolve the boolean feature switch from an explicit arg, env, or file.
 
     ``None`` (the default) falls back to the ``AGENT_FLEET_*_ENABLED``
     environment variable, then to the ``fleet-gates.conf`` line for the same
     key; either way ``1``/``true``/``yes``/``on`` (case-insensitive) are
     truthy and everything else is off.  An explicit bool always wins — the
-    compatibility callers that pass no value keep the current default.
+    callers without an override use the supplied feature default.
     """
     if value is not None:
         return bool(value)
     text = os.environ.get(env, "") or _gate_conf_text(env)
-    return text.strip().lower() in ("1", "true", "yes", "on")
+    return text.strip().lower() in ("1", "true", "yes", "on") if text.strip() else default
 
 
 def _optional_setting(value, *, env: str):
@@ -230,6 +157,13 @@ def _optional_setting(value, *, env: str):
     if value is not None:
         return value
     return os.environ.get(env) or None
+
+
+def _file_setting(value, *, env: str):
+    """Resolve a file-backed setting; an explicitly empty value disables it."""
+    if value is not None:
+        return value
+    return os.environ[env] if env in os.environ else _gate_conf_text(env)
 
 
 def _bounded_float(value, *, default: float, lower: float, upper: float) -> float:
@@ -267,6 +201,7 @@ def make_app(ingest_token=None, require_token=True, dev_operator=None,
              runner_credentials=None, project_whitelist=None,
              serve_frontend=True, frontend_dir=None,
              session_repositories_enabled=None,
+             session_search_enabled=None,
              supervisor_enabled=None,
              adoption_repositories_enabled=None,
              append_user_turn_enabled=None,
@@ -286,13 +221,33 @@ def make_app(ingest_token=None, require_token=True, dev_operator=None,
              platform_worker_lease_s=None, platform_worker_scheduler_enabled=None,
              platform_worker_max_concurrency=None, platform_sandbox_launcher=None,
              platform_worker_max_workspace_concurrency=None,
+             platform_workflows_enabled=None, platform_workflow_dispatch_enabled=None,
+             platform_workflow_registration_file=None,
+             platform_mcp_connectors_enabled=None,
+             platform_mcp_catalog_registration_enabled=None,
+             platform_mcp_registration_file=None,
+             platform_capability_routing_enabled=None,
+             platform_external_agents_enabled=None,
+             platform_muse_registration_file=None,
+             platform_fleet_mcp_enabled=None,
+             platform_artifact_transfer_enabled=None,
+             platform_artifact_transfer_max_bytes=64 * 1024 * 1024,
              platform_provider_network_enabled=None,
              platform_remote_execution_enabled=None,
              platform_browser_enabled=None, platform_browser_network_enabled=None,
              platform_browser_allowed_origins=None, platform_browser_submit_enabled=None,
              platform_memory_enabled=None,
-             platform_memory_context_enabled=None):
+             platform_memory_context_enabled=None,
+             history_retention_days=None,
+             state_dir=None, event_log=None, task_db=None, publisher=None,
+             session_encryption_raw=None, session_encryption_key_src=None):
     """Compatibility wrapper around ``hub.bootstrap.create_app``.
+
+    ``state_dir`` / ``event_log`` / ``task_db`` select the observation,
+    event and task stores explicitly; omitted they default (via
+    ``FleetConfig.from_root``) to ``<FLEET_HOME>/state``,
+    ``<state_dir>/events.jsonl`` and ``<state_dir>/fleet.db``. ``publisher``
+    optionally injects the event publisher shared with the caller.
 
     ``session_repositories_enabled`` / ``supervisor_enabled`` /
     ``adoption_repositories_enabled`` are the runtime feature gates, each
@@ -300,7 +255,6 @@ def make_app(ingest_token=None, require_token=True, dev_operator=None,
     an explicit bool overrides the env; omitting keeps today's surface.
     """
     from hub.bootstrap import create_app
-    from hub import events, state, task_store
     from hub.auth import resolve_ingest_token as resolve_token
     from hub.config import FleetConfig
 
@@ -309,16 +263,24 @@ def make_app(ingest_token=None, require_token=True, dev_operator=None,
         raise RuntimeError(
             "AGENT_FLEET_INGEST_TOKEN or credentials/ingest-token is required"
         )
+    # The production CLI uses this wrapper. Keep key loading explicit and reuse
+    # the session AEAD configuration; never derive it from signing credentials.
+    if session_encryption_raw is None and session_encryption_key_src is None:
+        encoded_key = os.environ.get('AGENT_FLEET_SESSION_ENCRYPTION_KEY_B64')
+        if encoded_key is not None:
+            session_encryption_key_src = {'b64': encoded_key}
     session_on = _feature_on(
         session_repositories_enabled, env=_SESSION_ENABLE_ENV)
+    session_search_on = _feature_on(
+        session_search_enabled, env=_SESSION_SEARCH_ENABLE_ENV)
     supervisor_on = _feature_on(
         supervisor_enabled, env=_SUPERVISOR_ENABLE_ENV)
     adoption_on = _feature_on(
         adoption_repositories_enabled, env=_ADOPTION_ENABLE_ENV)
     append_turn_on = _feature_on(
-        append_user_turn_enabled, env=_APPEND_TURN_ENABLE_ENV)
+        append_user_turn_enabled, env=_APPEND_TURN_ENABLE_ENV, default=supervisor_on)
     apply_profile_on = _feature_on(
-        apply_local_profile_enabled, env=_APPLY_PROFILE_ENABLE_ENV)
+        apply_local_profile_enabled, env=_APPLY_PROFILE_ENABLE_ENV, default=supervisor_on)
     platform_on = _feature_on(
         platform_enabled, env="AGENT_FLEET_PLATFORM_ENABLED")
     service_monitoring_on = _feature_on(
@@ -332,14 +294,14 @@ def make_app(ingest_token=None, require_token=True, dev_operator=None,
         komari_network_enabled, env=_KOMARI_NETWORK_ENABLE_ENV)
     komari_sync_on = _feature_on(
         komari_sync_enabled, env=_KOMARI_SYNC_ENABLE_ENV)
-    komari_base_url = _optional_setting(
+    komari_base_url = _file_setting(
         komari_base_url, env=_KOMARI_BASE_URL_ENV)
-    komari_nodes_path = _optional_setting(
+    komari_nodes_path = _file_setting(
         komari_nodes_path, env=_KOMARI_NODES_PATH_ENV)
     komari_token = _optional_setting(komari_token, env=_KOMARI_TOKEN_ENV)
     komari_node_mapping = _node_mapping(komari_node_mapping)
     komari_sync_interval = _bounded_float(
-        _optional_setting(komari_sync_interval_s, env=_KOMARI_SYNC_INTERVAL_ENV),
+        _file_setting(komari_sync_interval_s, env=_KOMARI_SYNC_INTERVAL_ENV),
         default=60.0, lower=5.0, upper=3600.0)
     http_probe_on = _feature_on(http_probe_enabled, env=_HTTP_PROBE_ENABLE_ENV)
     http_probe_network_on = _feature_on(
@@ -347,9 +309,9 @@ def make_app(ingest_token=None, require_token=True, dev_operator=None,
     http_probe_sync_on = _feature_on(
         http_probe_sync_enabled, env=_HTTP_PROBE_SYNC_ENABLE_ENV)
     http_probe_sync_interval = _bounded_float(
-        _optional_setting(http_probe_sync_interval_s, env=_HTTP_PROBE_SYNC_INTERVAL_ENV),
+        _file_setting(http_probe_sync_interval_s, env=_HTTP_PROBE_SYNC_INTERVAL_ENV),
         default=60.0, lower=5.0, upper=3600.0)
-    http_probe_allowed = _optional_setting(
+    http_probe_allowed = _file_setting(
         http_probe_allowed_origins, env=_HTTP_PROBE_ALLOWED_ORIGINS_ENV)
     if isinstance(http_probe_allowed, str):
         http_probe_allowed = [item.strip() for item in http_probe_allowed.split(",") if item.strip()]
@@ -365,14 +327,14 @@ def make_app(ingest_token=None, require_token=True, dev_operator=None,
     platform_worker_scheduler_on = _feature_on(
         platform_worker_scheduler_enabled, env=_PLATFORM_WORKER_SCHEDULER_ENABLE_ENV)
     platform_worker_interval = _bounded_float(
-        _optional_setting(platform_worker_interval_s, env=_PLATFORM_WORKER_INTERVAL_ENV),
+        _file_setting(platform_worker_interval_s, env=_PLATFORM_WORKER_INTERVAL_ENV),
         default=1.0, lower=0.1, upper=60.0)
     platform_worker_lease = _bounded_float(
-        _optional_setting(platform_worker_lease_s, env=_PLATFORM_WORKER_LEASE_ENV),
+        _file_setting(platform_worker_lease_s, env=_PLATFORM_WORKER_LEASE_ENV),
         default=60.0, lower=5.0, upper=3600.0)
-    sandbox_launcher = _optional_setting(
+    sandbox_launcher = _file_setting(
         platform_sandbox_launcher, env="AGENT_FLEET_PLATFORM_SANDBOX_LAUNCHER")
-    if sandbox_launcher is None:
+    if sandbox_launcher is None or sandbox_launcher == "":
         sandbox_launcher = ()
     elif isinstance(sandbox_launcher, str):
         try:
@@ -380,10 +342,10 @@ def make_app(ingest_token=None, require_token=True, dev_operator=None,
         except ValueError:
             raise ValueError("AGENT_FLEET_PLATFORM_SANDBOX_LAUNCHER must be a JSON argv list") from None
     platform_worker_max_concurrency = _bounded_int(
-        _optional_setting(platform_worker_max_concurrency, env=_PLATFORM_WORKER_MAX_CONCURRENCY_ENV),
+        _file_setting(platform_worker_max_concurrency, env=_PLATFORM_WORKER_MAX_CONCURRENCY_ENV),
         default=1, lower=1, upper=64)
     platform_worker_max_workspace_concurrency = _bounded_int(
-        _optional_setting(platform_worker_max_workspace_concurrency,
+        _file_setting(platform_worker_max_workspace_concurrency,
                           env=_PLATFORM_WORKER_MAX_WORKSPACE_CONCURRENCY_ENV),
         default=1, lower=1, upper=64)
     platform_provider_network_on = _feature_on(
@@ -396,7 +358,7 @@ def make_app(ingest_token=None, require_token=True, dev_operator=None,
     platform_browser_network_on = _feature_on(
         platform_browser_network_enabled, env=_PLATFORM_BROWSER_NETWORK_ENABLE_ENV)
     platform_browser_submit_on = _feature_on(platform_browser_submit_enabled, env=_PLATFORM_BROWSER_SUBMIT_ENABLE_ENV)
-    platform_browser_origins = _optional_setting(
+    platform_browser_origins = _file_setting(
         platform_browser_allowed_origins, env=_PLATFORM_BROWSER_ORIGINS_ENV)
     if isinstance(platform_browser_origins, str):
         platform_browser_origins = [item.strip() for item in platform_browser_origins.split(",") if item.strip()]
@@ -407,6 +369,9 @@ def make_app(ingest_token=None, require_token=True, dev_operator=None,
     platform_memory_context_on = _feature_on(
         platform_memory_context_enabled,
         env=_PLATFORM_MEMORY_CONTEXT_ENABLE_ENV)
+    history_retention = _bounded_float(
+        _file_setting(history_retention_days, env=_HISTORY_RETENTION_DAYS_ENV),
+        default=90.0, lower=7.0, upper=3650.0)
     # Adoption audits to the session transcript store. ``from_root`` only
     # derives that path when the session gate is on; ``create_app`` then
     # raises if adoption is on without it. Do not auto-enable session
@@ -417,10 +382,10 @@ def make_app(ingest_token=None, require_token=True, dev_operator=None,
         adoption_on = False
     config = FleetConfig.from_root(
         FLEET_HOME,
-        state_dir=state.STATE_DIR,
+        state_dir=state_dir,
         hosts_file=HOSTS_FILE,
-        event_log=events.EVENT_LOG,
-        task_db=task_store.DB_PATH,
+        event_log=event_log,
+        task_db=task_db,
         ingest_token=resolved_token,
         dev_operator=dev_operator,
         runner_credentials=runner_credentials,
@@ -428,6 +393,9 @@ def make_app(ingest_token=None, require_token=True, dev_operator=None,
         serve_frontend=serve_frontend,
         frontend_dir=frontend_dir,
         session_repositories_enabled=session_on,
+        session_search_enabled=session_search_on,
+        session_encryption_raw=session_encryption_raw,
+        session_encryption_key_src=session_encryption_key_src,
         supervisor_enabled=supervisor_on,
         adoption_repositories_enabled=adoption_on,
         append_user_turn_enabled=append_turn_on,
@@ -456,6 +424,29 @@ def make_app(ingest_token=None, require_token=True, dev_operator=None,
         platform_worker_scheduler_enabled=platform_worker_scheduler_on,
         platform_worker_max_concurrency=platform_worker_max_concurrency,
         platform_worker_max_workspace_concurrency=platform_worker_max_workspace_concurrency,
+        platform_workflows_enabled=_feature_on(
+            platform_workflows_enabled, env="AGENT_FLEET_PLATFORM_WORKFLOWS_ENABLED"),
+        platform_workflow_dispatch_enabled=_feature_on(
+            platform_workflow_dispatch_enabled, env="AGENT_FLEET_PLATFORM_WORKFLOW_DISPATCH_ENABLED"),
+        platform_workflow_registration_file=_file_setting(platform_workflow_registration_file,
+            env="AGENT_FLEET_PLATFORM_WORKFLOW_REGISTRATION_FILE"),
+        platform_capability_routing_enabled=_feature_on(
+            platform_capability_routing_enabled, env="AGENT_FLEET_PLATFORM_CAPABILITY_ROUTING_ENABLED"),
+        platform_external_agents_enabled=_feature_on(
+            platform_external_agents_enabled, env="AGENT_FLEET_PLATFORM_EXTERNAL_AGENTS_ENABLED"),
+        platform_muse_registration_file=_file_setting(platform_muse_registration_file,
+            env="AGENT_FLEET_PLATFORM_MUSE_REGISTRATION_FILE"),
+        platform_fleet_mcp_enabled=_feature_on(
+            platform_fleet_mcp_enabled, env="AGENT_FLEET_PLATFORM_FLEET_MCP_ENABLED"),
+        platform_artifact_transfer_enabled=_feature_on(
+            platform_artifact_transfer_enabled, env="AGENT_FLEET_PLATFORM_ARTIFACT_TRANSFER_ENABLED"),
+        platform_artifact_transfer_max_bytes=platform_artifact_transfer_max_bytes,
+        platform_mcp_connectors_enabled=_feature_on(
+            platform_mcp_connectors_enabled, env="AGENT_FLEET_PLATFORM_MCP_CONNECTORS_ENABLED"),
+        platform_mcp_catalog_registration_enabled=_feature_on(
+            platform_mcp_catalog_registration_enabled, env="AGENT_FLEET_PLATFORM_MCP_CATALOG_REGISTRATION_ENABLED"),
+        platform_mcp_registration_file=_file_setting(platform_mcp_registration_file,
+            env="AGENT_FLEET_PLATFORM_MCP_REGISTRATION_FILE"),
         platform_worker_interval_s=platform_worker_interval,
         platform_worker_lease_s=platform_worker_lease,
         platform_sandbox_launcher=sandbox_launcher,
@@ -467,34 +458,11 @@ def make_app(ingest_token=None, require_token=True, dev_operator=None,
         platform_browser_submit_enabled=platform_browser_submit_on,
         platform_memory_enabled=platform_memory_on,
         platform_memory_context_enabled=platform_memory_context_on,
+        history_retention_days=history_retention,
     )
-    app = create_app(config)
-    # Reflect the runtime gates on the app config so routes can assert them.
-    app.config["SESSION_REPOSITORIES_ENABLED"] = bool(
-        config.session_repositories_enabled)
-    app.config["ADOPTION_REPOSITORIES_ENABLED"] = bool(
-        config.adoption_repositories_enabled)
-    app.config["PLATFORM_ENABLED"] = bool(config.platform_enabled)
-    app.config["PLATFORM_BROWSER_ENABLED"] = bool(
-        getattr(config, "platform_browser_enabled", False))
-    app.config["PLATFORM_BROWSER_NETWORK_ENABLED"] = bool(
-        getattr(config, "platform_browser_network_enabled", False))
-    app.config["PLATFORM_BROWSER_SUBMIT_ENABLED"] = bool(
-        getattr(config, "platform_browser_submit_enabled", False))
-    app.config["PLATFORM_MEMORY_ENABLED"] = bool(
-        getattr(config, "platform_memory_enabled", False))
-    app.config["PLATFORM_MEMORY_CONTEXT_ENABLED"] = bool(
-        getattr(config, "platform_memory_context_enabled", False))
-    app.config["SERVICE_ACTIONS_ENABLED"] = bool(
-        getattr(config, "service_actions_enabled", False))
-    app.config["EXECUTION_WINDOWS_ENABLED"] = bool(
-        getattr(config, "execution_windows_enabled", False))
-    app.config["HTTP_PROBE_ENABLED"] = bool(
-        getattr(config, "http_probe_enabled", False))
-    app.config["HTTP_PROBE_NETWORK_ENABLED"] = bool(
-        getattr(config, "http_probe_network_enabled", False))
-    app.config["HTTP_PROBE_SYNC_ENABLED"] = bool(
-        getattr(config, "http_probe_sync_enabled", False))
+    # 门控只经 FleetConfig 传入；create_app 写入的是"实际生效"的门控（例如
+    # 依赖未接线时降级为 False），这里绝不回写请求值覆盖它。
+    app = create_app(config, publisher=publisher)
     return app
 
 

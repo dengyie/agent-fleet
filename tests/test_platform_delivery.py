@@ -1,5 +1,5 @@
-from hub.domain.platform_command import PlatformCommand, sign_command, verify_command
-from hub.domain.control import generate_ed25519_keypair
+from fleet_core.platform_command import PlatformCommand, sign_command, verify_command
+from fleet_core.control import generate_ed25519_keypair
 from hub.infrastructure.command_repository import CommandRepository
 from hub.application.command_delivery_service import CommandDeliveryService
 from tools.platform.journal import NodeJournal
@@ -95,6 +95,9 @@ def test_node_client_transport_poll_receipt_and_heartbeat(tmp_path):
     class FakeTransport:
         def post_json(self, url, body, headers):
             requests.append((url, body, headers))
+            # The production edge rejects urllib's implicit Python identity.
+            if headers.get('User-Agent') != 'agent-fleet-node/1.0':
+                return 403, {'error': 'edge_client_identity_required'}
             if url.endswith("/poll"):
                 return 200, {"ok": True, "commands": [_command("cmd-net").as_dict()]}
             if url.endswith("/receipts"):

@@ -24,7 +24,11 @@
 
 import { pagePath } from '../routes.js';
 import { uiIcon } from '../routes.js';
-import { renderSourceControl } from './machine.js';
+import { renderSourceControl } from '../ui/source-control.js';
+import { mountHandoffPanel } from './session-handoff.js';
+import { renderQuestions, disposeQuestions, suspendQuestions } from './session-questions.js';
+import { sessionAccessLabel } from '../ui/session-labels.js';
+import { sessionControls, sessionProvenance } from '../ui/session-capabilities.js';
 
 var MSG_LOADING = '加载中…';
 var MSG_ERROR = '加载失败：';
@@ -63,7 +67,13 @@ var KIND_LABELS = {
   capture_gap: '采集缺口',
   policy_signal: '策略信号',
   supervisor_state_changed: '监督状态变化',
+  agent_state_changed: 'Agent 状态变化',
+  interaction_request: '问题请求',
+  interaction_response: '问题回答',
 };
+var AGENT_STATE_LABELS = {running: '运行中', waiting_for_user: '等待用户回答',
+  waiting_for_approval: '等待审批', idle: '空闲', completed: '已完成',
+  failed: '失败', stopped: '已停止', unknown: '未知'};
 var KIND_FALLBACK_LABEL = '会话事件';
 
 /* -- 控制状态白名单：状态名永远不进 class，只进 textContent ------------------ */
@@ -167,7 +177,7 @@ function metaTime(ts) {
 function sessionHeading(sessionId) {
   var heading = h('h1', 'session-heading');
   heading.appendChild(uiIcon('terminal', { size: 20 }));
-  heading.appendChild(document.createTextNode('会话 ' + String(sessionId)));
+  heading.appendChild(h('span', null, '会话 ' + String(sessionId)));
   return heading;
 }
 
@@ -198,10 +208,10 @@ function renderBadges(host, session) {
   var badges = h('div', 'session-badges');
   badges.appendChild(h('span', 'badge ' +
     (session.managed ? 'badge-managed' : 'badge-unmanaged'),
-    session.managed ? '受管' : '非受管'));
+    sessionAccessLabel(session)));
   badges.appendChild(h('span', 'badge badge-quality',
     '采集 ' + qualityLabel(session.capture_quality)));
-  if (session.managed) {
+  if (session.managed || session.adoption_status) {
     badges.appendChild(h('span', 'badge badge-control ' +
       controlStateClass(session.control_capability),
       session.control_capability === 'available' ? '可控制' : '控制不可用'));
@@ -209,7 +219,26 @@ function renderBadges(host, session) {
   if (typeof session.status === 'string' && session.status) {
     badges.appendChild(h('span', 'badge badge-status', session.status));
   }
+  var provenance = sessionProvenance(session);
+  if (provenance.origin) {
+    badges.appendChild(h('span', 'badge badge-provenance', provenance.origin));
+  }
+  if (provenance.terminal) {
+    badges.appendChild(h('span', 'badge badge-provenance', provenance.terminal));
+  }
+  if (provenance.identity) {
+    host.appendChild(h('p', 'meta session-provenance-note', provenance.identity));
+  }
   host.appendChild(badges);
+  host.appendChild(h('p', 'session-agent-state',
+    'Agent：' + (AGENT_STATE_LABELS[session.current_state] || '未知') +
+    ' · 来源 ' + (session.state_source || 'unknown') + ' · 置信度 ' + (session.state_confidence || 'low')));
+  if (session.current_state === 'waiting_for_user') {
+    host.appendChild(h('p', 'meta', '请查看问题卡片或追加用户回合。'));
+  }
+  if (session.current_state === 'waiting_for_approval') {
+    host.appendChild(h('p', 'meta', '请检查对应审批请求后决定；状态展示不会自动放行。'));
+  }
 }
 
 /* -- 事件时间线（有界） ------------------------------------------------------ */
@@ -222,8 +251,12 @@ function renderEventList(host, events) {
     return;
   }
   var list = h('ul', 'session-timeline');
+  var sequences = new Set();
   for (var i = 0; i < shown.length; i += 1) {
-    list.appendChild(renderEventRow(shown[i]));
+    var row = renderEventRow(shown[i]);
+    if (sequences.has(String(shown[i].sequence))) row.id += '-cursor-' + shown[i].cursor;
+    sequences.add(String(shown[i].sequence));
+    list.appendChild(row);
   }
   host.appendChild(list);
   if (all.length > MAX_EVENT_RENDER) {
@@ -234,11 +267,13 @@ function renderEventList(host, events) {
 
 function renderEventRow(ev) {
   var li = h('li', 'session-event');
+  li.id = 'session-event-' + ev.sequence;
+  li.tabIndex = -1;
   var kindName = KIND_LABELS[ev.kind] || KIND_FALLBACK_LABEL;
   var left = h('span', 'session-event-kind', kindName);
   li.appendChild(left);
 
-  var seqEl = (typeof ev.sequence === 'number') ?
+  var seqEl = (typeof ev.sequence === 'number' || typeof ev.sequence === 'string') ?
     h('span', 'session-event-seq', '#' + String(ev.sequence)) : null;
   if (seqEl) {
     li.appendChild(seqEl);
@@ -272,6 +307,13 @@ function renderPayloadBody(ev) {
     return null;
   }
   var nodes = [];
+  if (kind === 'agent_state_changed') {
+    return [h('p', null, (AGENT_STATE_LABELS[p.state] || '未知') +
+      ' · ' + p.source + ' · ' + p.confidence + ' · ' + p.reason)];
+  }
+  if (kind === 'interaction_request') return [h('p', null, p.prompt)];
+  if (kind === 'interaction_response') return [h('p', null, '回答 ' + p.request_id +
+    ' · ' + (Array.isArray(p.selected) ? p.selected.join(', ') : p.selected || '') + ' ' + (p.text || ''))];
   function textNode(text) {
     var s = ellipsis(text, MAX_TEXT_RENDER);
     if (s) {
@@ -496,6 +538,7 @@ function enqueueControl(clientMethods, viewState, paint, sid, action, payload) {
     viewState.controlNotice = '已入队 ' + statusText +
       (cmd ? (' · ' + cmd) : '') + '（未执行）';
     viewState.controlError = null;
+    paint();
     if (cmd && typeof clientMethods.getControlReceipt === 'function') {
       pollControlReceipt(clientMethods, viewState, paint, cmd, 0);
     }
@@ -503,15 +546,24 @@ function enqueueControl(clientMethods, viewState, paint, sid, action, payload) {
       paint();
       return;
     }
-    return clientMethods.getSessionEvents(sid, 100)
+    var afterCursor = viewState.pageStarts[viewState.pageStarts.length - 1];
+    var pageDepth = viewState.pageStarts.length;
+    return clientMethods.getSessionEvents(sid, {limit: 100, afterCursor})
       .then(function (events) {
-        if (viewState.disposed) {
+        if (viewState.disposed || viewState.pageStarts.length !== pageDepth ||
+            viewState.pageStarts[pageDepth - 1] !== afterCursor) {
           return;
         }
         if (events && Array.isArray(events.events)) {
-          viewState.hasNextPage = events.events.length > 100;
-          viewState.events = events.events.slice(0, 100);
+          viewState.hasNextPage = events.has_more;
+          viewState.nextCursor = events.next_cursor;
+          viewState.events = events.events;
         }
+        paint();
+      }).catch(function () {
+        // Admission already succeeded. A failed read must not invite a duplicate command.
+        if (viewState.disposed) return;
+        viewState.controlError = '事件刷新失败，命令已入队；请查看控制回执。';
         paint();
       });
   }).catch(function (err) {
@@ -527,18 +579,34 @@ function enqueueControl(clientMethods, viewState, paint, sid, action, payload) {
 }
 
 function pollControlReceipt(clientMethods, viewState, paint, commandId, attempt) {
-  if (viewState.disposed || !commandId || attempt > 12 ||
+  if (viewState.disposed || !commandId ||
       typeof clientMethods.getControlReceipt !== 'function') {
     return;
+  }
+  var pending = {commandId: commandId, attempt: attempt};
+  viewState.receiptPending = pending;
+  clearTimeout(viewState.receiptTimer);
+  viewState.receiptTimer = null;
+  if (viewState.suspended) return;
+  function current() {
+    return !viewState.disposed && !viewState.suspended &&
+      viewState.receiptPending === pending;
+  }
+  function retry() {
+    if (!current()) return;
+    pending.attempt = attempt + 1;
+    viewState.receiptTimer = setTimeout(function () {
+      viewState.receiptTimer = null;
+      if (current()) pollControlReceipt(clientMethods, viewState, paint, commandId, attempt + 1);
+    }, attempt < 12 ? 1000 : 5000);
   }
   Promise.resolve()
     .then(function () {
       return clientMethods.getControlReceipt(commandId);
     })
     .then(function (receipt) {
-      if (viewState.disposed || !receipt || typeof receipt.status !== 'string') {
-        return;
-      }
+      if (!current()) return;
+      if (!receipt || typeof receipt.status !== 'string') { retry(); return; }
       var status = receipt.status;
       var reason = (typeof receipt.reason === 'string' && receipt.reason)
         ? (' · ' + receipt.reason) : '';
@@ -546,22 +614,20 @@ function pollControlReceipt(clientMethods, viewState, paint, commandId, attempt)
       viewState.controlError = null;
       paint();
       if (['queued', 'delivered', 'accepted', 'executing'].indexOf(status) !== -1) {
-        viewState.receiptTimer = setTimeout(function () {
-          if (viewState.disposed) {
-            return;
-          }
-          pollControlReceipt(clientMethods, viewState, paint, commandId, attempt + 1);
-        }, 1000);
-      }
+        retry();
+      } else viewState.receiptPending = null;
     })
     .catch(function () {
-      // The command remains queued/pending if the read path is temporarily
-      // unavailable; the next refresh can query it again.
+      // Retrying this read cannot re-submit or execute the command.
+      if (!current()) return;
+      viewState.controlNotice = '命令已入队，回执暂不可用，正在重新查询。';
+      paint();
+      retry();
     });
 }
 
 function renderFollowUpTurn(host, session, viewState, clientMethods, paint) {
-  if (!session || session.agent_family === 'hermes') {
+  if (!session) {
     return;
   }
   var wrap = h('div', 'follow-up');
@@ -649,25 +715,24 @@ function renderLocalProfilePicker(host, session, profiles, viewState,
 function renderControlPanel(host, events, session, viewState, clientMethods, redraw, store) {
   host.appendChild(h('h3', 'control-heading', '控制状态'));
   var paint = (typeof redraw === 'function') ? redraw : function () {};
-  var canControl = session && session.managed === true &&
-    session.control_capability === 'available' &&
-    typeof clientMethods.controlSession === 'function' &&
-    typeof session.session_id === 'string' && session.session_id;
+  var controls = sessionControls(session, controlFeatures(store));
+  var actions = controls.actions;
+  var canControl = controls.canControl && typeof clientMethods.controlSession === 'function';
+  if (controls.deliveryLabel) host.appendChild(h('p', 'meta', controls.deliveryLabel));
   if (canControl) {
     var source = {
       session_id: session.session_id,
-      status: 'adopted',
-      actions: FIVE_CONTROL_ACTIONS,
+      status: session.adoption_status || 'managed',
+      actions: actions,
     };
-    host.appendChild(renderSourceControl(source, FIVE_CONTROL_ACTIONS,
+    host.appendChild(renderSourceControl(source, actions.filter(action => FIVE_CONTROL_ACTIONS.includes(action)),
       function (action, sid) {
         enqueueControl(clientMethods, viewState, paint, sid, action);
       }));
-    var flags = controlFeatures(store);
-    if (flags.append_user_turn) {
+    if (controls.appendUserTurn) {
       renderFollowUpTurn(host, session, viewState, clientMethods, paint);
     }
-    if (flags.apply_local_profile) {
+    if (controls.applyLocalProfile) {
       renderLocalProfilePicker(host, session, viewState.localProfiles || [],
         viewState, clientMethods, paint);
     }
@@ -681,7 +746,7 @@ function renderControlPanel(host, events, session, viewState, clientMethods, red
     host.appendChild(h('p', 'err', viewState.controlError));
   }
   if (typeof clientMethods.revokeAdoption === 'function' &&
-      session && session.managed === true &&
+      session && ['pending', 'adopted'].includes(session.adoption_status) &&
       typeof session.session_id === 'string' && session.session_id) {
     var revokeBtn = document.createElement('button');
     revokeBtn.setAttribute('type', 'button');
@@ -771,6 +836,12 @@ function renderSignalPanel(host, signals) {
 
 function noop() {}
 
+function normalizeSequence(value) {
+  var sequence = typeof value === 'string' ? value : '';
+  return /^[1-9][0-9]{0,18}$/.test(sequence) &&
+    BigInt(sequence) <= 9223372036854775807n ? sequence : '';
+}
+
 /**
  * @param {Element} root      挂载点
  * @param {string}  sessionId 会话 id（URL 已解码的 opaque 标识）
@@ -779,7 +850,7 @@ function noop() {}
  *                            getSessionSignals）
  * @returns {function} teardown
  */
-export function mountSession(root, sessionId, store, client) {
+export function mountSession(root, sessionId, store, client, routeSequence) {
   if (!root || !store || typeof sessionId !== 'string' || !sessionId) {
     return noop;
   }
@@ -791,6 +862,12 @@ export function mountSession(root, sessionId, store, client) {
   }
 
   var disposed = false;
+  var sequenceParam = routeSequence === undefined
+    ? new URLSearchParams(window.location.search).get('sequence') : routeSequence;
+  var targetSequence = normalizeSequence(sequenceParam);
+  var jumpPending = Boolean(targetSequence);
+  var handoffHost = h('section', 'panel session-handoff-host');
+  var disposeHandoff = mountHandoffPanel(handoffHost, {api: clientMethods, sessionId: sessionId});
   var viewState = {
     disposed: false,
     loading: true,
@@ -801,18 +878,36 @@ export function mountSession(root, sessionId, store, client) {
     controlBusy: false,
     controlNotice: null,
     controlError: null,
+    suspended: false,
+    receiptPending: null,
+    receiptTimer: null,
     localProfiles: [],
     followUpText: '',
-    pageStarts: [0],
+    pageStarts: ['0'],
+    eventAnchor: targetSequence || undefined,
+    nextCursor: '0',
     hasNextPage: false,
   };
+
+  function applyEventPage(page) {
+    viewState.events = page.events;
+    viewState.hasNextPage = page.has_more;
+    viewState.nextCursor = page.next_cursor;
+    viewState.pageStarts[viewState.pageStarts.length - 1] = page.after_cursor;
+    viewState.eventAnchor = undefined;
+  }
 
   var lastSummaryKey = '';
   var summaryRefreshInFlight = false;
   var summaryRefreshPending = false;
+  var pageGeneration = 0;
 
   function refreshFromSummary() {
     if (viewState.disposed || typeof store.getState !== 'function') {
+      return;
+    }
+    if (viewState.suspended) {
+      summaryRefreshPending = true;
       return;
     }
     if (summaryRefreshInFlight) {
@@ -828,53 +923,59 @@ export function mountSession(root, sessionId, store, client) {
     var key = String(summary.event_seq || '') + ':' +
       String(summary.sequence || '') + ':' + String(summary.status || '');
     if (!key || key === lastSummaryKey) {
+      summaryRefreshPending = false;
       return;
     }
     lastSummaryKey = key;
     summaryRefreshInFlight = true;
+    var generation = pageGeneration;
+    var afterCursor = viewState.pageStarts[viewState.pageStarts.length - 1];
     var jobs = [];
     if (typeof clientMethods.getSessionEvents === 'function') {
-      jobs.push(clientMethods.getSessionEvents(sessionId, 101, viewState.pageStarts[viewState.pageStarts.length - 1]).then(function (events) {
-        if (!viewState.disposed && events && Array.isArray(events.events)) {
-          viewState.hasNextPage = events.events.length > 100;
-          viewState.events = events.events.slice(0, 100);
+      jobs.push(clientMethods.getSessionEvents(sessionId, {limit: 100, afterCursor, atSequence: afterCursor === '0' ? viewState.eventAnchor : undefined}).then(function (events) {
+        if (!viewState.disposed && generation === pageGeneration && events && Array.isArray(events.events)) {
+          applyEventPage(events);
         }
       }));
     }
     if (typeof clientMethods.getSession === 'function') {
       jobs.push(clientMethods.getSession(sessionId).then(function (detail) {
-        if (!viewState.disposed && detail && detail.session) {
+        if (!viewState.disposed && generation === pageGeneration && detail && detail.session) {
           viewState.session = detail.session;
         }
       }));
     }
     Promise.all(jobs).then(function () {
-      if (!viewState.disposed) {
+      if (!viewState.disposed && generation === pageGeneration) {
         render();
       }
     }).catch(function () {
       // Keep the last durable view; the next newer summary retries.
     }).then(function () {
       summaryRefreshInFlight = false;
-      if (summaryRefreshPending && !viewState.disposed) {
+      if (summaryRefreshPending && !viewState.disposed && !viewState.suspended) {
         summaryRefreshPending = false;
         refreshFromSummary();
       }
     });
   }
 
-  var unsubscribe = store.subscribe(function () {
+  function onStoreChange() {
     if (viewState.disposed) {
       return;
     }
     render();
     refreshFromSummary();
-  });
+  }
+  var unsubscribe = store.subscribe(onStoreChange);
 
   function render() {
     if (disposed) {
       return;
     }
+    var targetId = targetSequence ? 'session-event-' + targetSequence : '';
+    var focusedTarget = targetId && document.activeElement &&
+      document.activeElement.id === targetId;
     removeAllChildren(root);
     if (viewState.error) {
       root.appendChild(sessionHeading(sessionId));
@@ -924,6 +1025,9 @@ export function mountSession(root, sessionId, store, client) {
     root.appendChild(meta);
 
     renderBadges(root, session);
+    root.appendChild(handoffHost);
+    renderQuestions(root, {events: viewState.events, session: session, api: clientMethods,
+      state: viewState, paint: render, enabled: controlFeatures(store).append_user_turn});
 
     if (typeof session.machine_id === 'string' && session.machine_id) {
       var link = h('a', 'machine-link',
@@ -953,12 +1057,14 @@ export function mountSession(root, sessionId, store, client) {
     previous.disabled = viewState.pageStarts.length < 2;
     previous.addEventListener('click', function () {
       viewState.pageStarts.pop();
+      pageGeneration += 1;
       viewState.loading = true; render(); loadSync();
     });
     var next = h('button', null, '下一页');
     next.disabled = !viewState.hasNextPage;
     next.addEventListener('click', function () {
-      viewState.pageStarts.push(viewState.events[viewState.events.length - 1].sequence);
+      viewState.pageStarts.push(viewState.nextCursor);
+      pageGeneration += 1;
       viewState.loading = true; render(); loadSync();
     });
     pages.appendChild(previous);
@@ -979,12 +1085,24 @@ export function mountSession(root, sessionId, store, client) {
     var signalsPanel = h('section', 'panel');
     renderSignalPanel(signalsPanel, viewState.signals);
     root.appendChild(signalsPanel);
+    if (targetSequence) {
+      var target = document.getElementById(targetId);
+      if (target) {
+        target.classList.add('session-event-match');
+        if (jumpPending || focusedTarget) {
+          target.focus();
+          if (jumpPending) target.scrollIntoView({block: 'center'});
+          jumpPending = false;
+        }
+      }
+    }
   }
 
   function loadSync() {
+    var generation = pageGeneration;
     var jobs = [
       clientMethods.getSession(sessionId),
-      clientMethods.getSessionEvents(sessionId, 101, viewState.pageStarts[viewState.pageStarts.length - 1]),
+      clientMethods.getSessionEvents(sessionId, {limit: 100, afterCursor: viewState.pageStarts[viewState.pageStarts.length - 1], atSequence: viewState.pageStarts.length === 1 ? viewState.eventAnchor : undefined}),
       clientMethods.getSessionSignals(sessionId),
     ];
     if (typeof clientMethods.getStatus === 'function' &&
@@ -998,7 +1116,7 @@ export function mountSession(root, sessionId, store, client) {
     }
     Promise.all(jobs)
       .then(function (results) {
-        if (disposed) {
+        if (disposed || generation !== pageGeneration) {
           return;
         }
         var detail = results[0] || null;
@@ -1007,9 +1125,7 @@ export function mountSession(root, sessionId, store, client) {
         if (detail && detail.session) {
           viewState.session = detail.session;
         }
-        viewState.hasNextPage = Boolean(events && events.events && events.events.length > 100);
-        viewState.events = (events && Array.isArray(events.events)) ?
-          events.events.slice(0, 100) : [];
+        applyEventPage(events);
         viewState.signals = (signals && Array.isArray(signals.signals)) ?
           signals.signals : [];
         viewState.loading = false;
@@ -1019,7 +1135,7 @@ export function mountSession(root, sessionId, store, client) {
         if (flags.apply_local_profile && typeof machineId === 'string' &&
             machineId && typeof clientMethods.getMachine === 'function') {
           return clientMethods.getMachine(machineId).then(function (machine) {
-            if (disposed) {
+            if (disposed || generation !== pageGeneration) {
               return;
             }
             if (typeof store.setMachine === 'function') {
@@ -1030,7 +1146,7 @@ export function mountSession(root, sessionId, store, client) {
               ? current.local_profiles : [];
             render();
           }).catch(function () {
-            if (disposed) {
+            if (disposed || generation !== pageGeneration) {
               return;
             }
             viewState.localProfiles = [];
@@ -1040,7 +1156,7 @@ export function mountSession(root, sessionId, store, client) {
         render();
       })
       .catch(function (err) {
-        if (disposed) {
+        if (disposed || generation !== pageGeneration) {
           return;
         }
         viewState.loading = false;
@@ -1049,18 +1165,61 @@ export function mountSession(root, sessionId, store, client) {
       });
   }
 
+  function updateSequence(value) {
+    var nextSequence = normalizeSequence(value);
+    if (nextSequence === targetSequence) return;
+    targetSequence = nextSequence;
+    jumpPending = Boolean(nextSequence);
+    var currentMatch = root.querySelector('.session-event-match');
+    if (currentMatch) currentMatch.classList.remove('session-event-match');
+    viewState.pageStarts = ['0'];
+    viewState.eventAnchor = nextSequence || undefined;
+    pageGeneration += 1;
+    viewState.loading = true;
+    viewState.error = null;
+    render();
+    loadSync();
+  }
+
   // 首帧即渲染（loading 态），随后异步拉取数据。
   render();
   loadSync();
 
-  return function teardown() {
+  function teardown() {
     disposed = true;
     viewState.disposed = true;
+    disposeHandoff();
+    disposeQuestions(viewState);
     if (viewState.receiptTimer) {
       clearTimeout(viewState.receiptTimer);
       viewState.receiptTimer = null;
     }
-    unsubscribe();
+    viewState.receiptPending = null;
+    if (unsubscribe) unsubscribe();
+    unsubscribe = null;
     removeAllChildren(root);
+  }
+  teardown.suspend = function () {
+    viewState.suspended = true;
+    suspendQuestions(viewState);
+    if (viewState.receiptTimer) {
+      clearTimeout(viewState.receiptTimer);
+      viewState.receiptTimer = null;
+    }
+    if (unsubscribe) unsubscribe();
+    unsubscribe = null;
   };
+  teardown.resume = function () {
+    if (disposed || !viewState.suspended) return;
+    viewState.suspended = false;
+    unsubscribe = store.subscribe(onStoreChange);
+    render();
+    refreshFromSummary();
+    if (viewState.receiptPending) {
+      pollControlReceipt(clientMethods, viewState, render, viewState.receiptPending.commandId,
+        viewState.receiptPending.attempt);
+    }
+  };
+  teardown.updateSequence = updateSequence;
+  return teardown;
 }

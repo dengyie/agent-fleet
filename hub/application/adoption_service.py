@@ -69,7 +69,7 @@ _RECONCILE_AUDIT_ACTION = "revoke_probe_reject"
 #: ADOPTED session.  ``adopt``/``detach`` are the adoption-lifecycle commands
 #: owned by ``adopt``/``revoke`` — they are NOT operator source controls here.
 #: Phase 4/5 tokens (``append_user_turn`` / ``apply_local_profile``) are
-#: accepted by name but stay default-off at the supervisor issuance gate.
+#: accepted by name and respect the configured supervisor issuance gates.
 #: Any action outside this set (``exec_shell`` / ``inject_stdin`` etc.) is
 #: forever ``unsupported_action``: no raw pid/signal/shell/command text is
 #: ever accepted on this surface.
@@ -131,6 +131,22 @@ _TERMINAL_RECEIPTS = frozenset({
 #: no-op, while the stored pending row stays visible to the operator for
 #: revoke/retry.
 _TRACK_TTL_S = 24 * 60 * 60
+
+#: Terminal receipt statuses that mean an ``adopt`` did NOT take effect.  The
+#: pending seat is closed (``pending -> revoked``) so the same process can be
+#: re-adopted / the operator is not stuck on a dead pending row.
+_ADOPT_FAILED_RECEIPTS = frozenset({"rejected", "failed", "expired"})
+#: ``rejected`` is always decided by the probe BEFORE (or rolled back after) an
+#: attach, so nothing is left bound.  ``failed``/``expired`` are indeterminate
+#: (e.g. ``execution_unknown`` after a probe crash) and get ONE cleanup detach.
+_ADOPT_INDETERMINATE_RECEIPTS = frozenset({"failed", "expired"})
+#: Fixed audit action for an adopt the probe refused / that never completed.
+_ADOPT_REJECTED_AUDIT_ACTION = "adopt_rejected"
+#: Fixed reason_code for the cleanup detach after an indeterminate adopt.
+_ADOPT_CLEANUP_DETACH_REASON = "adopt_cleanup"
+#: Adoption session ids are minted as ``adopt_<hex>``; only those are looked up
+#: in the adoption store when a receipt is resolved from the durable queue.
+_ADOPTION_SESSION_PREFIX = "adopt_"
 
 
 class AdoptionServiceError(RuntimeError):
@@ -381,25 +397,45 @@ class AdoptionService:
     # -- revocation -------------------------------------------------------------
 
     def revoke(self, session_id: str, actor: str) -> None:
-        """Revoke an adoption: CAS transition, audit, then at most one ``detach``.
+        """Revoke an adoption: enqueue one ``detach``, then CAS, then audit.
 
         An already-revoked record is idempotent: it is re-confirmed in the
-        store and re-audited but never re-enqueues a ``detach`` command.  Only
-        the CAS winner of ``adopted -> revoked`` issues the detach, so a
+        store and re-audited but never re-enqueues a ``detach`` command.  The
+        detach is enqueued before the ``adopted|pending -> revoked`` CAS so a
+        failed enqueue leaves the seat unrevoked (a retried revoke detaches);
+        all revoke paths serialize on ``_admission_lock``, so a
         concurrent operator revoke and a drift auto-revoke cannot double-fire.
+        A still-``pending`` seat is revocable too (its receipt may never
+        arrive); the detach then cleans up an attach that may have landed on
+        the probe after all (an unknown session is a harmless rejection).
         """
         with self._admission_lock:
+            # Enqueue BEFORE the CAS: a failed signed enqueue (e.g. 503
+            # signing unavailable) must leave the seat revocable, so an
+            # operator retry still issues the detach.  Every revoke path holds
+            # ``_admission_lock``, so the status read here cannot go stale
+            # before the CAS below.
+            try:
+                current = self.adoption_repo.get(session_id)
+            except AdoptionRepositoryError as exc:
+                raise AdoptionServiceError(exc.code) from None
+            if current is None:
+                raise AdoptionServiceError("invalid_adoption")
+            envelope = None
+            if current.status in ("adopted", "pending"):
+                envelope = self.supervisor.enqueue(
+                    current.machine_id, session_id, None, "detach",
+                    "operator_detach", nonce=secrets.token_hex(16))
             try:
                 revoked, captured = self.adoption_repo.revoke_cas(session_id)
             except AdoptionRepositoryError as exc:
+                # The queued detach is harmless without a CAS winner: the probe
+                # rejects a detach for an unknown/unattached session.
                 raise AdoptionServiceError(exc.code) from None
             self.transcripts.append_audit(str(actor), "revoke_session",
                                           target=session_id)
-            if not captured:
+            if envelope is None:
                 return
-            envelope = self.supervisor.enqueue(
-                revoked.machine_id, session_id, None, "detach",
-                "operator_detach", nonce=secrets.token_hex(16))
             self._track(str(envelope.get("command_id") or ""),
                         session_id=session_id, action="detach",
                         machine_id=revoked.machine_id, actor=actor)
@@ -412,20 +448,56 @@ class AdoptionService:
         ``adoption_revoked``.  Each explicit retry of a still-pending seat
         enqueues exactly one new signed command with a fresh nonce.
         """
-        try:
-            record = self.adoption_repo.get(session_id)
-        except AdoptionRepositoryError as exc:
-            raise AdoptionServiceError(exc.code) from None
-        if record is None:
-            raise AdoptionServiceError("invalid_adoption")
-        if record.status == "revoked":
-            raise AdoptionServiceError("adoption_revoked")
-        if record.status == "adopted":
+        # Same admission lock as ``revoke``: a concurrent revoke cannot land
+        # between the pending check and the signed adopt enqueue.
+        with self._admission_lock:
+            try:
+                record = self.adoption_repo.get(session_id)
+            except AdoptionRepositoryError as exc:
+                raise AdoptionServiceError(exc.code) from None
+            if record is None:
+                raise AdoptionServiceError("invalid_adoption")
+            if record.status == "revoked":
+                raise AdoptionServiceError("adoption_revoked")
+            if record.status == "adopted":
+                return record
+            if record.status != "pending":
+                raise AdoptionServiceError("invalid_status_transition")
+            # Re-confirm ``pending`` with a store CAS right before signing: a
+            # revoke/drift that slipped past the read above (any path outside
+            # this lock) turns the retry into a bounded refusal, never an
+            # ``adopt`` issued after the ``detach``.
+            try:
+                record = self.adoption_repo.update_status(session_id, "pending")
+            except AdoptionRepositoryError as exc:
+                if exc.code != "invalid_status_transition":
+                    raise AdoptionServiceError(exc.code) from None
+                try:
+                    current = self.adoption_repo.get(session_id)
+                except AdoptionRepositoryError as rex:
+                    raise AdoptionServiceError(rex.code) from None
+                if current is not None and current.status == "adopted":
+                    return current
+                if current is not None and current.status == "revoked":
+                    raise AdoptionServiceError("adoption_revoked")
+                raise AdoptionServiceError(exc.code) from None
+            self._enqueue_adopt(record, actor)
             return record
-        if record.status != "pending":
-            raise AdoptionServiceError("invalid_status_transition")
-        self._enqueue_adopt(record, actor)
-        return record
+
+    def recover_for_machine(self, machine_id: str, after: str = "") -> dict:
+        """Reissue current bindings after a client restart, before controls.
+
+        Only this authenticated machine's active seats are signed. Revocation
+        shares the admission lock, so it cannot race an active check/enqueue.
+        A failed response can be retried: node-side attach/bridge are idempotent.
+        """
+        with self._admission_lock:
+            records = self.adoption_repo.list_active(machine_id, after=after, limit=21)
+            page = records[:20]
+            commands = [self._enqueue_adopt(record, record.actor, recovery=True)
+                        for record in page]
+            return {"commands": commands,
+                    "next_cursor": page[-1].session_id if len(records) > 20 else None}
 
     # -- probe guard reconciliation (Task 9) --------------------------------------
 
@@ -476,7 +548,8 @@ class AdoptionService:
     # -- source control (Task 10) ---------------------------------------------------
 
     def control(self, session_id: str, *, action: str, reason_code: str,
-                actor: str, payload=None) -> dict:
+                actor: str, payload=None, idempotency_key: str | None = None,
+                message_binding=None) -> dict:
         """Issue one fixed source-control action for an ADOPTED session
         (bounded).
 
@@ -513,6 +586,10 @@ class AdoptionService:
                 # resume; never queue a follow-up turn for it.
                 raise AdoptionServiceError("unsupported_action")
             enqueue_kwargs = {"nonce": secrets.token_hex(16)}
+            if idempotency_key is not None:
+                enqueue_kwargs['idempotency_key'] = idempotency_key
+            if message_binding is not None:
+                enqueue_kwargs['message_binding'] = message_binding
             if action in _PAYLOAD_CONTROL_ACTIONS:
                 enqueue_kwargs["payload"] = payload
             envelope = self.supervisor.enqueue(
@@ -659,14 +736,19 @@ class AdoptionService:
         self._evict_stale_tracked()
         tracked = self._tracked.get(cid)
         if tracked is None:
-            return {"command_id": cid, "handled": False}
+            # ``_tracked`` is only a cache: after a hub restart (or TTL
+            # eviction) the receipt is resolved from the DURABLE supervisor
+            # command row (session_id / action / machine) instead of dropped.
+            tracked = self._resolve_persisted(cid)
+            if tracked is None:
+                return {"command_id": cid, "handled": False}
         session_id = str(tracked["session_id"])
         action = str(tracked["action"])
         status_text = str(status or "")[:32]
         reason_text = str(reason or "")[:120]
         if action == "adopt":
             result = self._receipt_adopt(cid, session_id, status_text,
-                                         reason_text)
+                                         reason_text, tracked)
         elif action == "detach":
             result = self._receipt_detach(cid, session_id, status_text)
         else:
@@ -697,8 +779,51 @@ class AdoptionService:
             self._tracked.pop(cid, None)
         return result
 
+    def _resolve_persisted(self, cid: str) -> dict | None:
+        """Rebuild a tracking entry from the durable supervisor command row.
+
+        Only commands targeting an adoption session (``adopt_*``) that exists
+        in the adoption store and whose action this service issues are
+        resolved; everything else stays an inert untracked receipt.  A
+        supervisor lookup failure is treated as untracked (never raised); a
+        genuine adoption-store failure propagates like every other store
+        error on the receipt path.
+        """
+        if not cid:
+            return None
+        lookup = getattr(self.supervisor, "receipt_status", None)
+        if not callable(lookup):
+            return None
+        try:
+            command = lookup(cid)
+        except Exception:
+            return None
+        if not isinstance(command, dict):
+            return None
+        session_id = str(command.get("session_id") or "")
+        action = str(command.get("action") or "")
+        if not session_id.startswith(_ADOPTION_SESSION_PREFIX):
+            return None
+        if action not in ({"adopt", "detach"} | _SOURCE_CONTROL_ACTIONS):
+            return None
+        try:
+            record = self.adoption_repo.get(session_id)
+        except AdoptionRepositoryError as exc:
+            if exc.code == "invalid_adoption":
+                return None
+            raise
+        if record is None:
+            return None
+        return {
+            "session_id": session_id,
+            "action": action,
+            "machine_id": str(command.get("machine_id") or record.machine_id),
+            "actor": str(record.actor or ""),
+            "recovery": command.get("reason_code") == "adoption_recovery",
+        }
+
     def _receipt_adopt(self, cid: str, session_id: str, status: str,
-                       reason: str) -> dict:
+                       reason: str, tracked: dict | None = None) -> dict:
         """Promote a ``pending`` seat on the probe's successful adopt receipt.
 
         A genuine ``AdoptionRepositoryError`` (from the ``get`` OR the
@@ -709,7 +834,17 @@ class AdoptionService:
         job, once a result has settled.
         """
         if reason != ADOPT_SUCCESS:
-            # An adopt-denied / refused receipt never promotes the store.
+            if (status == "rejected" and reason in ADOPT_DRIFT_CODES
+                    and (tracked or {}).get("recovery")):
+                drift = self._drift_revoke(cid, session_id, reason, tracked or {})
+                if drift.get("handled"):
+                    return drift
+            # An adopt-denied / refused receipt never promotes the store; a
+            # TERMINAL refusal closes the still-pending seat instead of
+            # leaving it blocking re-adopt / revoke forever.
+            if status in _ADOPT_FAILED_RECEIPTS:
+                return self._fail_pending_adopt(cid, session_id, status,
+                                                reason, tracked or {})
             return {"command_id": cid, "handled": False}
         record = self.adoption_repo.get(session_id)
         if record is not None and record.status == "pending":
@@ -719,6 +854,45 @@ class AdoptionService:
         # already adopted / already revoked / unknown — clean no-change replay
         return {"command_id": cid, "handled": True,
                 "outcome": "noop", "session_id": session_id}
+
+    def _fail_pending_adopt(self, cid: str, session_id: str, status: str,
+                            reason: str, tracked: dict) -> dict:
+        """Close a ``pending`` seat after a terminal adopt refusal.
+
+        ``pending -> revoked`` only (an ``adopted`` seat — an earlier adopt
+        already succeeded — is never touched), ONE bounded audit, and for an
+        indeterminate outcome (``failed``/``expired``) ONE cleanup detach.
+        """
+        with self._admission_lock:
+            if not self.adoption_repo.fail_pending(session_id):
+                return {"command_id": cid, "handled": True,
+                        "outcome": "noop", "session_id": session_id}
+            self.transcripts.append_audit(
+                str(tracked.get("actor") or ""), _ADOPT_REJECTED_AUDIT_ACTION,
+                target=session_id,
+                detail={"status": status, "reason": reason[:32]})
+            detach_enqueued = False
+            if status in _ADOPT_INDETERMINATE_RECEIPTS:
+                machine_id = str(tracked.get("machine_id") or "")
+                if not machine_id:
+                    record = self.adoption_repo.get(session_id)
+                    machine_id = record.machine_id if record else ""
+                try:
+                    envelope = self.supervisor.enqueue(
+                        machine_id, session_id, None, "detach",
+                        _ADOPT_CLEANUP_DETACH_REASON,
+                        nonce=secrets.token_hex(16))
+                except Exception:
+                    envelope = {}
+                detach_cid = str(envelope.get("command_id") or "")
+                if detach_cid:
+                    detach_enqueued = True
+                    self._track(detach_cid, session_id=session_id,
+                                action="detach", machine_id=machine_id,
+                                actor=str(tracked.get("actor") or ""))
+            return {"command_id": cid, "handled": True,
+                    "outcome": "rejected", "session_id": session_id,
+                    "detach_enqueued": detach_enqueued}
 
     def _receipt_detach(self, cid: str, session_id: str, status: str) -> dict:
         """A tracked ``detach`` command's terminal confirmation — no mutation."""
@@ -772,11 +946,12 @@ class AdoptionService:
         pgid = self._as_int(value)
         return pgid if pgid > 0 else None
 
-    def _enqueue_adopt(self, record: Adoption, actor: str) -> None:
+    def _enqueue_adopt(self, record: Adoption, actor: str, *, recovery: bool = False) -> dict:
         """Sign exactly one ``adopt`` for ``record`` and track it."""
         envelope = self.supervisor.enqueue(
             record.machine_id, record.session_id, None, "adopt",
-            "operator_adopt", nonce=secrets.token_hex(16),
+            "adoption_recovery" if recovery else "operator_adopt",
+            nonce=secrets.token_hex(16),
             candidate={
                 "pid": record.pid,
                 "started_at": record.started_at,
@@ -787,6 +962,9 @@ class AdoptionService:
         self._track(str(envelope.get("command_id") or ""),
                     session_id=record.session_id, action="adopt",
                     machine_id=record.machine_id, actor=actor)
+        if recovery:
+            self._tracked[str(envelope["command_id"])]["recovery"] = True
+        return envelope
 
 
 __all__ = ["AdoptionService", "AdoptionServiceError", "Candidate"]

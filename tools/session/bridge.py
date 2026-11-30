@@ -15,8 +15,9 @@ Design rules enforced here (see the Task 7 brief):
 - Managed/unmanaged semantics are authoritative: an unmanaged session reports
   ``managed=False``, ``capture_quality='best_effort'``,
   ``control_capability='unavailable'`` and may only ever capture best-effort.
-- Normalized previews are redacted before append. Opted-in source_record
-  archives preserve all observable field values. The spool is encrypted,
+- Normalized previews and opted-in source_record archives keep agent text
+  and paths, but secret/credential patterns are redacted on the node before
+  append (secrets never leave the machine). The spool is encrypted,
   append-only and quota-bounded.
 - Uploads go through the injected :class:`SessionUploader` / ``post_json``
   callable and honor the Task 6 response contract
@@ -40,7 +41,13 @@ from pathlib import Path
 from typing import Any, Mapping
 
 import session_schema
+from tools.session.normalization import (
+    _MAX_TEXT, content_block_message_id, normalize_native_row as _shape_native_row,
+)
 from session_schema import (
+    AGENT_STATE_CONFIDENCES,
+    AGENT_STATE_SOURCES,
+    AGENT_STATES,
     EVENT_KINDS,
     SCHEMA_VERSION,
     normalize_managed,
@@ -50,8 +57,8 @@ from session_schema import (
 from tools.session.capture import pty as _pty
 from tools.session.capture.native_jsonl import tailer as _tailer
 from tools.session.capture.structured_stream import iter_json as _iter_json
-from tools.session.redact import Redactor
-from tools.session.spool import LocalSpool, SpoolError
+from fleet_core.session.redact import Redactor, redact_event_secrets, redact_secrets_text
+from tools.session.spool import OWNER_WAIT_S, LocalSpool, SpoolError
 from tools.session.uploader import SessionUploader
 
 DEFAULT_STREAM = "stream"
@@ -81,319 +88,16 @@ _TYPE_TO_KIND = {
     "UserPromptSubmit": "user_message",
     "AssistantMessage": "assistant_message",
     "SessionStart": "session_start",
+    "session_metadata": "session_metadata",
+    "interaction_request": "interaction_request",
+    "interaction_response": "interaction_response",
+    "agent_state_changed": "agent_state_changed",
 }
 
 # Control/quality events legitimately carry a higher ``capture_quality`` (the
 # graded state before the drop is recorded).  They are NOT captured content, so
 # the unmanaged best-effort clamp never applies to them.
 _CLAMP_EXEMPT = frozenset({"capture_gap", "capture_quality_changed"})
-
-
-def _native_message_text(content: Any) -> str:
-    """Flatten one native transcript ``message.content`` to bounded text.
-
-    String content passes through bounded; a block list keeps only the
-    ``text`` blocks (thinking blocks and tool payloads are separate concerns
-    mapped below, never flattened into a message body).
-    """
-    if isinstance(content, str):
-        return content[:_MAX_TEXT]
-    if isinstance(content, list):
-        parts = []
-        for block in content:
-            if (isinstance(block, Mapping) and block.get("type") == "text"
-                    and isinstance(block.get("text"), str) and block["text"]):
-                parts.append(block["text"])
-        return "\n".join(parts)[:_MAX_TEXT]
-    return ""
-
-
-_MAX_TEXT = 262144
-_MAX_TOOL_FIELD = 262144
-
-
-def _shape_native_row(raw: Mapping) -> list[tuple[str, Mapping]]:
-    """Map a native transcript JSONL row to a list of ``(kind, payload_source)``.
-
-    claude_code transcripts carry lowercase ``user``/``assistant`` rows whose
-    ``message.content`` is a string (user prompt) or a block list
-    (``text`` / ``thinking`` / ``tool_use`` / ``tool_result``).  ``thinking``
-    blocks are dropped (internal reasoning, not an observable surface); the
-    message payload keeps only text blocks.  Tool blocks map onto the bounded
-    ``tool_call``/``tool_result`` payload allowlist — the nested JSON of a
-    tool's input/result IS preserved (bounded) so real tool activity is
-    captured, matching the hook adapter's behavior.  Unknown row types
-    (attachment, file-history-snapshot, queue-operation, ...) return ``[]``.
-
-    A row with several mapped blocks yields one event per block in order
-    (a text-only claude row stays a single message event; claude rarely
-    interleaves text and tool_use in one row, but when it does every block
-    is now captured rather than only the first tool block).
-    """
-    rtype = str(raw.get("type") or "")
-    if rtype in ("item.started", "item.updated", "item.completed"):
-        item = raw.get("item")
-        if not isinstance(item, Mapping):
-            return []
-        itype = item.get("type")
-        completed = rtype == "item.completed"
-        if itype == "agent_message":
-            return [("assistant_message", {"text": item.get("text", ""),
-                                            "is_complete": completed})] if completed else []
-        if itype in ("command_execution", "mcp_tool_call", "file_change", "web_search"):
-            return [("tool_result" if completed else "tool_call", {
-                "tool_name": str(item.get("tool") or itype),
-                "call_id": str(item.get("id") or ""),
-                "arguments": _bounded_json(item.get("command", item.get("arguments", item.get("changes", item.get("query"))))),
-                "result": _bounded_json(item.get("aggregated_output", item.get("result", item.get("error")))),
-                "status": str(item.get("status") or ("completed" if completed else "running")),
-            })]
-        return []
-    if rtype in ("event_msg", "response_item"):
-        # codex rollout rows (type/payload wrapper) — see _shape_codex_row.
-        return _shape_codex_row(raw)
-    if rtype == "message":
-        # pi transcript rows (role/message envelope) — see _shape_pi_row.
-        return _shape_pi_row(raw)
-    if rtype not in ("user", "assistant"):
-        return []
-    message = raw.get("message")
-    if not isinstance(message, Mapping):
-        return []
-    content = message.get("content")
-    kind = "user_message" if rtype == "user" else "assistant_message"
-    shaped: list[tuple[str, Mapping]] = []
-    # tool_use / tool_result blocks live in the content block list; a plain
-    # string or text-only list is a message body.
-    if isinstance(content, list):
-        pending_text: list[str] = []
-        for block in content:
-            if not isinstance(block, Mapping):
-                continue
-            if block.get("type") == "tool_use":
-                if pending_text:
-                    shaped.append((kind, {"text": "\n".join(pending_text)
-                                          [:_MAX_TEXT], "is_complete": True}))
-                    pending_text = []
-                shaped.append(("tool_call", {
-                    "tool_name": str(block.get("name") or "")[:128],
-                    "call_id": str(block.get("id") or "")[:128],
-                    "arguments": _bounded_json(block.get("input")),
-                    "result": "",
-                    "digest": "",
-                }))
-            elif block.get("type") == "tool_result":
-                if pending_text:
-                    shaped.append((kind, {"text": "\n".join(pending_text)
-                                          [:_MAX_TEXT], "is_complete": True}))
-                    pending_text = []
-                shaped.append(("tool_result", {
-                    "tool_name": "",
-                    "call_id": str(block.get("tool_use_id") or "")[:128],
-                    "arguments": "",
-                    # Keep bounded TEXT only: a non-text block list (e.g.
-                    # image payloads) would otherwise dump base64 blobs into
-                    # the durable record — map it to "" instead (same
-                    # discipline as the pi toolResult mapper).
-                    "result": _native_message_text(block.get("content")),
-                    "digest": "",
-                }))
-            elif (block.get("type") == "text"
-                    and isinstance(block.get("text"), str) and block["text"]):
-                pending_text.append(block["text"])
-        if pending_text:
-            shaped.append((kind, {"text": "\n".join(pending_text)[:_MAX_TEXT],
-                                  "is_complete": True}))
-        return shaped
-    text = _native_message_text(content)
-    if not text:
-        return []
-    return [(kind, {"text": text, "is_complete": True})]
-
-
-def _shape_pi_row(raw: Mapping) -> list[tuple[str, Mapping]]:
-    """Map a pi transcript JSONL row to a list of ``(kind, payload_source)``.
-
-    Pi wraps each turn as ``{"type": "message", "message": {...}}`` where the
-    inner role is ``user`` / ``assistant`` / ``toolResult`` — tool results are
-    their own role (with top-level ``toolName``/``toolCallId``/``isError``)
-    rather than content blocks, and a call is a ``toolCall`` block whose
-    ``arguments`` is already a dict.  Non-``message`` envelopes (``session``,
-    ``model_change``, ``compaction``, ...) return ``[]``; ``thinking`` blocks
-    are internal surfaces and never reach a message body.
-
-    One row maps onto MULTIPLE events when the real transcript interleaves
-    them inside a single message: real pi sessions frequently emit
-    ``text`` + ``toolCall`` in one assistant row and several ``toolCall``
-    blocks per row, so every toolCall block maps to its own ``tool_call``
-    and any surrounding text maps to its own message event (order
-    preserved; text is emitted before the first toolCall that follows it).
-    An assistant row with no text and no toolCall yields ``[]`` (observed
-    for tool-only turns).
-    """
-    message = raw.get("message")
-    if not isinstance(message, Mapping):
-        return []
-    role = str(message.get("role") or "")
-    content = message.get("content")
-    if role == "toolResult":
-        text = _native_message_text(content)
-        body = {
-            "tool_name": str(message.get("toolName") or "")[:128],
-            "call_id": str(message.get("toolCallId") or "")[:128],
-            "status": "error" if message.get("isError") else "ok",
-            "arguments": "",
-            # Keep bounded TEXT for the common case; a non-text block list
-            # (e.g. image payloads) would otherwise dump base64 blobs into
-            # the durable record — map it to "" instead.
-            "result": text if text else "",
-            "digest": "",
-        }
-        return [("tool_result", body)]
-    if role not in ("user", "assistant"):
-        return []
-    shaped: list[tuple[str, Mapping]] = []
-    message_kind = "user_message" if role == "user" else "assistant_message"
-    if isinstance(content, list):
-        pending_text: list[str] = []
-        for block in content:
-            if not (isinstance(block, Mapping)):
-                continue
-            if (block.get("type") == "text" and isinstance(block.get("text"), str)
-                    and block["text"]):
-                pending_text.append(block["text"])
-                continue
-            if block.get("type") == "toolCall":
-                if pending_text:
-                    text = "\n".join(pending_text)[:_MAX_TEXT]
-                    shaped.append((message_kind,
-                                   {"text": text, "is_complete": True}))
-                    pending_text = []
-                shaped.append(("tool_call", {
-                    "tool_name": str(block.get("name") or "")[:128],
-                    "call_id": str(block.get("id") or "")[:128],
-                    "arguments": _bounded_json(block.get("arguments")),
-                    "result": "",
-                    "digest": "",
-                }))
-        if pending_text:
-            shaped.append((message_kind,
-                           {"text": "\n".join(pending_text)[:_MAX_TEXT],
-                            "is_complete": True}))
-    else:
-        text = _native_message_text(content)
-        if text:
-            shaped.append((message_kind, {"text": text, "is_complete": True}))
-    return shaped
-
-
-def _bounded_json(value: Any) -> str:
-    """Bounded JSON serialization for nested tool input/result values."""
-    if value is None:
-        return ""
-    if isinstance(value, str):
-        return value[:_MAX_TOOL_FIELD]
-    try:
-        return json.dumps(value, ensure_ascii=False)[:_MAX_TOOL_FIELD]
-    except (TypeError, ValueError):
-        return str(value)[:_MAX_TOOL_FIELD]
-
-
-def _shape_codex_row(raw: Mapping) -> list[tuple[str, Mapping]]:
-    """Map a codex rollout JSONL row to a list of ``(kind, payload_source)``.
-
-    Codex wraps everything as ``{"type": "event_msg"|"response_item", ...,
-    "payload": {...}}``.  Only observable surfaces map: user/assistant
-    messages, tool calls/outputs.  ``reasoning`` and ``token_count`` are
-    internal surfaces (never emitted); ``response_item/message`` is dropped —
-    the parallel ``event_msg`` stream already carries the same content and
-    emitting both would double-count every message.  Each codex payload maps
-    to at most one event, returned as a single-element list.
-    """
-    rtype = str(raw.get("type") or "")
-    payload = raw.get("payload")
-    if not isinstance(payload, Mapping):
-        return []
-    ptype = str(payload.get("type") or "")
-    if rtype == "event_msg":
-        if ptype == "item_completed":
-            item = payload.get("item")
-            if isinstance(item, Mapping) and item.get("type") in ("UserMessage", "AgentMessage"):
-                blocks = item.get("content") or []
-                text = "\n".join(block["text"] for block in blocks
-                                 if isinstance(block, Mapping)
-                                 and block.get("type") in ("text", "Text")
-                                 and isinstance(block.get("text"), str))
-                return [("user_message" if item["type"] == "UserMessage" else "assistant_message",
-                         {"text": text, "is_complete": True})]
-            return []
-        if ptype == "user_message":
-            text = payload.get("message")
-            if isinstance(text, str) and text:
-                return [("user_message", {"text": text[:_MAX_TEXT],
-                                          "is_complete": True})]
-            return []
-        if ptype == "agent_message":
-            text = payload.get("message")
-            if isinstance(text, str) and text:
-                return [("assistant_message", {"text": text[:_MAX_TEXT],
-                                               "is_complete": True})]
-            return []
-        if ptype == "mcp_tool_call_end":
-            invocation = payload.get("invocation")
-            result = payload.get("result")
-            ok = isinstance(result, Mapping) and "Ok" in result
-            return [("tool_result", {
-                "tool_name": str((invocation or {}).get("tool")
-                                 if isinstance(invocation, Mapping)
-                                 else "")[:128],
-                "call_id": str(payload.get("call_id") or "")[:128],
-                "status": "ok" if ok else "error",
-                "arguments": _bounded_json(
-                    (invocation or {}).get("arguments")
-                    if isinstance(invocation, Mapping) else None),
-                "result": _bounded_json(
-                    result.get("Ok") if isinstance(result, Mapping) else None),
-                "digest": "",
-            })]
-        return []
-    if rtype == "response_item":
-        if ptype == "function_call":
-            return [("tool_call", {
-                "tool_name": str(payload.get("name") or "")[:128],
-                "call_id": str(payload.get("call_id") or "")[:128],
-                "arguments": _bounded_json(payload.get("arguments")),
-                "result": "",
-                "digest": "",
-            })]
-        if ptype == "custom_tool_call":
-            return [("tool_call", {
-                "tool_name": str(payload.get("name") or "")[:128],
-                "call_id": str(payload.get("call_id") or "")[:128],
-                "arguments": _bounded_json(payload.get("input")),
-                "result": "",
-                "digest": "",
-            })]
-        if ptype == "function_call_output":
-            return [("tool_result", {
-                "tool_name": "",
-                "call_id": str(payload.get("call_id") or "")[:128],
-                "arguments": "",
-                "result": _bounded_json(payload.get("output")),
-                "digest": "",
-            })]
-        if ptype == "custom_tool_call_output":
-            return [("tool_result", {
-                "tool_name": "",
-                "call_id": str(payload.get("call_id") or "")[:128],
-                "arguments": "",
-                "result": _bounded_json(payload.get("output")),
-                "digest": "",
-            })]
-        # message rows are duplicated by the event_msg stream; reasoning is
-        # internal — both dropped here.
-        return []
-    return []
 
 
 def _iso_now() -> str:
@@ -606,6 +310,11 @@ class SessionBridge:
         self._stream_id = _opaque_opt(config.get("stream_id")) or "stream"
         self._agent_family = _opaque_opt(config.get("agent_family")) or str(
             self._manifest.get("agent") or "claude")
+        self._launch_origin = str(config.get("launch_origin") or "")[:32]
+        self._terminal_kind = str(config.get("terminal_kind") or "")[:16]
+        self._native_identity_state = str(config.get("native_identity_state") or "pending")[:24]
+        from tools.session.agy import AgyStream
+        self._agy_stream = AgyStream() if self._agent_family == 'agy' else None
 
         self._process_group_id = _opaque_opt(config.get("process_group_id"))
         self._attempt_id = _opaque_opt(config.get("attempt_id"))
@@ -630,9 +339,15 @@ class SessionBridge:
                 raise ValueError("session_config requires a spool or spool_root")
             if spool_key is None:
                 raise ValueError("session_config requires a 32-byte spool_key")
+            quota_root = config.get("spool_quota_root")
             self._spool = LocalSpool(
                 Path(spool_root), self._machine_id, self._session_id,
-                key=bytes(spool_key))
+                key=bytes(spool_key),
+                quota_root=Path(quota_root) if quota_root is not None else None,
+                max_machine_bytes=int(config.get('spool_machine_bytes', 134217728)),
+                owner_lock=bool(config.get("spool_owner_lock", False)),
+                owner_timeout=float(config.get("spool_owner_timeout",
+                                               OWNER_WAIT_S)))
         if self._spool is None:
             raise ValueError("session_config requires a spool")
 
@@ -668,8 +383,17 @@ class SessionBridge:
         self._tailer = None
         self._last_error: str | None = None
         self._last_reject: str | None = None
+        self._persistence_rejections = 0
+        self._expected_user_echo: str | None = None
+        # A family name does not prove a live native permission channel. Only
+        # persisted metadata from a managed ACP worker can enable this path.
+        self._native_questions_enabled = False
         self._started = False
+        self._active_native_message_id: str | None = None
+        self._active_native_text_blocks: set[int] = set()
         self._reported_quality: str | None = None
+        self._native_event_scope = None
+        self._native_event_index = 0
         self.sources = select_sources(self._manifest)
         self.source = self.sources[0] if self.sources else "metadata"
         self._init_adapters()
@@ -686,10 +410,21 @@ class SessionBridge:
         """Emit a ``session_start`` metadata event (idempotent)."""
         if self._started:
             return {}
-        start = self._build("session_start", payload={
+        start_payload = {
             "agent_family": self._agent_family,
             "adapter": self.source or "metadata",
-        })
+            "client_version": _bounded(self._manifest.get("version"), 96),
+            "interactive_questions": self._manifest.get("interactive_questions") is True
+                and self.source in ("hooks", "structured_stream", "native_transcript"),
+        }
+        # These fields describe only the explicit local ``agf`` launch path;
+        # ordinary Runner/native-sync sessions retain their existing metadata
+        # shape and cannot accidentally claim interactive provenance.
+        if self._launch_origin == "agf":
+            start_payload.update(launch_origin="agf",
+                                 terminal_kind=self._terminal_kind or None,
+                                 native_identity_state=self._native_identity_state)
+        start = self._build("session_start", payload=start_payload)
         self._emit_direct(start)
         self._started = True
         return {}
@@ -774,14 +509,60 @@ class SessionBridge:
             self._tailer.checkpoint_to(self._checkpoint_path)
         return count
 
-    def ingest_one(self, raw, *, source: str | None = None) -> bool:
-        return self._handle_raw(source or self.source, raw)
+    def ingest_one(self, raw, *, source: str | None = None, strict=False) -> bool:
+        """Ingest one observation; strict callers cannot acknowledge a partial write.
 
-    def flush(self) -> int:
-        """Upload all pending unacked events (Task 6 ack/replay)."""
+        A shaped lifecycle event or quota-gap marker is not a receipt for a
+        rejected message. Default live capture retains its failure isolation.
+        Callers serialize access to this session's bridge, as for spool writes.
+        """
+        before = self._persistence_rejections
+        accepted = self._handle_raw(source or self.source, raw)
+        if strict and self._persistence_rejections != before:
+            raise RuntimeError('event_not_persisted')
+        return accepted
+
+    def emit_terminal(self, data: bytes | str) -> bool:
+        """Ingest one bounded PTY/ConPTY frame through the normal bridge."""
+        return self.ingest_one(data, source="pty")
+
+    def ingest_native_record(self, raw, source_identity: str) -> None:
+        """Persist one exact file row with repeatable producer event IDs.
+
+        The caller holds the bridge lock and identifies a row by its private
+        file identity and byte offset. A crash after append but before the
+        file checkpoint may redeliver under new spool sequences; the Hub's
+        existing delivery receipts deduplicate the original event IDs.
+        """
+        if not isinstance(source_identity, str) or not 1 <= len(source_identity) <= 512:
+            raise ValueError('invalid_source_identity')
+        self._native_event_scope = source_identity
+        self._native_event_index = 0
+        try:
+            self.record_source(raw)
+            self.ingest_one(raw, strict=True)
+        finally:
+            self._native_event_scope = None
+
+    def record_user_turn(self, text: str) -> None:
+        """Record a Runner-delivered turn and expect at most one native echo.
+
+        Raw echo records remain archived. Each explicit delivery resets the
+        match, so legitimate identical instructions in later turns survive.
+        """
+        self._expected_user_echo = None
+        if self.ingest_one({'kind': 'user_message', 'payload': {'text': text}}):
+            self._expected_user_echo = text[:_MAX_TEXT]
+
+    def flush(self, guard=None, *, should_stop=None) -> int:
+        """Upload an entry snapshot of pending events (Task 6 ack/replay).
+
+        ``guard`` (a context manager, e.g. the capture lock) is held only
+        around spool access, never across the network POST.
+        """
         if self._uploader is None:
             return 0
-        return self._uploader.flush_once()
+        return self._uploader.flush_once(guard=guard, should_stop=should_stop)
 
     def replay(self) -> int:
         if self._uploader is None:
@@ -857,6 +638,8 @@ class SessionBridge:
         return self._handle_raw("structured_stream", raw)
 
     def _handle_raw(self, source: str, raw) -> bool:
+        if source not in self.sources:
+            return False
         if self._preserve_source:
             self.record_source(raw)
         if source == "structured_stream":
@@ -876,6 +659,8 @@ class SessionBridge:
         Consecutive chunks end with is_complete=true and retain source order.
         """
         text = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)
+        # 先对整行做 secret 脱敏再分块：密钥可能跨 4000 码点边界被拆开。
+        text = redact_secrets_text(text)[0]
         parts = [text[i:i + 4000] for i in range(0, len(text), 4000)] or [""]
         for index, part in enumerate(parts):
             event = self._build("source_record", payload={
@@ -884,12 +669,33 @@ class SessionBridge:
                 raise RuntimeError("source_record_not_persisted")
 
     def _handle_structured(self, raw) -> bool:
-        return self._emit_all(self._normalize(raw))
+        events = self._normalize(raw)
+        state = (self._state_event_from_raw("structured_stream", raw)
+                 if self._native_event_scope is None else None)
+        if isinstance(events, dict):
+            events = [events]
+        else:
+            events = list(events or [])
+        if state is not None and not any(event.get('kind') == 'agent_state_changed' for event in events):
+            events.append(state)
+        elif self.managed and self._native_event_scope is None:
+            events.extend(self._states_from_events("structured_stream", events))
+        return self._emit_all(events, source="structured_stream")
 
     def _handle_native(self, raw) -> bool:
-        return self._emit_all(self._normalize(raw))
+        events = self._normalize(raw)
+        state = self._state_event_from_raw("native_transcript", raw)
+        if isinstance(events, dict):
+            events = [events]
+        else:
+            events = list(events or [])
+        if state is not None and not any(event.get('kind') == 'agent_state_changed' for event in events):
+            events.append(state)
+        elif self.managed:
+            events.extend(self._states_from_events("native_transcript", events))
+        return self._emit_all(events, source="native_transcript")
 
-    def _emit_all(self, events) -> bool:
+    def _emit_all(self, events, source: str | None = None) -> bool:
         """Emit every shaped event in order; True if ANY was accepted.
 
         ``events`` is a list (multi-event shaping) or a single dict (full-
@@ -899,18 +705,76 @@ class SessionBridge:
             events = [events]
         accepted = False
         for event in (events or []):
+            kind = event.get('kind') if event else None
+            if kind in {'user_message', 'assistant_message', 'tool_call', 'tool_result'}:
+                expected = self._expected_user_echo
+                self._expected_user_echo = None
+                if kind == 'user_message' and expected is not None and event['payload'].get('text') == expected:
+                    # record_source() ran before shaping, preserving the exact
+                    # observable native echo without a duplicate chat bubble.
+                    accepted = True
+                    continue
+            if source and event:
+                event = dict(event, source=source)
             if self._emit_event(event):
                 accepted = True
         return accepted
+
+    def _states_from_events(self, source: str, events: list[dict]) -> list[dict]:
+        """Known structural records, never text heuristics, describe active work."""
+        for event in reversed(events):
+            kind = event.get("kind")
+            mapping = {"session_start": ("running", "session_started"),
+                "user_message": ("running", "user_prompt_submitted"),
+                "tool_call": ("running", "tool_started"), "tool_result": ("running", "tool_finished"),
+                "session_close": ("completed", "session_ended")}
+            if kind not in mapping:
+                continue
+            state, reason = mapping[kind]
+            return [self._build("agent_state_changed", payload={"state": state,
+                "source": source, "confidence": "medium", "reason": reason})]
+        return []
 
     def _handle_hook(self, raw) -> bool:
         if self._hook_adapter is None:
             return False
         try:
             event = self._hook_adapter.normalize(raw)
+            state = self._hook_adapter.state_event(raw)
         except Exception:
             return False
-        return self._emit_event(event)
+        accepted = self._emit_event(event)
+        if state is not None:
+            accepted = self._emit_event(state) or accepted
+        question = self._hook_adapter.interaction_event(raw)
+        if question is not None:
+            accepted = self._emit_event(question) or accepted
+            waiting = self._hook_adapter.state_event({"type": "AskUserQuestion",
+                "event_id": question["event_id"]})
+            self._emit_event(waiting)
+        return accepted
+
+    def _state_event_from_raw(self, source: str, raw: Mapping) -> dict | None:
+        """Build a lifecycle event only from explicit structured state data."""
+        if not isinstance(raw, Mapping):
+            return None
+        value = raw.get("agent_state", raw.get("state"))
+        if value not in AGENT_STATES:
+            return None
+        confidence = raw.get("state_confidence", "medium")
+        if confidence not in AGENT_STATE_CONFIDENCES:
+            confidence = "medium"
+        event = self._build("agent_state_changed", payload={
+            "state": value,
+            "source": source,
+            "confidence": confidence,
+            "reason": "explicit_state",
+        })
+        event["source"] = source
+        try:
+            return validate_event(event)
+        except (ValueError, TypeError):
+            return None
 
     def _handle_pty(self, raw) -> bool:
         if self._pty_adapter is None:
@@ -919,6 +783,10 @@ class SessionBridge:
             event = self._pty_adapter.normalize(raw)
         except Exception:
             return False
+        if event is not None and self._launch_origin == 'agf':
+            # Terminal output includes prompts, echo and UI chrome. It is
+            # observable source data, never an invented assistant turn.
+            event = dict(event, kind='source_record')
         return self._emit_event(event)
 
     def _normalize(self, raw: Mapping) -> dict | None:
@@ -944,11 +812,15 @@ class SessionBridge:
         # For a minimal source record with a text/tool body (no envelope),
         # shape a legal payload rather than rejecting the whole record.
         if kind in ("user_message", "assistant_message"):
+            source_body = payload if isinstance(payload, Mapping) else e
             candidate["payload"] = {
                 "text": _first_text(payload if payload is not None
                                     else e, ("text", "content", "result")),
                 "is_complete": True,
             }
+            for field in ('message_id', 'content_mode', 'is_complete'):
+                if field in source_body:
+                    candidate['payload'][field] = source_body[field]
         elif kind in ("tool_call", "tool_result"):
             source_body = payload if isinstance(payload, Mapping) else e
             candidate["payload"] = {
@@ -978,12 +850,79 @@ class SessionBridge:
         if rtype is not None:
             event = self._shape_typed(rtype, raw)
             return [event] if event is not None else []
+        raw_type = str(raw.get("type") or "")
+        stream_event = raw.get("event") if isinstance(raw.get("event"), Mapping) else {}
+        stream_type = stream_event.get("type")
+        if raw_type == "stream_event" and stream_type == "message_start":
+            message = stream_event.get("message")
+            candidate_id = message.get("id") if isinstance(message, Mapping) else None
+            self._active_native_message_id = (
+                candidate_id if isinstance(candidate_id, str) and candidate_id else None)
+            self._active_native_text_blocks.clear()
+
+        native_time = self._native_source_time(raw)
         events = []
-        for kind, payload in _shape_native_row(raw):
+        shaped = self._agy_stream.normalize(raw) if self._agy_stream is not None else _shape_native_row(raw)
+        for kind, payload in shaped:
+            payload = dict(payload)
+            if (kind == "assistant_message" and not payload.get("message_id")
+                    and self._active_native_message_id):
+                index = stream_event.get("index", 0)
+                if type(index) is not int or not 0 <= index < 1024:
+                    continue
+                payload["message_id"] = content_block_message_id(self._active_native_message_id, index)
+                self._active_native_text_blocks.add(index)
             event = self._shape_typed(kind, payload)
             if event is not None:
+                if native_time and kind != "session_metadata":
+                    event = validate_event(dict(event, emitted_at=native_time))
                 events.append(event)
+
+        if (raw_type == "stream_event" and isinstance(stream_type, str)
+                and stream_type in {"content_block_stop", "message_stop"}):
+            stop_index = stream_event.get("index", 0)
+            indices = set(self._active_native_text_blocks) if stream_type == "message_stop" else (
+                {stop_index} & self._active_native_text_blocks if type(stop_index) is int else set())
+            for index in sorted(indices):
+                completed = self._shape_typed("assistant_message", {
+                    "text": "", "is_complete": True,
+                    "message_id": content_block_message_id(self._active_native_message_id, index),
+                    "content_mode": "delta",
+                })
+                if completed is not None:
+                    if native_time:
+                        completed = validate_event(dict(completed, emitted_at=native_time))
+                    events.append(completed)
+            self._active_native_text_blocks.difference_update(indices)
+            if stream_type == "message_stop":
+                self._active_native_message_id = None
         return events
+
+    @staticmethod
+    def _native_source_time(raw: Mapping) -> str | None:
+        candidates = [raw.get("timestamp"), raw.get("created_at")]
+        payload = raw.get("payload")
+        message = raw.get("message")
+        stream = raw.get("event")
+        if isinstance(payload, Mapping):
+            candidates.append(payload.get("timestamp"))
+        if isinstance(message, Mapping):
+            candidates.append(message.get("timestamp"))
+        if isinstance(stream, Mapping):
+            candidates.append(stream.get("timestamp"))
+            stream_message = stream.get("message")
+            if isinstance(stream_message, Mapping):
+                candidates.append(stream_message.get("created_at"))
+        for value in candidates:
+            if not isinstance(value, str) or len(value) > 40:
+                continue
+            try:
+                parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if parsed.tzinfo is not None:
+                return value
+        return None
 
     def _shape_typed(self, rtype: str, raw: Mapping) -> dict | None:
         ev = self._build(rtype, payload={})
@@ -993,6 +932,14 @@ class SessionBridge:
                 "text": _first_text(raw, ("text", "content", "result")),
                 "is_complete": True,
             }
+            message_id = raw.get("message_id")
+            content_mode = raw.get("content_mode")
+            if isinstance(message_id, str) and message_id:
+                ev["payload"]["message_id"] = message_id
+            if content_mode in ("delta", "snapshot"):
+                ev["payload"]["content_mode"] = content_mode
+            if raw.get("is_complete") is False:
+                ev["payload"]["is_complete"] = False
         elif rtype in ("tool_call", "tool_result"):
             ev["payload"] = {
                 "tool_name": _first_text(raw, ("tool_name",)),
@@ -1002,9 +949,27 @@ class SessionBridge:
                 "result": _first_text(raw, ("result", "output")),
                 "digest": "",
             }
-        elif rtype == "session_start":
-            ev["payload"] = {"agent_family": self._agent_family,
-                             "adapter": self.source}
+        elif rtype in ("session_start", "session_metadata"):
+            allowed = ("agent_family", "adapter", "task_id", "agent_ref",
+                       "title", "model", "provider", "client_version",
+                       "native_started_at", "interactive_questions", "runtime_protocol",
+                       "native_resume", "resumed", "desktop_bridge",
+                       "model_takeover", "fill_missing")
+            allowed = allowed + ("launch_origin", "terminal_kind", "native_identity_state")
+            ev["payload"] = {key: raw[key] for key in allowed if key in raw}
+            if rtype == "session_start":
+                ev["payload"].setdefault("agent_family", self._agent_family)
+                ev["payload"].setdefault("adapter", self.source)
+        elif rtype == "interaction_request":
+            allowed = ("request_id", "question_type", "prompt", "options",
+                       "allow_custom", "tool_name", "delivery")
+            ev["payload"] = {key: raw[key] for key in allowed if key in raw}
+        elif rtype == "interaction_response":
+            allowed = ("request_id", "selected", "text")
+            ev["payload"] = {key: raw[key] for key in allowed if key in raw}
+        elif rtype == "agent_state_changed":
+            allowed = ("state", "source", "confidence", "reason")
+            ev["payload"] = {key: raw[key] for key in allowed if key in raw}
         try:
             return validate_event(ev)
         except (ValueError, TypeError):
@@ -1030,6 +995,36 @@ class SessionBridge:
         """
         if event is None:
             return None
+        if event.get("kind") in ("session_start", "session_metadata"):
+            payload = event["payload"]
+            native_channel = (self.managed and self._agent_family == 'agy'
+                and event.get('source') == 'structured_stream'
+                and payload.get('runtime_protocol') == 'acp'
+                and payload.get('interactive_questions') is True)
+            if ('runtime_protocol' in payload and payload['runtime_protocol'] != 'acp'
+                    and self._native_questions_enabled):
+                event = dict(event, payload=dict(payload, interactive_questions=False))
+            elif (payload.get('interactive_questions') is True
+                    and not self._manifest.get('interactive_questions') and not native_channel):
+                event = dict(event, payload=dict(payload, interactive_questions=False))
+        if event.get("kind") == "agent_state_changed":
+            source = event.get("source", self.source)
+            source = "hook" if source == "hooks" else source
+            if source not in AGENT_STATE_SOURCES:
+                return None
+            payload = dict(event["payload"], source=source)
+            if not self.managed:
+                payload.update(state="unknown", confidence="low", reason="unmanaged_source")
+            if source == "pty":
+                payload.update(state="unknown", confidence="low", reason="unstructured_source")
+            event = dict(event, payload=payload)
+        if event.get("kind") in ("interaction_request", "interaction_response"):
+            if ((self._manifest.get("interactive_questions") is not True and not self._native_questions_enabled)
+                    or event.get("source") not in ("hook", "hooks", "structured_stream", "native_transcript")):
+                return None
+            if (event['payload'].get('delivery') == 'native_permission'
+                    and not self._native_questions_enabled):
+                return None
         if self.managed:
             return event
         kind = event.get("kind")
@@ -1053,6 +1048,11 @@ class SessionBridge:
         break is not a quality change.  The source name never leaks raw text;
         the reason stays a bounded token.
         """
+        state_source = "hook" if source == "hooks" else source
+        if state_source in AGENT_STATE_SOURCES:
+            self._emit_event(self._build("agent_state_changed", payload={
+                "state": "unknown", "source": state_source,
+                "confidence": "low", "reason": "source_disconnected"}))
         current = self.capture_quality or "structured"
         if current not in ("exact", "structured"):
             return
@@ -1099,24 +1099,44 @@ class SessionBridge:
     def _emit_event(self, event: dict | None) -> bool:
         if event is None:
             return False
+        if self._native_event_scope is not None:
+            identity = f'{self._session_id}\0{self._native_event_scope}\0{self._native_event_index}'
+            event = dict(event, event_id='evt_' + hashlib.sha256(identity.encode()).hexdigest()[:40])
+            self._native_event_index += 1
         event = self._clamp_event_quality(self._bind_envelope(event))
         if event is None:
             # the unmanaged clamp rejected the event (e.g. a source-injected
             # control event); do not redact or persist a rejected event.
             return False
         # (1) redact
-        # Source records are the operator's complete conversation archive.
-        # Unlike the normalized preview, do not rewrite paths/values here.
-        redacted = event if event["kind"] == "source_record" else self._redactor.redact_event(event)[0]
+        # Source records are the operator's complete conversation archive:
+        # paths/prose are kept, but secret/credential patterns are always
+        # replaced on the node so they never leave this machine.
+        redacted = redact_event_secrets(event)
+        if event["kind"] != "source_record":
+            redacted = self._redactor.redact_event(redacted)[0]
         try:
             result = self._spool.append(redacted)
         except (ValueError, TypeError, SpoolError) as exc:
             # SpoolError (quota/setup/checkpoint) degrades to a bounded
             # per-event reject — it never escapes ingest into the source loop.
             self._last_reject = getattr(exc, "code", None) or "invalid_event"
+            self._persistence_rejections += 1
             return False
+        if not result.accepted:
+            self._last_reject = 'spool_quota'
+            self._persistence_rejections += 1
         if result.capture_blocked:
             self._emit_downgrade(event, "spool_quota")
+        if result.accepted and event['kind'] in ('session_start', 'session_metadata'):
+            payload = event['payload']
+            if 'runtime_protocol' in payload and payload['runtime_protocol'] != 'acp':
+                self._native_questions_enabled = False
+            if 'interactive_questions' in payload:
+                self._native_questions_enabled = bool(self.managed and self._agent_family == 'agy'
+                    and event.get('source') == 'structured_stream'
+                    and payload.get('runtime_protocol') == 'acp'
+                    and payload['interactive_questions'] is True)
         if event["kind"] == "source_record":
             return result.accepted
         return result.accepted or result.gap_sequence is not None
@@ -1125,7 +1145,7 @@ class SessionBridge:
         event = self._clamp_event_quality(self._bind_envelope(event))
         if event is None:
             return
-        redacted, _ = self._redactor.redact_event(event)
+        redacted, _ = self._redactor.redact_event(redact_event_secrets(event))
         try:
             self._spool.append(redacted)
         except (ValueError, TypeError, SpoolError):

@@ -5,7 +5,7 @@ import pytest
 
 from hub.bootstrap import create_app
 from hub.config import FleetConfig
-from hub.domain.platform_command import PlatformCommand
+from fleet_core.platform_command import PlatformCommand
 from tools.platform.node_executor import (
     BROWSER_TOOLS,
     SERVICE_LOGS_POSTCHECK_ACTION,
@@ -19,7 +19,7 @@ from tools.platform.node_runtime import (
 )
 
 
-from hub.domain.control import generate_ed25519_keypair
+from fleet_core.control import generate_ed25519_keypair
 
 PRIVATE_KEY, PUBLIC_KEY = generate_ed25519_keypair()
 OWNER = "owner@example.test"
@@ -166,6 +166,32 @@ def test_node_runtime_forces_browser_external_network_off_without_egress_proof(t
         )
 
 
+def test_node_runtime_does_not_advertise_submit_without_egress_proof(tmp_path):
+    class Driver:
+        def open(self, _url):
+            return None
+
+        def submit(self, _selector):
+            return {"state": "submitted"}
+
+    config = NodeRuntimeConfig(
+        node_id="node-a", credential="node-a:secret",
+        workspace_root=tmp_path / "workspace",
+        journal_path=tmp_path / "journal.db",
+        hub_url="https://hub.invalid", public_key=PUBLIC_KEY,
+        capabilities=frozenset({"browser.session"}), browser_enabled=True,
+        browser_network_enabled=True, browser_submit_enabled=True,
+        browser_allowed_origins=("https://one.example",),
+        browser_driver_factory=Driver,
+    )
+    runtime = NodeRuntime(config, transport=object())
+
+    assert runtime.browser_backend.network_enabled is False
+    assert runtime.browser_backend.submit_enabled is False
+    assert "browser.submit" not in runtime.executor.allowed_tools
+    assert "browser.submit" not in runtime.manifest()["capabilities"]
+
+
 class _Transport:
     def __init__(self, client):
         self.client = client
@@ -180,12 +206,12 @@ class _Transport:
         return response.status_code, payload
 
 
-def _write_shim(directory: Path, name: str, record: Path):
+def _write_shim(directory: Path, name: str, record: Path, *, output="token=runtime-secret /tmp/runtime-private"):
     path = directory / name
     path.write_text(
         "#!/bin/sh\n"
         f"printf '%s\n' \"$0|$@\" >> {str(record)!r}\n"
-        "printf 'token=runtime-secret /tmp/runtime-private\n'\n",
+        f"printf '%s\\n' {output!r}\n",
         encoding="utf-8",
     )
     path.chmod(0o755)
@@ -339,7 +365,8 @@ def test_runtime_executes_fixed_inspect_adapter_through_subprocess_and_journal(
     shim_dir = tmp_path / "shims"
     shim_dir.mkdir()
     record = tmp_path / "argv.txt"
-    _write_shim(shim_dir, shim, record)
+    _write_shim(shim_dir, shim, record,
+                output="running" if adapter == "docker" else "active token=runtime-secret /tmp/runtime-private")
     config = NodeRuntimeConfig(
         node_id="node-a", credential="node-a:secret",
         workspace_root=tmp_path / "workspace",
@@ -437,7 +464,7 @@ def test_runtime_rejects_unsigned_commands_without_touching_workspace(tmp_path):
     runtime = NodeRuntime(NodeRuntimeConfig(
         node_id='node-a', credential='node-a:secret',
         workspace_root=tmp_path / 'workspace', journal_path=tmp_path / 'journal.db',
-        hub_url='https://hub.invalid', capabilities=frozenset({'workspace.write'}),
+        hub_url='https://hub.invalid', capabilities=frozenset({'workspace.write'}), workspace_id='workspace',
     ))
     command = PlatformCommand.create(
         command_id='unsigned-write', target_node='node-a', owner_id=OWNER,
@@ -455,7 +482,7 @@ def test_runtime_trusted_key_rejects_invalid_envelopes(tmp_path, mutation):
     runtime = NodeRuntime(NodeRuntimeConfig(
         node_id='node-a', credential='node-a:secret', public_key=PUBLIC_KEY,
         workspace_root=tmp_path / 'workspace', journal_path=tmp_path / 'journal.db',
-        hub_url='https://hub.invalid', capabilities=frozenset({'workspace.write'}),
+        hub_url='https://hub.invalid', capabilities=frozenset({'workspace.write'}), workspace_id='workspace',
     ))
     command = PlatformCommand.create(
         command_id='signed-write', target_node='node-a', owner_id=OWNER,
@@ -536,8 +563,8 @@ def test_node_runtime_submit_gate_requires_browser_and_default_off(tmp_path):
         browser_submit_enabled=True, browser_network_enabled=True, browser_driver_factory=Driver,
     )
     submit_runtime = NodeRuntime(submit_config, transport=object())
-    assert "browser.submit" in submit_runtime.executor.allowed_tools
-    assert submit_runtime.browser_backend.submit_enabled is True
+    assert "browser.submit" not in submit_runtime.executor.allowed_tools
+    assert submit_runtime.browser_backend.submit_enabled is False
     with pytest.raises(BrowserBackendError, match="network_disabled"):
         submit_runtime.browser_backend.execute(
             "browser.open", {"url": "http://localhost:3000"}, run_id="run-a")

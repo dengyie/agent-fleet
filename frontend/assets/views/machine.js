@@ -10,8 +10,9 @@
  * 显式状态：loading / error / task 空列表 / 无时间线数据。
  */
 
-import { pagePath } from '../routes.js';
-import { uiIcon } from '../routes.js';
+import { pagePath, navigatePage, uiIcon } from '../routes.js';
+import { renderSourceControl } from '../ui/source-control.js';
+import { sessionAccessLabel } from '../ui/session-labels.js';
 
 var MSG_LOADING = '加载中…';
 var MSG_NO_TASKS = '暂无任务';
@@ -332,106 +333,9 @@ function renderTimeline(host, history) {
 
 /* --- 源控制（当前受控纳管会话）--------------------------------------------- */
 
-// 仅五个既有动作令牌：从固定映射枚举，绝不从任意命令文本构造动作名。
-var SOURCE_ACTIONS_LABELS = {
-  pause_session: '暂停会话',
-  resume_session: '恢复会话',
-  terminate_session: '终止会话',
-  quarantine_session: '隔离会话',
-  cancel_attempt: '取消任务',
-};
-
-// 有界状态白名单（pending|adopted|revoked|terminal）；白名单之外一律落入
-// 安全回退类，绝不把原始状态字符串拼进 class 属性（状态文本仍由 h() 的
-// textContent 呈现）。
-var SOURCE_STATUS_CLASSES = {
-  pending: 'st-queued',
-  adopted: 'st-ok',
-  revoked: 'st-err',
-  terminal: 'st-unknown',
-};
-var SOURCE_STATUS_FALLBACK_CLASS = 'st-unknown';
-
-function sourceStatusClass(statusText) {
-  var key = String(statusText);
-  if (Object.prototype.hasOwnProperty.call(SOURCE_STATUS_CLASSES, key)) {
-    return SOURCE_STATUS_CLASSES[key];
-  }
-  return SOURCE_STATUS_FALLBACK_CLASS;
-}
-
-// 可交互控制只允许在“已纳管”座席上出现（adopted 的五个固定动作令牌）。
+// Re-export for existing consumers; the renderer is shared by both views.
+export { renderSourceControl } from '../ui/source-control.js';
 var SOURCE_GATED_STATUS = 'adopted';
-// 非 admitted 状态展示的固定标签（有界常量串，绝不拼接任意状态文本）。
-var SOURCE_PENDING_LABEL = '纳管处理中…';
-var SOURCE_REVOKED_LABEL = '纳管已撤销';
-var SOURCE_OTHER_LABEL = '无可用控制动作';
-
-/**
- * 渲染源控制面板（有界、DOM-safe）。
- *
- * source 只带视图层已有的有界字段（session_id + 固定 status），actions 是可
- * 执行动作令牌子集。非仅纳管状态把行动按钮团门控到 ``status == adopted``：
- * pending -> 状态章 + 固定“纳管处理中…”标签（无按钮）；revoked -> 状态章 +
- * 固定“纳管已撤销”标签（无按钮）；其它状态只显示章 + 固定 empty 标签。
- * 点击仅把固定令牌 + session_id 交给 onAction —— 本模块不 fetch、不拼
- * /api 路径、不读取任何输入文本 / pid / signal（client.js 拥有全部 HTTP）。
- * 返回面板容器节点，由调用方负责追加。
- */
-export function renderSourceControl(source, actions, onAction) {
-  var panel = h('div', 'panel');
-  panel.appendChild(headingWithIcon('源控制', 'shield'));
-  if (!source || typeof source !== 'object' ||
-      typeof source.session_id !== 'string' || !source.session_id) {
-    panel.appendChild(h('div', 'meta', '暂无纳管会话'));
-    return panel;
-  }
-  var statusText = fmtValue(source.status);
-  panel.appendChild(h('div', 'source-status ' + sourceStatusClass(statusText),
-                      statusText));
-  if (statusText === 'pending') {
-    panel.appendChild(h('div', 'meta', SOURCE_PENDING_LABEL));
-    return panel;
-  }
-  if (statusText === 'revoked') {
-    panel.appendChild(h('div', 'meta', SOURCE_REVOKED_LABEL));
-    return panel;
-  }
-  if (statusText !== SOURCE_GATED_STATUS) {
-    // terminal / 未知状态：只显示，不存在可交互按钮。
-    panel.appendChild(h('div', 'meta', SOURCE_OTHER_LABEL));
-    return panel;
-  }
-  var allowed = {};
-  if (Array.isArray(actions)) {
-    for (var i = 0; i < actions.length; i += 1) {
-      if (Object.prototype.hasOwnProperty.call(
-            SOURCE_ACTIONS_LABELS, actions[i])) {
-        allowed[actions[i]] = true;
-      }
-    }
-  }
-  var keys = Object.keys(SOURCE_ACTIONS_LABELS).filter(function (tk) {
-    return allowed[tk] === true;
-  });
-  if (keys.length === 0) {
-    panel.appendChild(h('div', 'meta', SOURCE_OTHER_LABEL));
-    return panel;
-  }
-  keys.forEach(function (tk) {
-    var btn = document.createElement('button');
-    btn.setAttribute('type', 'button');
-    btn.textContent = SOURCE_ACTIONS_LABELS[tk];
-    if (typeof onAction === 'function') {
-      btn.addEventListener('click', function () {
-        // 点击只交固定动作令牌 + 有界 session_id，绝无自由文本接口。
-        onAction(tk, source.session_id);
-      });
-    }
-    panel.appendChild(btn);
-  });
-  return panel;
-}
 
 /* --- 源控制区结束 ----------------------------------------------------------- */
 
@@ -439,7 +343,9 @@ export function renderSourceControl(source, actions, onAction) {
 
 /* agent 下拉的内置兜底清单：仅作 API 失败时的首屏回退，值必须 ⊆
  * agent_profiles.EXECUTABLE_AGENT_TYPES 注册表（后端以注册表为 SSOT 校验）。 */
-var FALLBACK_AGENT_TYPES = ['codex', 'claude_code', 'hermes', 'pi', 'zcode'];
+var FALLBACK_AGENT_TYPES = ['codex', 'claude_code', 'hermes', 'pi', 'zcode', 'agy'];
+var AGENT_DISPLAY_NAMES = {codex:'Codex', claude_code:'Claude Code', hermes:'Hermes',
+  pi:'Pi', zcode:'ZCode', agy:'Google Antigravity'};
 var PROMPT_CHIPS = [
   'echo hello',
   'pytest tests/',
@@ -466,7 +372,7 @@ function fillAgentSelect(select, values) {
   clean.forEach(function (value) {
     var option = document.createElement('option');
     option.setAttribute('value', value);
-    option.textContent = value;
+    option.textContent = AGENT_DISPLAY_NAMES[value] || value;
     select.appendChild(option);
   });
   return true;
@@ -620,9 +526,9 @@ function createTaskForm(host, machineName, clientMethods, storeRef, isActive,
           }
           if (typeof window !== 'undefined' && window.location) {
             if (typeof task.session_id === 'string' && task.session_id) {
-              window.location.href = pagePath('session', task.session_id);
+              navigatePage(pagePath('session', task.session_id));
             } else {
-              window.location.href = pagePath('task', task.task_id);
+              navigatePage(pagePath('task', task.task_id));
             }
           }
           return;
@@ -788,7 +694,7 @@ function renderMachineSessions(host, sessions, errorText) {
       link.setAttribute('href', href);
     }
     row.appendChild(link);
-    row.appendChild(h('span', 'meta', session.managed ? '受管' : '非受管'));
+    row.appendChild(h('span', 'meta', sessionAccessLabel(session)));
     if (typeof session.capture_quality === 'string' && session.capture_quality) {
       row.appendChild(h('span', 'meta', session.capture_quality));
     }
@@ -964,9 +870,8 @@ export function mountMachine(root, machineName, store, client) {
     busy: false,
   };
 
-  var unsubscribe = store.subscribe(function () {
-    render();
-  });
+  function onStoreChange() { render(); }
+  var unsubscribe = store.subscribe(onStoreChange);
 
   function isActive() {
     return !disposed;
@@ -1106,7 +1011,7 @@ export function mountMachine(root, machineName, store, client) {
     }
     if (!focusedCreateForm && typeof window !== 'undefined' &&
         window.location && window.location.hash === '#task-create-form') {
-      var createForm = document.getElementById('task-create-form');
+      var createForm = root.querySelector('#task-create-form');
       if (createForm) {
         focusedCreateForm = true;
         if (typeof createForm.scrollIntoView === 'function') {
@@ -1169,9 +1074,20 @@ export function mountMachine(root, machineName, store, client) {
       render();
     });
 
-  return function teardown() {
+  function teardown() {
     disposed = true;      // 护栏：后续 render / 异步回调一律 no-op
-    unsubscribe();
+    if (unsubscribe) unsubscribe();
+    unsubscribe = null;
     removeAllChildren(root);
+  }
+  teardown.suspend = function () {
+    if (unsubscribe) unsubscribe();
+    unsubscribe = null;
   };
+  teardown.resume = function () {
+    if (disposed || unsubscribe) return;
+    unsubscribe = store.subscribe(onStoreChange);
+    render();
+  };
+  return teardown;
 }

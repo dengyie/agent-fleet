@@ -36,7 +36,8 @@ class SpoolKeyTests(unittest.TestCase):
         path = self.tmp / "session-spool.key"
         first = cli._load_or_create_spool_key(path)
         self.assertEqual(len(first), 32)
-        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        if os.name != 'nt':
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         second = cli._load_or_create_spool_key(path)
         self.assertEqual(first, second)
 
@@ -45,6 +46,14 @@ class SpoolKeyTests(unittest.TestCase):
         path.write_bytes(b"short")
         with self.assertRaises(cli.CliError):
             cli._load_or_create_spool_key(path)
+
+    def test_concurrent_first_captures_share_one_complete_key(self):
+        from concurrent.futures import ThreadPoolExecutor
+        path = self.tmp / 'concurrent.key'
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            values = list(pool.map(lambda _: cli._load_or_create_spool_key(path), range(4)))
+        self.assertTrue(all(value == values[0] and len(value) == 32 for value in values))
+        self.assertEqual(path.read_bytes(), values[0])
 
 
 class SessionEventsTransportTests(unittest.TestCase):
@@ -169,6 +178,7 @@ class CliMainTests(unittest.TestCase):
             "hub": "https://hub.example.com",
             "machine": "mac-local",
             "credential_file": str(self.tmp / "runner-token"),
+            "cache_dir": str(self.tmp / "cache"),
             "projects": {"agent-fleet": {"path": str(self.project)}},
             "agents": {"codex": {"command": ["codex", "{instruction}"]}},
         }
@@ -239,6 +249,7 @@ class CliMainTests(unittest.TestCase):
                 "--once",
                 "--ingest-token-file", str(ingest),
                 "--spool-key-file", str(self.tmp / "spool.key"),
+                "--spool-root", str(self.tmp / "spool"),
             ])
         self.assertEqual(rc, 0)
         self.assertTrue(captured["path"].endswith("/api/supervisor/poll"))

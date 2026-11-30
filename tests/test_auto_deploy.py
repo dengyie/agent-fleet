@@ -1,6 +1,7 @@
 """Real filesystem/SQLite deployment transactions with injected host boundaries."""
 import io
 import json
+import signal
 from pathlib import Path
 import sqlite3
 import tarfile
@@ -13,8 +14,83 @@ from deploy import auto_release as release
 from deploy import auto_deploy_ssh as ssh
 from deploy.auto_deploy_host import HostHooks
 from deploy import auto_deploy_host as host
+from deploy import auto_deploy_container as container
 
 OLD, NEW = '1' * 40, '2' * 40
+
+
+def verify_startup_fixture(tmp_path, monkeypatch, probe):
+    (tmp_path / 'RELEASE_ORIGIN').write_text(f'commit: {NEW}\n')
+    data = {'mode': 'verify', 'live': str(tmp_path), 'sha': NEW,
+            'startup_timeout': 90, 'credentials': {'fixture': True}}
+    monkeypatch.setattr(container.sys, 'stdin', io.StringIO(json.dumps(data)))
+    monkeypatch.setattr(container, 'verify_runtime_dependencies', lambda: None)
+    monkeypatch.setattr(container, 'processes', lambda _: [(1, 'guardian', '1'), (2, 'hub', '2')])
+    monkeypatch.setattr(container, 'probe', probe)
+
+
+def test_receiver_waits_for_slow_healthy_startup(tmp_path, monkeypatch):
+    now, authenticated = [0.0], []
+    monkeypatch.setattr(container.time, 'monotonic', lambda: now[0])
+    monkeypatch.setattr(container.time, 'sleep', lambda seconds: now.__setitem__(0, now[0] + seconds))
+
+    def probe(config, credentials=None):
+        if now[0] < 58:
+            raise ConnectionRefusedError('server is still starting')
+        if credentials:
+            authenticated.append(now[0])
+
+    verify_startup_fixture(tmp_path, monkeypatch, probe)
+    container.main()
+    assert authenticated == [58.0]
+
+
+def test_receiver_rejects_startup_that_never_becomes_healthy(tmp_path, monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(container.time, 'monotonic', lambda: now[0])
+    monkeypatch.setattr(container.time, 'sleep', lambda seconds: now.__setitem__(0, now[0] + seconds))
+
+    def probe(config, credentials=None):
+        assert credentials is None
+        raise ConnectionRefusedError('server is not healthy')
+
+    verify_startup_fixture(tmp_path, monkeypatch, probe)
+    with pytest.raises(ConnectionRefusedError):
+        container.main()
+    assert now[0] == 90.0
+
+
+def test_receiver_rejects_health_response_after_startup_deadline(tmp_path, monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(container.time, 'monotonic', lambda: now[0])
+
+    def probe(config, credentials=None):
+        assert credentials is None
+        now[0] = 91.0
+
+    verify_startup_fixture(tmp_path, monkeypatch, probe)
+    with pytest.raises(RuntimeError, match='startup_health_timeout'):
+        container.main()
+
+
+def test_receiver_outer_timeout_allows_startup_and_account_checks(tmp_path):
+    credentials = tmp_path / 'credentials.json'
+    credentials.write_text('{}')
+    credentials.chmod(0o600)
+    hooks = HostHooks.__new__(HostHooks)
+    hooks.config = {'container_live': str(tmp_path), 'port': 8790,
+                    'public_origin': 'https://example.test', 'account_credentials': str(credentials),
+                    'container': 'fixture', 'container_user': 'fixture'}
+    observed = []
+
+    def run(argv, *, input, timeout=60):
+        observed.append((json.loads(input), timeout))
+
+    hooks.run = run
+    hooks.verify(NEW)
+    data, timeout = observed[0]
+    assert data['startup_timeout'] == 90
+    assert timeout >= data['startup_timeout'] + 35
 
 
 class Hooks:
@@ -47,10 +123,13 @@ class Hooks:
     def verify(self, sha):
         self.calls.append('verify:' + sha)
         assert 'commit: ' + sha in (self.live / 'RELEASE_ORIGIN').read_text()
+        if sha == OLD and (self.live / 'var/compatible.db').exists():
+            with sqlite3.connect(self.live / 'var/compatible.db') as db:
+                db.execute('SELECT value FROM records').fetchall()
         if (sha == NEW and self.fail_new) or (sha == OLD and self.fail_old):
             # A failed new app may already have committed legitimate user data.
             with sqlite3.connect(self.live / 'var/data.db') as db:
-                db.execute('INSERT INTO records VALUES (?)', ('after-start',))
+                db.execute('INSERT INTO records(value) VALUES (?)', ('after-start',))
             raise RuntimeError('health_failed')
 
     def publish(self, path):
@@ -69,6 +148,14 @@ def backend(root, sha, run):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('new code ' + sha)
     (root / 'RELEASE_ORIGIN').write_text(f'commit: {sha}\nrun: {run}\nurl: https://example.test\n')
+
+
+def test_deployment_example_declares_snapshot_and_compatible_databases():
+    example = Path(__file__).resolve().parents[1] / 'deploy' / 'auto-deploy.example.json'
+    config = json.loads(example.read_text(encoding='utf-8'))
+    assert 'var/supervisor/commands.db' in config['databases']
+    assert 'state/muse/muse.db' in config['databases']
+    assert config['rollback_compatible_databases'] == ['var/sessions/transcripts']
 
 
 @pytest.fixture
@@ -90,8 +177,17 @@ def deployment(tmp_path):
     with sqlite3.connect(live / 'var/data.db') as db:
         db.execute('CREATE TABLE records(value TEXT)')
         db.execute("INSERT INTO records VALUES ('before')")
+    with sqlite3.connect(live / 'var/compatible.db') as db:
+        db.execute('CREATE TABLE records(value TEXT)')
+        db.execute("INSERT INTO records VALUES ('before')")
+    (live / 'state/muse').mkdir(parents=True)
+    with sqlite3.connect(live / 'state/muse/muse.db') as db:
+        db.execute('CREATE TABLE accounts(owner TEXT)')
+        db.execute("INSERT INTO accounts VALUES ('before')")
     config = {'live': str(live), 'state': str(tmp_path / 'state'),
-              'frontend_root': str(tmp_path / 'www'), 'databases': ['var/data.db']}
+              'frontend_root': str(tmp_path / 'www'),
+              'databases': ['var/data.db', 'state/muse/muse.db'],
+              'rollback_compatible_databases': ['var/compatible.db']}
     hooks = Hooks(live)
     return release.Deployment(config, hooks), stage, hooks
 
@@ -111,6 +207,9 @@ def test_deployment_preserves_live_inode_runtime_and_creates_consistent_backup(d
     with sqlite3.connect(Path(result['backup']) / 'databases/var/data.db') as db:
         assert db.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
         assert db.execute('SELECT value FROM records').fetchall() == [('before',)]
+    with sqlite3.connect(Path(result['backup']) / 'databases/state/muse/muse.db') as db:
+        assert db.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
+        assert db.execute('SELECT owner FROM accounts').fetchall() == [('before',)]
     assert hooks.calls.index('stop') < hooks.calls.index('start') < hooks.calls.index('publish:' + NEW)
     assert not (manager.state / 'pending.json').exists()
     hooks.calls.clear()
@@ -140,6 +239,163 @@ def test_failed_health_rolls_back_code_but_never_restores_old_database(deploymen
     assert not (manager.state / 'pending.json').exists()
 
 
+def test_schema_change_without_version_bump_restores_backup_and_preserves_failed_copy(deployment):
+    manager, stage, hooks = deployment
+    original_start = hooks.start
+
+    def start_with_unversioned_migration():
+        original_start()
+        if NEW in (manager.live / 'RELEASE_ORIGIN').read_text():
+            with sqlite3.connect(manager.live / 'var/data.db') as db:
+                db.execute('ALTER TABLE records ADD COLUMN added TEXT')
+                db.execute("INSERT INTO records(value, added) VALUES ('after-start', 'migrated')")
+
+    hooks.start = start_with_unversioned_migration
+    hooks.fail_new = True
+    with pytest.raises(release.DeployError, match='rolled_back'):
+        manager.apply(stage, NEW, '100')
+
+    with sqlite3.connect(manager.live / 'var/data.db') as db:
+        assert db.execute('PRAGMA table_info(records)').fetchall() == [
+            (0, 'value', 'TEXT', 0, None, 0)]
+        assert db.execute('SELECT value FROM records').fetchall() == [('before',)]
+    saved_roots = list(manager.state.glob('100-*'))
+    assert len(saved_roots) == 1
+    saved = saved_roots[0]
+    with sqlite3.connect(saved / 'failed-databases/var/data.db') as db:
+        assert db.execute('SELECT value, added FROM records').fetchall() == [
+            ('before', None), ('after-start', 'migrated'), ('after-start', None)]
+    assert json.loads((saved / 'result.json').read_text())['restored_databases'] == ['var/data.db']
+
+
+def test_failed_deployment_preserves_compatible_transcript_schema_and_checks_old_release(deployment):
+    manager, stage, hooks = deployment
+    original_start = hooks.start
+
+    def start_with_compatible_transcript_migration():
+        original_start()
+        if NEW in (manager.live / 'RELEASE_ORIGIN').read_text():
+            with sqlite3.connect(manager.live / 'var/compatible.db') as db:
+                db.execute('ALTER TABLE records ADD COLUMN added TEXT')
+                db.execute("INSERT INTO records(value, added) VALUES ('after-start', 'retained')")
+
+    hooks.start = start_with_compatible_transcript_migration
+    hooks.fail_new = True
+    with pytest.raises(release.DeployError, match='rolled_back'):
+        manager.apply(stage, NEW, '100')
+
+    with sqlite3.connect(manager.live / 'var/compatible.db') as db:
+        assert [row[1] for row in db.execute('PRAGMA table_info(records)')] == ['value', 'added']
+        assert db.execute('SELECT value, added FROM records ORDER BY rowid').fetchall() == [
+            ('before', None), ('after-start', 'retained')]
+    saved = next(manager.state.glob('100-*'))
+    record = json.loads((saved / 'result.json').read_text())
+    assert record['preserved_compatible_databases'] == ['var/compatible.db']
+    assert hooks.calls[-2:] == ['verify:' + OLD, 'publish:old']
+
+
+@pytest.mark.parametrize(('path', 'error'), [
+    ('var/missing.db', 'database_unavailable'),
+    ('../outside.db', 'database_path_invalid'),
+])
+def test_invalid_database_inventory_fails_before_maintenance(deployment, path, error):
+    manager, stage, hooks = deployment
+    manager.config['rollback_compatible_databases'] = [path]
+
+    with pytest.raises(release.DeployError, match=error):
+        manager.apply(stage, NEW, '100')
+
+    assert hooks.calls == ['preflight']
+    assert OLD in (manager.live / 'RELEASE_ORIGIN').read_text()
+
+
+@pytest.mark.parametrize('relative', ['state/muse/muse.db', 'var/sessions/transcripts'])
+def test_omitted_existing_domain_database_rejected_before_maintenance(deployment, relative):
+    manager, stage, hooks = deployment
+    target = manager.live / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.exists():
+        with sqlite3.connect(target) as db:
+            db.execute('CREATE TABLE records(value TEXT)')
+    manager.config['databases'] = [p for p in manager.config['databases'] if p != relative]
+    with pytest.raises(release.DeployError, match='database_inventory_incomplete'):
+        manager.apply(stage, NEW, '100')
+    assert hooks.calls == ['preflight']
+
+
+def test_unsnapshotted_transcript_implementation_change_rejected_before_maintenance(deployment):
+    manager, stage, hooks = deployment
+    transcript = manager.live / 'var/sessions/transcripts'
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(transcript) as db:
+        db.execute('CREATE TABLE records(value TEXT)')
+    manager.config['rollback_compatible_databases'] = ['var/sessions/transcripts']
+    for root in (manager.live, stage / 'backend'):
+        path = root / 'hub/infrastructure/transcript_repository.py'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('original schema and readers')
+    (stage / 'backend/hub/infrastructure/transcript_repository.py').write_text('changed migration')
+    with pytest.raises(release.DeployError, match='unsnapshotted_database_code_changed'):
+        manager.apply(stage, NEW, '100')
+    assert hooks.calls == ['preflight']
+
+
+@pytest.mark.parametrize('relative', release.TRANSCRIPT_STORAGE_FILES)
+def test_each_unsnapshotted_storage_dependency_requires_identical_bytes(tmp_path, relative):
+    live, candidate = tmp_path / 'live', tmp_path / 'candidate'
+    for name in release.TRANSCRIPT_STORAGE_FILES:
+        for root in (live, candidate):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('same code')
+    release.validate_unsnapshotted_code(live, candidate, ['var/sessions/transcripts'])
+    (candidate / relative).write_text('changed code')
+    with pytest.raises(release.DeployError, match='unsnapshotted_database_code_changed'):
+        release.validate_unsnapshotted_code(live, candidate, ['var/sessions/transcripts'])
+    # A real full-snapshot policy permits storage changes.
+    release.validate_unsnapshotted_code(live, candidate, [])
+
+
+def test_real_muse_destructive_migration_restores_old_account_and_receipt_schema(deployment):
+    from hub.infrastructure.muse_repository import MuseRepository
+
+    manager, stage, hooks = deployment
+    path = manager.live / 'state/muse/muse.db'
+    with sqlite3.connect(path) as db:
+        db.execute('DROP TABLE accounts')
+        db.executescript('''
+            CREATE TABLE accounts(owner TEXT PRIMARY KEY,login BLOB NOT NULL,
+                revision INTEGER NOT NULL,settings TEXT NOT NULL,updated REAL NOT NULL);
+            CREATE TABLE receipts(owner TEXT NOT NULL,request_id TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,action TEXT NOT NULL,state TEXT NOT NULL,
+                result TEXT NOT NULL,created REAL NOT NULL,PRIMARY KEY(owner,request_id));
+        ''')
+        db.execute('INSERT INTO accounts VALUES (?,?,?,?,?)', ('before', b'opaque', 1, '{}', 1))
+        db.execute('INSERT INTO receipts VALUES (?,?,?,?,?,?,?)',
+                   ('before', 'request', 'fingerprint', 'send', 'unknown', '{}', 1))
+    original_start = hooks.start
+
+    def start_with_muse_migration():
+        original_start()
+        if NEW in (manager.live / 'RELEASE_ORIGIN').read_text():
+            with sqlite3.connect(path) as db:
+                MuseRepository._init_schema(db)
+                assert 'account_id' in [r[1] for r in db.execute('PRAGMA table_info(accounts)')]
+
+    hooks.start = start_with_muse_migration
+    hooks.fail_new = True
+    with pytest.raises(release.DeployError, match='rolled_back'):
+        manager.apply(stage, NEW, '100')
+    with sqlite3.connect(path) as db:
+        assert [r[1] for r in db.execute('PRAGMA table_info(accounts)')] == [
+            'owner', 'login', 'revision', 'settings', 'updated']
+        assert db.execute('SELECT * FROM accounts').fetchall() == [('before', b'opaque', 1, '{}', 1)]
+        assert db.execute('SELECT owner,request_id,state FROM receipts').fetchall() == [
+            ('before', 'request', 'unknown')]
+    saved = next(manager.state.glob('100-*'))
+    assert json.loads((saved / 'result.json').read_text())['restored_databases'] == ['state/muse/muse.db']
+
+
 def test_partial_copy_is_rolled_back(deployment, monkeypatch):
     manager, stage, hooks = deployment
     copy = release.copy_managed
@@ -166,6 +422,26 @@ def test_failed_rollback_blocks_later_deployments(deployment):
     assert hooks.calls[-1] == 'fail_closed'
     with pytest.raises(release.DeployError, match='unfinished'):
         manager.apply(stage, NEW, '100')
+
+
+def test_incompatible_compatible_database_keeps_deployment_fail_closed(deployment):
+    manager, stage, hooks = deployment
+    original_start = hooks.start
+
+    def migrate_and_start():
+        original_start()
+        if NEW in (manager.live / 'RELEASE_ORIGIN').read_text():
+            with sqlite3.connect(manager.live / 'var/compatible.db') as db:
+                db.execute('ALTER TABLE records ADD COLUMN added TEXT')
+
+    hooks.start = migrate_and_start
+    hooks.fail_new = hooks.fail_old = True
+    with pytest.raises(release.DeployError, match='rollback_failed'):
+        manager.apply(stage, NEW, '100')
+
+    assert hooks.calls[-1] == 'fail_closed'
+    assert 'publish:old' not in hooks.calls
+    assert (manager.state / 'pending.json').exists()
 
 
 @pytest.mark.parametrize('failure', ['result', 'pending'])
@@ -301,8 +577,16 @@ def test_upload_checks_length_and_digest(tmp_path):
 
 
 @pytest.mark.parametrize('failure', ['upload', 'missing_result', 'failed_result'])
-def test_receiver_failures_never_report_success_or_leave_partial_upload(tmp_path, monkeypatch, capsys, failure):
+def test_receiver_failures_never_report_success_or_leave_partial_upload(tmp_path, monkeypatch, capsys, failure, request):
     import hashlib
+    # main() owns process signal handlers in production. In-process tests must
+    # restore the caller's handlers instead of interrupting later browser tests.
+    previous_handlers = {sig: signal.getsignal(sig) for sig in
+                         (signal.SIGINT, signal.SIGTERM, signal.SIGALRM)}
+    def restore_handlers():
+        for sig, handler in previous_handlers.items():
+            signal.signal(sig, handler)
+    request.addfinalizer(restore_handlers)
     body = b'bundle'
     config = SimpleNamespace(stat=lambda: SimpleNamespace(st_uid=0, st_mode=0o600),
                              read_text=lambda: json.dumps({'state': str(tmp_path)}))
@@ -424,7 +708,7 @@ def test_public_probe_has_one_deadline_and_rejects_late_success(tmp_path, monkey
 def test_ci_deploy_is_main_only_after_tests_and_same_run_packaging():
     workflow = yaml.safe_load((Path(__file__).resolve().parents[1] / '.github/workflows/ci.yml').read_text())
     job = workflow['jobs']['deploy']
-    assert set(job['needs']) == {'test', 'package'}
+    assert set(job['needs']) == {'test', 'package', 'launch-policy-windows', 'agent-adapters-macos'}
     assert "github.ref == 'refs/heads/main'" in job['if']
     assert "github.event_name == 'push'" in job['if']
     assert job['environment'] == 'production'
@@ -436,5 +720,5 @@ def test_ci_deploy_is_main_only_after_tests_and_same_run_packaging():
     assert 'StrictHostKeyChecking=yes' in steps
     assert 'git/ref/heads/main' in steps
     assert 'systemctl' not in steps and 'docker ' not in steps  # Receiver owns privileged operations.
-    for name in ('test', 'package'):
+    for name in ('test', 'package', 'launch-policy-windows'):
         assert 'secrets.' not in json.dumps(workflow['jobs'][name])

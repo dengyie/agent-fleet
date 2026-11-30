@@ -20,24 +20,22 @@ import base64
 import json
 import secrets
 import tempfile
-import time
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization as _ser
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from support.hub_env import HubStores
 
-from hub import events
-from hub import state as store
-from hub import task_store
+from fleet_core import control as ctrl
 from hub.application.supervisor_service import (
     SupervisorService,
     SupervisorServiceError,
 )
 from hub.bootstrap import create_app
-from hub.config import FleetConfig
-from hub.domain import control as ctrl
 from hub.domain import supervisor as sup_dom
 
 # --------------------------------------------------------------------------- #
@@ -59,11 +57,11 @@ def _opaque(prefix: str) -> str:
 
 
 def _now_s() -> float:
-    return datetime.now(timezone.utc).timestamp()
+    return datetime.now(timezone.utc).timestamp()  # noqa: UP017 - Python 3.10 compatibility
 
 
 def _rfc(ts: float) -> str:
-    return datetime.fromtimestamp(ts, timezone.utc).isoformat().replace(
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat().replace(  # noqa: UP017 - Python 3.10 compatibility
         "+00:00", "Z")
 
 
@@ -104,11 +102,11 @@ class ControlDomainTests(unittest.TestCase):
             set(ctrl.CONTROL_ACTIONS),
             {"pause_session", "resume_session", "terminate_session",
              "quarantine_session", "cancel_attempt", "adopt", "detach",
-             "append_user_turn", "apply_local_profile"},
+             "append_user_turn", "apply_local_profile", "configure_model", "answer_native_request", "manage_provider_account"},
         )
         self.assertEqual(
             set(ctrl.PAYLOAD_ACTIONS),
-            {"append_user_turn", "apply_local_profile"},
+            {"append_user_turn", "apply_local_profile", "configure_model", "answer_native_request", "manage_provider_account"},
         )
 
     def test_forbidden_actions_never_in_fixed_set(self):
@@ -116,7 +114,7 @@ class ControlDomainTests(unittest.TestCase):
                      "tmux_command", "arbitrary_signal", "change_credential",
                      "change_policy"}
         self.assertTrue(forbidden.isdisjoint(ctrl.CONTROL_ACTIONS))
-        self.assertEqual(len(ctrl.CONTROL_ACTIONS), 9)
+        self.assertEqual(len(ctrl.CONTROL_ACTIONS), 12)
 
     def test_control_states_cover_queue_machine(self):
         self.assertEqual(
@@ -481,8 +479,7 @@ class SupervisorServiceTests(unittest.TestCase):
         cmd = sv.enqueue("mac-a", "s1", None, "pause_session", "x")
         cid = cmd["command_id"]
         clock.advance(120)
-        sv.poll("mac-a")  # runs _expire_stale
-        self.assertEqual(sv.command_status(cid), "expired")
+        self.assertEqual(sv.command_status(cid), "queued")
         stale = sv.receipt(cid, "succeeded", "late")
         self.assertEqual(stale["status"], "expired")
         self.assertEqual(stale["reason"], "expired")
@@ -571,22 +568,208 @@ class SupervisorServiceTests(unittest.TestCase):
         self.assertEqual(len(sv.public_key()), 32)
 
 
+def test_durable_audit_records_command_lifecycle_and_survives_restart(tmp_path):
+    from hub.infrastructure.supervisor_command_repository import (
+        SupervisorCommandRepository,
+    )
+
+    private_key, _ = _keypair()
+    clock = _Clock(1_800_000_000)
+    repository = SupervisorCommandRepository(tmp_path / "commands.db")
+    service = SupervisorService(
+        signing_key=private_key, now_fn=clock, command_repository=repository)
+
+    command = service.enqueue("machine-a", "session-a", "attempt-a",
+                              "pause_session", "operator_requested")
+    service.poll("machine-a")
+    for status in ("accepted", "executing", "succeeded"):
+        service.receipt(command["command_id"], status)
+    rejected = service.enqueue("machine-a", "session-b", None,
+                               "pause_session", "operator_requested")
+    service.receipt(rejected["command_id"], "rejected", "unsupported_target")
+
+    restarted = SupervisorService(
+        signing_key=private_key, now_fn=clock,
+        command_repository=SupervisorCommandRepository(tmp_path / "commands.db"))
+    rows = restarted.audit_recent(50)
+    events_seen = [row["event"] for row in rows]
+    assert events_seen == [
+        "enqueue", "deliver", "receipt:accepted", "receipt:executing",
+        "receipt:succeeded", "enqueue", "receipt:rejected",
+    ]
+    assert all(row["command_id"] == command["command_id"] for row in rows[:5])
+    assert all(row["command_id"] == rejected["command_id"] for row in rows[5:])
+    serialized = json.dumps(rows)
+    assert "signature" not in serialized
+    assert "payload" not in serialized
+
+
+def test_durable_audit_records_expiry_and_supersede_transitions(tmp_path):
+    from hub.infrastructure.supervisor_command_repository import (
+        SupervisorCommandRepository,
+    )
+
+    private_key, _ = _keypair()
+    clock = _Clock(1_800_000_000)
+    db_path = tmp_path / "commands.db"
+    service = SupervisorService(
+        signing_key=private_key, now_fn=clock, ttl_s=10,
+        command_repository=SupervisorCommandRepository(db_path))
+
+    expiring = service.enqueue("machine-a", "session-expire", None,
+                               "pause_session", "operator_requested")
+    clock.advance(11)
+    assert service.poll("machine-a") == []
+    assert service.command_status(expiring["command_id"]) == "expired"
+
+    clock.advance(1)
+    queued = service.enqueue("machine-a", "session-supersede", None,
+                             "resume_session", "operator_requested")
+    terminate = service.enqueue("machine-a", "session-supersede", None,
+                                "terminate_session", "operator_requested")
+
+    restarted = SupervisorService(
+        signing_key=private_key, now_fn=clock,
+        command_repository=SupervisorCommandRepository(db_path))
+    rows = restarted.audit_recent(50)
+    by_event = {}
+    for row in rows:
+        by_event.setdefault(row["event"], []).append(row)
+
+    assert any(row["command_id"] == expiring["command_id"]
+               for row in by_event["expire"])
+    assert any(row["command_id"] == queued["command_id"]
+               for row in by_event["supersede"])
+    assert any(row["command_id"] == terminate["command_id"]
+               for row in by_event["enqueue"])
+
+
+def test_expired_durable_command_rejects_late_receipt_without_poll(tmp_path):
+    from hub.infrastructure.supervisor_command_repository import (
+        SupervisorCommandRepository,
+    )
+
+    private_key, _ = _keypair()
+    clock = _Clock(1_800_000_000)
+    repository = SupervisorCommandRepository(tmp_path / "commands.db")
+    service = SupervisorService(
+        signing_key=private_key, now_fn=clock, ttl_s=10,
+        command_repository=repository)
+    command = service.enqueue("machine-a", "session-a", None,
+                              "pause_session", "operator_requested")
+
+    clock.advance(11)
+    receipt = service.receipt(command["command_id"], "succeeded", "late")
+
+    assert receipt == {
+        "command_id": command["command_id"], "status": "expired",
+        "reason": "expired", "first": False,
+    }
+    rows = service.audit_recent()
+    assert [row["event"] for row in rows] == ["enqueue", "expire"]
+
+
+def test_durable_audit_failure_rolls_back_receipt_state(tmp_path):
+    import sqlite3
+
+    from hub.infrastructure.supervisor_command_repository import (
+        SupervisorCommandRepository,
+    )
+
+    private_key, _ = _keypair()
+    db_path = tmp_path / "commands.db"
+    repository = SupervisorCommandRepository(db_path)
+    service = SupervisorService(signing_key=private_key, command_repository=repository)
+    command = service.enqueue("machine-a", "session-a", None,
+                              "pause_session", "operator_requested")
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            "CREATE TRIGGER reject_receipt_audit BEFORE INSERT ON supervisor_audit_events "
+            "WHEN NEW.event_json LIKE '%receipt:succeeded%' "
+            "BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END")
+        conn.commit()
+    finally:
+        conn.close()
+
+    with unittest.TestCase().assertRaises(SupervisorServiceError) as error:
+        service.receipt(command["command_id"], "succeeded", "paused")
+    assert error.exception.status == 503
+    assert service.command_status(command["command_id"]) == "queued"
+    assert [row["event"] for row in service.audit_recent()] == ["enqueue"]
+
+
+def test_competing_terminal_receipts_are_first_write_wins(tmp_path, monkeypatch):
+    from hub.infrastructure.supervisor_command_repository import (
+        SupervisorCommandRepository,
+    )
+
+    private_key, _ = _keypair()
+    repository = SupervisorCommandRepository(tmp_path / "commands.db")
+    service = SupervisorService(signing_key=private_key, command_repository=repository)
+    command = service.enqueue("machine-a", "session-a", None,
+                              "pause_session", "operator_requested")
+
+    both_read_queued = threading.Barrier(2)
+    find_command = repository.find_command
+
+    def read_before_race(command_id):
+        row = find_command(command_id)
+        both_read_queued.wait(timeout=5)
+        return row
+
+    monkeypatch.setattr(repository, "find_command", read_before_race)
+    attempts = (("succeeded", "completed"), ("failed", "execution_failed"))
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = list(workers.map(
+            lambda receipt: service.receipt(command["command_id"], *receipt), attempts))
+
+    winner = next(result for result in results if result["first"])
+    assert sum(result["first"] for result in results) == 1
+    assert all((result["status"], result["reason"]) ==
+               (winner["status"], winner["reason"]) for result in results)
+    monkeypatch.setattr(repository, "find_command", find_command)
+    persisted = service.receipt_status(command["command_id"])
+    assert (persisted["status"], persisted["reason"]) == (
+        winner["status"], winner["reason"])
+    terminal_audits = [row for row in service.audit_recent()
+                       if row["event"] in {"receipt:succeeded", "receipt:failed"}]
+    assert len(terminal_audits) == 1
+
+
+def test_durable_idempotent_enqueue_does_not_duplicate_audit_event(tmp_path):
+    from hub.infrastructure.supervisor_command_repository import (
+        SupervisorCommandRepository,
+    )
+
+    private_key, _ = _keypair()
+    service = SupervisorService(
+        signing_key=private_key,
+        command_repository=SupervisorCommandRepository(tmp_path / "commands.db"))
+    first = service.enqueue("machine-a", "session-a", None, "pause_session", "x",
+                            idempotency_key="request-1")
+    replay = service.enqueue("machine-a", "session-a", None, "pause_session", "x",
+                             idempotency_key="request-1")
+
+    assert replay == first
+    rows = service.audit_recent()
+    assert [row["event"] for row in rows] == ["enqueue"]
+    assert rows[0]["command_id"] == first["command_id"]
+
+
 # --------------------------------------------------------------------------- #
 # HTTP routes + auth isolation
 # --------------------------------------------------------------------------- #
 
 def _make_client(signing=None, *, supervisor_enabled=True):
     tmp = Path(tempfile.mkdtemp(prefix="fleet-http-"))
-    old = (store.STATE_DIR, events.EVENT_LOG, task_store.DB_PATH)
-    store.STATE_DIR = tmp
-    events.EVENT_LOG = tmp / "events.jsonl"
-    task_store.DB_PATH = tmp / "fleet.db"
-    task_store.init_db()
-    store.save_snapshot("mac-local", {
+    hub = HubStores(tmp)
+    hub.store.save_snapshot("mac-local", {
         "machine": "mac-local", "source": "ingest", "reachable": True,
         "agents": {}, "system": {},
     })
-    cfg = FleetConfig.from_root(
+    cfg = hub.config(
         tmp,
         ingest_token="test-only",
         dev_operator="op@example.com",
@@ -597,7 +780,6 @@ def _make_client(signing=None, *, supervisor_enabled=True):
         supervisor_signing_raw=signing,
     )
     app = create_app(cfg)
-    app._fleet_test_cleanup = old
     return app.test_client(), app
 
 
@@ -609,11 +791,6 @@ class SupervisorRoutesTests(unittest.TestCase):
     def setUp(self):
         self._apps = []
         self.priv, self.pub = _keypair()
-
-    def tearDown(self):
-        for app in self._apps:
-            store.STATE_DIR, events.EVENT_LOG, task_store.DB_PATH = \
-                app._fleet_test_cleanup
 
     def _client(self, **kwargs):
         client, app = _make_client(self.priv, **kwargs)
@@ -806,9 +983,6 @@ class _FakeOps:
     def proc_wait(self, handle, timeout=None):
         return 0
 
-    def group_id(self, handle):
-        return "grp_1"
-
     def group_alive(self, handle):
         return self.alive
 
@@ -816,6 +990,7 @@ class _FakeOps:
         return True
 
     def group_kill(self, handle, sig):
+        self.alive = False
         return True
 
     def group_reap(self, handle, timeout=None):
@@ -889,12 +1064,32 @@ class AgentControlClientTestsTests(unittest.TestCase):
         self.assertEqual(pipe.uploads[0]["status"], "succeeded")
         self.assertEqual(self.sup.get(self.session_id).state, "terminated")
 
+    def test_operator_terminate_has_bounded_grace_by_default(self):
+        from unittest import mock
+
+        cmd = self._cmd(action="terminate_session", nonce="grace-default")
+        pipe = _Pipe([cmd])
+        with mock.patch.object(self.sup, "terminate_session", return_value="terminated") as terminate:
+            self._client(pipe).poll_once()
+        self.assertEqual(terminate.call_args.kwargs["grace_s"], 5.0)
+        self.assertEqual(pipe.uploads[0]["reason"], "terminated")
+
     def test_cancel_attempt_executes_through_supervisor(self):
         cmd = self._cmd(action="cancel_attempt", nonce="u3")
         pipe = _Pipe([cmd])
         self._client(pipe).poll_once()
         self.assertEqual(pipe.uploads[0]["status"], "succeeded")
         self.assertEqual(self.sup.get(self.session_id).state, "terminated")
+
+    def test_unverified_termination_receipts_as_failed(self):
+        self.sup.terminate_session = lambda *_args, **_kwargs: "escape_unverified"
+        cmd = self._cmd(action="terminate_session", nonce="u3-unverified")
+        pipe = _Pipe([cmd])
+
+        self._client(pipe).poll_once()
+
+        self.assertEqual(pipe.uploads[0]["status"], "failed")
+        self.assertEqual(pipe.uploads[0]["reason"], "escape_unverified")
 
     def test_unsupported_action_rejects_bounded(self):
         cmd = self._cmd(action="exec_shell", nonce="u4")
@@ -940,8 +1135,8 @@ class AgentControlClientTestsTests(unittest.TestCase):
         self._client(pipe1).poll_once()
         pipe2 = _Pipe([cmd])
         self._client(pipe2).poll_once()
-        self.assertEqual(pipe2.uploads[0]["status"], "rejected")
-        self.assertEqual(pipe2.uploads[0]["reason"], "nonce_replay")
+        self.assertEqual(pipe2.uploads[0]["status"], "succeeded")
+        self.assertEqual(pipe2.uploads[0]["reason"], pipe1.uploads[0]["reason"])
 
     def test_nonce_persists_across_restart(self):
         nonce_dir = self.tmp / "used" / "restart"
@@ -950,7 +1145,20 @@ class AgentControlClientTestsTests(unittest.TestCase):
         self._client(pipe1, nonce_dir=nonce_dir).poll_once()
         pipe2 = _Pipe([cmd])
         self._client(pipe2, nonce_dir=nonce_dir).poll_once()
-        self.assertEqual(pipe2.uploads[0]["status"], "rejected")
+        self.assertEqual(pipe2.uploads[0]["status"], "succeeded")
+
+    def test_nonce_without_receipt_is_unknown_execution_not_nonce_replay(self):
+        from tools.supervisor.control_client import NonceStore
+
+        nonce_dir = self.tmp / "used" / "receipt-crash"
+        store = NonceStore(path=nonce_dir)
+        self.assertTrue(store.mark("ur-crash"))
+        cmd = self._cmd(nonce="ur-crash")
+        pipe = _Pipe([cmd])
+        self._client(pipe, nonce_dir=nonce_dir).poll_once()
+        self.assertEqual(pipe.uploads[0]["status"], "failed")
+        self.assertEqual(pipe.uploads[0]["reason"], "execution_unknown")
+        self.assertEqual(self.sup.get(self.session_id).state, "running")
 
     def test_unknown_session_rejected(self):
         cmd = self._cmd(session="sess_dead", action="pause",
@@ -1052,10 +1260,123 @@ class AgentControlClientTestsTests(unittest.TestCase):
         self.assertTrue(factory.last.started)
         self.assertIs(factory.last.cfg["managed"], True)
         self.assertEqual(factory.last.cfg["session_id"], attached_sid)
-        # no raw pid leaks into the receipt
-        self.assertNotIn(str(pid), json.dumps(receipt))
+        # no raw pid leaks into the receipt: every identifier/text field is
+        # checked by name; ``received_at`` is a wall-clock RFC3339 stamp whose
+        # digits may coincide with the pid, so it is pinned to its format
+        # instead of substring-scanned (deterministic).
+        for field in ("command_id", "machine_id", "status", "reason"):
+            self.assertNotIn(str(pid), str(receipt[field]), field)
+        self.assertRegex(
+            receipt["received_at"],
+            r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$")
         # the entry remains bound in the supervisor
         self.assertIn(attached_sid, self.sup.all_status())
+
+    def _adopt_cmd(self, sid, pid, started, exe, *, nonce, command_id):
+        body = _command_payload(
+            action="adopt", session=sid, nonce=nonce, machine="agent-a",
+            command_id=command_id)
+        body["candidate"] = {
+            "pid": pid, "started_at": started, "exe_path": exe,
+            "agent_family": "codex", "native_file_path": None,
+        }
+        return _sign(body, self.priv)
+
+    def test_redelivered_adopt_reuses_single_bridge(self):
+        # A second, independently signed adopt for the SAME session/pid (Hub
+        # retried with a fresh cid/nonce after a lost receipt) is idempotent:
+        # attach answers ``adopted`` again but no second SessionBridge is ever
+        # built and the first one keeps running.
+        sid = _opaque("adopt")
+        pid, started, exe = 4242, "2026-08-30T12:00:00Z", "/opt/agent/bin/run"
+        self.sup._default_attach_probe = (
+            lambda p: (started, exe) if int(p) == pid else None)
+        built = []
+
+        class _Bridge:
+            def __init__(self, cfg):
+                self.closed = False
+                built.append(self)
+
+            def start(self):
+                pass
+
+            def ingest_native(self, path, checkpoint_path=None):
+                pass
+
+            def flush(self):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        pipe = _Pipe([
+            self._adopt_cmd(sid, pid, started, exe, nonce="ra1",
+                            command_id=_opaque("cmd")),
+            self._adopt_cmd(sid, pid, started, exe, nonce="ra2",
+                            command_id=_opaque("cmd")),
+        ])
+        client = self._client(pipe, bridge_factory=_Bridge)
+        client.poll_once()
+        self.assertEqual([(r["status"], r["reason"]) for r in pipe.uploads],
+                         [("accepted", "adopted"), ("accepted", "adopted")])
+        self.assertEqual(len(built), 1)
+        self.assertFalse(built[0].closed)
+        self.assertEqual(client.iter_bridges(), [built[0]])
+        self.assertIn(sid, self.sup.all_status())
+
+    def test_adopt_bridge_failure_after_start_closes_partial_bridge(self):
+        # start() ran (threads/handles may exist) and then construction
+        # failed: the half-built bridge is closed, the attach rolled back and
+        # the receipt is the bounded ``capture_gap``; a later adopt builds
+        # exactly one fresh bridge.
+        sid = _opaque("adopt")
+        pid, started, exe = 4343, "2026-08-30T12:00:00Z", "/opt/agent/bin/run"
+        self.sup._default_attach_probe = (
+            lambda p: (started, exe) if int(p) == pid else None)
+        built = []
+
+        class _Bridge:
+            fail = True
+
+            def __init__(self, cfg):
+                self.started = False
+                self.closed = False
+                built.append(self)
+
+            def start(self):
+                self.started = True
+                if _Bridge.fail:
+                    raise RuntimeError("spool unavailable")
+
+            def ingest_native(self, path, checkpoint_path=None):
+                pass
+
+            def flush(self):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        pipe = _Pipe([self._adopt_cmd(sid, pid, started, exe, nonce="pf1",
+                                      command_id=_opaque("cmd"))])
+        client = self._client(pipe, bridge_factory=_Bridge)
+        client.poll_once()
+        self.assertEqual((pipe.uploads[0]["status"], pipe.uploads[0]["reason"]),
+                         ("rejected", "capture_gap"))
+        self.assertTrue(built[0].started)
+        self.assertTrue(built[0].closed)
+        self.assertEqual(client.iter_bridges(), [])
+        self.assertNotIn(sid, self.sup.all_status())
+
+        _Bridge.fail = False
+        pipe.commands = [self._adopt_cmd(sid, pid, started, exe, nonce="pf2",
+                                         command_id=_opaque("cmd"))]
+        client.poll_once()
+        self.assertEqual((pipe.uploads[-1]["status"], pipe.uploads[-1]["reason"]),
+                         ("accepted", "adopted"))
+        self.assertEqual(len(built), 2)
+        self.assertEqual(client.iter_bridges(), [built[1]])
 
     def test_detach_missing_session_still_unknown_session(self):
         # the bypass must NOT widen: detach (like every other action) still

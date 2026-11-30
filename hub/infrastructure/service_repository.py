@@ -9,12 +9,12 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from hub.domain.service import (
-    HEALTH_DIMENSIONS,
     ServiceValidationError,
     validate_health_evidence,
     validate_service_definition,
 )
 from platform_schema import validate_id, validate_owner_id
+from hub.infrastructure.sqlite import connect as sqlite_connect
 
 MAX_DETAIL_BYTES = 64 * 1024
 
@@ -47,11 +47,7 @@ class ServiceRepository:
         self.clock = clock
 
     def _connect(self):
-        conn = sqlite3.connect(str(self.db_path), timeout=10, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA foreign_keys=ON")
-        return conn
+        return sqlite_connect(self.db_path, timeout=10)
 
     def init(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -155,6 +151,7 @@ class ServiceRepository:
         conn = None
         try:
             conn = self._connect()
+            conn.execute('BEGIN IMMEDIATE')
             node = conn.execute(
                 "SELECT enabled FROM nodes WHERE owner_id=? AND node_id=?",
                 (owner_id, normalized["node_id"]),
@@ -175,6 +172,7 @@ class ServiceRepository:
                 (owner_id, normalized["service_id"], normalized["node_id"], normalized["name"], normalized["adapter"], normalized["target_alias"], self._json(normalized["checks"]), normalized["control_authority"], self._json(normalized["allowed_actions"]), version, int(normalized["enabled"]), now),
             )
             row = conn.execute("SELECT * FROM service_definitions WHERE owner_id=? AND service_id=?", (owner_id, normalized["service_id"])).fetchone()
+            conn.commit()
             return self._service_row(row)
         except (ServiceRepositoryError, ServiceValidationError):
             raise

@@ -8,8 +8,8 @@ import secrets
 import time
 from typing import Any
 
-from .browser_policy import BrowserPolicyError, validate_action
-from hub.domain.browser_submit import opaque_browser_id
+from fleet_core.browser_policy import BrowserBackendError, BrowserPolicyError, validate_action
+from fleet_core.browser_submit import opaque_browser_id
 from .browser_transport import _submit_scope
 
 
@@ -17,12 +17,6 @@ from .browser_transport import _submit_scope
 class BrowserSessionRef:
     session_id: str
     backend: str
-
-
-class BrowserBackendError(RuntimeError):
-    def __init__(self, code: str):
-        self.code = code
-        super().__init__(code)
 
 
 class BrowserExecutionError(RuntimeError):
@@ -127,6 +121,63 @@ class LocalBrowserBackend:
             return
         raise BrowserBackendError("invalid_backend_receipt")
 
+    @staticmethod
+    def _driver_capabilities(driver: Any):
+        try:
+            supported_tools = getattr(driver, "supported_tools", None)
+        except Exception as exc:
+            raise BrowserBackendError("invalid_backend_capability") from exc
+        if supported_tools is not None:
+            if (not isinstance(supported_tools, (set, frozenset))
+                    or any(type(item) is not str for item in supported_tools)):
+                raise BrowserBackendError("invalid_backend_capability")
+        return supported_tools
+
+    @staticmethod
+    def _driver_method(driver: Any, tool: str):
+        supported_tools = LocalBrowserBackend._driver_capabilities(driver)
+        if supported_tools is not None and tool not in supported_tools:
+            raise BrowserBackendError("unsupported_tool")
+        method_name = {
+            "browser.open": "open",
+            "browser.navigate": "navigate",
+            "browser.snapshot": "snapshot",
+            "browser.screenshot": "screenshot",
+            "browser.click": "click",
+            "browser.type": "type",
+            "browser.scroll": "scroll",
+            "browser.back": "back",
+            "browser.submit": "submit",
+            "browser.close": "close",
+        }.get(tool)
+        try:
+            method = getattr(driver, method_name, None) if method_name is not None else None
+        except Exception as exc:
+            raise BrowserBackendError("invalid_backend_capability") from exc
+        if not callable(method):
+            raise BrowserBackendError("unsupported_tool")
+        return method
+
+    @staticmethod
+    def _discard_driver(driver: Any):
+        if driver is None:
+            return None
+        try:
+            close = getattr(driver, "close", None)
+            if callable(close):
+                close()
+        except Exception as exc:
+            return exc
+        return None
+
+    @classmethod
+    def _raise_open_failure(cls, driver: Any, cause: Exception) -> None:
+        cleanup_error = cls._discard_driver(driver)
+        if cleanup_error is not None:
+            failure = BrowserCleanupError((cause, cleanup_error))
+            raise BrowserBackendError("backend_failed") from failure
+        raise BrowserBackendError("backend_failed") from cause
+
     def execute(self, tool: str, arguments: dict, *, run_id: str | None = None,
                 approval_id: str | None = None) -> dict:
         try:
@@ -145,16 +196,19 @@ class LocalBrowserBackend:
             driver = None
             try:
                 driver = self.driver_factory()
-                driver.open(args["url"])
+                open_method = self._driver_method(driver, tool)
+            except BrowserBackendError as exc:
+                cleanup_error = self._discard_driver(driver)
+                if cleanup_error is not None:
+                    failure = BrowserCleanupError((exc, cleanup_error))
+                    raise BrowserBackendError(exc.code) from failure
+                raise
             except Exception as exc:
-                close = getattr(driver, "close", None) if driver is not None else None
-                if callable(close):
-                    try:
-                        close()
-                    except Exception as cleanup_exc:
-                        failure = BrowserCleanupError((exc, cleanup_exc))
-                        raise BrowserBackendError("backend_failed") from failure
-                raise BrowserBackendError("backend_failed") from exc
+                self._raise_open_failure(driver, exc)
+            try:
+                open_method(args["url"])
+            except Exception as exc:
+                self._raise_open_failure(driver, exc)
             self._sessions[session_id] = {"driver": driver, "run_id": run_id}
             return {"session_id": session_id, "state": "open", "backend": "cdp_local"}
         entry = self._sessions.get(session_id) if isinstance(session_id, str) else None
@@ -170,21 +224,21 @@ class LocalBrowserBackend:
                 opaque_browser_id(approval_id, "approval")
             except ValueError as exc:
                 raise BrowserBackendError("approval_required") from exc
-            if not callable(getattr(driver, "submit", None)):
-                raise BrowserBackendError("backend_failed")
+        driver_method = self._driver_method(driver, tool)
         try:
-            if tool == "browser.navigate": result = driver.navigate(args["url"])
-            elif tool == "browser.snapshot": result = driver.snapshot()
-            elif tool == "browser.screenshot": result = driver.screenshot()
-            elif tool == "browser.click": result = driver.click(args["selector"])
-            elif tool == "browser.type": result = driver.type(args["selector"], args["text"])
-            elif tool == "browser.scroll": result = driver.scroll(args["delta_y"])
-            elif tool == "browser.back": result = driver.back()
-            elif tool == "browser.submit":
-                with _submit_scope():
-                    result = driver.submit(args["selector"])
+            if tool == "browser.navigate": result = driver_method(args["url"])
+            elif tool in {"browser.snapshot", "browser.screenshot", "browser.back"}:
+                result = driver_method()
+            elif tool in {"browser.click", "browser.submit"}:
+                if tool == "browser.submit":
+                    with _submit_scope():
+                        result = driver_method(args["selector"])
+                else:
+                    result = driver_method(args["selector"])
+            elif tool == "browser.type": result = driver_method(args["selector"], args["text"])
+            elif tool == "browser.scroll": result = driver_method(args["delta_y"])
             elif tool == "browser.close":
-                driver.close()
+                driver_method()
                 self._sessions.pop(session_id, None)
                 return {"session_id": session_id, "state": "closed"}
             else:

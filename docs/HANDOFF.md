@@ -1,5 +1,7 @@
 # agent-fleet — 项目交接与权威现状（2026-08-17）
 
+> Agent 执行、续聊、存储接口与前端能力契约的代码分工见 [Agent 分层架构](agent-capability-architecture.md)。
+
 > 本文档是 push-only 架构的唯一交接入口。HK hub 只接收上报，不反向连接任何机器。
 
 ## 一、项目一句话
@@ -10,14 +12,14 @@ AI agent 舰队观测系统：每台机器运行本地 probe，向 hub `/api/ing
 
 | 部件 | 位置 | 职责 |
 |---|---|---|
-| hub/web.py | hub 进程 | app 工厂、页面路由（fleet/machine 视图）、启动入口 |
-| hub/routes_observe.py | hub 进程 | `/api/ingest`、`/api/status`、`/api/machines/<name>`、`/api/events`、SSE `/api/stream` |
+| hub/web.py + hub/bootstrap.py（编排 hub/composition/*） | hub 进程 | 启动入口与 app 工厂；`create_app` 按步骤组装仓库、服务、路由 |
+| hub/http/observe_routes.py | hub 进程 | `/api/ingest`、`/api/status`、`/api/machines/<name>`、`/api/events`、SSE `/api/stream` |
 | hub/auth.py | hub 进程 | 认证域装饰器（ingest token） |
-| hub/state.py | hub 进程 | JSONL 历史（>5MB 轮转）+ 原子 current 快照 |
-| hub/events.py | hub 进程 | 事件总线 + SSE 队列桥 |
+| hub/infrastructure/state_repository.py | hub 进程 | `JsonlObservationRepository`：JSONL 历史（>5MB 轮转）+ 原子 current 快照 + ingest 回执索引 |
+| hub/infrastructure/event_repository.py + hub/application/event_publisher.py | hub 进程 | `JsonlEventRepository` 事件持久化 + `EventPublisher` 事件总线 / SSE 队列桥 |
 | agent-self-report.py | 每台 agent 机器 | 本地采集并主动 POST |
 | probe_collectors.py | 每台 agent 机器 | Hermes/Claude/Codex/generic 本地采集 |
-| state/ | hub 数据目录 | JSONL 历史 + 原子 current 快照 + events.jsonl |
+| state/ | hub 数据目录 | JSONL 历史 + 原子 current 快照 + ingest 回执索引 + events.jsonl |
 | hosts.yaml | hub 配置 | 展示描述和 stale TTL，不是机器注册门槛 |
 
 ## 三、上报数据
@@ -100,12 +102,12 @@ python3 tools/agent-self-report.py --endpoint https://hub.example.com --name <ma
 | 备份恢复演练清单 | **done（2026-09-11 真切回再切回 `da54e48`）** | ops | 先 `cp -a` LIVE → `bak-20260911-pre-rollback-drill`，tar 覆盖 `bak-20260911-pre-da54e48`（`182e034`），拨测 `/diff`=404；再覆盖回 `da54e48`，`/diff` 无 operator=401。禁止 `ln -sfn`。 | pre-rollback bak |
 | WebSocket | **deferred-with-condition** | eng | 触发=实测 SSE+10s 轮询不够。需单独 spec（auth/proxy/reconnect/origin/downgrade）。无替换计划。 | 保持 SSE |
 | 更多 agent 专用采集器 | **deferred-with-condition** | eng | 触发=具体机器/家族需求。须有界 metadata + 隔离失败 + fixture。不预做。 | 删 collector |
-| Exact capture 生产升级 | **deferred-with-condition** | ops | Hub 侧 `/api/adoptions/<session_id>/capture-exact` 已提供 operator-only 的 Adoption 标签升级与 `capture_exact` 审计；但 probe 侧 adopt bridge 仍固定以 `best_effort` 采集，当前没有把该状态传到 agent/source 的 exact 升级协议。因此 API 返回 `exact` 只代表控制面状态，不能当作 transcript 已变为 exact。触发=补齐受管 source/capability 证明、signed probe-side upgrade、加密/配额/留存/审计核查并完成端到端验收；不随 gate 自动开。 | 不调用 upgrade |
+| Exact capture 生产升级 | **deferred-with-condition** | ops | Hub 侧 `/api/adoptions/<session_id>/capture-exact` 已提供 operator-only 的 Adoption 标签升级与 `capture_exact` 审计；probe 侧 adopt bridge 仍固定以 `best_effort` 采集，没有 signed source-upgrade 协议。2026-10-09 起，只有 ingest token、没有 source-capability 证明的 `exact` 事件会在创建 session 或写入 redacted/raw transcript 前以 `capture_source_unverified` 拒绝；API 的 `exact` 标签仍不表示 transcript 已变为 exact。触发=补齐受管 source/capability 证明、signed probe-side upgrade、加密/配额/留存/审计核查并完成端到端验收；不随 gate 自动开。 | 不调用 upgrade |
 | `agent_profiles` P2 / 密钥下发 | **deferred-with-condition** | eng | 触发=单独安全设计获批。控制面永不下发密钥；Phase 5 只翻本机 `is_current`。 | 保持禁令 |
 | LLM classifier / 自动 terminate | **deferred-with-condition** | eng | 触发=确定性 policy + 审计稳定。classifier 不得成为唯一不可逆控制依据。 | 不接入 |
 | Hermes 结构化 spawn/resume | **deferred-with-condition** | eng | 触发=runtime capability probe 证明。在此之前 Hermes 永久 `unsupported_action`。 | 保持拒绝 |
 | TG/微信直推（`hub/notifier.py`） | **deferred-with-condition** | ops | 现有 stdout→cron 已满足不乱通知。触发=需要 Hermes send_message 且不把 bot token 写入 fleet。 | 保持 print |
-| main 自动部署 | **implemented** | ops | 2026-10-04 用户授权；采用 production 环境、专用受限 SSH key、root-owned receiver 和 systemd 部署事务，保留原 LIVE/数据/gates；失败回滚代码与前端。 | 合入 main 后触发；未完成或失败看部署报告，不把 PR 绿等同上线 |
+| main 自动部署 | **implemented** | ops | 2026-10-04 用户授权；采用 production 环境、专用受限 SSH key、root-owned receiver 和 systemd 部署事务，保留原 LIVE/数据/gates；失败回滚代码与前端。2026-10-09 隔离 Linux overlay 安装器故障注入恢复旧代码、运行态和 Hub 健康；使用 `FLEET_USER=root`，不代表生产 UID 或生产部署验收。 | 合入 main 后触发；未完成或失败看部署报告，不把 PR 绿等同上线 |
 | 远端机常驻 probe/runner | **deferred-with-condition** | ops | 节点已在 `/api/status` 上墙。触发=该机需要常驻 ingest 或 runner。 | 停 cron/LaunchAgent |
 | frontend-v2 替换生产 SPA | **deferred-with-condition** | eng | 触发=独立 frontend release + `--frontend-dir` 拨测获批。当前真相源=`frontend/`。 | 保持 tracked SPA |
 | Hub 拓扑 | **done（2026-09-01）** | ops | 边缘 → Nginx → 容器内 hub `:8790`。LIVE=bind-mount 时禁止 `ln -sfn`。 | bak 目录 tar 覆盖 |
@@ -276,6 +278,33 @@ deploy/package-frontend-release.sh /tmp/agent-fleet-frontend 99.0.0
   （4 条 golden，真实 hub + REAL ControlClient + REAL Supervisor 探针）全部通过，
   完整 `pytest -q` 通过；旧“/api/*”、`/api/v1`、观察 / 会话 / 任务 / runner / SSE
   与前端契约保持不变。
+
+### CoDock-inspired AI 管理扩展（2026-10-11，代码已落在隔离分支）
+
+本轮在既有 Session / Supervisor / platform ledger 上增加生命周期状态、结构化问题卡片、
+会话接力、脱敏 transcript 搜索和用量看板。实现计划：
+[CoDock-inspired AI Management](superpowers/plans/2026-10-11-codock-inspired-ai-management.md)。
+
+- AGENT_FLEET_SESSION_SEARCH_ENABLED 默认关闭；开启前仍需启用 session repository。
+  搜索使用单独的 var/sessions/search.db，只索引持久化脱敏文本。FTS5 或 migration
+  初始化失败会关闭搜索读模型，不影响 session ingest。关闭方式：移除此 gate 或设为
+  0 后重启 Hub。
+- SessionRepository 的 schema v3 扩展生命周期投影和 interaction_requests。
+  初始化降级会让管理投影不可用，并保留原 session/transcript 读写路径；不要删除
+  var/sessions 或 transcript root 进行回滚。
+- 接力路由是 GET/POST /api/sessions/<id>/handoff，创建会检查任务/Supervisor 可用性，
+  新建 task/attempt 并在 task SQLite 中持久化 handoff_receipts。它使用 operator
+  身份，不能用 ingest、runner 或 Supervisor credential。关闭 Supervisor/任务 gate
+  即停止创建；保留 task DB 可让同一 client token 的重试继续得到原回执。
+- 问题回答复用 POST /api/sessions/<id>/messages 和签名的
+  append_user_turn，要求 managed session 与 interactive_questions capability。
+  未受管会话保持 best_effort，不允许回答或创建接力。
+- 搜索路由为 /api/session-search（/api/v1/session-search 为兼容别名）；
+  用量汇总位于 /api/platform/v1/usage 并沿用 operator owner scope。用量 summary
+  migration 失败只关闭新汇总查询，保留既有 usage ledger 和预算结算。
+- API 和 SPA 均为增量扩展。发布顺序为 backend 先于 frontend；关闭 gate 或回滚前端
+  可以撤回新增页面。数据库采用 additive migration，应保留文件以支持幂等重启与回滚。
+  本轮未在生产环境部署或打开搜索 gate。
 
 ## 七、安全红线
 

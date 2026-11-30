@@ -42,6 +42,7 @@ release dependency.
 """
 
 import os
+import hashlib
 import re
 import shutil
 import subprocess
@@ -57,6 +58,8 @@ CLIENT_JS = FRONTEND_DIR / 'assets' / 'api' / 'client.js'
 CONTRACTS_JS = FRONTEND_DIR / 'assets' / 'api' / 'contracts.js'
 SSE_JS = FRONTEND_DIR / 'assets' / 'realtime' / 'sse.js'
 STORE_JS = FRONTEND_DIR / 'assets' / 'state' / 'store.js'
+NAVIGATION_JS = FRONTEND_DIR / 'assets' / 'shell' / 'navigation.js'
+APP_JS = FRONTEND_DIR / 'assets' / 'app.js'
 
 
 # Node-only fixture runner for the pure contract parsers.  Contracts are pure
@@ -224,6 +227,83 @@ if (fixture === 'task_reject') {
   assertModel(() => contracts.parseTaskList({ ok: true, tasks: [{ task_id: 't-1', machine: 'mac', agent_type: 'codex', project: 'p', state: 'queued', requested_by: 'op', created_at: 'c', expires_at: 'e', instruction: 'x' }] }),
     (m) => m.ok === true && m.tasks.length === 1 && m.tasks[0].task_id === 't-1',
     'task_list_parse');
+} else if (fixture === 'session_contracts') {
+  const managed = contracts.parseSession({ session: {
+    machine_id: 'mac', session_id: 'sess_1', managed: true,
+    capture_quality: 'structured', current_state: 'running',
+    state_source: 'supervisor', state_confidence: 'high'
+  }});
+  if (managed.session.current_state === 'running' &&
+      managed.session.state_source === 'supervisor' &&
+      managed.session.state_confidence === 'high') ok('session_state.managed');
+  else fail('session_state.managed', JSON.stringify(managed));
+  const unmanaged = contracts.parseSession({ session: {
+    machine_id: 'mac', session_id: 'sess_2', managed: false,
+    current_state: 'running', state_source: 'supervisor',
+    state_confidence: 'high'
+  }});
+  if (unmanaged.session.current_state === 'unknown' &&
+      unmanaged.session.state_source === 'unknown' &&
+      unmanaged.session.state_confidence === 'low') ok('session_state.unmanaged_degrades');
+  else fail('session_state.unmanaged_degrades', JSON.stringify(unmanaged));
+  const stateEvent = contracts.parseSessionEvents({ events: [{
+    event_id: 'evt_1', session_id: 'sess_1', sequence: 1, cursor: '1',
+    kind: 'agent_state_changed', capture_quality: 'structured',
+    payload: { state: 'waiting_for_user', source: 'hook', confidence: 'medium',
+      reason: 'prompt_required' }
+  }], after_cursor: '0', before_cursor: '1', next_cursor: '8', has_more: false });
+  if (stateEvent.events[0].payload.state === 'waiting_for_user') ok('session_state.event');
+  else fail('session_state.event', JSON.stringify(stateEvent));
+  const request = contracts.parseSessionEvents({ events: [{
+    event_id: 'evt_2', session_id: 'sess_1', sequence: 2, cursor: '2',
+    kind: 'interaction_request', capture_quality: 'structured',
+    payload: { request_id: 'req_1', question_type: 'single', prompt: 'Pick',
+      options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }],
+      allow_custom: true }
+  }], after_cursor: '0', before_cursor: '2', next_cursor: '8', has_more: false });
+  if (request.events[0].payload.options.length === 2 &&
+      request.events[0].payload.allow_custom === true) ok('interaction_request.clean');
+  else fail('interaction_request.clean', JSON.stringify(request));
+  const response = contracts.parseSessionEvents({ events: [{
+    event_id: 'evt_3', session_id: 'sess_1', sequence: 3, cursor: '3',
+    kind: 'interaction_response', capture_quality: 'structured',
+    payload: { request_id: 'req_1', selected: ['a', 'b'], text: 'A and B' }
+  }], after_cursor: '0', before_cursor: '3', next_cursor: '8', has_more: false });
+  if (response.events[0].payload.selected.length === 2) ok('interaction_response.clean');
+  else fail('interaction_response.clean', JSON.stringify(response));
+  assertThrows(() => contracts.parseSessionEvents({ events: [{
+    event_id: 'evt_4', session_id: 'sess_1', sequence: 4, cursor: '4',
+    kind: 'agent_state_changed', payload: {
+      state: 'waiting_for_secret', source: 'hook', confidence: 'high'
+    }
+  }], after_cursor: '0', before_cursor: '4', next_cursor: '8', has_more: false }), 'session_state.rejects_unknown');
+  assertThrows(() => contracts.parseSessionEvents({ events: [{
+    event_id: 'evt_5', session_id: 'sess_1', sequence: 5, cursor: '5',
+    kind: 'interaction_request', payload: {
+      request_id: 'req_2', question_type: 'single', prompt: 'Pick',
+      options: [{ id: 'a', label: 'A' }, { id: 'a', label: 'Again' }]
+    }
+  }], after_cursor: '0', before_cursor: '5', next_cursor: '8', has_more: false }), 'interaction_request.rejects_duplicate');
+  const tooMany = [];
+  for (let i = 0; i < 33; i += 1) tooMany.push({ id: 'option_' + i, label: 'x' });
+  assertThrows(() => contracts.parseSessionEvents({ events: [{
+    event_id: 'evt_6', session_id: 'sess_1', sequence: 6, cursor: '6',
+    kind: 'interaction_request', payload: {
+      request_id: 'req_3', question_type: 'multi', prompt: 'Pick', options: tooMany
+    }
+  }], after_cursor: '0', before_cursor: '6', next_cursor: '8', has_more: false }), 'interaction_request.rejects_limit');
+  assertThrows(() => contracts.parseSessionEvents({ events: [{
+    event_id: 'evt_7', session_id: 'sess_1', sequence: 7, cursor: '7',
+    kind: 'interaction_response', payload: {
+      request_id: 'req_1', text: { raw: 'x' }
+    }
+  }], after_cursor: '0', before_cursor: '7', next_cursor: '8', has_more: false }), 'interaction_response.rejects_raw_object');
+  assertThrows(() => contracts.parseSessionEvents({ events: [{
+    event_id: 'evt_8', session_id: 'sess_1', sequence: 8, cursor: '8',
+    kind: 'interaction_response', payload: {
+      request_id: 'req_1', text: 'ok', unexpected: 'field'
+    }
+  }], after_cursor: '0', before_cursor: '8', next_cursor: '8', has_more: false }), 'interaction_response.rejects_unknown');
 } else if (fixture === 'store_lifecycle') {
   const storeMod = await import(process.env.FLEET_STORE_URL);
   const S = storeMod.FleetStore;
@@ -450,6 +530,90 @@ if (fixture === 'task_reject') {
     ok('sse_poll_fence.stop_aborts_and_resume');
   } else {
     fail('sse_poll_fence.stop_aborts_and_resume', 'aborts=' + aborts + ' calls=' + fetchCalls + ' pend=' + poll._pollPending);
+  }
+} else if (fixture === 'sse_lifetime_ownership') {
+  const {FleetStore} = await import(process.env.FLEET_STORE_URL);
+  const {SseClient} = await import(process.env.FLEET_SSE_URL);
+  const flush = () => new Promise(resolve => setTimeout(resolve,0));
+  globalThis.EventSource = class {
+    constructor() { this.listeners = new Map(); }
+    addEventListener(name, handler) { this.listeners.set(name,handler); }
+    close() {}
+  };
+  const store = new FleetStore(), events = [];
+  const sse = new SseClient(store,{apiBaseUrl:'/api',onEvent:name => events.push(name)});
+  sse.start(); const previous = sse._source;
+  sse.stop(); sse.start();
+  previous.listeners.get('task_update')({data:JSON.stringify({task_id:'old-task',machine:'mac',state:'running',event:'task_leased',ts:30})});
+  if (!store.getState().tasks['old-task'] && !events.length) ok('sse_lifetime.closed_source');
+  else fail('sse_lifetime.closed_source','closed source still publishes task events');
+  sse.stop();
+  const dispatched = [];
+  globalThis.window = {dispatchEvent:event => dispatched.push(event.type)};
+  for (const mode of ['late_status','late_401','late_body']) {
+    const pollStore = new FleetStore(), poll = new SseClient(pollStore,{apiBaseUrl:'/api'});
+    let resolveFetch, resolveBody;
+    globalThis.fetch = () => new Promise(resolve => {resolveFetch = resolve;});
+    poll._pollOnce();
+    if (mode === 'late_body') {
+      resolveFetch({status:200,json:() => new Promise(resolve => {resolveBody = resolve;})});
+      await flush();
+    }
+    poll.stop();
+    let resolveNew;
+    globalThis.fetch = () => new Promise(resolve => {resolveNew = resolve;});
+    poll._pollOnce(); const replacement = poll._pollController;
+    const stale = {updated_at:'old',machines:[{machine:'old-node',online:true}]};
+    if (mode === 'late_body') resolveBody(stale);
+    else resolveFetch({status:mode === 'late_401' ? 401 : 200,json:async () => stale});
+    await flush(); await flush();
+    if (!pollStore.getState().status && !dispatched.length && poll._pollController === replacement && !replacement.signal.aborted) ok('sse_lifetime.' + mode);
+    else fail('sse_lifetime.' + mode,'stopped poll changed state, authentication or replacement ownership');
+    resolveNew({status:200,json:async () => ({updated_at:'fresh',machines:[]})});
+    await flush(); await flush();
+    if (pollStore.getState().status?.updated_at === 'fresh') ok('sse_lifetime.' + mode + '.replacement');
+    else fail('sse_lifetime.' + mode + '.replacement','replacement status did not publish');
+    poll.stop();
+  }
+  delete globalThis.window;
+} else if (fixture === 'sse_poll_auth') {
+  // 降级轮询收到 401 时必须与 api/client.js 一样触发统一登录守卫，并停止轮询。
+  const storeMod = await import(process.env.FLEET_STORE_URL);
+  const sseMod = await import(process.env.FLEET_SSE_URL);
+  const dispatched = [];
+  globalThis.window = { dispatchEvent: function (event) { dispatched.push(event.type); return true; } };
+  const poll = new sseMod.SseClient(new (storeMod.FleetStore)(), { apiBaseUrl: '/api' });
+  let fetchCalls = 0;
+  globalThis.fetch = function () {
+    fetchCalls += 1;
+    return Promise.resolve({ status: 401, json: function () { return Promise.resolve({ ok: false, error: 'unauthenticated' }); } });
+  };
+  poll._startPoll();
+  poll._pollOnce();
+  await new Promise((r) => setTimeout(r, 20));
+  if (dispatched.length === 1 && dispatched[0] === 'fleet-auth-required') ok('sse_poll_auth.dispatches_auth_required');
+  else fail('sse_poll_auth.dispatches_auth_required', 'events=' + dispatched.join(','));
+  if (poll._pollTimer === null && poll._pollPending === false && fetchCalls === 1) ok('sse_poll_auth.stops_polling');
+  else fail('sse_poll_auth.stops_polling', 'timer=' + Boolean(poll._pollTimer) + ' pend=' + poll._pollPending + ' calls=' + fetchCalls);
+  poll.stop();
+  delete globalThis.window;
+} else if (fixture === 'account_pages') {
+  // 点击导航与登录后守卫共用同一份普通账号允许页面清单。
+  const nav = await import(process.env.FLEET_NAVIGATION_URL);
+  const user = { id: 'u', role: 'user' };
+  const admin = { id: 'a', role: 'admin' };
+  const expected = ['assistant', 'settings', 'usage', 'muse'];
+  if (JSON.stringify(Array.from(nav.ACCOUNT_PAGES)) === JSON.stringify(expected) && Object.isFrozen(nav.ACCOUNT_PAGES)) ok('account_pages.list');
+  else fail('account_pages.list', JSON.stringify(nav.ACCOUNT_PAGES));
+  for (const page of expected) {
+    if (nav.isPageAllowedForAccount(page, user)) ok('account_pages.user_allows_' + page);
+    else fail('account_pages.user_allows_' + page, 'denied');
+  }
+  for (const page of ['fleet', 'monitoring', 'machine', 'task', 'session', 'session-search', 'invalid']) {
+    if (!nav.isPageAllowedForAccount(page, user)) ok('account_pages.user_denies_' + page);
+    else fail('account_pages.user_denies_' + page, 'allowed');
+    if (nav.isPageAllowedForAccount(page, admin) && nav.isPageAllowedForAccount(page, null)) ok('account_pages.admin_allows_' + page);
+    else fail('account_pages.admin_allows_' + page, 'denied');
   }
 } else if (fixture === 'sse_reconnect') {
   const storeMod = await import(process.env.FLEET_STORE_URL);
@@ -701,6 +865,18 @@ class StaticFrontendTests(unittest.TestCase):
         self.assertIn('<meta charset="utf-8">', source)
         self.assertIn('<meta name="viewport"', source)
 
+    def test_canonical_mango_brand_assets_are_fingerprinted_and_verified(self):
+        source = INDEX_HTML.read_text()
+        logo = FRONTEND_DIR / 'assets' / 'brand' / 'mango-ddf462d0.png'
+        favicon = FRONTEND_DIR / 'assets' / 'brand' / 'mango-cdd3ec60.ico'
+        self.assertIn('class="brand-logo"', source)
+        self.assertIn('/assets/brand/mango-ddf462d0.png', source)
+        self.assertIn('/assets/brand/mango-cdd3ec60.ico', source)
+        self.assertEqual(hashlib.md5(logo.read_bytes()).hexdigest(),
+                         'ddf462d0256bb6af05032b1aaca63440')
+        self.assertEqual(hashlib.md5(favicon.read_bytes()).hexdigest(),
+                         'cdd3ec60deb3e534592285102d9f46a4')
+
 
 class RouteHelperContractTests(unittest.TestCase):
     """Task 12 route helpers: apiPath / pagePath encode segments safely."""
@@ -741,10 +917,27 @@ class ApiClientSourceTests(unittest.TestCase):
 
     def test_views_are_not_allowed_to_call_fetch_directly(self):
         views_dir = FRONTEND_DIR / 'assets' / 'views'
-        if not views_dir.is_dir():
-            self.skipTest('frontend/assets/views not yet present (Task 15)')
-        for path in views_dir.glob('*.js'):
-            self.assertNotIn('fetch(', path.read_text())
+        checked = sorted(views_dir.rglob('*.js'))
+        # Subdirectories (views/assistant/, views/muse/) are views too.
+        self.assertTrue(any(p.parent != views_dir for p in checked))
+        offenders = [p.relative_to(REPO_ROOT).as_posix() for p in checked
+                     if re.search(r'\bfetch\s*\(', p.read_text())]
+        self.assertEqual(offenders, [])
+
+    def test_only_api_client_and_sse_fallback_call_fetch(self):
+        # The SSE poll fallback keeps its own abortable fetch but mirrors the
+        # client's 401 handling (see sse_poll_auth fixture).
+        assets = FRONTEND_DIR / 'assets'
+        callers = sorted(p.relative_to(assets).as_posix() for p in assets.rglob('*.js')
+                         if 'vendor' not in p.relative_to(assets).parts
+                         and re.search(r'(?<![\w.])fetch\s*\(', p.read_text()))
+        self.assertEqual(callers, ['api/client.js', 'realtime/sse.js'])
+
+    def test_account_page_allow_list_is_shared(self):
+        source = APP_JS.read_text()
+        self.assertEqual(source.count('isPageAllowedForAccount('), 2)
+        self.assertNotIn("['assistant', 'account'", source)
+        self.assertNotIn('["assistant", "account"', source)
 
     def test_client_owns_all_api_paths(self):
         source = CLIENT_JS.read_text()
@@ -835,6 +1028,11 @@ class ApiClientContractFixtureTests(unittest.TestCase):
                          'node unavailable; skipping JS fixture')
     def test_status_events_sse_parsers_validate_synthetic_payloads(self):
         self._run_fixture('misc')
+
+    @unittest.skipUnless(shutil.which('node'),
+                         'node unavailable; skipping JS fixture')
+    def test_session_state_and_interaction_contracts(self):
+        self._run_fixture('session_contracts')
 
     @unittest.skipUnless(shutil.which('node'),
                          'node unavailable; skipping JS fixture')
@@ -1036,6 +1234,23 @@ class SseBoundaryFixtureTests(unittest.TestCase):
         # 复位计数、stop()/显式 start() 清除孤儿计时器、陈旧源回调 no-op。
         self._run_fixture('sse_reconnect_bound', 'sse')
 
+    @unittest.skipUnless(shutil.which('node'),
+                         'node unavailable; skipping JS fixture')
+    def test_sse_poll_auth_fixture(self):
+        # 降级轮询 401：触发 fleet-auth-required 并停止轮询（与 api/client 一致）。
+        self._run_fixture('sse_poll_auth', 'sse')
+
+    @unittest.skipUnless(shutil.which('node'),
+                         'node unavailable; skipping JS fixture')
+    def test_sse_lifetime_ownership_fixture(self):
+        self._run_fixture('sse_lifetime_ownership', 'sse')
+
+    @unittest.skipUnless(shutil.which('node'),
+                         'node unavailable; skipping JS fixture')
+    def test_account_pages_fixture(self):
+        # 普通账号允许页面（含用量看板）只有一份清单，点击与直达行为一致。
+        self._run_fixture('account_pages', 'navigation')
+
     def _run_fixture(self, fixture_name, kind):
         # kind 用于区分 fixture 用途；store/sse/两者皆有时都注入全部 URL，
         # 以便 fixture 按需 import 而无需额外 plumbing。
@@ -1043,6 +1258,7 @@ class SseBoundaryFixtureTests(unittest.TestCase):
         env['FLEET_CONTRACTS_URL'] = CONTRACTS_JS.resolve().as_uri()
         env['FLEET_STORE_URL'] = STORE_JS.resolve().as_uri()
         env['FLEET_SSE_URL'] = SSE_JS.resolve().as_uri()
+        env['FLEET_NAVIGATION_URL'] = NAVIGATION_JS.resolve().as_uri()
         env['FLEET_FIXTURE'] = fixture_name
         proc = subprocess.run(
             [self.NODE, '--input-type=module', '-e', NODE_FIXTURE_RUNNER],
@@ -1105,20 +1321,21 @@ class ViewBoundaryTests(unittest.TestCase):
     def test_views_encode_page_navigation_with_page_path(self):
         fleet = (FRONTEND_DIR / 'assets' / 'views' / 'fleet.js').read_text()
         machine = (FRONTEND_DIR / 'assets' / 'views' / 'machine.js').read_text()
-        # 机器导航必须用编码的 pagePath("machine", name)
-        self.assertIn("pagePath('machine', name)", fleet)
+        # 总览节点详情和设置入口必须使用编码后的内部路由。
+        self.assertIn("pagePath('machine', machine.machine)", fleet)
         self.assertIn("import { pagePath } from '../routes.js'", fleet)
         # 任务导航用 pagePath("task", taskId)
         self.assertIn("pagePath('task', task.task_id)", machine)
         self.assertIn("pagePath('session', task.session_id)", machine)
-        self.assertIn("import { pagePath } from '../routes.js'", machine)
+        self.assertIn("import { pagePath, navigatePage, uiIcon } from '../routes.js'", machine)
         for source in (fleet, machine):
             self.assertIn('setAttribute', source)
 
-    def test_fleet_dispatch_link_targets_create_form_anchor(self):
+    def test_fleet_overview_keeps_node_management_without_duplicate_task_actions(self):
         fleet = (FRONTEND_DIR / 'assets' / 'views' / 'fleet.js').read_text()
-        self.assertIn("pagePath('machine', name) + '#task-create-form'", fleet)
-        self.assertIn('下发任务', fleet)
+        self.assertIn("pagePath('machine', machine.machine)", fleet)
+        self.assertIn("'/settings/nodes'", fleet)
+        self.assertNotIn('下发任务', fleet)
 
     def test_metric_bars_do_not_invent_four_core_load_percent(self):
         fleet = (FRONTEND_DIR / 'assets' / 'views' / 'fleet.js').read_text()
@@ -1129,10 +1346,9 @@ class ViewBoundaryTests(unittest.TestCase):
         self.assertNotIn('function loadPct', fleet)
         self.assertNotIn("appendMetricBar(card, '负载'", fleet)
         self.assertNotIn("appendMetricBar(host, '负载'", machine)
-        self.assertIn("statItem('负载', sys.load)", fleet)
+        self.assertIn("'负载 ' + fmtValue(load)", fleet)
         self.assertIn("kv('负载', fmtValue(sys.load))", machine)
-        self.assertIn("appendMetricBar(card, '内存'", fleet)
-        self.assertIn("appendMetricBar(card, '磁盘'", fleet)
+        self.assertNotIn('appendMetricBar', fleet)
         self.assertIn("appendMetricBar(host, '内存'", machine)
         self.assertIn("appendMetricBar(host, '磁盘'", machine)
 
@@ -1229,8 +1445,9 @@ class Task15ReviewFixTests(unittest.TestCase):
             self.assertNotEqual(promise, -1, 'missing async request chain')
             self.assertLess(init, promise,
                             'render() 必须在异步请求前调用，loading 才先绘制')
-        # machine: 订阅回调也是 render（SSE 增量重绘）
-        self.assertIn('store.subscribe(function () {', machine)
+        # machine: SSE 增量通知绑定到可暂停/恢复的 render 订阅。
+        self.assertIn('function onStoreChange() { render(); }', machine)
+        self.assertIn('store.subscribe(onStoreChange)', machine)
 
     def test_views_fence_teardown_against_late_async_callbacks(self):
         machine = self.MACHINE_JS.read_text()
@@ -1398,7 +1615,7 @@ class AgentTypesDynamicDropdownTests(unittest.TestCase):
         source = self.MACHINE_JS.read_text()
         # 内置兜底清单存在且含全部四个注册表 family（值 ⊆ EXECUTABLE_AGENT_TYPES）
         self.assertIn('FALLBACK_AGENT_TYPES', source)
-        for family in ('codex', 'claude_code', 'hermes', 'pi', 'zcode'):
+        for family in ('codex', 'claude_code', 'hermes', 'pi', 'zcode', 'agy'):
             self.assertIn(f"'{family}'", source)
         # 填充必须经由助手（去重 + 非 innerHTML），异步覆盖以 isActive 护栏
         self.assertIn('fillAgentSelect(select, FALLBACK_AGENT_TYPES)', source)
@@ -1534,7 +1751,9 @@ class TaskViewBoundaryTests(unittest.TestCase):
         self.assertIn('var disposed', source)
         self.assertIn('if (disposed) {', source)
         self.assertIn('disposed = true', source)
-        self.assertIn('return function teardown', source)
+        self.assertIn('function teardown()', source)
+        self.assertIn('teardown.suspend', source)
+        self.assertIn('teardown.resume', source)
 
     def test_task_view_keeps_bounded_diff_and_log_output(self):
         source = self.TASK_JS.read_text()

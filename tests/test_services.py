@@ -200,6 +200,7 @@ class FakeObservationRepository:
     def __init__(self, current=None) -> None:
         self._store = {}
         self.current = None
+        self._txn_lock = threading.RLock()
         for machine, snapshot in (current or {}).items():
             self._store[machine] = dict(snapshot)
 
@@ -210,6 +211,9 @@ class FakeObservationRepository:
     def read_current(self, machine):
         snapshot = self._store.get(machine)
         return dict(snapshot) if snapshot else None
+
+    def machine_transaction(self, machine):
+        return self._txn_lock
 
     def read_history(self, machine, limit=50):
         snapshot = self._store.get(machine)
@@ -354,6 +358,9 @@ class FakeTaskRepository:
         self.heartbeat_called = None
         self.completed = None
 
+    def find_task_submission(self, **request):
+        return None
+
     def create_task(self, *, machine, agent_type, project, instruction,
                     requested_by, client_token=None, **extra):
         row = {
@@ -379,13 +386,13 @@ class FakeTaskRepository:
             return None
         return dict(self.lease)
 
-    def heartbeat(self, *, attempt_id, nonce, extend_s=300, now=None):
+    def heartbeat(self, *, attempt_id, nonce, machine=None, extend_s=300, now=None):
         self.heartbeat_calls = (attempt_id, nonce)
         return {"task_id": attempt_id, "lease_expires_at": "2026-08-22T00:05:00Z"}
 
     def complete_task(self, *, attempt_id, nonce, exit_code, log_summary,
                       diff_stat, duration_s, now=None, files=None,
-                      diff_patch=None, test_summary=None):
+                      diff_patch=None, test_summary=None, machine=None):
         self.completed = (attempt_id, nonce, exit_code)
         self.completed_files = files
         self.completed_patch = diff_patch
@@ -559,7 +566,7 @@ class TaskServiceTests(unittest.TestCase):
                      "attempt_id": "att-bound"}
 
         class FakeSessionRepo:
-            def list_sessions(self, machine_id=None, limit=1000):
+            def sessions_for_attempts(self, machine_id, attempt_ids):
                 return [{
                     "session_id": "sess_bound_1",
                     "machine_id": machine_id,
@@ -581,7 +588,7 @@ class TaskServiceTests(unittest.TestCase):
                      "attempt_id": "att-other"}
 
         class FakeSessionRepo:
-            def list_sessions(self, machine_id=None, limit=1000):
+            def sessions_for_attempts(self, machine_id, attempt_ids):
                 return [{
                     "session_id": "sess_bound_1",
                     "machine_id": machine_id,
@@ -726,21 +733,63 @@ class ReconciliationServiceTests(unittest.TestCase):
         self.assertEqual(service.reconcile_leases(), ["t-1"])
         self.assertEqual(calls, [7.0, 7.0])
 
+    def test_expire_task_leases_publisher_failure_is_logged(self):
+        from hub.application.reconciliation_service import ReconciliationService
+
+        class BrokenPublisher(FakePublisher):
+            def emit(self, *args, **kwargs):
+                raise RuntimeError("secret publisher detail")
+
+        repo = FakeTaskRepository()
+        repo.expire_leases = lambda now=None: ["t-1"]
+        with self.assertLogs("hub.application.reconciliation_service", level="WARNING") as logs:
+            self._service(repo=repo, publisher=BrokenPublisher()).expire_task_leases()
+        joined = " ".join(logs.output)
+        self.assertIn("reconciliation_event_publish_failed", joined)
+        self.assertIn("RuntimeError", joined)
+        self.assertNotIn("secret publisher detail", joined)
+
 
 class ReconciliationDaemonTests(unittest.TestCase):
+    def test_reconciliation_callback_failure_is_logged_with_bounded_context(self):
+        from hub.application.reconciliation_service import start_reconciliation
+
+        stop = threading.Event()
+
+        def cb():
+            stop.set()
+            raise RuntimeError("secret callback detail")
+
+        with self.assertLogs("hub.application.reconciliation_service", level="WARNING") as logs:
+            # Short interval, generous bounded wait: completion is event-driven,
+            # not a race between a 1s tick and a 3s wall-clock deadline.
+            start_reconciliation(cb, stop_event=stop, interval_s=0.01)
+            deadline = time.monotonic() + 30.0
+            while not logs.output and time.monotonic() < deadline:
+                time.sleep(0.01)
+
+        joined = " ".join(logs.output)
+        self.assertIn("reconciliation_callback_failed", joined)
+        self.assertIn("RuntimeError", joined)
+        self.assertNotIn("secret callback detail", joined)
+
     def test_start_reconciliation_invokes_callback_until_stopped(self):
         from hub.application.reconciliation_service import start_reconciliation
         calls = []
 
+        called = threading.Event()
+
         def cb():
             calls.append(1)
+            if len(calls) >= 2:
+                called.set()
 
-        stop = start_reconciliation(cb, interval_s=1)
-        deadline = time.monotonic() + 3.0
-        while len(calls) < 1 and time.monotonic() < deadline:
-            time.sleep(0.02)
-        stop.set()
-        self.assertGreaterEqual(len(calls), 1)
+        stop = start_reconciliation(cb, interval_s=0.01)
+        try:
+            self.assertTrue(called.wait(30), "callback was not invoked repeatedly")
+        finally:
+            stop.set()
+        self.assertGreaterEqual(len(calls), 2)
 
     def test_start_reconciliation_respects_injected_stop_event(self):
         from hub.application.reconciliation_service import start_reconciliation
@@ -761,15 +810,19 @@ class ReconciliationDaemonTests(unittest.TestCase):
         from hub.application.reconciliation_service import start_lease_reconciler
         calls = []
 
+        called = threading.Event()
+
         def cb():
             calls.append("lease")
+            if len(calls) >= 2:
+                called.set()
 
-        stop = start_lease_reconciler(cb, interval_s=1)
-        deadline = time.monotonic() + 3.0
-        while len(calls) < 1 and time.monotonic() < deadline:
-            time.sleep(0.02)
-        stop.set()
-        self.assertGreaterEqual(len(calls), 1)
+        stop = start_lease_reconciler(cb, interval_s=0.01)
+        try:
+            self.assertTrue(called.wait(30), "callback was not invoked repeatedly")
+        finally:
+            stop.set()
+        self.assertGreaterEqual(len(calls), 2)
 
 
 

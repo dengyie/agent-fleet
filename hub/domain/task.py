@@ -12,7 +12,7 @@ from typing import Any, Mapping
 
 from agent_profiles import EXECUTABLE_AGENT_TYPES
 from session_schema import is_valid_session_id
-from hub.domain.task_result import MAX_DIFF_PATCH, MAX_TEST_SUMMARY, bound_patch, normalize_test_summary
+from fleet_core.task_result import bound_patch, normalize_test_summary
 
 
 MACHINE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -40,12 +40,33 @@ MAX_CLIENT_TOKEN = 128
 MAX_LOG_SUMMARY = 10240
 MAX_DIFF_STAT = 5120
 
-_TERMINAL_STATES = frozenset(("succeeded", "failed", "cancelled", "expired"))
-_CANCELLABLE_STATES = frozenset(("queued", "leased", "running", "paused"))
-_PAUSABLE_STATES = frozenset(("queued", "leased", "running"))
+# 任务状态机的唯一事实源：SQLite 仓储的状态集合（SQL IN 子句、CHECK）都由这些
+# 有序元组派生，避免仓储与领域谓词各写一份字面量后漂移。
+TASK_STATES = (
+    "queued", "leased", "running", "paused",
+    "succeeded", "failed", "cancelled", "expired",
+)
+TERMINAL_STATES = ("succeeded", "failed", "cancelled", "expired")
+CANCELLABLE_STATES = ("queued", "leased", "running", "paused")
+PAUSABLE_STATES = ("queued", "leased", "running")
+# 持有活跃 lease 的状态：心跳/完成/过期回收只作用于这些状态。
+LEASE_HOLDING_STATES = ("leased", "running")
+
+_TERMINAL_STATES = frozenset(TERMINAL_STATES)
+_CANCELLABLE_STATES = frozenset(CANCELLABLE_STATES)
+_PAUSABLE_STATES = frozenset(PAUSABLE_STATES)
+_LEASE_HOLDING_STATES = frozenset(LEASE_HOLDING_STATES)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
+class TaskStopObservation:
+    task_id: str | None
+    attempt_id: str | None
+    state: str
+    stopped: bool
+
+
+@dataclass
 class DomainError(ValueError):
     """Stable, bounded validation error for an application/HTTP adapter."""
 
@@ -59,6 +80,13 @@ class DomainError(ValueError):
 
 def _invalid(code: str, detail: str) -> DomainError:
     return DomainError(code, detail)
+
+
+class TaskSubmissionConflict(DomainError):
+    """An opaque token cannot return a different actor's or request's task."""
+
+    def __init__(self):
+        super().__init__("idempotency_conflict", "同一提交标识不能用于不同请求")
 
 
 def validate_task_input(
@@ -92,9 +120,12 @@ def validate_task_input(
     if not isinstance(instruction, str) or not (1 <= len(instruction) <= MAX_INSTRUCTION):
         raise _invalid("invalid_instruction", "instruction 长度须为 1-2000 字符")
 
-    raw_token = data.get("client_token") or None
-    if raw_token is not None and not (1 <= len(str(raw_token)) <= MAX_CLIENT_TOKEN):
-        raise _invalid("invalid_client_token", "client_token 长度须为 1-128")
+    raw_token = data.get("client_token")
+    if raw_token is not None and raw_token != "":
+        if not isinstance(raw_token, str) or not (1 <= len(raw_token) <= MAX_CLIENT_TOKEN):
+            raise _invalid("invalid_client_token", "client_token 须为 1-128 字符的字符串")
+    else:
+        raw_token = None
 
     result = {
         "machine": machine,
@@ -102,8 +133,12 @@ def validate_task_input(
         "project": project,
         "instruction": instruction,
     }
+    provider_account_id = validate_provider_account_binding(
+        agent_type, data.get("provider_account_id"))
+    if provider_account_id is not None:
+        result["provider_account_id"] = provider_account_id
     if raw_token is not None:
-        result["client_token"] = str(raw_token)
+        result["client_token"] = raw_token
     confirm = data.get("confirm")
     if confirm is True or confirm == "true" or confirm == 1:
         result["confirm"] = True
@@ -112,6 +147,35 @@ def validate_task_input(
     else:
         raise _invalid("invalid_confirm", "confirm 必须是布尔值")
     return result
+
+
+def validate_provider_account_binding(agent_type, value):
+    """An explicit account is AGY-only; absent bindings preserve legacy tasks."""
+    if value is None:
+        return None
+    from fleet_core.provider_accounts import account_id
+    try:
+        if agent_type != "agy":
+            raise ValueError("invalid_provider_account")
+        return account_id(value)
+    except (ValueError, TypeError):
+        raise _invalid("invalid_provider_account", "提供商账号绑定无效") from None
+
+
+def validate_task_replay(
+    task: Mapping[str, Any], request: Mapping[str, Any], *, original_confirm: bool,
+) -> None:
+    """A submission token binds the actor and immutable execution request.
+
+    Confirmation is the original gate requirement, not its current decision.
+    The generic error must not disclose the task or actor that owns a token.
+    Storage adapters supply this evidence inside the same read/write snapshot.
+    """
+    fields = ("requested_by", "machine", "agent_type", "project", "instruction")
+    if (any(task[key] != request[key] for key in fields)
+            or dict(task).get("provider_account_id") != request.get("provider_account_id")
+            or original_confirm != bool(request.get("confirm"))):
+        raise TaskSubmissionConflict()
 
 
 def _bounded_text(value: Any, limit: int):
@@ -159,6 +223,9 @@ def public_task(task: Mapping[str, Any], with_result: bool = False) -> dict[str,
     if not isinstance(task, Mapping):
         return {}
     out = {key: task[key] for key in TASK_FIELDS if key in task}
+    account = task.get("provider_account_id")
+    if isinstance(account, str) and re.fullmatch(r"pa_[a-f0-9]{32}", account):
+        out["provider_account_id"] = account
     session_id = task.get("session_id")
     if isinstance(session_id, str) and is_valid_session_id(session_id):
         out["session_id"] = session_id
@@ -188,3 +255,7 @@ def can_pause(state: str) -> bool:
 
 def can_continue(state: str) -> bool:
     return state == "paused"
+
+
+def holds_lease(state: str) -> bool:
+    return state in _LEASE_HOLDING_STATES

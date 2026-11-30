@@ -1,12 +1,12 @@
 from hub.bootstrap import create_app
 from hub.config import FleetConfig
-from tools.platform.assistant_worker import AssistantWorker, PersistentAssistantWorker
-from tools.platform.backends.directory import DirectoryBackend
-from tools.platform.providers.compatible import DeterministicProvider
-from tools.platform.runtime.base import RuntimeLimits
-from tools.platform.runtime.native import NativeAssistantRuntime
-from tools.platform.resource_lease import ResourceLeaseManager
-from tools.platform.tool_broker import ToolBroker
+from hub.platform.assistant_worker import AssistantWorker, PersistentAssistantWorker
+from fleet_core.backends.directory import DirectoryBackend
+from hub.platform.providers.compatible import DeterministicProvider
+from hub.platform.runtime.base import RuntimeLimits
+from hub.platform.runtime.native import NativeAssistantRuntime
+from hub.platform.resource_lease import ResourceLeaseManager
+from hub.platform.tool_broker import ToolBroker
 
 
 def test_native_runtime_performs_one_tool_then_final_response(tmp_path):
@@ -24,7 +24,7 @@ def test_native_runtime_performs_one_tool_then_final_response(tmp_path):
 def test_runtime_enforces_step_budget(tmp_path):
     class EndlessProvider:
         def complete(self, messages, tools, *, request_observer=None):
-            from tools.platform.providers.base import ModelResponse
+            from hub.platform.providers.base import ModelResponse
             return ModelResponse(kind="tool_call", tool="workspace.list", arguments={})
     backend = DirectoryBackend(tmp_path / "workspace")
     leases = ResourceLeaseManager()
@@ -42,7 +42,7 @@ def test_runtime_preserves_structured_tool_call_context_for_next_model_step(tmp_
 
         def complete(self, messages, tools, *, request_observer=None):
             self.calls.append(messages)
-            from tools.platform.providers.base import ModelResponse
+            from hub.platform.providers.base import ModelResponse
             if len(self.calls) == 1:
                 return ModelResponse(
                     kind="tool_call", tool="workspace.list", arguments={},
@@ -62,6 +62,165 @@ def test_runtime_preserves_structured_tool_call_context_for_next_model_step(tmp_
     assert provider.calls[1][-1]["role"] == "tool"
     assert provider.calls[1][-1]["tool_call_id"] == "call-1"
 
+def test_assistant_conversation_tools_are_owner_scoped_and_lease_checked(tmp_path):
+    app = create_app(FleetConfig.from_root(
+        tmp_path, ingest_token="x", dev_operator="owner@example.test",
+        platform_enabled=True,
+    ))
+    service = app.extensions["fleet"]["services"]["conversations"]
+    repository = app.extensions["fleet"]["platform_repository"]
+    own = repository.create_conversation(
+        "owner@example.test", "conv-own", title="Mine", workspace_id=None,
+    )
+    repository.create_conversation(
+        "other@example.test", "conv-other", title="Private", workspace_id=None,
+    )
+    leases = ResourceLeaseManager()
+    lease = leases.acquire("workspace-1", "owner@example.test")
+    broker = ToolBroker(
+        DirectoryBackend(tmp_path / "workspace"), leases,
+        resource_id="workspace-1", conversation_service=service,
+    )
+
+    available = {item["name"] for item in ToolBroker.tool_definitions()}
+    assert (ToolBroker.CONVERSATION_TOOLS - {"conversation.delete"}) <= available
+    assert "conversation.delete" not in available
+    assert "service.request_action" not in available
+    listing = broker.execute(
+        command_id="call-list", tool="conversation.list", arguments={},
+        owner_id="owner@example.test", epoch=lease["epoch"],
+    )
+    assert listing.state == "succeeded"
+    assert [item["conversation_id"] for item in listing.result["conversations"]] == ["conv-own"]
+    assert "owner_id" not in str(listing.result)
+
+    denied = broker.execute(
+        command_id="call-foreign", tool="conversation.rename",
+        arguments={"conversation_id": "conv-other", "title": "Hijack"},
+        owner_id="owner@example.test", epoch=lease["epoch"],
+    )
+    assert denied.state == "failed"
+    assert denied.error_code == "conversation_not_found"
+    assert repository.get_conversation("other@example.test", "conv-other")["title"] == "Private"
+
+    stale = broker.execute(
+        command_id="call-stale", tool="conversation.rename",
+        arguments={"conversation_id": "conv-own", "title": "No change"},
+        owner_id="owner@example.test", epoch=lease["epoch"] + 1,
+    )
+    assert stale.error_code == "lease_mismatch"
+    assert repository.get_conversation("owner@example.test", "conv-own")["title"] == "Mine"
+
+    renamed = broker.execute(
+        command_id="call-rename", tool="conversation.rename",
+        arguments={"conversation_id": own["conversation_id"], "title": "Renamed by assistant"},
+        owner_id="owner@example.test", epoch=lease["epoch"],
+    )
+    assert renamed.state == "succeeded"
+    assert renamed.result["title"] == "Renamed by assistant"
+    archived = broker.execute(
+        command_id="call-archive", tool="conversation.archive",
+        arguments={"conversation_id": "conv-own"},
+        owner_id="owner@example.test", epoch=lease["epoch"],
+    )
+    assert archived.result["archived"] is True
+    assert "owner_id" not in str(archived.result)
+    deleted = broker.execute(
+        command_id="call-delete", tool="conversation.delete",
+        arguments={"conversation_id": "conv-own"},
+        owner_id="owner@example.test", epoch=lease["epoch"],
+    )
+    assert deleted.state == "failed"
+    assert deleted.error_code == "unknown_tool"
+    assert repository.get_conversation("owner@example.test", "conv-own") is not None
+
+def test_assistant_service_action_tool_is_gate_and_approval_bounded():
+    tool_names = {item["name"] for item in ToolBroker.tool_definitions()}
+    assert "service.request_action" not in tool_names
+    enabled_names = {item["name"] for item in ToolBroker.tool_definitions(service_actions_enabled=True)}
+    assert "service.request_action" in enabled_names
+    definition = next(item for item in ToolBroker.tool_definitions(service_actions_enabled=True)
+                     if item["name"] == "service.request_action")
+    assert definition["parameters"]["properties"]["action"]["enum"] == ["inspect", "restart"]
+    assert "approval grant" in definition["description"]
+
+def test_assistant_platform_tools_read_safe_catalog_and_use_revision_guard(tmp_path):
+    app = create_app(FleetConfig.from_root(
+        tmp_path, ingest_token="x", dev_operator="owner@example.test",
+        platform_enabled=True,
+    ))
+    repository = app.extensions["fleet"]["platform_repository"]
+    defaults = app.extensions["fleet"]["services"]["platform_defaults"]
+    repository.upsert_model("owner@example.test", {
+        "profile_id": "assistant-model", "provider": "compatible", "model": "safe",
+        "secret_ref": "env://PRIVATE_MODEL_KEY",
+    })
+    repository.upsert_workspace("owner@example.test", {
+        "workspace_id": "assistant-workspace", "name": "Assistant Workspace",
+        "root_path": str(tmp_path / "private-path"),
+    })
+    repository.upsert_node("owner@example.test", {"node_id": "assistant-node"})
+    leases = ResourceLeaseManager()
+    lease = leases.acquire("workspace-1", "owner@example.test")
+    broker = ToolBroker(
+        DirectoryBackend(tmp_path / "workspace"), leases,
+        resource_id="workspace-1", defaults_service=defaults,
+    )
+
+    listed = broker.execute(
+        command_id="defaults-read", tool="platform.get_defaults", arguments={},
+        owner_id="owner@example.test", epoch=lease["epoch"],
+    )
+    assert listed.state == "succeeded"
+    assert "PRIVATE_MODEL_KEY" not in str(listed.result)
+    assert str(tmp_path / "private-path") not in str(listed.result)
+    assert "owner_id" not in str(listed.result)
+
+    payload = {
+        "expected_revision": 0,
+        "model_profile_id": "assistant-model",
+        "workspace_id": "assistant-workspace",
+        "execution_node_id": "assistant-node",
+    }
+    updated = broker.execute(
+        command_id="defaults-write", tool="platform.update_defaults", arguments=payload,
+        owner_id="owner@example.test", epoch=lease["epoch"],
+    )
+    assert updated.state == "succeeded"
+    assert updated.result["defaults"]["revision"] == 1
+    stale = broker.execute(
+        command_id="defaults-stale", tool="platform.update_defaults", arguments=payload,
+        owner_id="owner@example.test", epoch=lease["epoch"],
+    )
+    assert stale.state == "failed"
+    assert stale.error_code == "revision_conflict"
+    assert repository.get_defaults("owner@example.test")["revision"] == 1
+
+def test_assistant_service_action_is_sent_through_configured_approval_service(tmp_path):
+    class ServiceActions:
+        def __init__(self):
+            self.calls = []
+
+        def request(self, owner_id, service_id, action, *, idempotency_key):
+            self.calls.append((owner_id, service_id, action, idempotency_key))
+            return {"ok": True, "approval_required": action == "restart", "grant": {"state": "pending"}}
+
+    actions = ServiceActions()
+    leases = ResourceLeaseManager()
+    lease = leases.acquire("workspace-1", "owner@example.test")
+    broker = ToolBroker(
+        DirectoryBackend(tmp_path / "workspace"), leases,
+        resource_id="workspace-1", service_actions=actions,
+    )
+    result = broker.execute(
+        command_id="run-1:step:2", tool="service.request_action",
+        arguments={"service_id": "service-a", "action": "restart"},
+        owner_id="owner@example.test", epoch=lease["epoch"],
+    )
+    assert result.state == "succeeded"
+    assert result.result["approval_required"] is True
+    assert actions.calls == [("owner@example.test", "service-a", "restart", "run-1:step:2")]
+
 
 def test_worker_emits_bounded_run_events(tmp_path):
     backend = DirectoryBackend(tmp_path / "workspace")
@@ -72,7 +231,7 @@ def test_worker_emits_bounded_run_events(tmp_path):
     worker = AssistantWorker(NativeAssistantRuntime(DeterministicProvider(), broker), lambda kind, payload: events.append((kind, payload)))
     result = worker.execute(run_id="run-1", owner_id="run-1", epoch=lease["epoch"], messages=[], tools=[])
     assert result.state == "succeeded"
-    assert [kind for kind, _ in events] == ["run_started", "provider_request_started", "provider_request_finished", "tool_call", "tool_result", "provider_request_started", "provider_request_finished", "run_finished"]
+    assert [kind for kind, _ in events] == ["run_started", "provider_request_started", "provider_request_finished", "assistant_response", "tool_call", "tool_result", "provider_request_started", "provider_request_finished", "assistant_response", "run_finished"]
 
 
 def test_persistent_worker_updates_run_and_journals_events(tmp_path):
@@ -92,7 +251,7 @@ def test_persistent_worker_updates_run_and_journals_events(tmp_path):
     assert result.state == "succeeded"
     assert client.get(f"/api/platform/v1/runs/{run['run_id']}").get_json()["state"] == "succeeded"
     events = client.get(f"/api/platform/v1/runs/{run['run_id']}/events").get_json()["events"]
-    assert [event["kind"] for event in events] == ["run_started", "provider_request_started", "provider_request_finished", "tool_call", "tool_result", "provider_request_started", "provider_request_finished", "run_finished"]
+    assert [event["kind"] for event in events] == ["run_started", "provider_request_started", "provider_request_finished", "assistant_response", "tool_call", "tool_result", "provider_request_started", "provider_request_finished", "assistant_response", "run_finished"]
 
 
 def test_run_events_are_private_cursorable_and_owner_scoped(tmp_path):
@@ -108,3 +267,35 @@ def test_run_events_are_private_cursorable_and_owner_scoped(tmp_path):
     payload = response.get_json()
     assert [event["sequence"] for event in payload["events"]] == [1, 2]
     assert client.get(f"/api/platform/v1/runs/{run['run_id']}/events?after=1").get_json()["events"][0]["sequence"] == 2
+
+
+def test_default_assistant_continues_beyond_twenty_steps_and_sixty_thousand_tokens(tmp_path):
+    from hub.platform.providers.base import ModelResponse
+    calls = []
+    class Provider:
+        def complete(self, messages, tools, **kwargs):
+            calls.append(1)
+            return ModelResponse(kind='tool_call', tool='workspace.list', arguments={},
+                                 usage={'input_tokens': 3000, 'output_tokens': 10}) if len(calls) <= 25 else ModelResponse(kind='final', text='all done')
+    backend = DirectoryBackend(tmp_path / 'workspace')
+    leases = ResourceLeaseManager()
+    lease = leases.acquire('workspace-1', 'run-1')
+    result = NativeAssistantRuntime(Provider(), ToolBroker(backend, leases, resource_id='workspace-1')).run(
+        run_id='run-1', owner_id='run-1', epoch=lease['epoch'], messages=[], tools=[])
+    assert result.state == 'succeeded' and result.text == 'all done'
+    assert len(calls) == 26 and result.usage.total_tokens > 60000
+
+
+def test_default_assistant_can_be_cancelled_after_old_step_limit(tmp_path):
+    from hub.platform.providers.base import ModelResponse
+    calls = []
+    class Provider:
+        def complete(self, messages, tools, **kwargs):
+            calls.append(1)
+            return ModelResponse(kind='tool_call', tool='workspace.list', arguments={})
+    leases = ResourceLeaseManager()
+    lease = leases.acquire('workspace-1', 'run-1')
+    result = NativeAssistantRuntime(Provider(), ToolBroker(DirectoryBackend(tmp_path), leases, resource_id='workspace-1')).run(
+        run_id='run-1', owner_id='run-1', epoch=lease['epoch'], messages=[], tools=[],
+        should_cancel=lambda: len(calls) >= 23)
+    assert result.state == 'cancelled' and len(calls) == 23

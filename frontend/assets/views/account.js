@@ -33,6 +33,7 @@ export function mountAccount(root) {
     const data = await accountRequest('me'); if (disposed) return;
     root.replaceChildren(status); status.textContent = '';
     root.append(node('p', data.user.email + ' · ' + (data.user.role === 'admin' ? '管理员' : '普通用户')));
+    root.append(node('p', '账号 ID：' + data.user.id));
     const profile = form(root, '个人资料', [['name', '昵称']], '保存昵称', async values => {
       await accountRequest('profile', values); status.textContent = '昵称已保存';
     }); profile.name.value = data.user.name; profile.name.maxLength = 80;
@@ -88,6 +89,7 @@ export function mountAccount(root) {
       for (const user of result.users) {
         const row = node('div'); row.className = 'account-row';
         row.append(node('span', user.email + ' · ' + (user.role === 'admin' ? '管理员' : '用户') + (user.active ? '' : ' · 已停用')));
+        row.append(node('code', 'ID: ' + user.id));
         button(row, user.active ? '停用' : '启用', async () => {
           if (!window.confirm((user.active ? '停用' : '启用') + user.email + '？此操作会撤销该账号的登录会话。')) return;
           await updateUser(user, {active: !user.active});
@@ -103,5 +105,6 @@ export function mountAccount(root) {
     const more = button(section, '加载更多账号', users); await users();
   }
   action(load);
-  return () => { disposed = true; };
+  const dispose = () => { disposed = true; };
+  return dispose;
 }

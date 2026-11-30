@@ -36,8 +36,14 @@ def _file(relative: str, *, asset: bool = False):
 @bp.route('/index.html')
 @bp.route('/login')
 @bp.route('/account')
+@bp.route('/settings')
+@bp.route('/settings/<entity>')
 @bp.route('/assistant')
+@bp.route('/muse')
 @bp.route('/monitoring')
+@bp.route('/plugins')
+@bp.route('/session-search')
+@bp.route('/usage')
 @bp.route('/machine/<entity>')
 @bp.route('/task/<entity>')
 @bp.route('/session/<entity>')
@@ -53,6 +59,6 @@ def configuration():
 
 @bp.route('/assets/<path:filename>')
 def asset(filename):
-    if Path(filename).suffix not in {'.js', '.css', '.svg', '.png', '.woff2'}:
+    if Path(filename).suffix not in {'.js', '.css', '.svg', '.png', '.ico', '.woff2'}:
         abort(404)
     return _file('assets/' + filename, asset=True)

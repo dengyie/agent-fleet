@@ -9,16 +9,39 @@ Transport only: supervisor credential auth (machine-bound) → JSON parse →
 authenticated ``g.supervisor_machine``, never a field from the Agent payload.
 No raw exception/path/token ever leaves this module.
 """
-from flask import Blueprint, current_app, g, jsonify, request
+from flask import Blueprint, current_app, g, jsonify
 
 from hub.application.supervisor_service import (
     SupervisorService,
     SupervisorServiceError,
 )
+from hub.infrastructure.adoption_repository import AdoptionRepositoryError
 from hub.auth import require_operator, require_supervisor
 from hub.http.errors import ApplicationError, error_response, get_request_id
+from hub.http._common import json_object_or_error as _json_object
 
 bp = Blueprint("supervisor", __name__)
+
+
+@bp.post('/api/supervisor/model-configuration')
+@require_supervisor
+def model_configuration():
+    data, err = _json_object()
+    if err:
+        return err
+    try:
+        if (set(data) != {'command_id'} or not isinstance(data['command_id'], str)
+                or not 1 <= len(data['command_id']) <= 128):
+            raise ApplicationError('invalid_request', '', 400)
+        service = current_app.extensions['fleet']['services'].get('session_models')
+        if service is None:
+            raise ApplicationError('model_configuration_unavailable', '', 503)
+        result = service.resolve(g.supervisor_machine, data['command_id'])
+        response = jsonify({'configuration': result})
+        response.headers['Cache-Control'] = 'no-store'
+        return response
+    except (ApplicationError, SupervisorServiceError) as exc:
+        return error_response(ApplicationError(exc.code, exc.code, exc.status))
 
 
 def _supervisor() -> SupervisorService:
@@ -30,16 +53,6 @@ def _supervisor() -> SupervisorService:
     return service
 
 
-def _json_object() -> tuple[dict | None, object | None]:
-    data = request.get_json(silent=True)
-    if data is None:
-        return {}, None
-    if not isinstance(data, dict):
-        return None, error_response(ApplicationError(
-            "invalid_json", "请求体必须是 JSON 对象", 400))
-    return data, None
-
-
 @bp.route("/api/supervisor/poll", methods=["POST"])
 @require_supervisor
 def poll():
@@ -47,14 +60,28 @@ def poll():
     if err:
         return err
     machine = g.get("supervisor_machine", "")
+    recovery = None
     try:
-        commands = _supervisor().poll(machine)
+        if "adoption_recovery_after" in data:
+            after = data["adoption_recovery_after"]
+            if (not isinstance(after, str) or len(after) > 160
+                    or any(not (c.isascii() and (c.isalnum() or c in "_-")) for c in after)):
+                return error_response(ApplicationError("invalid_cursor", "", 400))
+            adoptions = current_app.extensions["fleet"]["services"].get("adoptions")
+            recovery = (adoptions.recover_for_machine(machine, after) if adoptions
+                        else {"commands": [], "next_cursor": None})
+        # Wait for the client to acknowledge all bindings before leasing
+        # controls. A bridge failure must not consume a queued pause/stop.
+        commands = [] if recovery and recovery["commands"] else _supervisor().poll(machine)
+    except AdoptionRepositoryError:
+        return error_response(ApplicationError("adoption_store", "", 503))
     except SupervisorServiceError as exc:
         return error_response(ApplicationError(
             code=exc.code, detail=exc.detail, status=exc.status))
     return jsonify({
         "ok": True,
         "commands": commands,
+        **({"adoption_recovery": recovery} if recovery is not None else {}),
         "machine": machine,
         "request_id": get_request_id(),
     })
@@ -97,6 +124,31 @@ def supervisor_receipt_status(command_id):
         "receipt": receipt,
         "request_id": get_request_id(),
     })
+
+
+@bp.route('/api/sessions/<session_id>/control', methods=['POST'])
+@require_operator
+def api_session_control(session_id):
+    from hub.application.session_service import SessionServiceError
+    from hub.http._common import request_json
+    try:
+        sessions = current_app.extensions['fleet']['services'].get('sessions')
+        if sessions is None:
+            raise ApplicationError('session_unavailable', '', 503)
+        data = request_json()
+        if (not isinstance(data, dict) or set(data) - {'action', 'reason_code', 'payload'}
+                or not isinstance(data.get('action'), str)
+                or not isinstance(data.get('reason_code', 'operator_requested'), str)):
+            raise ApplicationError('invalid_request', '无效的会话控制请求', 400)
+        result = sessions.control(session_id, action=data['action'], actor=g.operator,
+            reason_code=data.get('reason_code', 'operator_requested'), payload=data.get('payload'))
+        return jsonify({**result, 'ok': True, 'action': data['action'], 'request_id': get_request_id()}), 202
+    except ApplicationError as exc:
+        return error_response(exc)
+    except SessionServiceError as exc:
+        return error_response(ApplicationError(exc.code, exc.detail, exc.status))
+    except SupervisorServiceError as exc:
+        return error_response(ApplicationError(exc.code, exc.detail, exc.status))
 
 
 __all__ = ["bp"]

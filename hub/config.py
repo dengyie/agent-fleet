@@ -30,8 +30,10 @@ class FleetConfig:
     session_repositories_enabled: bool = False
     session_db: Path | None = None
     session_transcript_root: Path | None = None
+    session_search_enabled: bool = False
+    session_search_db: Path | None = None
     # Optional restricted transcript encryption source (additive). Exactly one
-    # of these is consulted by ``tools.session.crypto.load_encryption_key`` at
+    # of these is consulted by ``fleet_core.session.crypto.load_encryption_key`` at
     # bootstrap time and passed to the transcript repository constructor.  Key
     # material never appears in logs/errors/reports.  ``None`` = fail closed:
     # raw transcript is never written and never returned.
@@ -45,17 +47,17 @@ class FleetConfig:
     supervisor_signing_raw: bytes | None = None
     supervisor_signing_key_src: Mapping[str, Any] | None = None
     supervisor_ttl_s: float = 3600.0
+    supervisor_command_db: Path | None = None
     # ---- additive adoption-control-plane settings (Task 4) ----
     # NOT reordered/renamed above; purely additive fields appended at the end
     # so no existing position/meaning changes. Disabled (default) keeps
     # ``adoption_db`` None so no adoption store is ever created implicitly.
     adoption_repositories_enabled: bool = False
     adoption_db: Path | None = None
-    # ---- additive Phase 4/5 issuance gates (default off) ----
-    # append_user_turn / apply_local_profile stay unsigned until explicitly
-    # enabled.  Disabled keeps today's five-action operator surface.
-    append_user_turn_enabled: bool = False
-    apply_local_profile_enabled: bool = False
+    # Supported administrator session controls default on once Supervisor is configured.
+    # Explicit false remains an operator override; identity and node support are still required.
+    append_user_turn_enabled: bool = True
+    apply_local_profile_enabled: bool = True
     # Additive platform domain gate.  Disabled by default so no platform DB is
     # created and no new routes are exposed during the existing rollout.
     platform_enabled: bool = False
@@ -127,6 +129,21 @@ class FleetConfig:
     # Memory context injection is a second, independent default-off gate. CRUD
     # access never implies that a model Run may receive MemoryItems.
     platform_memory_context_enabled: bool = False
+    platform_workflows_enabled: bool = False
+    platform_workflow_dispatch_enabled: bool = False
+    platform_workflow_registration_file: Path | None = None
+    platform_mcp_connectors_enabled: bool = False
+    platform_mcp_catalog_registration_enabled: bool = False
+    platform_mcp_registration_file: Path | None = None
+    platform_capability_routing_enabled: bool = False
+    platform_external_agents_enabled: bool = False
+    platform_muse_registration_file: Path | None = None
+    platform_fleet_mcp_enabled: bool = False
+    platform_artifact_transfer_enabled: bool = False
+    platform_artifact_transfer_max_bytes: int = 64 * 1024 * 1024
+    # Retention horizon (days) for operational history: finished tasks and
+    # their audit, execution windows, transcript audit and policy signals.
+    history_retention_days: float = 90.0
     extra: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @classmethod
@@ -148,6 +165,8 @@ class FleetConfig:
         session_repositories_enabled: bool = False,
         session_db: Path | None = None,
         session_transcript_root: Path | None = None,
+        session_search_enabled: bool = False,
+        session_search_db: Path | None = None,
         session_encryption_raw: bytes | None = None,
         session_encryption_key_src: Mapping[str, Any] | None = None,
         supervisor_enabled: bool = False,
@@ -155,10 +174,11 @@ class FleetConfig:
         supervisor_signing_raw: bytes | None = None,
         supervisor_signing_key_src: Mapping[str, Any] | None = None,
         supervisor_ttl_s: float = 3600.0,
+        supervisor_command_db: Path | None = None,
         adoption_repositories_enabled: bool = False,
         adoption_db: Path | None = None,
-        append_user_turn_enabled: bool = False,
-        apply_local_profile_enabled: bool = False,
+        append_user_turn_enabled: bool | None = None,
+        apply_local_profile_enabled: bool | None = None,
         platform_enabled: bool = False,
         platform_db: Path | None = None,
         platform_artifact_root: Path | None = None,
@@ -199,6 +219,19 @@ class FleetConfig:
         platform_usage_limits_enabled: bool = False,
         platform_memory_enabled: bool = False,
         platform_memory_context_enabled: bool = False,
+        platform_workflows_enabled: bool = False,
+        platform_workflow_dispatch_enabled: bool = False,
+        platform_workflow_registration_file: str | Path | None = None,
+        platform_mcp_connectors_enabled: bool = False,
+        platform_mcp_catalog_registration_enabled: bool = False,
+        platform_mcp_registration_file: str | Path | None = None,
+        platform_capability_routing_enabled: bool = False,
+        platform_external_agents_enabled: bool = False,
+        platform_muse_registration_file: str | Path | None = None,
+        platform_fleet_mcp_enabled: bool = False,
+        platform_artifact_transfer_enabled: bool = False,
+        platform_artifact_transfer_max_bytes: int = 64 * 1024 * 1024,
+        history_retention_days: float = 90.0,
         **extra: Any,
     ) -> "FleetConfig":
         root = Path(root).expanduser()
@@ -303,6 +336,13 @@ class FleetConfig:
                 1, min(64, int(platform_worker_max_workspace_concurrency)))
         except (TypeError, ValueError):
             worker_max_workspace_concurrency = 1
+        try:
+            history_days = float(90.0 if history_retention_days is None else history_retention_days)
+        except (TypeError, ValueError):
+            history_days = 90.0
+        if not math.isfinite(history_days):
+            history_days = 90.0
+        history_days = max(7.0, min(3650.0, history_days))
         if (not isinstance(platform_sandbox_launcher, (tuple, list))
                 or any(not isinstance(arg, str) or not arg or len(arg) > 4096 or "\x00" in arg
                        for arg in platform_sandbox_launcher)):
@@ -324,6 +364,11 @@ class FleetConfig:
             session_repositories_enabled=bool(session_repositories_enabled),
             session_db=session_db_path,
             session_transcript_root=session_transcript_root_path,
+            session_search_enabled=bool(session_search_enabled),
+            session_search_db=(Path(session_search_db).expanduser()
+                               if session_search_db is not None
+                               else root / "var" / "sessions" / "search.db")
+            if session_search_enabled else None,
             session_encryption_raw=session_encryption_raw,
             session_encryption_key_src=session_encryption_key_src,
             supervisor_enabled=bool(supervisor_enabled),
@@ -331,10 +376,14 @@ class FleetConfig:
             supervisor_signing_raw=supervisor_signing_raw,
             supervisor_signing_key_src=supervisor_signing_key_src,
             supervisor_ttl_s=float(supervisor_ttl_s or 3600.0),
+            supervisor_command_db=(Path(supervisor_command_db).expanduser()
+                                   if supervisor_command_db is not None
+                                   else root / "var" / "supervisor" / "commands.db")
+            if supervisor_enabled else None,
             adoption_repositories_enabled=bool(adoption_repositories_enabled),
             adoption_db=adoption_db_path,
-            append_user_turn_enabled=bool(append_user_turn_enabled),
-            apply_local_profile_enabled=bool(apply_local_profile_enabled),
+            append_user_turn_enabled=bool(supervisor_enabled if append_user_turn_enabled is None else append_user_turn_enabled),
+            apply_local_profile_enabled=bool(supervisor_enabled if apply_local_profile_enabled is None else apply_local_profile_enabled),
             platform_enabled=bool(platform_enabled),
             platform_db=platform_db_path,
             platform_artifact_root=platform_artifact_root_path,
@@ -399,5 +448,23 @@ class FleetConfig:
             platform_memory_context_enabled=bool(
                 platform_memory_context_enabled and platform_enabled
                 and platform_memory_enabled),
+            platform_workflows_enabled=bool(platform_enabled and platform_workflows_enabled),
+            platform_workflow_dispatch_enabled=bool(
+                platform_enabled and platform_workflows_enabled and platform_workflow_dispatch_enabled),
+            platform_workflow_registration_file=(Path(platform_workflow_registration_file).expanduser()
+                                                 if platform_workflow_registration_file else None),
+            platform_mcp_connectors_enabled=bool(platform_enabled and platform_mcp_connectors_enabled),
+            platform_mcp_catalog_registration_enabled=bool(
+                platform_enabled and platform_mcp_connectors_enabled and platform_mcp_catalog_registration_enabled),
+            platform_mcp_registration_file=(Path(platform_mcp_registration_file).expanduser()
+                                            if platform_mcp_registration_file else None),
+            platform_capability_routing_enabled=bool(platform_enabled and platform_workflows_enabled and platform_capability_routing_enabled),
+            platform_external_agents_enabled=bool(platform_enabled and platform_external_agents_enabled),
+            platform_muse_registration_file=(Path(platform_muse_registration_file).expanduser()
+                                             if platform_muse_registration_file else None),
+            platform_fleet_mcp_enabled=bool(platform_enabled and platform_workflows_enabled and platform_fleet_mcp_enabled),
+            platform_artifact_transfer_enabled=bool(platform_enabled and platform_workflows_enabled and platform_artifact_transfer_enabled),
+            platform_artifact_transfer_max_bytes=platform_artifact_transfer_max_bytes,
+            history_retention_days=history_days,
             extra=dict(extra),
         )

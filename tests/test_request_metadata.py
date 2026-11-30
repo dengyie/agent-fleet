@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from tools.platform.providers.openai_compatible import OpenAICompatibleProvider, ProviderError, TransportResponse
+from hub.platform.providers.openai_compatible import OpenAICompatibleProvider, ProviderError, TransportResponse
 
 
 def payload(**extra):
@@ -63,6 +63,82 @@ def test_unknown_usage_is_not_zero_and_each_retry_is_recorded():
     assert finished[1]['cost'] is None
 
 
+@pytest.mark.parametrize('stream', [False, True])
+def test_response_request_ids_distinguish_failed_and_successful_attempts(stream):
+    events = []
+    wire = (b'data: {"id":"reply-id","choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+            if stream else json.dumps(payload(id='reply-id')).encode())
+    transport = Transport(
+        TransportResponse(503, {'X-Oneapi-Request-Id': 'gateway-failed',
+            'X-Upstream-Request-Id': 'upstream-failed', 'Set-Cookie': 'private-cookie'}, b'{}'),
+        TransportResponse(200, {'x-oneapi-request-id': 'gateway-success',
+            'x-upstream-request-id': 'upstream-success', 'Authorization': 'private-header'}, wire))
+    result = provider(transport, stream=stream, max_retries=1, sleeper=lambda _: None).complete(
+        [], [], request_observer=lambda kind, data: events.append((kind, data)))
+    finished = [data for kind, data in events if kind == 'provider_request_finished']
+    assert [data.get('gateway_request_id') for data in finished] == ['gateway-failed', 'gateway-success']
+    assert [data.get('upstream_request_id') for data in finished] == ['upstream-failed', 'upstream-success']
+    assert [data['request_index'] for data in finished] == [1, 2]
+    assert result.metadata['response_id'] == 'reply-id'
+    assert result.metadata['gateway_request_id'] == 'gateway-success'
+    assert result.metadata['upstream_request_id'] == 'upstream-success'
+    assert not any(secret in json.dumps(events) for secret in ('private-cookie', 'private-header', 'private-fixture-key'))
+
+
+def test_accepted_stream_failure_keeps_request_ids_for_each_retry():
+    events, closed = [], []
+    def chunks():
+        try:
+            yield b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+            raise TimeoutError('private failure detail')
+        finally:
+            closed.append(True)
+    transport = Transport(*(TransportResponse(200, {'X-Oneapi-Request-Id': 'gateway-interrupted',
+        'X-Upstream-Request-Id': 'upstream-interrupted'}, chunks()) for _ in range(4)))
+    with pytest.raises(ProviderError) as caught:
+        provider(transport, stream=True, max_retries=3).complete(
+            [], [], request_observer=lambda kind, data: events.append((kind, data)))
+    finished = events[-1][1]
+    assert finished.get('gateway_request_id') == 'gateway-interrupted'
+    assert finished.get('upstream_request_id') == 'upstream-interrupted'
+    assert caught.value.diagnostic()['gateway_request_id'] == 'gateway-interrupted'
+    assert finished['status'] == 'unknown'
+    assert len(transport.calls) == 4 and closed == [True] * 4
+    assert len([p for k, p in events if k == 'provider_request_finished']) == 4
+    assert 'private failure detail' not in json.dumps(events)
+
+
+@pytest.mark.parametrize('bad', [None, True, 7, [], {}, '', 'x' * 129, 'with space',
+    'line\nbreak', 'id,another-id', '<img src=x>', 'https://private.invalid/?key=secret', '非编号'])
+def test_request_ids_reject_nonopaque_values_at_provider_and_projection(bad):
+    from hub.domain.request_metadata import project_requests
+    events = []
+    transport = Transport(TransportResponse(503, {'X-Oneapi-Request-Id': bad,
+        'X-Upstream-Request-Id': bad}, b'{}'))
+    with pytest.raises(ProviderError) as caught:
+        provider(transport, max_retries=0).complete(
+            [], [], request_observer=lambda kind, data: events.append((kind, data)))
+    projected = project_requests([{'payload': {'attempt': 1, 'step': 1, 'request_index': 1,
+        'gateway_request_id': bad, 'upstream_request_id': bad, 'raw_headers': {'secret': 'hidden'}}}], 'unknown')[0]
+    for record in (caught.value.diagnostic(), events[-1][1], projected):
+        assert 'gateway_request_id' not in record and 'upstream_request_id' not in record
+        assert 'raw_headers' not in record
+
+
+def test_valid_request_ids_remain_distinct_from_local_and_response_ids():
+    from hub.domain.request_metadata import freeze_requests, project_requests, thaw_request_summary
+    gateway_id = 'G' * 128
+    upstream_id = 'request_123.ABC-def:456'
+    requests = project_requests([{'payload': {'attempt': 1, 'step': 2, 'request_index': 3,
+        'gateway_request_id': gateway_id, 'upstream_request_id': upstream_id,
+        'response_id': 'reply-id', 'status': 'failed'}}], 'unknown')
+    assert requests[0]['request_id'] == '1:2:3'
+    assert requests[0]['response_id'] == 'reply-id'
+    assert requests[0]['gateway_request_id'] == gateway_id
+    assert requests[0]['upstream_request_id'] == upstream_id
+    assert thaw_request_summary(freeze_requests(requests))['requests'] == requests
+
+
 @pytest.mark.parametrize('bad', [True, -1, 1.5, '7', float('nan'), float('inf'), 10_000_001])
 def test_invalid_tokens_remain_unknown(bad):
     p = provider(Transport(response(payload(usage={'prompt_tokens': bad, 'completion_tokens': 0}))))
@@ -73,7 +149,7 @@ def test_invalid_tokens_remain_unknown(bad):
 
 
 def test_decimal_pricing_and_missing_detail_are_explicit():
-    from tools.platform.request_metadata import normalized_tokens, request_cost, validate_pricing
+    from fleet_core.request_metadata import normalized_tokens, request_cost, validate_pricing
     rates = {'currency': 'USD', 'input': '1', 'output': '6', 'cache_read': '.1', 'cache_write': '1.25'}
     usage = normalized_tokens({'input_tokens': 147, 'output_tokens': 14,
         'cache_read_tokens': 100, 'cache_write_tokens': 0, 'reasoning_tokens': 0})
@@ -129,6 +205,53 @@ def test_stream_failure_is_recorded_closed_and_never_retried():
     assert closed == [True]
 
 
+@pytest.mark.parametrize('content', ['text', 'tool'])
+@pytest.mark.parametrize('ending', ['done', 'eof', 'finish-then-done'])
+def test_inband_stream_error_retries_without_committing_partial_response(content, ending):
+    events, closed = [], []
+    delta = ({'content': 'partial public answer'} if content == 'text' else
+        {'tool_calls': [{'index': 0, 'id': 'partial-call', 'function': {
+            'name': 'workspace_list', 'arguments': '{}'}}]})
+    def chunks():
+        try:
+            yield ('data: ' + json.dumps({'choices': [{'delta': delta}]}) + '\n\n').encode()
+            if ending == 'finish-then-done':
+                yield b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+            yield b'data: {"error":{"code":"system_cpu_overloaded","message":"private-stream-error-sentinel"}}\n\n'
+            if ending != 'eof':
+                yield b'data: [DONE]\n\n'
+        finally:
+            closed.append(True)
+    transport = Transport(*(TransportResponse(200, {'X-Oneapi-Request-Id': 'gateway-stream-error'}, chunks()) for _ in range(4)))
+    with pytest.raises(ProviderError) as caught:
+        provider(transport, stream=True, max_retries=3).complete([], [{'name': 'workspace.list'}],
+            request_observer=lambda k, d: events.append((k, d)))
+    assert caught.value.code == 'provider_stream_error' and caught.value.retryable is True
+    assert caught.value.diagnostic()['upstream_code'] == 'system_cpu_overloaded'
+    finished = events[-1][1]
+    assert finished['status'] == 'unknown' and finished['http_status'] == 200
+    assert finished['provider_error'] == 'provider_stream_error'
+    assert finished['gateway_request_id'] == 'gateway-stream-error'
+    assert len(transport.calls) == 4 and closed == [True] * 4
+    if content == 'text':
+        assert ''.join(d['text'] for k, d in events if k == 'assistant_text_delta') == 'partial public answer' * 4
+    assert 'private-stream-error-sentinel' not in json.dumps(events) + str(caught.value)
+
+
+@pytest.mark.parametrize('error', ['private-code', {}, [], True,
+    {'code': 'private-code'}, {'code': []}])
+def test_inband_stream_error_does_not_publish_unrecognized_error_details(error):
+    events = []
+    body = ('data: ' + json.dumps({'error': error}) + '\n\ndata: [DONE]\n\n').encode()
+    with pytest.raises(ProviderError) as caught:
+        provider(Transport(TransportResponse(200, {}, body)), stream=True).complete([], [],
+            request_observer=lambda k, d: events.append((k, d)))
+    assert caught.value.code == 'provider_stream_error'
+    assert 'upstream_code' not in caught.value.diagnostic()
+    assert events[-1][1]['status'] == 'unknown'
+    assert 'private-code' not in json.dumps(events) + str(caught.value)
+
+
 def test_request_observer_failure_does_not_dispatch_or_replay():
     transport = Transport(response(payload()))
     def reject(kind, data):
@@ -139,7 +262,7 @@ def test_request_observer_failure_does_not_dispatch_or_replay():
 
 
 def test_request_timing_uses_monotonic_clock():
-    from tools.platform.providers.observation import RequestObservation
+    from hub.platform.providers.observation import RequestObservation
     ticks = iter([10, 12.988])
     events = []
     trace = RequestObservation(lambda kind,data: events.append(data), model='m', provider='test', clock=lambda: 123,
@@ -169,12 +292,12 @@ def test_sse_done_stops_consumption_and_closes_instead_of_waiting():
 
 def test_sse_truncated_partial_answer_is_not_success():
     raw = b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
-    with pytest.raises(ProviderError, match='invalid_response'):
+    with pytest.raises(ProviderError, match='provider_stream_incomplete'):
         provider(Transport(TransportResponse(200, {}, [raw])), stream=True).complete([], [])
 
 
 def test_equal_cache_rates_allow_cost_without_inventing_token_counts():
-    from tools.platform.request_metadata import normalized_tokens, request_cost
+    from fleet_core.request_metadata import normalized_tokens, request_cost
     usage = normalized_tokens({'input_tokens':100, 'output_tokens':10, 'cache_read_tokens':50})
     result = request_cost(usage, pricing={'currency':'USD','input':'2','output':'10','cache_read':'.2','cache_write':'2'})
     assert result['amount'] == '0.00021'
@@ -203,8 +326,8 @@ def test_unsupported_cache_tier_does_not_get_uniform_estimate():
 
 
 @pytest.mark.parametrize('failure', [TimeoutError, OSError])
-def test_accepted_nonstream_read_failure_is_closed_and_never_retried(monkeypatch, failure):
-    from tools.platform.providers import openai_compatible as adapter
+def test_accepted_nonstream_read_failure_closes_each_retry(monkeypatch, failure):
+    from hub.platform.providers import openai_compatible as adapter
     sent, closed, events = [], [], []
     class Accepted:
         status, headers = 200, {}
@@ -220,7 +343,8 @@ def test_accepted_nonstream_read_failure_is_closed_and_never_retried(monkeypatch
         api_key='fixture', allow_network=True, max_retries=2, sleeper=lambda _: None)
     with pytest.raises(ProviderError):
         p.complete([], [], request_observer=lambda kind,data: events.append((kind,data)))
-    assert len(sent) == 1
-    assert closed == [True]
+    assert len(sent) == 3
+    assert closed == [True] * 3
+    assert len([p for k, p in events if k == 'provider_request_finished']) == 3
     assert events[-1][1]['status'] == 'unknown'
     assert events[-1][1]['http_status'] == 200

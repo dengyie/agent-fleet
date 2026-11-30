@@ -75,7 +75,7 @@ from session_schema import validate_event
 from hub.application.supervisor_service import SupervisorService
 from hub.bootstrap import create_app
 from hub.config import FleetConfig
-from hub.domain import control as ctrl
+from fleet_core import control as ctrl
 from hub.infrastructure.session_repository import SessionRepository
 from tools.session.bridge import SessionBridge
 from tools.session.capture.native_jsonl import tailer
@@ -247,9 +247,6 @@ class _FaultOps(_GroupOpsBase):
     def proc_wait(self, proc, timeout=None):
         proc.alive = False
         return proc.exit_code if proc.exit_code is not None else 0
-
-    def group_id(self, proc):
-        return f"grp_{proc.pid}"
 
     def group_alive(self, proc):
         if getattr(proc, "alive_unknown", False):
@@ -759,7 +756,11 @@ class SourceDisconnectTests(unittest.TestCase):
         bridge = self._bridge()
         bridge.ingest_native(str(path))
         replay = bridge.spool.read_after(0, 100, 1 << 16)
-        self.assertEqual([e["kind"] for e in replay], ["user_message"])
+        kinds = [event["kind"] for event in replay]
+        self.assertIn("user_message", kinds)
+        self.assertIn("agent_state_changed", kinds)
+        self.assertNotIn("capture_quality_changed", kinds)
+        self.assertNotIn("capture_gap", kinds)
 
 
 # --------------------------------------------------------------------------- #
@@ -857,10 +858,11 @@ class RollbackIndependenceTests(unittest.TestCase):
         files = [p for p in frontend.rglob("*") if p.is_file()]
         self.assertTrue(files)
         for relative in files:
-            source = relative.read_text()
+            source = relative.read_bytes()
             for token in ("X-Agent-Fleet-Token", "X-Runner-Credential",
                           "BEGIN PRIVATE KEY"):
-                self.assertNotIn(token, source, f"{relative.name} leaked token")
+                self.assertNotIn(token.encode(), source,
+                                 f"{relative.name} leaked token")
 
 
 if __name__ == "__main__":

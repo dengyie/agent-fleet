@@ -6,8 +6,8 @@ from tools.platform.browser_backend import (
     BrowserExecutionError,
     LocalBrowserBackend,
 )
-from hub.domain.platform_command import PlatformCommand
-from tools.platform.browser_policy import validate_url
+from fleet_core.platform_command import PlatformCommand
+from fleet_core.browser_policy import validate_url
 from tools.platform.journal import NodeJournal
 from tools.platform.node_client import BrowserSessionSyncError, NodeClient
 from tools.platform.node_executor import BROWSER_TOOLS, NodeToolExecutor
@@ -39,7 +39,7 @@ def test_policy_matches_effective_default_https_port():
 
 
 def test_browser_policy_rejects_loopback_urls():
-    from tools.platform.browser_policy import BrowserPolicyError
+    from fleet_core.browser_policy import BrowserPolicyError
 
     with pytest.raises(BrowserPolicyError, match="network_disabled"):
         validate_url("http://localhost:3000", network_enabled=False)
@@ -48,8 +48,30 @@ def test_browser_policy_rejects_loopback_urls():
         validate_url("http://127.0.0.1:3000", network_enabled=True)
 
 
+def test_loopback_fixture_override_is_not_inferred_from_network_origin_allowlist():
+    from fleet_core.browser_policy import BrowserPolicyError
+
+    class Driver:
+        def open(self, _url):
+            raise AssertionError("loopback URL must be rejected before driver access")
+
+    backend = LocalBrowserBackend(
+        Driver, network_enabled=True, allowed_origins=("http://127.0.0.1:18799",),
+    )
+    with pytest.raises(BrowserPolicyError, match="origin_forbidden"):
+        validate_url(
+            "http://127.0.0.1:18799/fixture", network_enabled=True,
+            allowed_origins=("http://127.0.0.1:18799",),
+        )
+    with pytest.raises(BrowserBackendError, match="origin_forbidden"):
+        backend.execute(
+            "browser.open", {"url": "http://127.0.0.1:18799/fixture"},
+            run_id="run-a",
+        )
+
+
 def test_browser_policy_bounds_dns_answers():
-    from tools.platform.browser_policy import BrowserPolicyError
+    from fleet_core.browser_policy import BrowserPolicyError
 
     answers = [
         (2, 1, 6, "", (GLOBAL, 443))
@@ -69,7 +91,7 @@ def test_browser_policy_bounds_dns_answers():
     "https://one.example../path", "https://one.example/path\n",
 ])
 def test_policy_rejects_ambiguous_authorities(value):
-    from tools.platform.browser_policy import BrowserPolicyError
+    from fleet_core.browser_policy import BrowserPolicyError
 
     with pytest.raises(BrowserPolicyError, match="invalid_url"):
         validate_url(
@@ -86,7 +108,7 @@ def test_policy_normalizes_scheme_case_and_rejects_duplicate_origins():
         resolver=_resolver,
     ) == "HTTPS://ONE.EXAMPLE/path"
 
-    from tools.platform.browser_policy import BrowserPolicyError
+    from fleet_core.browser_policy import BrowserPolicyError
 
     with pytest.raises(BrowserPolicyError, match="invalid_url"):
         validate_url(
@@ -236,6 +258,118 @@ def test_node_client_journals_browser_dispatch_failure_as_unknown(tmp_path):
     assert "driver-private-navigation-detail" not in str(transport.receipts)
 
 
+@pytest.mark.parametrize("supported_tools", [
+    frozenset({
+        "browser.open", "browser.navigate", "browser.snapshot",
+        "browser.screenshot", "browser.close",
+    }),
+    frozenset({
+        "browser.open", "browser.navigate", "browser.snapshot",
+        "browser.screenshot", "browser.click", "browser.close",
+    }),
+    frozenset({"browser.open", 42}),
+])
+def test_backend_rejects_driver_unsupported_action_before_dispatch(supported_tools):
+    class OpenDriver:
+        def open(self, _url):
+            return None
+
+    OpenDriver.supported_tools = supported_tools
+    backend = _backend(OpenDriver)
+    if any(type(item) is not str for item in supported_tools):
+        with pytest.raises(BrowserBackendError, match="invalid_backend_capability"):
+            backend.execute("browser.open", {"url": BROWSER_URL}, run_id="run-a")
+        return
+
+    opened = backend.execute("browser.open", {"url": BROWSER_URL}, run_id="run-a")
+
+    with pytest.raises(BrowserBackendError, match="unsupported_tool"):
+        backend.execute(
+            "browser.click", {"session_id": opened["session_id"], "selector": "#go"},
+            run_id="run-a",
+        )
+
+
+def test_backend_maps_capability_probe_failure_before_dispatch():
+    cause = RuntimeError("driver-private-capability-detail")
+
+    class Driver:
+        capability_reads = 0
+
+        @property
+        def supported_tools(self):
+            self.capability_reads += 1
+            if self.capability_reads == 1:
+                return frozenset({"browser.open", "browser.close", "browser.click"})
+            raise cause
+
+        def open(self, _url):
+            return None
+
+        def click(self, _selector):
+            raise AssertionError("click must not be dispatched")
+
+    backend = _backend(Driver)
+    opened = backend.execute("browser.open", {"url": BROWSER_URL}, run_id="run-a")
+
+    with pytest.raises(BrowserBackendError, match="invalid_backend_capability") as caught:
+        backend.execute(
+            "browser.click", {"session_id": opened["session_id"], "selector": "#go"},
+            run_id="run-a",
+        )
+
+    assert caught.value.__cause__ is cause
+    assert "driver-private-capability-detail" not in str(caught.value)
+
+    executor = NodeToolExecutor(
+        None, allowed_tools=BROWSER_TOOLS, browser_backend=backend,
+        browser_enabled=True,
+    )
+    result = executor({
+        "command_id": "run-a:step:2", "action": "tool.browser.click",
+        "run_id": "run-a",
+        "arguments": {"session_id": opened["session_id"], "selector": "#go"},
+    })
+    assert result["state"] == "failed"
+    assert result["error_code"] == "invalid_backend_capability"
+
+
+def test_backend_rejects_open_not_declared_by_driver_before_open():
+    calls = []
+
+    class Driver:
+        supported_tools = frozenset({"browser.navigate"})
+
+        def open(self, _url):
+            calls.append("open")
+
+        def close(self):
+            calls.append("close")
+
+    with pytest.raises(BrowserBackendError, match="unsupported_tool"):
+        _backend(Driver).execute("browser.open", {"url": BROWSER_URL}, run_id="run-a")
+
+    assert calls == ["close"]
+
+
+def test_backend_maps_driver_open_backend_error_after_dispatch():
+    cause = BrowserBackendError("driver-private-code")
+
+    class Driver:
+        supported_tools = frozenset({"browser.open", "browser.close"})
+
+        def open(self, _url):
+            raise cause
+
+        def close(self):
+            return None
+
+    with pytest.raises(BrowserBackendError, match="backend_failed") as caught:
+        _backend(Driver).execute("browser.open", {"url": BROWSER_URL}, run_id="run-a")
+
+    assert caught.value.__cause__ is cause
+
+
 def test_node_client_redacts_dispatch_url_ip_body_and_tls_details(tmp_path):
     markers = (
         "https://one.example/private?token=url-marker",
@@ -373,7 +507,7 @@ def test_browser_session_sync_failure_retains_cleanup_failure_without_leaking_de
 
 
 def test_submit_policy_screens_selector_and_arguments():
-    from tools.platform.browser_policy import BrowserPolicyError, validate_action
+    from fleet_core.browser_policy import BrowserPolicyError, validate_action
 
     result = validate_action("browser.submit", {"session_id": "s" * 24, "selector": "#go"})
     assert result == {"session_id": "s" * 24, "selector": "#go"}

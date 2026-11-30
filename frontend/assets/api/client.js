@@ -23,6 +23,10 @@ import {
   parseSessionList,
   parseSessionEvents,
   parseSessionSignals,
+  parseHandoffPreview,
+  parseHandoffReceipt,
+  parseSessionSearch,
+  parseUsageSummary,
   parseAgentTypes,
   parseAdoption,
   parseAdoptionList,
@@ -31,7 +35,10 @@ import {
   parseTaskFile,
   parseTaskFileList,
   parseTaskDiff,
+  parseTaskTargets,
 } from './contracts.js';
+import {parseContinuationResults} from './continuation-results.js';
+import {parseProviderAccounts} from './provider-account-contracts.js';
 
 /* 公开 API 路径的唯一来源；动态段由 encodeURIComponent 编码。
  * 保持字面量 "/status" "/machines/" "/tasks" "/events" 便于 source 契约校验。 */
@@ -126,6 +133,33 @@ function makeClientToken() {
 }
 
 /**
+ * 读取 JSON 响应体，并保证 abort 后一定结束：部分运行时（如 Windows 上的
+ * Node/undici）在 body 读取阶段不会可靠地响应 signal，单靠 fetch 的 signal
+ * 无法兑现 deadline。落败的 json() promise 被吞掉，避免 unhandled rejection。
+ */
+function readJsonBeforeAbort(response, signal) {
+  var body = response.json();
+  if (signal.aborted) {
+    body.catch(function () {});
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise(function (resolve, reject) {
+    function onAbort() {
+      body.catch(function () {});
+      reject(new DOMException('Aborted', 'AbortError'));
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+    body.then(function (value) {
+      signal.removeEventListener('abort', onAbort);
+      resolve(value);
+    }, function (err) {
+      signal.removeEventListener('abort', onAbort);
+      reject(err);
+    });
+  });
+}
+
+/**
  * 唯一 request 通道：解析 apiBaseUrl、编码路径、no-store、JSON 解析一次、
  * 非 2xx / 网络 / 超时统一 ApiError。options.body 会被 JSON.stringify；
  * options.method 缺省为 GET；mutation 调用方应传 JSON_HEADERS。
@@ -133,6 +167,16 @@ function makeClientToken() {
 async function request(path, options) {
   options = options || {};
   var controller = new AbortController();
+  var externalSignal = options.signal;
+  var onAbort = function () { controller.abort(); };
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener('abort', onAbort, { once: true });
+  }
+  function cleanup() {
+    clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener('abort', onAbort);
+  }
   var timer = setTimeout(function () {
     controller.abort();
   }, boundedTimeout(options.timeoutMs));
@@ -153,31 +197,37 @@ async function request(path, options) {
       signal: controller.signal,
     });
   } catch (err) {
-    var aborted = err && (err.name === 'AbortError' || err.code === 20);
-    if (aborted) {
-      throw new ApiError('timeout', 0, 'request_timeout',
-        '请求超时，请稍后重试', null);
-    }
-    throw new ApiError('network', 0, 'network_error',
-      '网络错误，无法连接服务', null);
-  } finally {
-    clearTimeout(timer);
+    cleanup();
+    var aborted = controller.signal.aborted || (err && (err.name === 'AbortError' || err.code === 20));
+    var failure = aborted
+      ? new ApiError('timeout', 0, 'request_timeout', '请求超时，请稍后重试', null)
+      : new ApiError('network', 0, 'network_error', '网络错误，无法连接服务', null);
+    failure.cause = err;
+    throw failure;
   }
 
   // Every feature uses this boundary, including non-JSON edge rejections.
-  if (response.status === 401 && typeof window.dispatchEvent === 'function') {
+  if (response.status === 401 && !controller.signal.aborted && !options.deferUnauthorized && typeof window.dispatchEvent === 'function') {
     window.dispatchEvent(new Event('fleet-auth-required'));
   }
   var data = null;
   try {
-    data = await response.json();
+    data = await readJsonBeforeAbort(response, controller.signal);
   } catch (e) {
-    if (!response.ok) {
-      throw new ApiError('http', response.status, 'http_error',
+    var failure;
+    if (controller.signal.aborted || (e && (e.name === 'AbortError' || e.code === 20))) {
+      failure = new ApiError('timeout', 0, 'request_timeout',
+        '请求超时，请稍后重试', null);
+    } else if (!response.ok) {
+      failure = new ApiError('http', response.status, 'http_error',
         '服务返回异常，请稍后重试', null);
+    } else {
+      failure = new ApiError('parse', response.status, 'invalid_json', '响应不是合法 JSON', null);
     }
-    throw new ApiError('parse', response.status, 'invalid_json',
-      '响应不是合法 JSON', null);
+    failure.cause = e;
+    throw failure;
+  } finally {
+    cleanup();
   }
 
   if (!response.ok) {
@@ -207,22 +257,70 @@ export async function platformRequest(path, options) {
   return request(path, options);
 }
 
+// Finite authenticated SSE. Views receive DTO snapshots and own only the abort
+// lifecycle; token routing and all HTTP operations stay at this boundary.
+export async function platformStream(path, {signal, onRun} = {}) {
+  const headers = {Accept: 'text/event-stream'};
+  const target = new URL(path, window.location.href);
+  if (operatorToken && target.origin === window.location.origin) headers['X-Access-Token'] = operatorToken;
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (signal?.aborted) abort();
+  else signal?.addEventListener('abort', abort, {once:true});
+  const timer = setTimeout(abort, 35000);
+  let reader;
+  try {
+    const response = await fetch(target.href, {headers, signal:controller.signal, cache:'no-store'});
+    if (response.status === 401 && !controller.signal.aborted) window.dispatchEvent(new Event('fleet-auth-required'));
+    if (!response.ok || !response.headers.get('content-type')?.includes('text/event-stream')) throw new ApiError('http', response.status, 'stream_unavailable');
+    reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, {stream:true}).replace(/\r/g, '');
+      if (buffer.length > 524288) throw new ApiError('contract', 200, 'stream_too_large');
+      let end;
+      while ((end = buffer.indexOf('\n\n')) !== -1) {
+        const frame = buffer.slice(0,end); buffer = buffer.slice(end + 2);
+        const lines = frame.split('\n');
+        if (!lines.includes('event: run')) continue;
+        const data = lines.filter(line => line.startsWith('data: ')).map(line => line.slice(6)).join('\n');
+        const run = JSON.parse(data);
+        if (!run || typeof run.run_id !== 'string' || typeof run.state !== 'string') throw new ApiError('contract', 200, 'invalid_run');
+        onRun?.(run);
+      }
+    }
+  } finally {
+    clearTimeout(timer); signal?.removeEventListener('abort', abort);
+    controller.abort();
+    if (reader) { try { await reader.cancel(); } catch (_) {} reader.releaseLock(); }
+  }
+}
+
 /* -- 对外异步接口 --------------------------------------------------------- */
 
-export async function getOperatorSession() {
-  var data = await request('/operator/session');
+export async function getOperatorSession({deferUnauthorized = false} = {}) {
+  // The shell may have a newer session check queued behind this response.
+  // Let that caller adjudicate stale 401s; other callers keep the global event.
+  var data = await request('/operator/session', {deferUnauthorized});
   if (!data || data.authenticated !== true) {
     throw new ApiError('contract', 200, 'invalid_session', '登录状态响应无效', null);
   }
   return data;
 }
 
-export async function getStatus() {
-  return parseStatus(await request(API.status));
+export async function getUsageSummary(filters) {
+  return parseUsageSummary(await request('/platform/v1/usage' + queryString(filters || {})));
 }
 
-export async function getMachine(name) {
-  return parseMachine(await request(API.machines + encodeURIComponent(name)));
+export async function getStatus(options) {
+  return parseStatus(await request(API.status, {signal: options?.signal}));
+}
+
+export async function getMachine(name, options) {
+  return parseMachine(await request(API.machines + encodeURIComponent(name), options));
 }
 
 export async function getEvents(limit) {
@@ -235,8 +333,8 @@ export async function listTasks(filters) {
   return parseTaskList(await request(API.tasks + queryString(filters || {})));
 }
 
-export async function getTask(taskId) {
-  return parseTask(await request(API.tasks + '/' + encodeURIComponent(taskId)));
+export async function getTask(taskId, options) {
+  return parseTask(await request(API.tasks + '/' + encodeURIComponent(taskId), options));
 }
 
 export async function createTask(input) {
@@ -250,6 +348,24 @@ export async function createTask(input) {
     headers: JSON_HEADERS,
     body: payload,
   }));
+}
+
+export async function listProviderAccounts(machine, options) {
+  return parseProviderAccounts(await request(API.machines + encodeURIComponent(machine) + '/provider-accounts', options), {machine});
+}
+export async function getProviderAccount(accountId, options) {
+  return parseProviderAccounts(await request('/provider-accounts/' + encodeURIComponent(accountId), options), {accountId});
+}
+export async function createProviderAccount(machine, body) {
+  return parseProviderAccounts(await request(API.machines + encodeURIComponent(machine) + '/provider-accounts',
+    {method: 'POST', headers: JSON_HEADERS, body}), {machine, mutation: true});
+}
+export async function operateProviderAccount(accountId, body) {
+  return parseProviderAccounts(await request('/provider-accounts/' + encodeURIComponent(accountId) + '/operations',
+    {method: 'POST', headers: JSON_HEADERS, body}), {accountId, mutation: true});
+}
+export async function getProviderAccountOperation(accountId, command, options) {
+  return parseProviderAccounts(await request('/provider-accounts/' + encodeURIComponent(accountId) + '/operations/' + encodeURIComponent(command), options), {accountId, command});
 }
 
 export async function cancelTask(taskId) {
@@ -300,21 +416,21 @@ export async function rejectTask(taskId) {
     }));
 }
 
-export async function getTaskDiff(taskId) {
+export async function getTaskDiff(taskId, options = {}) {
   return parseTaskDiff(await request(
-    API.tasks + '/' + encodeURIComponent(taskId) + '/diff'));
+    API.tasks + '/' + encodeURIComponent(taskId) + '/diff', {signal: options.signal}));
 }
 
-export async function listTaskFiles(taskId) {
+export async function listTaskFiles(taskId, options = {}) {
   return parseTaskFileList(await request(
-    API.tasks + '/' + encodeURIComponent(taskId) + '/files'));
+    API.tasks + '/' + encodeURIComponent(taskId) + '/files', {signal: options.signal}));
 }
 
-export async function getTaskFile(taskId, relpath) {
+export async function getTaskFile(taskId, relpath, options = {}) {
   var parts = String(relpath || '').split('/');
   var encoded = parts.map(encodeURIComponent).join('/');
   return parseTaskFile(await request(
-    API.tasks + '/' + encodeURIComponent(taskId) + '/files/' + encoded));
+    API.tasks + '/' + encodeURIComponent(taskId) + '/files/' + encoded, {signal: options.signal}));
 }
 
 /**
@@ -325,32 +441,72 @@ export async function listAgentTypes() {
   return parseAgentTypes(await request(API.agentTypes));
 }
 
+// TaskService.targets is the authority for registered projects and installation.
+// An absent endpoint is surfaced by the picker; no handwritten project fallback.
+export async function getTaskTargets(machine, options) {
+  return parseTaskTargets(await request(API.machines + encodeURIComponent(machine) + '/task-targets', options));
+}
+
 /* -- session query surface（Task 11：有界会话数据面，纯 operator 只读）------ */
 
-export async function listSessions(filters) {
-  return parseSessionList(await request(API.sessions + queryString(filters || {})));
+export async function listSessions(filters, options) {
+  filters = filters || {};
+  return parseSessionList(await request(API.sessions + queryString(filters), options), {liveSlice: filters.active === true});
 }
 
-export async function getSession(sessionId) {
+export async function searchSessions(filters) {
+  return parseSessionSearch(await request('/session-search' + queryString(filters || {})));
+}
+
+export async function getSession(sessionId, options) {
   return parseSession(await request(
-    API.sessions + '/' + encodeURIComponent(sessionId)));
+    API.sessions + '/' + encodeURIComponent(sessionId), options));
 }
 
-export async function getSessionEvents(sessionId, limit, afterSequence) {
+export async function getContinuationResults(sessionId, {before, signal} = {}) {
+  return parseContinuationResults(await request(API.sessions + '/' + encodeURIComponent(sessionId) + '/results' + queryString({limit: 20, before}), {signal}));
+}
+
+export async function getContinuationResult(sessionId, commandId, {signal} = {}) {
+  return parseContinuationResults(await request(API.sessions + '/' + encodeURIComponent(sessionId) + '/results/' + encodeURIComponent(commandId), {signal}), {detail: true});
+}
+
+export async function getSessionEvents(sessionId, {limit = 100, afterCursor, beforeCursor, tail, atSequence, includeSource, signal} = {}) {
   return parseSessionEvents(await request(
     API.sessions + '/' + encodeURIComponent(sessionId) + '/events' +
-    queryString({ limit: limit || 100, after_sequence: afterSequence || 0 })));
+    queryString({limit, after_cursor: atSequence == null && beforeCursor == null && !tail ? afterCursor || '0' : undefined,
+      before_cursor: beforeCursor, tail: tail ? 1 : undefined, at_sequence: atSequence,
+      include_source: includeSource === false ? 0 : undefined}), {signal}));
 }
 
-export async function sendSessionMessage(sessionId, text) {
+export async function sendSessionMessage(sessionId, text, clientToken) {
   return parseControlEnqueue(await request(API.sessions + '/' + encodeURIComponent(sessionId) + '/messages', {
-    method: 'POST', headers: JSON_HEADERS, body: { text: text }
+    method: 'POST', headers: JSON_HEADERS, body: {text, ...(clientToken ? {client_token: clientToken} : {})}
+  }));
+}
+
+export async function answerSessionQuestion(sessionId, answer) {
+  return parseControlEnqueue(await request(API.sessions + '/' + encodeURIComponent(sessionId) + '/messages', {
+    method: 'POST', headers: JSON_HEADERS, body: answer
   }));
 }
 
 export async function getSessionSignals(sessionId) {
   return parseSessionSignals(await request(
     API.sessions + '/' + encodeURIComponent(sessionId) + '/policy-signals'));
+}
+
+export async function getSessionHandoff(sessionId, options) {
+  return parseHandoffPreview(await request(
+    API.sessions + '/' + encodeURIComponent(sessionId) + '/handoff', options));
+}
+
+export async function createSessionHandoff(sessionId, input) {
+  // The panel owns its token across retries, including lost responses.
+  return parseHandoffReceipt(await request(
+    API.sessions + '/' + encodeURIComponent(sessionId) + '/handoff', {
+      method: 'POST', headers: JSON_HEADERS, body: input,
+    }));
 }
 
 /* -- adoption + source control（Phase 2：纳管座位与五动作；路径只在本模块） */
@@ -400,15 +556,17 @@ export async function controlSession(sessionId, action, reasonCode, payload) {
       body.payload = { profile_id: payload.profile_id };
     }
   }
-  return parseControlEnqueue(await request(
-    '/adoption/' + encodeURIComponent(sessionId) + '/source/control', {
+  var path = String(sessionId).startsWith('adopt_')
+    ? API.adoptions + '/' + encodeURIComponent(sessionId) + '/source/control'
+    : API.sessions + '/' + encodeURIComponent(sessionId) + '/control';
+  return parseControlEnqueue(await request(path, {
       method: 'POST',
       headers: JSON_HEADERS,
       body: body,
     }));
 }
 
-export async function getControlReceipt(commandId) {
+export async function getControlReceipt(commandId, options) {
   return parseControlReceipt(await request(
-    API.supervisorReceipts + '/' + encodeURIComponent(commandId)));
+    API.supervisorReceipts + '/' + encodeURIComponent(commandId), options));
 }

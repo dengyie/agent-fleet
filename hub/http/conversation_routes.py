@@ -5,6 +5,7 @@ from flask import Blueprint, current_app, g, jsonify, request
 
 from hub.auth import require_operator
 from hub.http.errors import ApplicationError, error_response
+from hub.http._common import json_object as _body
 
 bp = Blueprint("platform_conversations", __name__, url_prefix="/api/platform/v1")
 
@@ -20,13 +21,6 @@ def _approvals():
     if service is None:
         raise ApplicationError("submit_disabled", "审批提交能力未启用", 404)
     return service
-
-
-def _body():
-    body = request.get_json(silent=True)
-    if not isinstance(body, dict):
-        raise ApplicationError("invalid_json", "请求体必须是 JSON 对象", 400)
-    return body
 
 
 def _call(fn):
@@ -62,14 +56,54 @@ def list_conversations():
             raise ApplicationError("invalid_limit", "limit 不合法", 400) from None
         if limit < 1:
             raise ApplicationError("invalid_limit", "limit 不合法", 400)
-        return jsonify(_services()[0].list(g.operator, limit=limit))
+        archived = request.args.get("archived", "false")
+        if archived not in ("true", "false"):
+            raise ApplicationError("invalid_value", "archived 必须为 true 或 false", 400)
+        return jsonify(_services()[0].list(
+            g.operator, limit=limit, archived=archived == "true"))
     return _call(_list)
 
 
 @bp.get("/conversations/<conversation_id>")
 @require_operator
 def get_conversation(conversation_id):
-    return _call(lambda: jsonify(_services()[0].get(g.operator, conversation_id)))
+    def _get():
+        try:
+            limit = int(request.args.get('limit', '20'))
+            before = int(request.args['before_sequence']) if 'before_sequence' in request.args else None
+        except (TypeError, ValueError):
+            raise ApplicationError('invalid_value', '分页参数不合法', 400) from None
+        return jsonify(_services()[0].get(g.operator, conversation_id, limit=limit, before_sequence=before))
+    return _call(_get)
+
+@bp.patch("/conversations/<conversation_id>")
+@require_operator
+def rename_conversation(conversation_id):
+    def _rename():
+        body = _body()
+        if set(body) != {"title"}:
+            raise ApplicationError("invalid_value", "请求数据不合法", 400)
+        return jsonify(_services()[0].rename(
+            g.operator, conversation_id, body["title"]))
+    return _call(_rename)
+
+@bp.post("/conversations/<conversation_id>/archive")
+@require_operator
+def archive_conversation(conversation_id):
+    return _call(lambda: jsonify(_services()[0].set_archived(
+        g.operator, conversation_id, archived=True)))
+
+@bp.post("/conversations/<conversation_id>/restore")
+@require_operator
+def restore_conversation(conversation_id):
+    return _call(lambda: jsonify(_services()[0].set_archived(
+        g.operator, conversation_id, archived=False)))
+
+@bp.delete("/conversations/<conversation_id>")
+@require_operator
+def delete_conversation(conversation_id):
+    return _call(lambda: jsonify(_services()[0].delete_archived(
+        g.operator, conversation_id)))
 
 
 @bp.post("/conversations/<conversation_id>/turns")
@@ -151,6 +185,21 @@ def revoke_browser_approval(run_id: str, approval_id: str):
 @require_operator
 def get_browser_approval(run_id: str, approval_id: str):
     return _call(lambda: jsonify(_approvals().get(g.operator, run_id, approval_id)))
+
+
+@bp.get('/runs/<run_id>/stream')
+@require_operator
+def get_run_stream(run_id):
+    from hub.http.run_stream import stream_run
+
+    def connect():
+        try:
+            after = int(request.args.get('after', request.headers.get('Last-Event-ID', '0')))
+        except (ValueError, TypeError):
+            raise ApplicationError('invalid_cursor', '游标不合法', 400) from None
+        _, runs, events = _services()
+        return stream_run(g.operator, run_id, runs, events, after=after)
+    return _call(connect)
 
 
 __all__ = ["bp"]

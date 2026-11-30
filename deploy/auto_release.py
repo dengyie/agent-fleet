@@ -1,5 +1,5 @@
 """Validated CI bundles and an in-place, data-preserving deployment transaction."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import fcntl
 import hashlib
 import json
@@ -14,11 +14,29 @@ import tempfile
 MANAGED = (
     'agent_profiles.py', 'README.md', 'requirements.txt', 'requirements-test.txt',
     'report_schema.py', 'session_schema.py', 'platform_schema.py', 'RELEASE_ORIGIN',
-    'connectors', 'hub', 'tools', 'deploy', 'docs', 'tests',
+    'connectors', 'fleet_core', 'hub', 'tools', 'deploy', 'docs', 'tests',
 )
+# Live operator config kept by every deploy. Older bundles may still carry
+# these at the backend root; they are tolerated but never copied.
+RUNTIME_FILES = ('fleet-gates.conf',)
 REQUIRED = ('hub/web.py', 'hub/bootstrap.py', 'requirements.txt', 'platform_schema.py', 'RELEASE_ORIGIN')
 MAX_ARCHIVE = 128 * 1024 * 1024
 MAX_EXPANDED = 512 * 1024 * 1024
+# Known domain stores must never silently fall out of the host's policies.
+DOMAIN_DATABASES = (
+    'state/fleet.db', 'var/platform/platform.db', 'var/accounts/accounts.db',
+    'var/sessions/meta.db', 'var/adoptions/meta.db', 'var/supervisor/commands.db',
+    'state/muse/muse.db', 'var/sessions/transcripts', 'var/sessions/search.db',
+)
+# Skipping a transcript snapshot is only safe while its storage implementation
+# and initialization dependencies remain unchanged. A changed implementation
+# requires the operator to provision a full snapshot, not assert compatibility.
+TRANSCRIPT_STORAGE_FILES = (
+    'hub/infrastructure/transcript_repository.py', 'hub/infrastructure/sqlite.py',
+    'hub/composition/sessions.py', 'hub/composition/control_plane.py',
+    'hub/config.py', 'hub/bootstrap.py', 'session_schema.py',
+    'fleet_core/session/crypto.py', 'fleet_core/session/redact.py',
+)
 
 
 class DeployError(RuntimeError):
@@ -54,7 +72,7 @@ def safe_extract(archive, target, *, bundle=False):
                     or not (member.isfile() or member.isdir())):
                 raise DeployError('unsafe_archive_member')
             seen.add(member.name)
-            allowed = ('backend', 'frontend', 'release.json') if bundle else (*MANAGED, 'fleet-gates.conf')
+            allowed = ('backend', 'frontend', 'release.json') if bundle else (*MANAGED, *RUNTIME_FILES)
             if path.parts[0] not in allowed:
                 raise DeployError('unexpected_archive_root')
         for member in members:
@@ -76,7 +94,7 @@ def validate_stage(stage, sha, run):
     backend, frontend = stage / 'backend', stage / 'frontend'
     if any(not (backend / path).is_file() for path in REQUIRED):
         raise DeployError('incomplete_backend')
-    if {p.name for p in backend.iterdir()} - set((*MANAGED, 'fleet-gates.conf')):
+    if {p.name for p in backend.iterdir()} - set((*MANAGED, *RUNTIME_FILES)):
         raise DeployError('runtime_in_backend')
     origin = dict(line.split(': ', 1) for line in (backend / 'RELEASE_ORIGIN').read_text().splitlines())
     if origin.get('commit') != sha or origin.get('run') != str(run):
@@ -142,11 +160,116 @@ def backup_databases(live, destination, paths):
             raise DeployError('database_unavailable')
         target = destination / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5) as src:
-            with sqlite3.connect(target) as dst:
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5)) as src:
+            with closing(sqlite3.connect(target)) as dst, dst:
                 src.backup(dst)
                 if dst.execute('PRAGMA integrity_check').fetchall() != [('ok',)] or dst.execute('PRAGMA foreign_key_check').fetchall():
                     raise DeployError('database_backup_invalid')
+
+
+def validate_database_inventory(live, snapshot_paths, compatible_paths):
+    """Validate the complete deployment database inventory before downtime."""
+    if not isinstance(snapshot_paths, (list, tuple)) or not isinstance(compatible_paths, (list, tuple)):
+        raise DeployError('database_inventory_invalid')
+    if any(not isinstance(path, str) for path in (*snapshot_paths, *compatible_paths)):
+        raise DeployError('database_inventory_invalid')
+    paths = (*snapshot_paths, *compatible_paths)
+    if len(paths) != len(set(paths)):
+        raise DeployError('database_inventory_duplicate')
+    if any((live / relative).exists() and relative not in paths for relative in DOMAIN_DATABASES):
+        raise DeployError('database_inventory_incomplete')
+    root = live.resolve()
+    fingerprints = {}
+    for relative in paths:
+        candidate = PurePosixPath(relative)
+        if (candidate.is_absolute() or not candidate.parts or '..' in candidate.parts
+                or '\\' in relative or candidate.as_posix() != relative):
+            raise DeployError('database_path_invalid')
+        path = live / relative
+        if (path.is_symlink() or not path.is_file()
+                or not path.resolve().is_relative_to(root)):
+            raise DeployError('database_unavailable')
+        fingerprint = database_schema_fingerprint(path)
+        if fingerprint == ('unreadable', None, None):
+            raise DeployError('database_unreadable')
+        fingerprints[relative] = fingerprint
+    return fingerprints
+
+
+def validate_unsnapshotted_code(live, backend, compatible_paths):
+    if 'var/sessions/transcripts' not in compatible_paths:
+        return
+    for relative in TRANSCRIPT_STORAGE_FILES:
+        previous, candidate = live / relative, backend / relative
+        if (not previous.is_file() or not candidate.is_file()
+                or previous.is_symlink() or candidate.is_symlink()
+                or previous.read_bytes() != candidate.read_bytes()):
+            raise DeployError('unsnapshotted_database_code_changed')
+
+
+def database_schema_fingerprint(path):
+    """Base and optional domain schema/readers required to reopen the database.
+
+    An unreadable database (e.g. left half-migrated) yields a sentinel that
+    never equals a readable version, so rollback treats it as changed.
+    """
+    try:
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5)) as db:
+            base = ('user_version', db.execute('PRAGMA user_version').fetchone()[0])
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone():
+                row = db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+                if row is not None:
+                    base = ('meta', str(row[0]))
+            domains = []
+            for table in ('workflow_schema_meta', 'workflow_summary_schema_meta', 'workflow_external_schema_meta',
+                          'workflow_integration_schema_meta', 'capability_schema_meta', 'mcp_catalog_meta'):
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                    rows = db.execute(f'SELECT singleton,schema_version,minimum_reader_version FROM {table} ORDER BY singleton LIMIT 2').fetchall()
+                    domains.append((table, tuple(rows)))
+            schema = db.execute(
+                "SELECT type,name,tbl_name,sql FROM sqlite_master "
+                "WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name,tbl_name"
+            ).fetchall()
+            return base, tuple(domains), tuple(schema)
+    except sqlite3.Error:
+        return ('unreadable', None, None)
+
+
+def changed_schema_databases(live, saved, paths):
+    """Databases whose live schema differs from the pre-deploy backup copy."""
+    return [relative for relative in paths
+            if database_schema_fingerprint(live / relative) != database_schema_fingerprint(saved / relative)]
+
+
+def restore_databases(live, saved, aside, paths, *, uid=None, gid=None):
+    """Replace live databases with their backups; keep the replaced files aside.
+
+    Only used when the failed release changed a schema the old code cannot open
+    (newer schema_version => unsupported_schema_version).  Rows written by the
+    failed release are preserved in ``aside`` for manual recovery.
+    """
+    for relative in paths:
+        path = live / relative
+        if path.is_symlink() or not path.resolve().is_relative_to(live.resolve()):
+            raise DeployError('database_unavailable')
+        temporary = path.with_name(f'.{path.name}.restore')
+        shutil.copy2(saved / relative, temporary)
+        with temporary.open('rb') as stream:
+            os.fsync(stream.fileno())
+        target = aside / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        for suffix in ('', '-wal', '-shm', '-journal'):
+            sidecar = path.with_name(path.name + suffix)
+            if sidecar.exists():
+                shutil.move(sidecar, target.with_name(target.name + suffix))
+        if uid is not None:
+            os.chown(temporary, uid, gid)
+        temporary.replace(path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
 
 def tree_digest(root):
@@ -183,6 +306,12 @@ class Deployment:
             if last and int(run) < int(last['run']):
                 raise DeployError('stale_deployment')
             self.hooks.preflight(stage / 'backend')
+            compatible_paths = self.config.get('rollback_compatible_databases', [])
+            database_schema_before = validate_database_inventory(
+                self.live, self.config['databases'], compatible_paths)
+            validate_unsnapshotted_code(self.live, stage / 'backend', compatible_paths)
+            compatible_schema_before = {path: database_schema_before[path]
+                                        for path in compatible_paths}
             if check_only:
                 return {'status': 'checked', 'sha': sha, 'run': str(run)}
             if last and last['sha'] == sha:
@@ -200,12 +329,14 @@ class Deployment:
             atomic_json(pending, record)
             changed = False
             stopping = False
+            databases_saved = False
             try:
                 self.hooks.maintenance()
                 self.hooks.idle()  # Recheck after public admissions have stopped.
                 stopping = True
                 self.hooks.stop()
                 backup_databases(self.live, backup / 'databases', self.config['databases'])
+                databases_saved = True
                 record['phase'] = 'copying'
                 atomic_json(pending, record)
                 changed = True  # Copy failure can leave only part of the new tree.
@@ -235,6 +366,22 @@ class Deployment:
                         self.hooks.stop()
                         if changed:
                             copy_managed(code, self.live, uid=self.config.get('uid'), gid=self.config.get('gid'))
+                        # 默认保留新版本写入的数据(SOP)；但若新版本已升级 schema，
+                        # 旧代码会以 unsupported_schema_version 拒绝启动，只能回到备份。
+                        if databases_saved:
+                            migrated = changed_schema_databases(
+                                self.live, backup / 'databases', self.config['databases'])
+                            if migrated:
+                                restore_databases(
+                                    self.live, backup / 'databases', backup / 'failed-databases',
+                                    migrated, uid=self.config.get('uid'), gid=self.config.get('gid'))
+                                record['restored_databases'] = migrated
+                        database_schema_after = validate_database_inventory(
+                            self.live, self.config['databases'], compatible_paths)
+                        advanced_compatible = [path for path, before in compatible_schema_before.items()
+                                               if database_schema_after[path] != before]
+                        if advanced_compatible:
+                            record['preserved_compatible_databases'] = advanced_compatible
                         self.hooks.start()
                         self.hooks.verify(old_sha)
                         self.hooks.publish(None)
@@ -246,8 +393,9 @@ class Deployment:
                     record['phase'] = 'rolled_back'
                     atomic_json(backup / 'result.json', record)
                     pending.unlink()
-                except BaseException:
+                except BaseException as rollback_error:
                     record['phase'] = 'rollback_failed'
+                    record['rollback_error'] = type(rollback_error).__name__
                     try:
                         atomic_json(pending, record)
                         atomic_json(backup / 'result.json', record)

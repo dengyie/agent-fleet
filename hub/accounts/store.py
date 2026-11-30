@@ -6,14 +6,19 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import threading
 import time
 import uuid
+from contextlib import contextmanager
 
 from werkzeug.security import check_password_hash, generate_password_hash
 from hub.diagnostics import log_failure
 from hub.http.errors import ApplicationError
 
 logger = logging.getLogger(__name__)
+# 9999-12-31T23:59:59Z. Keeping a valid future timestamp lets the previous
+# release continue to recognize these sessions if deployment is rolled back.
+REVOCABLE_SESSION_EXPIRY = 253402300799
 
 
 def fail(code, detail, status=400):
@@ -50,6 +55,10 @@ def digest(value):
 
 
 class AccountStore:
+    BACKGROUND_OPERATION_LEASE_SECONDS = 120
+    BACKGROUND_OPERATION_RENEW_SECONDS = 30
+    DEACTIVATION_WAIT_SECONDS = 125
+
     def __init__(self, path, *, clock=time.time):
         self.path = Path(path)
         self.clock = clock
@@ -75,6 +84,13 @@ class AccountStore:
                 CREATE INDEX IF NOT EXISTS invitations_email ON invitations(email);
                 CREATE TABLE IF NOT EXISTS limits (
                     key TEXT PRIMARY KEY, start REAL NOT NULL, count INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS background_operation_leases (
+                    user_id TEXT NOT NULL, token TEXT NOT NULL, expires REAL NOT NULL,
+                    PRIMARY KEY(user_id, token));
+                CREATE INDEX IF NOT EXISTS background_operation_leases_expiry
+                    ON background_operation_leases(user_id, expires);
+                CREATE TABLE IF NOT EXISTS background_operation_barriers (
+                    user_id TEXT PRIMARY KEY, token TEXT NOT NULL, expires REAL NOT NULL);
             ''')
             # executescript commits the initial transaction. Serialize schema
             # upgrades so concurrent Hub processes cannot race this ALTER.
@@ -84,6 +100,9 @@ class AccountStore:
             if 'username' not in {row['name'] for row in db.execute('PRAGMA table_info(users)')}:
                 db.execute('ALTER TABLE users ADD COLUMN username TEXT')
             db.execute('CREATE UNIQUE INDEX IF NOT EXISTS users_username ON users(username)')
+            # Upgrade live sessions only; expired credentials must not revive.
+            db.execute('UPDATE sessions SET expires=? WHERE expires>? AND expires<?',
+                       (REVOCABLE_SESSION_EXPIRY, self.clock(), REVOCABLE_SESSION_EXPIRY))
             inv_cols = {row['name'] for row in db.execute('PRAGMA table_info(invitations)')}
             if 'code' not in inv_cols:
                 # Migrate legacy email-primary-key invitations table to code-primary-key
@@ -100,16 +119,25 @@ class AccountStore:
                 db.execute('DROP TABLE invitations')
                 db.execute('ALTER TABLE invitations_new RENAME TO invitations')
                 db.execute('CREATE INDEX IF NOT EXISTS invitations_email ON invitations(email)')
+            from hub.accounts.cli_grants import migrate
+            migrate(db)
         self.path.chmod(0o600)
         self.dummy_hash = generate_password_hash(secrets.token_urlsafe(32), method='scrypt')
 
+    #: 每 (账户, 客户端 IP) 的硬上限：攻击者 IP 耗尽后只锁自己。
+    LOGIN_LIMIT = 10
+    #: 每账户全局软上限（明显更高）：分布式撞库的兜底，不让单个攻击 IP 锁死本人。
+    LOGIN_ACCOUNT_LIMIT = 100
+    LOGIN_WINDOW = 900
+
     @contextmanager
-    def connect(self):
+    def connect(self, write=True):
+        """``write=False`` 用 DEFERRED 事务：只读路径不抢写锁、不和写操作串行。"""
         db = sqlite3.connect(self.path, timeout=10)
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA foreign_keys=ON')
         try:
-            db.execute('BEGIN IMMEDIATE')
+            db.execute('BEGIN IMMEDIATE' if write else 'BEGIN DEFERRED')
             yield db
             db.commit()
         except Exception:
@@ -159,7 +187,7 @@ class AccountStore:
         return code
 
     def invitations(self):
-        with self.connect() as db:
+        with self.connect(write=False) as db:
             now = self.clock()
             rows = db.execute('SELECT code, email, created, expires, claimed_by, claimed_at '
                               'FROM invitations WHERE expires > ? AND claimed_by IS NULL ORDER BY created DESC LIMIT 100',
@@ -267,12 +295,23 @@ class AccountStore:
         if not success:
             fail('invalid_code', '验证码无效或已过期')
 
-    def login(self, email, password):
+    @staticmethod
+    def login_limit_keys(account, client):
+        """(硬 key: 账户+客户端 IP, 软 key: 账户全局)。"""
+        return 'login:' + account + ':ip:' + (client or '-'), 'login:' + account
+
+    def login(self, email, password, client=None):
         identifier = login_identifier(email)
-        with self.connect() as db:
+        with self.connect(write=False) as db:
             user = db.execute('SELECT * FROM users WHERE email=? OR username=?', (identifier, identifier)).fetchone()
         # Alias and email share the account's credential-attempt budget.
-        self.limit('login:' + (user['email'] if user else identifier), 10, 900)
+        # 硬限按 (账户, 客户端 IP)：攻击者 IP 打满只锁住它自己，本人换 IP 仍可登录；
+        # 账户级只保留更高的全局软阈值，兜底分布式撞库。
+        hard, soft = self.login_limit_keys(user['email'] if user else identifier, client)
+        now = self.clock()
+        with self.connect() as db:
+            self._limit(db, hard, self.LOGIN_LIMIT, self.LOGIN_WINDOW, now)
+            self._limit(db, soft, self.LOGIN_ACCOUNT_LIMIT, self.LOGIN_WINDOW, now)
         if not isinstance(password, str) or len(password) > 128:
             fail('invalid_login', '账号或密码错误', 401)
         valid = check_password_hash(user['password'] if user else self.dummy_hash, password)
@@ -285,13 +324,14 @@ class AccountStore:
             if not current['active'] or current['password'] != user['password']:
                 fail('invalid_login', '账号或密码错误', 401)
             db.execute('DELETE FROM sessions WHERE expires<=?', (now,))
-            db.execute('INSERT INTO sessions VALUES (?,?,?,?)', (digest(token), user['id'], now, now + 604800))
+            db.execute('INSERT INTO sessions VALUES (?,?,?,?)',
+                       (digest(token), user['id'], now, REVOCABLE_SESSION_EXPIRY))
         return token, self.public(current)
 
     def identity(self, token):
         if not token or len(token) > 128:
             return None
-        with self.connect() as db:
+        with self.connect(write=False) as db:
             row = db.execute('SELECT users.* FROM sessions JOIN users ON users.id=sessions.user_id '
                              'WHERE token=? AND expires>? AND active=1', (digest(token), self.clock())).fetchone()
             return self.public(row) if row else None
@@ -301,10 +341,11 @@ class AccountStore:
             db.execute('DELETE FROM sessions WHERE token=?', (digest(token),))
 
     def sessions(self, user_id, token):
-        with self.connect() as db:
+        with self.connect(write=False) as db:
             rows = db.execute('SELECT token,created,expires FROM sessions WHERE user_id=? AND expires>? ORDER BY created DESC LIMIT 100',
                               (user_id, self.clock())).fetchall()
-            return [{'id': row['token'], 'created': row['created'], 'expires': row['expires'],
+            return [{'id': row['token'], 'created': row['created'],
+                     'expires': None if row['expires'] == REVOCABLE_SESSION_EXPIRY else row['expires'],
                      'current': row['token'] == digest(token)} for row in rows]
 
     def revoke(self, user_id, session_id=None):
@@ -319,8 +360,11 @@ class AccountStore:
         db.execute('UPDATE users SET password=? WHERE id=?', (hashed, user['id']))
         db.execute('DELETE FROM sessions WHERE user_id=?', (user['id'],))
         # Verified replacement retires the old credential's attempt state only.
-        db.execute('DELETE FROM limits WHERE key IN (?,?)',
-                   ('login:' + user['email'], 'password:' + user['id']))
+        # 包括所有 (账户, IP) 硬限行：前缀匹配用 substr，避免 LIKE 通配 ``_``/``%``。
+        ip_prefix = 'login:' + user['email'] + ':ip:'
+        db.execute('DELETE FROM limits WHERE key IN (?,?) OR substr(key,1,?)=?',
+                   ('login:' + user['email'], 'password:' + user['id'],
+                    len(ip_prefix), ip_prefix))
 
     def change_password(self, user_id, old_password, new_password):
         hashed = password_hash(new_password)
@@ -342,8 +386,71 @@ class AccountStore:
             db.execute('UPDATE users SET name=? WHERE id=?', (name.strip(), user_id))
 
     def users(self, after=''):
-        with self.connect() as db:
+        with self.connect(write=False) as db:
             return [self.public(row) for row in db.execute('SELECT * FROM users WHERE id>? ORDER BY id LIMIT 100', (after,))]
+
+    def is_active(self, user_id):
+        """Authorize background account work without a browser session."""
+        with self.connect(write=False) as db:
+            row = db.execute('SELECT active FROM users WHERE id=?', (user_id,)).fetchone()
+            return bool(row and row['active'])
+
+    def is_active_admin(self, user_id):
+        """Recheck fleet authority for background assistant tool calls."""
+        with self.connect(write=False) as db:
+            row = db.execute('SELECT role,active FROM users WHERE id=?', (user_id,)).fetchone()
+            return bool(row and row['active'] and row['role'] == 'admin')
+
+    @contextmanager
+    def background_operation(self, user_id):
+        """Fence bounded autonomous work against account deactivation."""
+        token = uuid.uuid4().hex
+        now = self.clock()
+        acquired = False
+        with self.connect() as db:
+            db.execute('DELETE FROM background_operation_leases WHERE expires<=?', (now,))
+            db.execute('DELETE FROM background_operation_barriers WHERE expires<=?', (now,))
+            active = db.execute('SELECT active FROM users WHERE id=?', (user_id,)).fetchone()
+            barrier = db.execute('SELECT 1 FROM background_operation_barriers WHERE user_id=?',
+                                 (user_id,)).fetchone()
+            if active and active['active'] and not barrier:
+                db.execute('INSERT INTO background_operation_leases VALUES (?,?,?)',
+                           (user_id, token, now + self.BACKGROUND_OPERATION_LEASE_SECONDS))
+                acquired = True
+        renew_stop = threading.Event()
+        renewer = None
+        if acquired:
+            renewer = threading.Thread(
+                target=self._renew_background_operation,
+                args=(user_id, token, renew_stop),
+                name='account-background-lease', daemon=True)
+            renewer.start()
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                renew_stop.set()
+                renewer.join(timeout=2)
+                with self.connect() as db:
+                    db.execute('DELETE FROM background_operation_leases WHERE user_id=? AND token=?',
+                               (user_id, token))
+
+    def _renew_background_operation(self, user_id, token, stop):
+        while not stop.wait(self.BACKGROUND_OPERATION_RENEW_SECONDS):
+            try:
+                now = self.clock()
+                with self.connect() as db:
+                    updated = db.execute(
+                        'UPDATE background_operation_leases SET expires=? '
+                        'WHERE user_id=? AND token=? AND expires>?',
+                        (now + self.BACKGROUND_OPERATION_LEASE_SECONDS, user_id, token, now),
+                    ).rowcount
+                if updated != 1:
+                    return
+            except Exception:
+                # A missed heartbeat leaves the bounded lease to expire; it
+                # cannot grant another operation while the original is live.
+                continue
 
     def manage(self, actor, user_id, *, changes, expected_revision):
         if type(expected_revision) is not int or expected_revision < 0:
@@ -353,24 +460,72 @@ class AccountStore:
         if ('role' in changes and changes['role'] not in ('user', 'admin')) or (
                 'active' in changes and type(changes['active']) is not bool):
             fail('invalid_user', '账号角色或状态无效')
-        with self.connect() as db:
-            admin = db.execute('SELECT * FROM users WHERE id=? AND active=1 AND role="admin"', (actor,)).fetchone()
-            if not admin:
-                fail('forbidden', '需要管理员权限', 403)
-            row = db.execute('SELECT * FROM users WHERE id=?', (user_id,)).fetchone()
-            if not row:
-                fail('not_found', '账号不存在', 404)
-            if row['revision'] != expected_revision:
-                fail('revision_conflict', '账号信息已被修改，请查看最新状态后重试', 409)
-            role = changes.get('role', row['role'])
-            active = changes.get('active', bool(row['active']))
-            if row['role'] == 'admin' and row['active'] and (role != 'admin' or not active):
-                count = db.execute('SELECT count(*) FROM users WHERE role="admin" AND active=1').fetchone()[0]
-                if count <= 1:
-                    fail('last_admin', '不能停用或降级最后一个管理员', 409)
-            db.execute('UPDATE users SET role=?,active=?,revision=revision+1 WHERE id=?', (role, int(active), user_id))
-            db.execute('DELETE FROM sessions WHERE user_id=?', (user_id,))
-            return self.public(db.execute('SELECT * FROM users WHERE id=?', (user_id,)).fetchone())
+        barrier_token = uuid.uuid4().hex
+        barrier_expires = self.clock() + 300
+        deactivation_deadline = time.monotonic() + self.DEACTIVATION_WAIT_SECONDS
+        owns_barrier = False
+        try:
+            while True:
+                wait_for_operation = False
+                with self.connect() as db:
+                    admin = db.execute('SELECT * FROM users WHERE id=? AND active=1 AND role="admin"',
+                                       (actor,)).fetchone()
+                    if not admin:
+                        fail('forbidden', '需要管理员权限', 403)
+                    row = db.execute('SELECT * FROM users WHERE id=?', (user_id,)).fetchone()
+                    if not row:
+                        fail('not_found', '账号不存在', 404)
+                    if row['revision'] != expected_revision:
+                        fail('revision_conflict', '账号信息已被修改，请查看最新状态后重试', 409)
+                    role = changes.get('role', row['role'])
+                    active = changes.get('active', bool(row['active']))
+                    if row['role'] == 'admin' and row['active'] and (role != 'admin' or not active):
+                        count = db.execute('SELECT count(*) FROM users WHERE role="admin" AND active=1').fetchone()[0]
+                        if count <= 1:
+                            fail('last_admin', '不能停用或降级最后一个管理员', 409)
+
+                    stopping_background_work = bool(row['active'] and not active)
+                    if stopping_background_work:
+                        now = self.clock()
+                        db.execute('DELETE FROM background_operation_leases WHERE expires<=?', (now,))
+                        db.execute('DELETE FROM background_operation_barriers WHERE expires<=?', (now,))
+                        barrier = db.execute(
+                            'SELECT token FROM background_operation_barriers WHERE user_id=?',
+                            (user_id,),
+                        ).fetchone()
+                        if not owns_barrier and barrier is None:
+                            db.execute('INSERT INTO background_operation_barriers VALUES (?,?,?)',
+                                       (user_id, barrier_token, barrier_expires))
+                            owns_barrier = True
+                            barrier = {'token': barrier_token}
+                        if not owns_barrier or barrier['token'] != barrier_token:
+                            wait_for_operation = True
+                        else:
+                            lease = db.execute(
+                                'SELECT 1 FROM background_operation_leases WHERE user_id=? LIMIT 1',
+                                (user_id,),
+                            ).fetchone()
+                            wait_for_operation = lease is not None
+
+                    if not wait_for_operation:
+                        db.execute('UPDATE users SET role=?,active=?,revision=revision+1 WHERE id=?',
+                                   (role, int(active), user_id))
+                        db.execute('DELETE FROM sessions WHERE user_id=?', (user_id,))
+                        if owns_barrier:
+                            db.execute('DELETE FROM background_operation_barriers WHERE user_id=? AND token=?',
+                                       (user_id, barrier_token))
+                            owns_barrier = False
+                        result = self.public(db.execute('SELECT * FROM users WHERE id=?', (user_id,)).fetchone())
+                if not wait_for_operation:
+                    return result
+                if time.monotonic() >= deactivation_deadline:
+                    fail('account_busy', '账号仍有自动操作进行，请稍后重试', 409)
+                time.sleep(0.05)
+        finally:
+            if owns_barrier:
+                with self.connect() as db:
+                    db.execute('DELETE FROM background_operation_barriers WHERE user_id=? AND token=?',
+                               (user_id, barrier_token))
 
     def bootstrap_admin(self, email, password, *, login_name=None):
         email = email_address(email)

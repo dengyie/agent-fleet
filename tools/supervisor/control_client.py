@@ -7,7 +7,7 @@ The Agent only ever *pulls*:
 Every pulled command passes a single local gate before execution:
 
 * session existence pre-check (opaque probe: none -> bounded ``unknown_session``);
-* ``hub.domain.control.validate_command`` — Ed25519 signature over canonical
+* ``fleet_core.control.validate_command`` — Ed25519 signature over canonical
   bytes, action in the fixed control-action set (incl. ``adopt``/``detach``
   and the default-off Phase 4/5 tokens), machine/session/attempt scope, TTL
   expiry, clock skew, nonce uniqueness, and bounded payload for
@@ -38,13 +38,15 @@ import hashlib
 import json
 import os
 import time
-import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-USER_AGENT = "agent-fleet-control-client/1.0"
+from tools.client_update.runtime import client_headers
+
+ROLE = "control-client"
+USER_AGENT = client_headers(ROLE)["User-Agent"]
 
 #: KeepAlive loops used to surface ``poll_transport_error`` on a single
 #: TLS handshake timeout (same class as the task-runner SSL timeout).
@@ -53,10 +55,15 @@ _HTTP_TIMEOUT_S = 10.0
 _HTTP_ATTEMPTS = 3
 _HTTP_RETRY_SLEEP_S = 0.4
 
-from hub.domain import control as ctrl
+from fleet_core import control as ctrl
 
 #: The only actions the client may dispatch — mirror of both the Hub's fixed
 #: set and ``tools.supervisor.supervisor.CONTROL_ACTIONS``.
+#: nonce 标记 / 回执的保留期与清理频率
+NONCE_MARKER_MIN_AGE_S = 86400.0
+RECEIPT_MAX_AGE_S = 7 * 86400.0
+NONCE_PRUNE_INTERVAL_S = 3600.0
+
 _LOCAL_ACTIONS = frozenset(ctrl.CONTROL_ACTIONS)
 _PAYLOAD_ACTIONS = frozenset(ctrl.PAYLOAD_ACTIONS)
 
@@ -71,6 +78,8 @@ _SCOPE_BLOCKED = {
     "pause_session": frozenset(),
     "append_user_turn": frozenset({"quarantined", "terminated"}),
     "apply_local_profile": frozenset({"terminated"}),
+    "configure_model": frozenset({"quarantined", "terminated"}),
+    "answer_native_request": frozenset({"quarantined", "terminated", "paused"}),
 }
 
 #: Supervisor method callable keyed exactly by control action (fixed surface).
@@ -102,7 +111,7 @@ _register_handlers()
 _EXECUTION_OK = frozenset({
     "pause", "paused", "resume", "resumed", "running",
     "quarantined", "quarantine",
-    "terminated", "terminated_forced", "escape_unverified",
+    "terminated", "terminated_forced",
     "appended", "applied",
 })
 #: Guard refusals for an adopted session: bounded codes that MUST never reach
@@ -116,6 +125,10 @@ _TERMINAL_STATES = frozenset({"terminated"})
 #: No raw/except text ever reaches a receipt reason; map unexpected outcomes to
 #: this bounded code.
 _UNEXPECTED = "control_failed"
+_MODEL_FAILURES = frozenset({'model_configuration_changed', 'model_protocol_unavailable',
+    'model_credential_unavailable', 'model_unavailable', 'model_command_unavailable',
+    'model_configuration_invalid', 'model_config_unavailable', 'model_original_unavailable',
+    'native_provider_unbound', 'native_settings_unreadable', 'session_action_unavailable', 'forbidden'})
 
 
 def _rfc3339(ts: float | None = None) -> str:
@@ -192,6 +205,37 @@ class NonceStore:
         except OSError:
             self._dir = None  # fail-closed: used() returns True
 
+    def _receipt_marker(self, command_id: str) -> Path:
+        digest = hashlib.sha256(("receipt:" + str(command_id)).encode("utf-8")).hexdigest()
+        return self._dir / f"{digest}.json"
+
+    def receipt(self, command_id: str) -> dict | None:
+        if self._dir is None or not isinstance(command_id, str) or not command_id:
+            return None
+        try:
+            marker = self._receipt_marker(command_id)
+            if not marker.exists():
+                return None
+            value = json.loads(marker.read_text(encoding="utf-8"))
+            return value if isinstance(value, dict) else None
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            return None
+
+    def save_receipt(self, command_id: str, body: Mapping[str, Any]) -> bool:
+        if self._dir is None or not isinstance(command_id, str) or not command_id:
+            return False
+        try:
+            marker = self._receipt_marker(command_id)
+            if marker.exists():
+                return True
+            tmp = marker.with_suffix(".tmp")
+            tmp.write_text(json.dumps(dict(body), ensure_ascii=True, separators=(",", ":")),
+                           encoding="utf-8")
+            os.replace(tmp, marker)
+            return True
+        except OSError:
+            return False
+
     def _marker(self, nonce: str) -> Path:
         digest = hashlib.sha256(str(nonce).encode("utf-8")).hexdigest()
         return self._dir / f"{digest}.used"
@@ -230,6 +274,40 @@ class NonceStore:
             return False
         return True
 
+    def prune(self, *, marker_max_age_s: float, receipt_max_age_s: float,
+              now: float | None = None) -> int:
+        """删除过期的 nonce 标记与回执，返回删除数量；失败一律跳过（尽力而为）。
+
+        nonce 标记只需活过「签发时间 ± 时钟偏差」窗口：超出窗口的重放本身就会被
+        ``clock_skew`` 拒绝，所以按 mtime 删除足够旧的标记不会放过重放。
+        """
+        if self._dir is None:
+            return 0
+        now = time.time() if now is None else float(now)
+        removed = 0
+        try:
+            entries = list(os.scandir(self._dir))
+        except OSError:
+            return 0
+        for entry in entries:
+            name = entry.name
+            if name.endswith(".used"):
+                limit = marker_max_age_s
+            elif name.endswith(".json") or name.endswith(".tmp"):
+                limit = receipt_max_age_s
+            else:
+                continue
+            try:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                if now - entry.stat(follow_symlinks=False).st_mtime <= limit:
+                    continue
+                os.unlink(entry.path)
+                removed += 1
+            except OSError:
+                continue
+        return removed
+
 
 class ControlClient:
     """Pulls + validates + dispatches + receipts every supervisor command."""
@@ -245,13 +323,16 @@ class ControlClient:
         transport: Callable[[str, Any, Mapping[str, str]], tuple[int, Any]] | None = None,
         nonce_store: NonceStore | None = None,
         max_clock_skew_s: float = 300.0,
-        terminate_grace_s: float = 0.0,
+        terminate_grace_s: float = 5.0,
         bridge_factory: Callable[[dict], Any] | None = None,
         spool: Any | None = None,
         spool_root: str | os.PathLike | None = None,
         spool_key: bytes | None = None,
         uploader: Any | None = None,
         post_json: Callable[[dict], Any] | None = None,
+        continuation=None,
+        desktop=None,
+        provider_accounts=None,
     ):
         if not isinstance(machine_id, str) or not machine_id:
             raise ValueError("machine_id required")
@@ -279,6 +360,12 @@ class ControlClient:
         self._spool_key = spool_key
         self._uploader = uploader
         self._post_json = post_json
+        self.continuation = continuation
+        self.desktop = desktop
+        self.provider_accounts = provider_accounts
+        self._adoption_recovery_after: str | None = "" if bridge_factory is not None else None
+        # nonce/回执目录的周期清理（限频，首次 poll 即执行一次）
+        self._last_prune = 0.0
 
     # ------------------------------------------------------------------ #
     # probe gate
@@ -290,9 +377,22 @@ class ControlClient:
         Never raises on a transport/parse failure — a degraded result surface is
         what the caller logs/backs off on.
         """
+        self._maybe_prune_nonces()
+        if self.provider_accounts is not None:
+            try:
+                self.provider_accounts.tick(self._transport, self._headers())
+            except Exception:
+                # Account storage fails closed in its executor. A broken report
+                # must not prevent unrelated terminate/pause commands polling.
+                pass
+        replay_results = getattr(self.continuation, 'replay_results', None)
+        if callable(replay_results):
+            replay_results()
         try:
+            request = ({"adoption_recovery_after": self._adoption_recovery_after}
+                       if self._adoption_recovery_after is not None else None)
             status, body = self._transport(
-                "/api/supervisor/poll", None, self._headers())
+                "/api/supervisor/poll", request, self._headers())
         except Exception:
             return {"ok": False, "commands": 0, "error": "poll_transport_error"}
         if status != 200 or not isinstance(body, dict) or not body.get("ok"):
@@ -304,11 +404,44 @@ class ControlClient:
         if not isinstance(commands, list):
             return {"ok": False, "commands": 0, "error": "malformed_commands"}
         handled = 0
+        if self._adoption_recovery_after is not None:
+            recovery = body.get("adoption_recovery")
+            if isinstance(recovery, dict) and isinstance(recovery.get("commands"), list):
+                bindings = recovery["commands"]
+                for command in bindings:
+                    if isinstance(command, dict):
+                        self._handle_command(command)
+                        handled += 1
+                restored = all(isinstance(c, dict) and
+                               (c.get("target") or {}).get("session_id") in self._bridges
+                               for c in bindings)
+                if restored:
+                    self._adoption_recovery_after = recovery.get("next_cursor")
+            elif "adoption_recovery" not in body:
+                # Older Hub: retain compatibility until its next upgrade.
+                self._adoption_recovery_after = None
         for command in commands:
             if isinstance(command, dict):
                 self._handle_command(command)
                 handled += 1
         return {"ok": True, "commands": handled}
+
+    @property
+    def adoption_recovery_complete(self) -> bool:
+        return self._adoption_recovery_after is None
+
+    def _maybe_prune_nonces(self) -> None:
+        now = time.monotonic()
+        if self._last_prune and now - self._last_prune < NONCE_PRUNE_INTERVAL_S:
+            return
+        self._last_prune = now
+        # 标记至少保留 2×时钟偏差（重放可被接受的最长窗口）再加一天余量
+        marker_age = max(2 * self._skew + 86400.0, NONCE_MARKER_MIN_AGE_S)
+        try:
+            self._nonces.prune(marker_max_age_s=marker_age,
+                               receipt_max_age_s=RECEIPT_MAX_AGE_S)
+        except Exception:
+            pass  # 清理失败不影响拉取命令
 
     # ------------------------------------------------------------------
     # per-command gate + execution (+ bounded receipt)
@@ -316,6 +449,13 @@ class ControlClient:
 
     def _handle_command(self, command: Mapping[str, Any]) -> None:
         cid = str(command.get("command_id") or "")[:160]
+        previous = self._nonces.receipt(cid)
+        if previous is not None:
+            try:
+                self._transport("/api/supervisor/receipts", previous, self._headers())
+            except Exception:
+                pass
+            return
         target = command.get("target")
         session_id = target.get("session_id") if isinstance(target, dict) else None
         attempt_id = target.get("attempt_id") if isinstance(target, dict) else None
@@ -328,7 +468,7 @@ class ControlClient:
         # and every other action still require a live session and a missing one
         # yields the bounded ``unknown_session`` receipt.
         state = None
-        if action == "adopt":
+        if action in {"adopt", "manage_provider_account"}:
             if not (isinstance(session_id, str) and session_id):
                 self._receipt(cid, "rejected", "scope_mismatch")
                 return
@@ -383,6 +523,13 @@ class ControlClient:
             nonce_used=self._nonces.used,
         )
         if not ok:
+            if code == "nonce_replay" and previous is None:
+                # The durable nonce may have been written immediately before
+                # a process crash. Without a persisted receipt, the local
+                # side effect is indeterminate; never relabel that state as
+                # an ordinary rejection and never replay the command.
+                self._receipt(cid, "failed", "execution_unknown")
+                return
             self._receipt(cid, "rejected", code)
             return
 
@@ -394,8 +541,31 @@ class ControlClient:
 
         # 4. local conflict/state gate (a stale resume never resurrects a
         # quarantined/terminated session).
+        is_desktop = bool(getattr(manifest, 'capability_manifest', {}).get('desktop_bridge')) if action not in {'adopt', 'manage_provider_account'} else False
+        interactive_caps = (getattr(manifest, 'capability_manifest', {})
+                            if action not in {'adopt', 'manage_provider_account'} else {})
+        if interactive_caps.get('launch_origin') == 'agf':
+            if action == 'answer_native_request':
+                self._receipt(cid, 'rejected', 'unsupported_action')
+                return
+            if action in {'append_user_turn', 'configure_model'}:
+                if state != 'terminated':
+                    self._receipt(cid, 'rejected', 'session_busy')
+                    return
+                if interactive_caps.get('native_identity_state') != 'verified':
+                    self._receipt(cid, 'rejected', 'native_session_unbound')
+                    return
+        if is_desktop and action != 'append_user_turn':
+            self._receipt(cid, 'rejected', 'unsupported_action')
+            return
+        if action in {'append_user_turn', 'configure_model'} and state == 'running' and not is_desktop:
+            self._receipt(cid, 'rejected', 'session_busy')
+            return
+        if action == 'answer_native_request' and state != 'running':
+            self._receipt(cid, 'rejected', 'session_busy')
+            return
         if (action in _SCOPE_BLOCKED and state in _SCOPE_BLOCKED[action]
-                and not (action == "append_user_turn" and state == "terminated"
+                and not (action in {"append_user_turn", "configure_model"} and state == "terminated"
                          and getattr(manifest, "reason", None) == "completed")):
             self._receipt(cid, "rejected", "scope_mismatch")
             return
@@ -405,7 +575,16 @@ class ControlClient:
         # into an attach + (on success) ONE managed native bridge.  Phase 4/5
         # actions carry a bounded ``payload`` already verified by
         # ``validate_command``; they never write the live process stdin.
-        if action == "adopt":
+        if action == "manage_provider_account":
+            if self.provider_accounts is None:
+                status, reason = 'rejected', 'provider_accounts_unavailable'
+            else:
+                try:
+                    status, reason = self.provider_accounts.execute(
+                        command, self._transport, self._headers())
+                except Exception:
+                    status, reason = 'failed', 'provider_account_failed'
+        elif action == "adopt":
             status, reason = self._execute_adopt(command, cid, session_id)
         elif action in _PAYLOAD_ACTIONS:
             status, reason = self._execute_payload(action, cid, session_id,
@@ -446,12 +625,25 @@ class ControlClient:
             # probe has no bridge capability: refuse before attach, so no
             # private entry is EVER created (nothing to roll back).
             return ("rejected", "bridge_unavailable")
+        # 同一 session 的 adopt 可能被重复下发（Hub 丢回执后换 cid/nonce 重发，
+        # 或 rejected 后再次 adopt）：attach_to_existing 对同 pid 幂等返回
+        # ``adopted``，若不在此去重会再起一个 SessionBridge，旧的被字典覆盖后
+        # 继续 tail/上传（重复事件 + 线程泄漏）。桥按 session_id 幂等。
+        previously_bound = self._is_bound(session_id)
         rc = self._supervisor.attach_to_existing(
             pid, started_at, exe_path, native_file_path, family,
             session_id=session_id)
         if rc != "adopted":
             return ("rejected", rc)   # pid_reused / exe_changed / …
+        existing = self._bridges.get(session_id)
+        if existing is not None:
+            if previously_bound:
+                # 幂等重放：已绑定且桥在跑 → 复用，不新建、不回滚。
+                return ("accepted", "adopted")
+            # 旧绑定已不在 supervisor 中（残留桥）：先关掉再按新绑定重建。
+            self._close_bridge(self._bridges.pop(session_id))
         # bridge construction — ONLY on a real attach success.
+        bridge = None
         try:
             cfg = self._build_bridge_config(session_id, family,
                                             native_file_path)
@@ -462,11 +654,39 @@ class ControlClient:
                     native_file_path, checkpoint_path=cfg["checkpoint_path"])
             self._bridges[session_id] = bridge
         except Exception:
+            # 已 start 的半成品桥必须关掉，否则其线程/句柄泄漏。
+            if bridge is not None:
+                self._close_bridge(bridge, flush=False)
             # rollback the just-attached private entry; never a signal, never
             # a raw exception/reason on the wire.
-            self._safe_detach(session_id)
+            release = getattr(self._supervisor, "release_adoption_binding", None)
+            if previously_bound and callable(release):
+                release(session_id)
+            else:
+                self._safe_detach(session_id)
             return ("rejected", "capture_gap")
         return ("accepted", "adopted")
+
+    def _is_bound(self, session_id: str) -> bool:
+        """session_id 当前是否已在 supervisor 中绑定（读失败按未绑定处理）。"""
+        try:
+            self._supervisor.get(session_id)
+        except Exception:
+            return False
+        return True
+
+    @staticmethod
+    def _close_bridge(bridge, *, flush: bool = True) -> None:
+        """flush（可选）+ close；任何异常都被吞掉，绝不影响控制面。"""
+        if flush:
+            try:
+                bridge.flush()
+            except Exception:
+                pass
+        try:
+            bridge.close()
+        except Exception:
+            pass
 
     def _build_bridge_config(self, session_id: str, family: str,
                              native_file_path: str | None) -> dict:
@@ -552,8 +772,27 @@ class ControlClient:
             return "rejected", "invalid_payload"
         try:
             if action == "append_user_turn":
-                result = self._supervisor.append_user_turn(
-                    session_id, clean["text"])
+                if self.desktop is not None and self._supervisor.get(session_id).capability_manifest.get('desktop_bridge'):
+                    return self.desktop.send(session_id, cid, clean['text'])
+                if self.continuation is not None and session_id.startswith("runner_"):
+                    result = self.continuation.send(session_id, clean["text"], command_id=cid)
+                else:
+                    result = self._supervisor.append_user_turn(session_id, clean["text"])
+            elif action == 'configure_model':
+                code, response = self._transport('/api/supervisor/model-configuration',
+                    {'command_id': cid}, self._headers())
+                if code != 200 or not isinstance(response, dict):
+                    reason = response.get('error') if isinstance(response, dict) else None
+                    return 'rejected', reason if isinstance(reason, str) and reason in _MODEL_FAILURES else 'model_configuration_unavailable'
+                config = response.get('configuration')
+                if (not isinstance(config, dict) or config.get('mode') != clean['mode']
+                        or (clean['mode'] == 'catalog' and any(config.get(k) != clean[k]
+                            for k in ('profile_id', 'digest')))):
+                    return 'rejected', 'model_configuration_mismatch'
+                result = self._supervisor.configure_model(session_id, config)
+            elif action == 'answer_native_request':
+                result = self._supervisor.answer_native_request(session_id,
+                    clean['request_id'], clean['selected'])
             else:
                 result = self._supervisor.apply_local_profile(
                     session_id, clean["profile_id"])
@@ -566,8 +805,20 @@ class ControlClient:
             return ("rejected", result)
         if result in ("unsupported_action", "resume_unverified",
                       "unknown_profile", "family_mismatch",
-                      "invalid_payload"):
+                      "invalid_payload", "session_busy", "native_session_unbound", "capture_unavailable",
+                      "interaction_expired", "interaction_unavailable"):
             return ("rejected", result)
+        if action == 'configure_model':
+            if result in {'model_configured', 'model_restored'}:
+                return 'succeeded', result
+            return 'rejected', result if result in _MODEL_FAILURES else 'model_configuration_unavailable'
+        if action == 'answer_native_request':
+            if result == 'answered':
+                return 'succeeded', result
+            if result == 'execution_unknown':
+                return 'failed', result
+            return 'rejected', result if result in {
+                'interaction_expired', 'invalid_payload', 'interaction_unavailable'} else 'interaction_unavailable'
         if result == {"append_user_turn": "appended", "apply_local_profile": "applied"}[action]:
             return ("succeeded", result)
         if result in ("already_finished", "no_live_process"):
@@ -584,14 +835,7 @@ class ControlClient:
             # failing tail can never abort the detach or signal the process).
             first = self._bridges.pop(session_id, None)
             if first is not None:
-                try:
-                    first.flush()
-                except Exception:
-                    pass
-                try:
-                    first.close()
-                except Exception:
-                    pass
+                self._close_bridge(first)
             try:
                 self._supervisor.detach(session_id)
             except KeyError:  # UnknownSessionError - lost mid-flight
@@ -630,10 +874,7 @@ class ControlClient:
             return ("succeeded", result)
         return ("failed", result or _UNEXPECTED)
 
-    def _reject(self, cid: str, reason: str) -> None:
-        self._receipt(cid, "rejected", reason)
-
-    def _receipt(self, cid: str, status: str, reason: str) -> None:
+    def _receipt(self, cid: str, status: str, reason: str) -> bool:
         # Bounded in every dimension: keys exactly, reason capped.
         body = {
             "command_id": str(cid)[:160],
@@ -642,16 +883,18 @@ class ControlClient:
             "reason": str(reason)[:120],
             "received_at": _rfc3339(),
         }
+        self._nonces.save_receipt(cid, body)
         try:
-            self._transport("/api/supervisor/receipts", body, self._headers())
+            code, _ = self._transport("/api/supervisor/receipts", body, self._headers())
+            return code == 200
         except Exception:
-            pass  # best-effort; the receipt never contains anything sensitive.
+            return False
 
     def _headers(self) -> dict[str, str]:
         return {
             "X-Supervisor-Credential": f"{self._machine_id}:{self._credential}",
             "Content-Type": "application/json",
-            "User-Agent": USER_AGENT,
+            **client_headers(ROLE),
         }
 
     # ------------------------------------------------------------------

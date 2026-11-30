@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,7 @@ def _write(tmp: Path, agents_block: str = "") -> Path:
         "machine: m1\n"
         f"credential_file: {cred}\n"
         "projects:\n"
-        f'  p1:\n    path: "{tmp}"\n'
+        f'  p1:\n    path: {json.dumps(str(tmp))}\n'
         + agents_block
     )
     p = tmp / "runner.yaml"
@@ -24,9 +25,8 @@ def _write(tmp: Path, agents_block: str = "") -> Path:
 def test_missing_agents_falls_back_to_registry(tmp_path):
     cfg = load_config(_write(tmp_path))
     assert cfg.agents["codex"]["command"] == [
-        "codex", "exec", "--approve-for-me", "--ephemeral",
-        "--ignore-user-config", "--json", "{instruction}"]
-    assert cfg.agents["claude_code"]["command"] == ["claude", "-p", "{instruction}"]
+        "codex", "exec", "--approve-for-me", "--json", "{instruction}"]
+    assert cfg.agents["claude_code"]["command"] == ["claude", "-p", "--verbose", "--output-format", "stream-json", "{instruction}"]
     assert cfg.agents["hermes"]["command"] is None
     assert cfg.agents["codex"]["timeout_s"] == 1800
 

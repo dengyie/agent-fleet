@@ -28,7 +28,9 @@ printed or stored here; only bounded identifiers and stable codes.
 """
 from __future__ import annotations
 
+import time
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from typing import Any
 
 from hub.application.supervisor_service import (
@@ -57,6 +59,13 @@ _MAX_OPAQUE = 128
 _MAX_REASON = 32
 _MAX_AUDIT_STR = 200
 _SESSION_SCAN = 1000
+#: 进程内跟踪表上限：条目数与存活时间双重约束，长跑 hub 不会无限增长。
+_TRACK_MAX = 4096
+_TRACK_TTL_S = 24 * 3600.0
+#: Supervisor 无法确认进程组生死（如跨实例无法核验身份）：绝不能当作已停止。
+_UNVERIFIED_REASONS = frozenset({"escape_unverified", "liveness_unknown"})
+#: 会话仓库查询失败的哨兵（区别于「确实没有托管会话」）
+_LOOKUP_FAILED = object()
 
 
 def _bound(value: Any, limit: int = _MAX_OPAQUE, default: str = "") -> str:
@@ -96,7 +105,8 @@ class ControlRouter:
     """Cancel -> cancel_attempt bridge + receipt finalization (Task 10)."""
 
     def __init__(self, *, supervisor: SupervisorService, task_repository: Any,
-                 session_repo: Any, audit_store: Any | None = None) -> None:
+                 session_repo: Any | None = None,
+                 audit_store: Any | None = None) -> None:
         self._supervisor = supervisor
         self._task_repo = task_repository
         self._session_repo = session_repo
@@ -105,6 +115,9 @@ class ControlRouter:
         self._tracked: dict[str, dict[str, str]] = {}
         # command_id -> bounded finalized outcome (immutable once set)
         self._finalized: dict[str, str] = {}
+        # command_id -> 登记时刻（按插入顺序，供 TTL/容量淘汰）
+        self._tracked_at: dict[str, float] = {}
+        self._clock = time.monotonic
 
     # ------------------------------------------------------------------ #
     # write use case
@@ -140,6 +153,12 @@ class ControlRouter:
             return None
         machine = _bound(task.get("machine"))
         session = self._managed_session(machine, attempt)
+        if session is _LOOKUP_FAILED:
+            # 查询失败 ≠ 非托管：记 control_failed，避免把托管尝试静默当作普通取消
+            self._note("control_failed", task_id=task_id, attempt_id=attempt,
+                       machine=machine, operator=_bound(operator),
+                       code="session_lookup_failed")
+            return None
         if session is None:
             # Unmanaged (or never-started) attempt: byte-identical cancel, no cmd.
             return None
@@ -161,7 +180,11 @@ class ControlRouter:
             self._note("control_failed", task_id=task_id, attempt_id=attempt,
                        machine=machine, code="malformed_command")
             return None
+        self._prune_tracking()
+        self._tracked_at.pop(command_id, None)
+        self._tracked_at[command_id] = self._clock()
         self._tracked[command_id] = {
+            "command_id": command_id,
             "task_id": task_id,
             "attempt_id": attempt,
             "machine": machine,
@@ -193,7 +216,14 @@ class ControlRouter:
             return None
         status = _bound(status if status is not None
                         else self._safe_status(command_id), 32)
+        receipt_reason = _bound(reason, 120)
         outcome = _RECEIPT_OUTCOMES.get(status)
+        # Older or incompatible clients could mark an unverified kill as
+        # succeeded. Treat that bounded reason as a failed control outcome so
+        # the session summary remains active until exit is actually observed.
+        if receipt_reason in _UNVERIFIED_REASONS and outcome in (
+                "terminated", "already_finished"):
+            outcome = "failed"
         if outcome is None:
             # queued / delivered / accepted / executing are progress only.
             return None
@@ -202,13 +232,64 @@ class ControlRouter:
             # Deterministic replay: return the FIRST recorded outcome.
             return {"command_id": command_id, "outcome": finalized,
                     "first": False}
-        self._finalized[command_id] = outcome
         tracked = self._tracked[command_id]
+        if receipt_reason == "liveness_unknown":
+            # 进程是否仍在运行未知：会话保持原状态，只记控制失败供运营排查
+            self._note("control_failed", command_id=command_id,
+                       task_id=tracked["task_id"], attempt_id=tracked["attempt_id"],
+                       machine=tracked.get("machine"), code="liveness_unknown")
+        if outcome in ("terminated", "already_finished"):
+            if not self._project_terminated_session(tracked):
+                return None
+        self._finalized[command_id] = outcome
         self._note("control_final", command_id=command_id,
                    task_id=tracked["task_id"], attempt_id=tracked["attempt_id"],
                    machine=tracked.get("machine"), outcome=outcome,
-                   reason=_bound(reason, 120))
+                   reason=receipt_reason)
         return {"command_id": command_id, "outcome": outcome, "first": True}
+
+    def _project_terminated_session(self, tracked: Mapping[str, str]) -> bool:
+        """Close the managed-session summary after a terminal receipt."""
+        session_id = tracked.get("session_id")
+        close_session = getattr(self._session_repo, "close_session", None)
+        if not session_id or not callable(close_session):
+            return True
+        finished_at = datetime.now(timezone.utc).isoformat().replace(
+            "+00:00", "Z")
+        try:
+            finish_managed = getattr(
+                self._session_repo, "finish_managed_session", None)
+            if callable(finish_managed):
+                return finish_managed(session_id, finished_at) is not False
+            session = self._session_repo.get_session(session_id)
+            closed = close_session(session_id, "closed", finished_at)
+            if session is None or closed is None:
+                return True
+            if (session.get("status") not in ("closed", "failed")
+                    and session.get("current_state") not in (
+                        "completed", "failed", "stopped")):
+                sequence = max(1, int(session.get("state_sequence") or 0) + 1)
+                self._session_repo.update_agent_state(
+                    session_id, "stopped", "supervisor", "high", sequence)
+            return True
+        except Exception:
+            self._note("control_projection_failed",
+                       command_id=_bound(tracked.get("command_id")),
+                       task_id=_bound(tracked.get("task_id")),
+                       attempt_id=_bound(tracked.get("attempt_id")),
+                       code="session_unavailable")
+            return False
+
+    def _prune_tracking(self) -> None:
+        """按登记顺序淘汰超龄或超额的跟踪条目（含其终态记录）。"""
+        now = self._clock()
+        while self._tracked_at:
+            oldest, at = next(iter(self._tracked_at.items()))
+            if len(self._tracked_at) < _TRACK_MAX and now - at <= _TRACK_TTL_S:
+                break
+            self._tracked_at.pop(oldest, None)
+            self._tracked.pop(oldest, None)
+            self._finalized.pop(oldest, None)
 
     def outcome_of(self, command_id: str) -> str | None:
         """Bounded finalized outcome for ``command_id`` or ``None``."""
@@ -241,20 +322,22 @@ class ControlRouter:
             return None
         return dict(row) if isinstance(row, Mapping) else None
 
-    def _managed_session(self, machine: str, attempt_id: str) -> dict | None:
+    def _managed_session(self, machine: str, attempt_id: str) -> Any:
         """Return the managed session bound to ``(machine, attempt_id)``.
 
         Bounded scan: at most ``_SESSION_SCAN`` recent rows of the machine;
         requires ``managed`` (an unmanaged session never gets control) and an
         exact opaque attempt match.
         """
+        if self._session_repo is None:
+            return None
         try:
             rows = self._session_repo.list_sessions(machine_id=machine,
                                                     limit=_SESSION_SCAN)
         except Exception:
-            return None
+            return _LOOKUP_FAILED
         if not isinstance(rows, list):
-            return None
+            return _LOOKUP_FAILED
         for row in rows:
             if not isinstance(row, Mapping):
                 continue
@@ -278,37 +361,74 @@ class ControlRouter:
 
 
 class SupervisorReceiptHook:
-    """Thin additive wrapper notifying the router AND adoption service.
+    """Fan canonical receipts out and recover durable session projections.
 
-    Only ``receipt`` is special-cased; every other attribute is forwarded to
-    the inner ``SupervisorService``, so the Task 9 supervisor surface and its
-    poll/enqueue/audit contracts stay fully intact for the rest of the system.
-    Task 12 fans EVERY recorded receipt to the adoption service too (its
-    ``on_supervisor_receipt`` closure stays inert for commands it never
-    issued).  The adoption consumer is optional: when absent the receipt flow
-    is byte-identical to Task 10.
+    Confirmed termination closes the managed summary before consumers settle.
+    The existing machine poll retries pending projections after a store failure
+    or Hub restart, without returning those terminal commands to the client.
     """
 
     def __init__(self, inner: SupervisorService,
                  router: ControlRouter | None,
-                 adoption=None) -> None:
+                 adoption=None, *, session_repo=None) -> None:
         self._inner = inner
         self._router = router
         self._adoptions = adoption
+        self._session_repo = session_repo
 
     def set_adoption(self, adoption) -> None:
         """Attach the (optional) adoption-service receipt consumer."""
         self._adoptions = adoption
 
+    def poll(self, machine: str, *, max_commands: int = 20) -> list[dict]:
+        if self._session_repo is not None:
+            for command in self._inner.pending_session_projections(machine):
+                self._project_session(command)
+        return self._inner.poll(machine, max_commands=max_commands)
+
+    def _project_session(self, command: Mapping[str, Any]) -> None:
+        confirmed = (
+            command["status"] == "succeeded"
+            and command["reason"] in ("terminated", "terminated_forced")
+        ) or (
+            command["status"] == "already_finished"
+            and command["reason"] in ("already_finished", "no_live_process")
+        )
+        if (command["action"] not in ("terminate_session", "cancel_attempt")
+                or not confirmed):
+            return
+        finished_at = datetime.now(timezone.utc).isoformat().replace(
+            "+00:00", "Z")
+        try:
+            session = self._session_repo.finish_managed_session(
+                command["session_id"], finished_at)
+        except Exception as exc:
+            raise SupervisorServiceError(
+                "session_projection_unavailable", "", 503) from exc
+        if session is None:
+            # The bridge may upload its session_start after the receipt. Keep
+            # the pending marker and let later batches progress in the meantime.
+            self._inner.defer_session_projection(command["command_id"])
+            return
+        self._inner.complete_session_projection(command["command_id"])
+
     def receipt(self, command_id: str, status: str, reason: str = "",
                 *, machine: str | None = None) -> dict:
         result = self._inner.receipt(command_id, status, reason, machine=machine)
+        # Read identity and outcome from the durable command, never the
+        # incoming replay or the adoption service's volatile tracking map.
+        # A committed receipt may be replayed after a projection failure or
+        # Hub restart; the atomic session finalizer is safe to repeat.
+        if self._session_repo is not None:
+            command = self._inner.receipt_status(command_id)
+            self._project_session(command)
+        canonical_status = str(result.get("status") or "")
+        canonical_reason = str(result.get("reason") or "")
         if self._router is not None:
             try:
                 self._router.on_supervisor_receipt(
                     command_id,
-                    status=str(result.get("status") or status),
-                    reason=reason or str(result.get("reason") or ""))
+                    status=canonical_status, reason=canonical_reason)
             except Exception:
                 pass
         if self._adoptions is not None:
@@ -317,8 +437,7 @@ class SupervisorReceiptHook:
                 # receipt replays the original (idempotency is replayed here).
                 self._adoptions.on_supervisor_receipt(
                     command_id,
-                    status=str(result.get("status") or status),
-                    reason=reason or str(result.get("reason") or ""))
+                    status=canonical_status, reason=canonical_reason)
             except AdoptionRepositoryError:
                 # A genuine store failure is NOT a stray receipt: it must
                 # reach the hub's 500-protect handler (bounded) instead of

@@ -18,6 +18,11 @@
     "var/platform/platform.db",
     "var/accounts/accounts.db",
     "var/sessions/meta.db",
-    "var/adoptions/meta.db"
+    "var/adoptions/meta.db",
+    "var/supervisor/commands.db",
+    "state/muse/muse.db"
+  ],
+  "rollback_compatible_databases": [
+    "var/sessions/transcripts"
   ]
 }
