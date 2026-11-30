@@ -126,7 +126,9 @@ def test_direct_script_help_works_outside_repo_without_pythonpath(tmp_path):
     result = subprocess.run([sys.executable, '-X', 'utf8', str(Path(agf.__file__).resolve()), '--help'],
                             cwd=tmp_path, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=20, check=False)
     assert result.returncode == 0, result.stderr
-    assert 'usage: agf' in (result.stdout or '') + (result.stderr or '')
+    assert result.stdout is not None or result.stderr is not None
+    output = result.stdout or result.stderr or ''
+    assert 'usage: agf' in output
 
 
 def test_direct_script_managed_launch_outside_repo_keeps_stdlib_imports(tmp_path):
