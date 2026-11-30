@@ -9,6 +9,7 @@ import {mergeNativeEvents, nativeCaptureNotice, sessionTitle, agentName, AGENT_L
 import {createNativeMessages} from './agent-chat/messages.js';
 import {mountNativeInspector} from './agent-chat/inspector.js';
 import {CONTROL_LABELS} from './agent-chat/operations.js';
+import {createLaunchGuide} from './agent-chat/launch-guide.js';
 import {renderQuestions, disposeQuestions, suspendQuestions} from './session-questions.js';
 
 const newToken = () => globalThis.crypto?.randomUUID?.() || 'native-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
@@ -67,6 +68,7 @@ export function mountAgentChat(target, {sessionId, taskId, machine, store, api, 
   const renderMessages = createNativeMessages(messageHost);
   let picker = null;
   const directoryLink = link('打开已有电脑会话', nativeDirectoryPath(), 'native-directory-link'); intro.append(directoryLink);
+  intro.append(createLaunchGuide());
 
   function features() { return store?.getState().status?.features || {}; }
   function pendingOperation() { return operations.find(op => op.status === 'submitting' || op.status === 'unknown' || op.command_id && !TERMINAL_RECEIPTS.has(op.status)); }

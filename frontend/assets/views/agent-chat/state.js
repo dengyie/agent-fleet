@@ -48,6 +48,9 @@ export function nativeTranscript(events) {
 }
 
 export function nativeCaptureNotice(session) {
+  if (session?.launch_origin === 'agf') {
+    return '本机交互终端：终端记录按尽力采集展示，可能存在延迟或缺口，不代表完整对话或隐藏推理。结构化消息同步后单独展示；网页不向活动终端注入输入。';
+  }
   const protocol = session?.agent_evidence?.protocol;
   if (session?.agent_family !== 'zcode' || protocol?.name !== 'desktop_bridge' || protocol.state !== 'observed') return '';
   return 'ZCode 桌面会话在 Agent 空闲后同步正文与工具记录，执行期间请等待同步。记录按采集顺序展示，不代表完整历史。';
@@ -117,6 +120,9 @@ export function nativeMessages(events) {
         : event.kind === 'tool_call' ? 'running' : 'unknown';
       track(stream, row, row.status === 'running');
       row.emitted_at = event.emitted_at || row.emitted_at || '';
+    } else if (event.kind === 'source_record') {
+      messages.push({key: event.cursor, kind: 'source_record', text: p.text || '',
+        emitted_at: event.emitted_at, complete: p.is_complete !== false});
     } else if (event.kind === 'capture_gap') {
       messages.push({key: event.cursor, kind: 'notice', text: '记录存在采集缺口：' + (p.reason || 'source_unavailable'), emitted_at: event.emitted_at});
     } else if (event.kind === 'session_start') {

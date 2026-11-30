@@ -3,8 +3,9 @@ import {conversationTargets} from './conversation-target.js';
 import {nativeChatPath} from './agent-chat/paths.js';
 import {el, button, link, errorText} from './agent-chat/dom.js';
 import {sessionTitle, agentName, AGENT_LABELS} from './agent-chat/state.js';
-import {sessionControls} from '../ui/session-capabilities.js';
+import {sessionControls, sessionProvenance} from '../ui/session-capabilities.js';
 import {readSessionDirectory} from './agent-chat/directory.js';
+import {createLaunchGuide} from './agent-chat/launch-guide.js';
 
 export function mountSessions(target, {api, store, machine: initialMachine, capability: initialCapability = '', identitySignal, onFilterChange}) {
   let disposed = false, suspended = false, generation = 0, controller, rows = [];
@@ -15,6 +16,7 @@ export function mountSessions(target, {api, store, machine: initialMachine, capa
   const heading = el('header', 'native-directory-heading'), copy = el('div');
   copy.append(el('h1', null, '电脑上的 Agent 会话'), el('p', 'meta', '从已同步的会话中查看记录，按当前权限继续工作。'));
   heading.append(copy, link('新建电脑对话', nativeChatPath(), 'button-primary')); root.append(heading);
+  root.append(createLaunchGuide());
   const filters = el('div', 'native-directory-filters');
   const machine = el('select'), family = el('select'), capability = el('status-count-tabs', 'native-capability-tabs'), search = el('input');
   machine.setAttribute('aria-label', '筛选电脑'); family.setAttribute('aria-label', '筛选 Agent');
@@ -62,6 +64,9 @@ export function mountSessions(target, {api, store, machine: initialMachine, capa
       const client = [row.machine_id, agentName(row.agent_family), row.adapter, row.client_version].filter(Boolean).join(' · ');
       const model = [row.provider, row.model].filter(Boolean).join(' / ');
       if (client || model) text.append(el('span', 'meta', [client, model].filter(Boolean).join(' · ')));
+      const provenance = sessionProvenance(row);
+      if (provenance.origin) text.append(el('span', 'native-session-provenance meta',
+        [provenance.origin, provenance.identity].filter(Boolean).join(' · ')));
       const time = row.updated_at || row.started_at;
       if (time && Number.isFinite(Date.parse(time))) text.append(el('time', 'meta', '最近同步 ' + new Date(time).toLocaleString()));
       const state = el('div', 'native-session-state');
@@ -70,6 +75,7 @@ export function mountSessions(target, {api, store, machine: initialMachine, capa
       const access = el('span', 'native-session-access', canSend ? '继续对话' : controls.canControl ? '阅读与控制' : '仅可阅读');
       access.dataset.capability = canSend ? 'message' : controls.canControl ? 'control' : 'read';
       state.append(access, uiIcon('chevron-right', {size: 15}));
+      if (controls.deliveryLabel) state.append(el('span', 'native-session-delivery meta', controls.deliveryLabel));
       card.append(glyph, text, state); list.append(card);
     }
     if (readError || !visible.length) {

@@ -96,7 +96,8 @@ var SESSION_FIELDS = ['machine_id', 'session_id', 'managed', 'capture_quality',
                       'finished_at', 'native_title', 'title_preview', 'model', 'provider',
                       'client_version', 'adapter', 'native_started_at',
                       'capabilities', 'current_state', 'state_source',
-                      'state_confidence', 'adoption_status', 'allowed_actions'];
+                      'state_confidence', 'adoption_status', 'allowed_actions',
+                      'launch_origin', 'terminal_kind', 'native_identity_state'];
 
 // 每个 session event 的可见 envelope 字段（公开事件行；payload 有逐 kind 白名单）
 var SESSION_EVENT_FIELDS = ['schema_version', 'event_id', 'stream_id',
@@ -113,6 +114,7 @@ var EVENT_PAYLOAD_FIELDS = ['text', 'is_complete', 'message_id', 'content_mode',
                             'agent_family', 'adapter', 'task_id', 'agent_ref',
                             'title', 'model', 'provider', 'client_version',
                             'cli_version', 'native_started_at', 'provider_account_id',
+                            'launch_origin', 'terminal_kind', 'native_identity_state',
                             'process_family', 'owner', 'group_binding',
                             'process_group_id', 'exit_code', 'duration_s',
                             'step_id', 'step_name', 'severity', 'policy',
@@ -1238,6 +1240,10 @@ function parseSessionRow(row) {
   var out = pick(row, SESSION_FIELDS);
   var managed = (out.managed === true);
   out.managed = managed;
+  for (const [field, values] of Object.entries({launch_origin: ['agf', 'runner', 'native_sync'],
+    terminal_kind: ['pty', 'conpty'], native_identity_state: ['pending', 'verified', 'unbound']})) {
+    if (!managed || !values.includes(out[field])) delete out[field];
+  }
   const adoptionStates = ['pending', 'adopted', 'revoked', 'missing', 'unavailable'];
   if (!adoptionStates.includes(out.adoption_status)) delete out.adoption_status;
   out.allowed_actions = Array.isArray(out.allowed_actions)

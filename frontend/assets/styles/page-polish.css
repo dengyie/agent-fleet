@@ -78,6 +78,8 @@ body[data-page="agent-chat"] .assistant-thread { scrollbar-gutter: stable; }
 .native-session-list { gap: 0; border-top: 1px solid var(--border); }
 .native-session-card { min-height: 76px; padding: 14px 12px; border-width: 0 0 1px; border-radius: 0; box-shadow: none; }
 .native-session-card:hover { background: var(--panel-hover); }
+.native-session-provenance { color: var(--text-2); }
+.native-session-delivery { color: var(--warn); }
 .native-directory-empty { min-height: 230px; padding: 44px 20px; }
 /* awesome-ui #114 / #27: keep source structure, adapt to the existing theme. */
 .native-capability-tabs { display: block; max-width: 100%; margin-bottom: 10px; }
