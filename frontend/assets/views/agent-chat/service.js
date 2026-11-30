@@ -12,14 +12,16 @@ export function createNativeChatService(api) {
       // AGF terminals publish source_record, not synthetic assistant messages.
       // Decide before advancing the shared cursor, including on the first read.
       // Unknown provenance stays on the ordinary bounded event contract.
-      const transcriptJob = detailJob.then(value => value.session.launch_origin === 'agf', () => false)
-        .then(includeSource => api.getSessionEvents(id, {...position, limit: 100, includeSource, signal}));
+      const transcriptJob = detailJob.then(async value => ({cursorSafe:true, page:await api.getSessionEvents(id, {...position,
+        limit:100, includeSource:value.session.launch_origin === 'agf', signal})}), async () =>
+        ({cursorSafe:false, page:await api.getSessionEvents(id, {...position, limit:100, includeSource:false, signal})}));
       const [detail, transcript] = await Promise.allSettled([detailJob, transcriptJob]);
       const session = detail.status === 'fulfilled' ? detail.value.session : null;
-      const page = transcript?.status === 'fulfilled' ? transcript.value : null;
+      const page = transcript?.status === 'fulfilled' ? transcript.value.page : null;
       if (session && session.session_id !== id) throw new Error('会话响应与请求标识不一致');
-      if (page?.events.some(event => event.session_id !== id)) throw new Error('事件不属于当前会话');
-      return {session, page, authorityVerified: detail.status === 'fulfilled',
+      if (page?.events?.some(event => event.session_id !== id)) throw new Error('事件不属于当前会话');
+      return {session, page, cursorSafe:transcript?.status === 'fulfilled' && transcript.value.cursorSafe,
+        authorityVerified: detail.status === 'fulfilled',
         error: detail.status === 'rejected' ? detail.reason : transcript?.status === 'rejected' ? transcript.reason : null};
     },
     async readTask(id, signal) {

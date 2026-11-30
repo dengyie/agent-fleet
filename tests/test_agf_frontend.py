@@ -36,8 +36,9 @@ await service.readSession(base.session_id,{position:{afterCursor:'19'}});
 assert.ok(calls.every(call=>call.includeSource===true));
 assert.equal(calls[1].afterCursor,'19');
 calls.length=0;
-await createNativeChatService({...api,getSession:async()=>{throw new Error('metadata offline')}}).readSession(base.session_id);
-assert.equal(calls[0].includeSource,false,'unknown provenance must keep ordinary source records hidden');
+const unknown = await createNativeChatService({...api,getSession:async()=>{throw new Error('metadata offline')}}).readSession(base.session_id);
+assert.equal(calls[0].includeSource,false);
+assert.equal(unknown.cursorSafe,false,'unknown provenance cannot safely advance the shared cursor');
 const events = parseSessionEvents({after_cursor:'0',before_cursor:'0',next_cursor:'2',events:[1,2].map(cursor=>({
   cursor:String(cursor),sequence:cursor,session_id:base.session_id,stream_id:'terminal',
   kind:'source_record',capture_quality:'best_effort',payload:{text:'<script>literal</script>\n',is_complete:true}

@@ -173,7 +173,7 @@ export function mountAgentChat(target, {sessionId, taskId, machine, store, api, 
       const budget = mode === 'before' ? events.length + result.page.events.length : Math.max(500, events.length);
       const merged = mergeNativeEvents(events, result.page.events, budget);
       events = merged.events;
-      if (mode !== 'before') liveCursor = result.page.next_cursor;
+      if (mode !== 'before' && result.cursorSafe !== false) liveCursor = result.page.next_cursor;
       if (mode !== 'after') hasOlder = result.page.has_more;
       if (merged.trimmed) hasOlder = true;
       beforeCursor = events[0]?.cursor || result.page.before_cursor;
