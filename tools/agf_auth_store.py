@@ -1,5 +1,5 @@
 """Origin-scoped private Fleet CLI credentials; no provider or runner secrets."""
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import hashlib
 import json
 import os
@@ -12,6 +12,19 @@ import time
 from tools.provider_accounts_cli import AccountCliError
 
 _SECRET = re.compile(r'[A-Za-z0-9_-]{43}\Z')
+MAX_ACCOUNTS = 16
+MAX_BYTES = 32768
+
+
+def public_user(value):
+    """A scalar-only identity projection shared by login and status."""
+    if not isinstance(value, dict) or value.get('role') not in ('admin', 'user'):
+        raise ValueError('invalid_user')
+    for key, size in (('id', 128), ('email', 254), ('name', 80)):
+        field = value.get(key, '' if key == 'name' else None)
+        if not isinstance(field, str) or len(field) > size or (key != 'name' and not field):
+            raise ValueError('invalid_user')
+    return {key: value.get(key, '') for key in ('id', 'email', 'name', 'role')}
 
 
 def auth_root():
@@ -24,30 +37,41 @@ class AuthStore:
         self.root = Path(root) if root is not None else auth_root()
         self.name = hashlib.sha256(origin.encode('utf-8')).hexdigest() + '.json'
         self.directory = None
+        self._missing = False
 
     @contextmanager
-    def reading(self):
+    def reading(self, *, create=False):
         from fleet_core.artifact_receive import ArtifactReceiveError
         try:
             if os.name == 'nt':
                 from tools.platform.artifact_windows import root_handle
-                manager = root_handle(self.root, create_private=True)
+                manager = root_handle(self.root, create_private=create)
             else:
-                self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+                if create:
+                    self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
                 manager = self._posix_root()
-            with manager as directory:
-                self.directory = directory
+            with ExitStack() as stack:
+                try:
+                    self.directory = stack.enter_context(manager)
+                except (FileNotFoundError, ArtifactReceiveError) as exc:
+                    # Windows wraps missing native path errors; only absence
+                    # is an empty store. Unsafe paths and ACLs still fail.
+                    missing = isinstance(exc, FileNotFoundError) or isinstance(exc.__cause__, FileNotFoundError)
+                    if create or not missing:
+                        raise
+                    self._missing = True
                 try:
                     yield self
                 finally:
                     self.directory = None
+                    self._missing = False
         except (OSError, ValueError, ArtifactReceiveError):
             raise AccountCliError('fleet_auth_store_unsafe') from None
 
     @contextmanager
     def locked(self):
         from tools.platform.artifact_lock import artifact_io_slot, ArtifactSlotError
-        with self.reading():
+        with self.reading(create=True):
             try:
                 with artifact_io_slot(self.directory, self.name, 1):
                     yield self
@@ -86,17 +110,19 @@ class AuthStore:
         return os.open(name, flags, 0o600, dir_fd=self.directory)
 
     def read(self):
+        if self._missing:
+            return {'schema': 1, 'origin': self.origin}
         try:
             descriptor = self._open(self.name)
         except FileNotFoundError:
             return {'schema': 1, 'origin': self.origin}
         with os.fdopen(descriptor, 'rb') as stream:
             info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 4096:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > MAX_BYTES:
                 raise AccountCliError('fleet_auth_store_invalid')
             if os.name != 'nt' and (info.st_uid != os.getuid() or info.st_mode & 0o077):
                 raise AccountCliError('fleet_auth_store_unsafe')
-            raw = stream.read(4097)
+            raw = stream.read(MAX_BYTES + 1)
         try:
             value = json.loads(raw)
             self._validate(value)
@@ -105,16 +131,40 @@ class AuthStore:
         return value
 
     def _validate(self, value):
-        if (not isinstance(value, dict) or value.get('schema') != 1 or value.get('origin') != self.origin
-                or set(value) - {'schema', 'origin', 'token', 'pending'}):
+        if (not isinstance(value, dict) or type(value.get('schema')) is not int
+                or value['schema'] not in (1, 2) or value.get('origin') != self.origin
+                or set(value) - {'schema', 'origin', 'token', 'pending', 'accounts'}):
             raise ValueError()
         for key in ('token', 'pending'):
             if key in value and (not isinstance(value[key], str) or not _SECRET.fullmatch(value[key])):
                 raise ValueError()
+        if value['schema'] == 1:
+            if 'accounts' in value:
+                raise ValueError()
+            return
+        entries = value.get('accounts')
+        if not isinstance(entries, list) or len(entries) > MAX_ACCOUNTS:
+            raise ValueError()
+        ids, tokens = set(), set()
+        for entry in entries:
+            if not isinstance(entry, dict) or set(entry) != {'token', 'user'}:
+                raise ValueError()
+            token = entry['token']
+            if not isinstance(token, str) or not _SECRET.fullmatch(token) or token in tokens:
+                raise ValueError()
+            user = public_user(entry['user'])
+            if entry['user'] != user or user['id'] in ids:
+                raise ValueError()
+            ids.add(user['id'])
+            tokens.add(token)
+        if value.get('token') and value['token'] not in tokens:
+            raise ValueError()
 
     def write(self, value):
         self._validate(value)
         raw = json.dumps(value, sort_keys=True).encode('utf-8')
+        if len(raw) > MAX_BYTES:
+            raise AccountCliError('fleet_auth_store_invalid')
         stage = '.' + self.name + '.' + secrets.token_hex(8) + '.tmp'
         published = False
         created = False

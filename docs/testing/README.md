@@ -11,7 +11,7 @@ macOS 上可执行的 Win32 故障替身测试不能替代真实 Windows ConPTY 
 ```sh
 PYTHONPATH=. python3 -m pytest \
   tests/test_agf_cli_contract.py tests/test_agf_posix_terminal.py \
-  tests/test_agf_auth.py tests/test_account_cli_login.py \
+  tests/test_agf_auth.py tests/test_agf_multiuser.py tests/test_account_cli_login.py \
   tests/test_agf_windows_terminal.py tests/test_agf_windows_launcher.py tests/test_agf_launcher.py \
   tests/test_agf_supervisor.py tests/test_agf_control_recovery.py \
   tests/test_agf_packaging.py -q
@@ -578,3 +578,5 @@ FLEET_PLAYWRIGHT_MODULE=/path/to/node_modules/playwright python3 -m pytest tests
 `test_agf_auth.py` 的原生文件权限、硬链接/符号链接拒绝、并发锁与原子替换测试；
 真实浏览器用例由 Linux 带 Playwright 的全量发布门禁执行，Windows/macOS 未设置浏览器时跳过。
 测试不会运行原生 Agent、真实 Google OAuth 或模型任务。
+
+`test_agf_multiuser.py` 通过真实临时 HTTP/SQLite/私有凭据文件验证双用户保留、切换、单个/全部登出、撤销隔离、v1→v2 原子迁移与失败保存、损坏记录拒绝及节点在线状态语义；Windows/macOS CI 均执行。

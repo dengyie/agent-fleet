@@ -177,7 +177,7 @@ def test_browser_account_switch_between_display_and_approval_fails(account_app):
     assert post(browser, 'cli/approve', {'user_code': code, 'user_id': other['id']}).status_code == 200
 
 
-def test_admin_can_choose_one_visible_account_without_exposing_credentials(account_app):
+def test_admin_cannot_authorize_another_users_cli_session(account_app):
     app, mail = account_app
     app.extensions['accounts'].bootstrap_admin('admin@example.test', PASSWORD)
     browser, device = app.test_client(), app.test_client()
@@ -188,9 +188,10 @@ def test_admin_can_choose_one_visible_account_without_exposing_credentials(accou
     code = grant_response.json['grant']
     options = browser.get('/api/accounts/cli/options?grant=' + code, base_url=ORIGIN)
     assert options.status_code == 200
-    assert {row['id'] for row in options.json['accounts']} >= {person['id']}
+    assert person['id'] not in {row['id'] for row in options.json['accounts']}
     assert all(set(row) <= {'id', 'email', 'name', 'role'} for row in options.json['accounts'])
-    assert post(browser, 'cli/approve', {'grant': code, 'user_id': person['id']}).status_code == 200
+    assert post(browser, 'cli/approve', {'grant': code, 'user_id': person['id']}).status_code == 409
+    assert app.extensions['accounts'].identity(secret) is None
 
 
 def test_expired_grant_gc_does_not_block_cancel_of_activated_session(account_app):

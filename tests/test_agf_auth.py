@@ -89,7 +89,9 @@ def test_login_reuses_valid_token_even_with_stale_pending(auth_server, monkeypat
     result = json.loads(capsys.readouterr().out)
     assert result['user']['email'] == EMAIL
     with AuthStore(origin).locked() as cache:
-        assert cache.read() == {'schema': 1, 'origin': origin, 'token': token}
+        assert cache.read()['token'] == token
+        assert cache.read()['schema'] == 2 and 'pending' not in cache.read()
+        assert len(cache.read()['accounts']) == 1
 
 
 def test_unauthenticated_agy_never_prompts(monkeypatch, capsys):

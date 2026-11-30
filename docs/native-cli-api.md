@@ -14,20 +14,23 @@ RunnerCapture、SessionBridge 和加密 spool。浏览器通过[原生会话 HTT
 ## Fleet 登录（先登录一次）
 
 ```sh
-agf login                         # 默认打开 Fleet 网页授权
+agf login                         # 已登录则复用；否则打开 Fleet 网页授权
+agf login --add                   # 添加另一个 Fleet 用户，保留已有登录
+agf login --user user@example.com # 切换本机已保存账号，不打开浏览器
 agf login --method password       # 改用 Fleet 用户名/邮箱与隐藏密码
 agf login --method password --operator mango
 agf login --no-browser            # SSH/无桌面时显示地址，在另一台设备打开
 agf status                        # Fleet 多用户、节点账号与本机客户端详情
 agf status --json                 # 稳定机器可读 DTO
-agf status --user user@example.com # 过滤管理员可见的一个用户
+agf status --user user@example.com # 查看已保存账号，不改变当前登录
 agf whoami                        # 向 Hub 验证当前身份
-agf logout                        # 撤销本机 CLI 登录，不退出网页
+agf logout                        # 仅退出当前 CLI 账号，其余保留
+agf logout --all                  # 退出当前 Hub 所有已保存的 CLI 账号
 ```
 
 以上命令均支持 `--hub https://fleet.example.com`、`--config PATH`、`--json`。
 省略 Hub 时读取 runner.yaml 的 hub。浏览器方式打开一次 Fleet 授权页，5 分钟有效；在 Fleet
-网页登录后，授权页显示当前用户可用的账号图标，点击目标账号即可完成授权，不要求输入确认码。
+网页登录后，授权页显示当前浏览器实际登录账号的头像、昵称和邮箱，点击目标账号即可完成授权，不要求输入确认码。
 网页登录和密码登录都使用现有 Fleet account/operator 身份；普通用户可登录，但 Agy 管理仍需管理员。
 
 本机登录态按规范化 Hub origin 隔离，默认目录为 `~/.config/agent-fleet/cli-auth/`，可用
@@ -43,8 +46,20 @@ Agy 的 `--operator` 仅校验当前 Fleet 邮箱或 user ID；用户名选择�
 浏览器授权前会原子保存 pending secret。Ctrl-C 或网络回执丢失后，重跑 `agf login` 恢复
 原请求；授权已完成时恢复同一个 session，不重复创建。过期/撤销返回
 `fleet_login_expired_run_again`，重新执行命令开启新流程。`agf logout` 同时取消 pending 授权，
-撤销已激活会话；网络结果未知时保留本地记录以便重试。切换账号成功后撤销旧 CLI 会话；
+撤销已激活会话；网络结果未知时保留本地记录以便重试。添加或切换不同账号时保留其他 CLI 会话；同一用户重新登录成功后撤销其旧 CLI 会话。
 若旧会话撤销结果未知，明确提示去网页账号设置处理。账号停用、改密、网页撤销对 CLI 同样生效。
+
+
+本机每个 Hub 最多保存 16 个独立 Fleet 用户。添加账号使用 `agf login --add`，在浏览器登录
+目标用户后点击其头像；管理员不能用用户目录代替别人的登录。已有账号使用
+`agf login --user 邮箱或ID` 切换，先复核会话，再原子保存选择，不创建新 session。
+账号已撤销或网络不可用时保留原选择，错误不会触发浏览器。
+`agf logout` 退出当前账号且不自动切换为另一个用户；`--all` 逐个撤销，响应未知的凭据保留供重试。
+
+CLI 私有记录 v2 保存多个 `{token,user}` 与当前 `token`，仍按 Hub origin 隔离，文件最多 32 KiB。
+v1 单账号首次成功登录/切换时原子升级，保留原 token；只读 status/whoami 不升级。
+损坏/未来版本、重复账号或 token、当前 token 无对应账号时拒绝且不覆盖；迁移写入失败保留旧文件。
+旧版 CLI 无法读 v2；如回退客户端，保留此文件并重新升级到支持 v2 的客户端，勿删除登录记录。
 
 ### Fleet CLI 授权 HTTP 契约
 
@@ -68,7 +83,7 @@ approve 在同一 SQLite 写事务内复核网页 session、active user 和 user
 
 start 的同 secret 重放保留原 grant 和期限；未知 poll、过期 grant 返回 expired；
 取消或会话已撤销返回 revoked。格式错误 400，未登录/混用节点凭据 401，Origin 错误 403，
-网页账号改变或已结束授权 409，无效/过期确认码 410，非 JSON 415，限流 429。
+网页账号改变或已结束授权 409，无效/过期授权链接 410，非 JSON 415，限流 429。
 错误不包含原 secret、凭据或数据库异常。start 每来源 10 次/15 分钟，approve 30 次/15 分钟，
 poll/cancel 各 600 次/15 分钟；最多保存 1000 条未过期 grant，新 start 清理过期记录。
 CLI 每 2 秒轮询，截止时间有界，临时网络错误可在期限内重试。
@@ -315,10 +330,19 @@ checkpoint 写入失败后重读仍由原事件 ID 与 Hub receipt 去重。超�
 
 ## 诊断、停止与恢复
 
-`agf status` 只读汇总 Fleet 登录身份、多用户目录、目标节点 provider account、客户端版本与
+`agf status` 只读汇总本机保存的 Fleet 登录、目标节点 provider account、客户端版本与
 常驻进程回执。它不会打开浏览器、提示密码、启动 Agent、读取节点凭据或发起 provider login。
-未登录时仍返回 `fleet.state=signed_out`；`--user` 按公开 ID/邮箱筛选用户。返回 DTO 只保留
-账号名称、状态、版本和时间等公开字段，不含 token、密码、credential、命令行或本地路径。
+每个保存账号通过 `/api/operator/session` 复核；`--user` 按邮箱/ID 查看该保存账号，且不改变
+当前登录。Provider 目录属于选中账号（默认当前账号），`provider_accounts_user_id` 明确其归属。
+普通用户受到原 HTTP 权限限制；账号目录读取失败返回 `provider_accounts_state=unavailable`。
+节点 `reachable` 来自 `/api/machines/<name>` 的上报；账号目录 200 不作为节点存活证据。
+本地 runtime `state=recorded` 仅证明启动回执存在；不会伪装成进程存活探测。
+
+`fleet.state` 为 `authenticated`、`signed_out`、`unavailable` 或 `unconfigured`；
+各 `fleet.users[]` 状态为 `authenticated`、`revoked` 或 `unavailable`，`current` 标记当前选择。
+未登录、离线或缺少部分状态时仍输出已有详情；顶层 `ok` 表示成功生成报告，不表示节点健康。
+损坏配置/凭据文件、未知 `--user` 返回有界错误和退出码 69；报告正常生成退出 0。
+所有远端读取共享 15 秒预算、最多 16 个登录；只读命令不修改登录文件或迁移版本。
 
 `agf doctor` 只读检查配置、cwd 注册、命令是否可解析、终端能力、原生目录、spool key
 权限和客户端回执文件。回执文件“存在”不代表进程存活；诊断不启动 Agent、不登录、

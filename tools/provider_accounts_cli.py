@@ -64,8 +64,7 @@ class ProviderAccountClient:
         self.cookie = None
         self.persistent = persistent
 
-    def request(self, path, body=None, *, deadline=None, projection=False,
-                allow_without_ok=False):
+    def request(self, path, body=None, *, deadline=None, projection=False):
         # Four 64 KiB transcript DTOs may expand under JSON ASCII escaping.
         # Keep account/OAuth responses at the stricter existing 128 KiB limit.
         projection = bool(projection and body is None and path.startswith('/api/sessions/')
@@ -102,7 +101,10 @@ class ProviderAccountClient:
                 elif path == '/api/operator/session':
                     if value.get('authenticated') is not True or not isinstance(value.get('user'), dict):
                         raise AccountCliError('invalid_response')
-                elif (value.get('ok') is not True and not allow_without_ok
+                elif body is None and re.fullmatch(r'/api/machines/[A-Za-z0-9._-]+', path):
+                    if 'current' not in value:
+                        raise AccountCliError('invalid_response')
+                elif (value.get('ok') is not True
                       and not (projection and body is None and 'ok' not in value)):
                     raise AccountCliError('invalid_response')
                 return value

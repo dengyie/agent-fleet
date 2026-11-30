@@ -12,7 +12,6 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import quote
 
 # Plain-script execution is the deployed entrypoint, including from outside
 # the source checkout.  Do not depend on ambient PYTHONPATH or current cwd.
@@ -48,7 +47,7 @@ _ERROR_CODES = frozenset({
     'launch_unknown', 'terminal_cleanup_failed', 'terminal_restore_failed',
     'terminal_foreground_required', 'invalid_terminal_size', 'native_binding_conflict',
     'invalid_provider_profile', 'provider_executable_missing', 'provider_login_failed',
-    'provider_auth_unsupported', 'provider_status_timeout', 'unknown_user',
+    'provider_auth_unsupported', 'provider_status_timeout',
 })
 
 
@@ -129,7 +128,11 @@ def build_parser() -> argparse.ArgumentParser:
         auth.add_argument('--hub', help='Fleet HTTPS origin；默认读取 runner.yaml')
         auth.add_argument('--config', type=Path, default=None)
         auth.add_argument('--json', action='store_true')
+        if action == 'logout':
+            auth.add_argument('--all', action='store_true', help='退出本 Hub 所有已保存的 CLI 账号')
         if action == 'login':
+            auth.add_argument('--add', action='store_true', help='添加另一个 Fleet 账号，保留已有登录')
+            auth.add_argument('--user', help='切换到本机已保存的账号邮箱或 ID')
             auth.add_argument('--method', choices=('browser', 'password'), default='browser', help='默认使用浏览器授权')
             auth.add_argument('--operator', help='密码登录时的 Fleet 用户名或邮箱')
             auth.add_argument('--no-browser', action='store_true', help='显示授权地址，在另一台设备浏览器打开')
@@ -137,7 +140,7 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument('--hub', help='Fleet HTTPS origin；默认读取 runner.yaml')
     status.add_argument('--config', type=Path, default=None)
     status.add_argument('--machine', help='目标节点；默认读取 runner.yaml 的 machine')
-    status.add_argument('--user', help='只显示指定 Fleet 用户的 ID 或邮箱')
+    status.add_argument('--user', help='查看本机已保存的 Fleet 账号（邮箱或 ID），不切换登录')
     status.add_argument('--json', action='store_true')
     doctor = sub.add_parser('doctor', help='read-only readiness checks without starting an Agent')
     doctor.add_argument('--config', type=Path, default=DEFAULT_CONFIG_PATH)
@@ -395,206 +398,6 @@ def _doctor(ns) -> int:
     return 0 if ok else EXIT_CONFIG
 
 
-def _status_origin(ns):
-    """Read only the bounded Hub origin/machine routing fields."""
-    from tools.provider_accounts_cli import ProviderAccountClient, AccountCliError
-    import yaml
-    data = {}
-    if not ns.hub or ns.machine is None:
-        path = (ns.config or DEFAULT_CONFIG_PATH).expanduser()
-        try:
-            with path.open('rb') as stream:
-                raw = stream.read(65537)
-            if len(raw) > 65536:
-                raise ValueError()
-            data = yaml.safe_load(raw.decode('utf-8')) or {}
-            if not isinstance(data, dict):
-                raise ValueError()
-        except (OSError, ValueError, TypeError, KeyError, UnicodeError, yaml.YAMLError):
-            if not ns.hub:
-                raise CliError('fleet_connection_required', EXIT_UNAVAILABLE) from None
-            data = {}
-    origin = ns.hub if ns.hub else data.get('hub')
-    machine = ns.machine if ns.machine is not None else data.get('machine')
-    try:
-        return ProviderAccountClient(origin).origin, machine
-    except AccountCliError:
-        raise CliError('fleet_connection_required', EXIT_UNAVAILABLE) from None
-
-
-def _status_user(row):
-    """Whitelist account DTO fields returned by the public account API."""
-    if not isinstance(row, dict):
-        raise ValueError()
-    if (not isinstance(row.get('id'), str) or not 1 <= len(row['id']) <= 128
-            or not isinstance(row.get('email'), str) or not 1 <= len(row['email']) <= 254
-            or row.get('role') not in {'admin', 'user'}):
-        raise ValueError()
-    result = {key: row[key] for key in ('id', 'email', 'role')}
-    for key in ('name', 'active', 'created', 'revision'):
-        if key in row:
-            result[key] = row[key]
-    return result
-
-
-def _status_account(row):
-    if not isinstance(row, dict):
-        raise ValueError()
-    fields = ('account_id', 'machine', 'name', 'provider', 'revision', 'state', 'enabled',
-              'created_at', 'updated_at', 'login_command_id', 'error')
-    return {key: row[key] for key in fields if key in row}
-
-
-def _emit_status(payload, *, as_json):
-    if as_json:
-        _emit(payload, as_json=True)
-        return
-    if not payload.get('ok'):
-        print('agf status: ' + payload.get('error', 'status_unavailable'), file=sys.stderr, flush=True)
-        return
-    fleet = payload.get('fleet', {})
-    print('Fleet: ' + fleet.get('state', 'unknown'), flush=True)
-    current = fleet.get('current_user')
-    if current:
-        print('当前账号: ' + json.dumps(current.get('name') or current.get('email'), ensure_ascii=False)
-              + ' <' + current.get('email', '') + '> (' + current.get('role', 'user') + ')', flush=True)
-    users = fleet.get('users', [])
-    if len(users) > 1:
-        print('Fleet 用户:', flush=True)
-        for user in users:
-            label = user.get('name') or user.get('email')
-            active = '启用' if user.get('active', True) else '停用'
-            print('  ◉ ' + json.dumps(label, ensure_ascii=False) + ' <'
-                  + user.get('email', '') + '> · ' + user.get('role', 'user') + ' · ' + active, flush=True)
-    machine = payload.get('machine', {})
-    if machine.get('name'):
-        reachability = '可访问' if machine.get('reachable') is True else (
-            '不可访问' if machine.get('reachable') is False else '未探测')
-        print('节点: ' + machine['name'] + ' · ' + reachability, flush=True)
-    accounts = payload.get('provider_accounts', [])
-    if accounts:
-        print('Agent 账号:', flush=True)
-        for account in accounts:
-            print('  ◉ ' + json.dumps(account.get('name', 'unnamed'), ensure_ascii=False)
-                  + ' · ' + account.get('provider', 'agent') + ' · '
-                  + account.get('state', 'unknown') + ' · '
-                  + ('enabled' if account.get('enabled') else 'disabled'), flush=True)
-    client = payload.get('client', {})
-    print('客户端: ' + str(client.get('version', 'unknown')) + ' (seq '
-          + str(client.get('sequence', 'unknown')) + ')', flush=True)
-    for role, record in payload.get('runtime', {}).items():
-        print('运行时 ' + role + ': ' + (str(record.get('version', 'present'))
-              if record.get('present') else 'missing'), flush=True)
-
-
-def _status(ns) -> int:
-    """Emit a bounded read-only Fleet status projection.
-
-    This path never starts a provider, opens a browser, prompts for a password,
-    or reads runner credentials. A signed-out client still gets a stable JSON
-    shape so scripts can distinguish auth state from local configuration.
-    """
-    from tools.agf_auth import authenticated_client
-    from tools.provider_accounts_cli import AccountCliError
-    from tools.client_update import runtime
-
-    try:
-        origin, machine = _status_origin(ns)
-    except CliError as exc:
-        payload = {'ok': False, 'command': 'status', 'error': exc.code}
-        _emit_status(payload, as_json=ns.json)
-        return exc.exit_code
-
-    if ns.user is not None and (not isinstance(ns.user, str) or not 1 <= len(ns.user) <= 254):
-        _emit_status({'ok': False, 'error': 'invalid_arguments'}, as_json=ns.json)
-        return EXIT_USAGE
-    if machine is not None and (not isinstance(machine, str)
-                                or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', machine)):
-        _emit_status({'ok': False, 'command': 'status', 'error': 'invalid_arguments'}, as_json=ns.json)
-        return EXIT_USAGE
-
-    base = {
-        'ok': True,
-        'command': 'status',
-        'hub': origin,
-        'fleet': {'state': 'signed_out'},
-        'machine': {'name': machine, 'configured': isinstance(machine, str) and bool(machine)},
-        'client': {key: runtime.client_info()[key] for key in ('version', 'sequence', 'channel', 'managed')},
-        'runtime': {},
-        'provider_accounts': [],
-    }
-    for role in runtime.ROLES:
-        try:
-            record = runtime.read_json(runtime.receipt_path(role))
-        except OSError:
-            record = None
-        if isinstance(record, dict):
-            item = {'present': True, 'role': role}
-            for key in ('version', 'sequence', 'managed'):
-                if key in record:
-                    item[key] = record[key]
-            if isinstance(record.get('startedAt'), int):
-                item['started_at'] = record['startedAt']
-        else:
-            item = {'present': False, 'role': role}
-        base['runtime'][role] = item
-
-    try:
-        client, current = authenticated_client(origin)
-    except AccountCliError as exc:
-        if str(exc) not in {'fleet_login_required', 'http_401'}:
-            base['fleet']['state'] = 'unavailable'
-            _emit_status({**base, 'ok': False, 'error': str(exc)}, as_json=ns.json)
-            return EXIT_UNAVAILABLE
-        _emit_status(base, as_json=ns.json)
-        return 0
-
-    try:
-        current = _status_user(current)
-        try:
-            profile = client.request('/api/accounts/me', allow_without_ok=True).get('user')
-            if isinstance(profile, dict):
-                current = _status_user(profile)
-        except (AccountCliError, ValueError, TypeError):
-            pass
-        base['fleet'] = {'state': 'authenticated', 'current_user': current, 'users': [current]}
-        if current.get('role') == 'admin':
-            try:
-                value = client.request('/api/accounts/users', allow_without_ok=True)
-                users = value.get('users')
-                if not isinstance(users, list) or len(users) > 100:
-                    raise ValueError()
-                base['fleet']['users'] = [_status_user(row) for row in users]
-            except (AccountCliError, ValueError, TypeError):
-                # A restricted deployment may hide the admin catalog. Current
-                # identity remains useful and is always safe to display.
-                base['fleet']['users'] = [current]
-        if ns.user:
-            needle = ns.user.casefold()
-            selected = [row for row in base['fleet']['users']
-                        if row['id'].casefold() == needle or row['email'].casefold() == needle]
-            if not selected:
-                raise CliError('unknown_user', EXIT_UNAVAILABLE)
-            base['fleet']['users'] = selected
-        if isinstance(machine, str) and machine:
-            try:
-                value = client.request('/api/machines/' + quote(machine, safe='') + '/provider-accounts')
-                rows = value.get('accounts')
-                if not isinstance(rows, list) or len(rows) > 200:
-                    raise ValueError()
-                base['provider_accounts'] = [_status_account(row) for row in rows]
-                base['machine']['reachable'] = True
-            except (AccountCliError, ValueError, TypeError) as exc:
-                base['machine']['reachable'] = False if str(exc) in {'http_404', 'http_503'} else None
-                base['machine']['provider_accounts_state'] = 'unavailable'
-        _emit_status(base, as_json=ns.json)
-        return 0
-    except CliError as exc:
-        _emit_status({**base, 'ok': False, 'error': exc.code}, as_json=ns.json)
-        return exc.exit_code
-    finally:
-        client.close()
-
 
 def main(argv: Sequence[str] | None = None) -> int:
     # Redirected Windows streams default to a legacy codepage. Help, account
@@ -610,7 +413,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             from tools.agf_auth import run
             return run(ns)
         if ns.command == 'status':
-            return _status(ns)
+            from tools.agf_status import run
+            return run(ns)
         if ns.command == 'doctor':
             return _doctor(ns)
         if ns.command == 'session':

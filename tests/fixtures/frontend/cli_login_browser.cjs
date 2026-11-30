@@ -19,8 +19,14 @@ const [origin, grant] = process.argv.slice(2);
       headers:{Origin:origin}, data:{email:'cli@example.test',password:'fixture-password-123!'}});
     assert.equal(response.status(),200);
     await page.bringToFront();
-    await page.getByRole('button',{name:'刷新账号列表'}).click();
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
     await page.getByText('当前 Fleet 账号：cli@example.test').waitFor();
+    assert.equal(await page.getByRole('link',{name:'打开 Fleet 网页登录'}).count(),0);
+    assert.equal(await page.getByRole('button',{name:/cli@example.test/}).count(),1);
+    if (process.env.FLEET_SCREENSHOTS) {
+      fs.mkdirSync(process.env.FLEET_SCREENSHOTS,{recursive:true});
+      await page.screenshot({path:process.env.FLEET_SCREENSHOTS+'/cli-accounts-mobile.png',fullPage:true});
+    }
     await page.getByRole('button',{name:/cli@example.test/}).click();
     if (process.env.FLEET_SCREENSHOTS) {
       fs.mkdirSync(process.env.FLEET_SCREENSHOTS,{recursive:true});
