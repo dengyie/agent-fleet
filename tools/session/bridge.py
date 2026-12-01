@@ -661,10 +661,15 @@ class SessionBridge:
         text = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)
         # 先对整行做 secret 脱敏再分块：密钥可能跨 4000 码点边界被拆开。
         text = redact_secrets_text(text)[0]
-        parts = [text[i:i + 4000] for i in range(0, len(text), 4000)] or [""]
-        for index, part in enumerate(parts):
+        # Do not materialise every chunk at once: native providers can emit a
+        # very large diagnostic line, while each durable event is already
+        # bounded by the shared validator.  Slicing one chunk at a time keeps
+        # peak temporary memory proportional to a single wire record.
+        chunk_count = max(1, (len(text) + 3999) // 4000)
+        for index in range(chunk_count):
+            part = text[index * 4000:(index + 1) * 4000]
             event = self._build("source_record", payload={
-                "text": part, "is_complete": index == len(parts) - 1})
+                "text": part, "is_complete": index == chunk_count - 1})
             if not self._emit_event(event):
                 raise RuntimeError("source_record_not_persisted")
 

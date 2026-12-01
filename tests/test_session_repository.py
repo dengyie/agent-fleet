@@ -121,6 +121,32 @@ class SessionRepositoryTests(unittest.TestCase):
         self.assertIn("idx_session_directory_cursor", details)
         self.assertNotIn("TEMP B-TREE", details)
 
+    def test_index_migration_rolls_back_atomically(self):
+        with sqlite3.connect(self.db_path) as connection:
+            for index in ("idx_sessions_started", "idx_sessions_machine_started",
+                          "idx_session_directory_cursor"):
+                connection.execute(f"DROP INDEX {index}")
+        original = self.repo._migrate_indexes
+
+        def fail_after_indexes(connection):
+            original(connection)
+            raise sqlite3.OperationalError("index migration probe")
+
+        self.repo._migrate_indexes = fail_after_indexes
+        self.repo.init()
+        self.assertFalse(self.repo.management_available)
+        with sqlite3.connect(self.db_path) as connection:
+            session_indexes = {
+                row[1] for row in connection.execute("PRAGMA index_list(sessions)")
+            }
+            directory_indexes = {
+                row[1] for row in connection.execute(
+                    "PRAGMA index_list(session_directory)")
+            }
+        self.assertNotIn("idx_sessions_started", session_indexes)
+        self.assertNotIn("idx_sessions_machine_started", session_indexes)
+        self.assertNotIn("idx_session_directory_cursor", directory_indexes)
+
     def test_upsert_and_get_session(self):
         spec = _spec()
         row = self.repo.upsert_session(spec)

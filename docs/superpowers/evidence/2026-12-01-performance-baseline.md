@@ -40,3 +40,19 @@ by header and enforces both event and byte limits. `SessionService` batches
 session-side writes per ingest request. Two unbounded read surfaces remain:
 policy-signal and audit projections. They will receive explicit bounded read
 limits while keeping the existing default call shape.
+
+## Bounded-memory probe after optimization
+
+A temporary SQLite Hub with 10,000 validated assistant events was ingested in
+100-event batches and read back through 100-event cursor pages. The probe
+reported:
+
+```text
+{'events': 10000, 'pages': 100, 'rss_delta_ingest_mb': 2.59,
+ 'rss_delta_paged_mb': 0.08, 'maxrss_mb': 33.8, 'elapsed_s': 15.34}
+```
+
+This is a single-process macOS fixture measurement, not a production capacity
+claim. It demonstrates that page reads do not retain the full transcript in a
+Python list; SQLite/WAL and interpreter allocator overhead remain included in
+RSS.

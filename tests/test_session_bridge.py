@@ -25,7 +25,6 @@ from tools.session.bridge import (
     build_capture_gap_event,
     build_capture_quality_event,
 )
-from tools.session.capture import hooks, pty as pty_module
 from tools.session.spool import LocalSpool
 from tools.session.uploader import SessionUploader
 
@@ -427,6 +426,17 @@ class SourceFailureIsolationTests(BridgeBase):
             type(self.spool).append = original
         # The bounded degrade is recorded as a stable code, not propagated.
         self.assertEqual(bridge._last_reject, "checkpoint_corrupt")
+
+
+class SourceChunkingTests(BridgeBase):
+    def test_large_source_line_streams_one_chunk_at_a_time(self):
+        bridge = self._bridge(self._struct_manifest())
+        bridge.record_source("x" * 20000)
+        records = self.spool.read_after(0, 100, 1 << 20)
+        self.assertEqual(len(records), 5)
+        self.assertEqual([row["payload"]["is_complete"] for row in records],
+                         [False, False, False, False, True])
+        self.assertEqual(sum(len(row["payload"]["text"]) for row in records), 20000)
 
 
 class UnmanagedSemanticsTests(BridgeBase):
