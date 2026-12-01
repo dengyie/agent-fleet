@@ -2,6 +2,8 @@
 
 本轮仅实现静态前端与前端测试。总体设计见[网页工作区计划](superpowers/plans/2026-11-21-native-agent-web-workspace.md)，原生记录与控制协议见[会话文档](session-conversations.md)。后端与节点由独立工作流维护；本文件区分已消费的公开 API 与等待后端提供的能力。
 
+断线恢复与最新 AGF 指引迭代见[2026-12-01 实施记录](superpowers/plans/2026-12-01-native-chat-recovery.md)。
+
 ## 页面与职责
 
 AGY 多 Google 账号通过[账号 API](native-provider-accounts.md)接入。
@@ -88,7 +90,16 @@ GET /api/machines/<machine>/task-targets
 - **后端接口已发布**：分页、消息 token 和任务找回接口已由 PR #111 合入 main（`d3e77f0`）。本前端适配需基于该 main 版本联调后一起发布；旧线上后端若尚未升级，不支持这些请求和响应字段。
 - **响应未知找回语义**：收到 HTTP admission 后显示 queued/receipt 状态，不等同 Agent 已完成；只对用户显式点击的恢复操作重放冻结 token 和正文。刷新本页会恢复未确认操作卡片，但不会自动发送 POST。
 - **模型目录切换**：新任务沿用本机模型配置。已有会话可在工作面板“操作”中选择节点上报、匹配当前 Agent 的本机 profile；同时受 feature flag 和 `allowed_actions` 约束。后台尚无网页专用 models / model 路由，前端不借用主助手工具 RPC，也不伪造任意 Agent 的模型切换能力。
-- **源端流式边界**：页面实时显示源端实际产生的可见回答增量、完整消息快照、工具调用/结果和状态活动；Agent 未提供增量正文时按完整消息呈现。聊天读取带 `include_source=0`，不下载 source_record；内部 `thinking` / `reasoning`、系统提示词和原始记录字段不会作为对话内容展示。
+- **源端流式边界**：页面实时显示源端实际产生的可见回答增量、完整消息快照、工具调用/结果和状态活动；Agent 未提供增量正文时按完整消息呈现。普通会话带 `include_source=0`；已确认 `launch_origin=agf` 的会话读取终端 `source_record`，与结构化消息分开呈现，不伪装成回答或隐藏推理。详情读取失败时仍可展示过滤后的公开正文，但不推进实时、历史边界或判定历史已穷尽。SSE / focus 唤醒遵守读取失败退避，用户可用“重新连接”主动重试。
+
+### 本机终端指引
+
+新建电脑对话和会话目录中的可折叠指引使用[最新 CLI 契约](native-cli-api.md)，
+可选择 macOS / Linux 或 PowerShell，以及启动会话、Agent 登录、状态查询、Fleet 登录、
+添加和切换 Fleet 用户。只生成可复制命令，不访问本机 shell 或凭据。
+AGY 使用显式 `--profile work` 示例（需替换为真实标签），复用网页账号和 Runner / ACP 任务；
+账号达到 `ready` 后方可使用。Pi / ZCode / Hermes 没有受支持的统一原生登录动作，页面明确提示，
+不会提供猜测命令。Fleet 多用户与原生提供商账号分开说明。
 
 ## 会话名称与详细信息
 
@@ -110,7 +121,7 @@ ZCode 桌面桥的正文与工具记录在 Agent 空闲后补采，工具完成/
 
 2026-11-21 交互回归补充：长消息展开后的完整原文随真实片段更新；已完成投递卡在读轮询时保留同一 DOM 与展开状态；节点最初离线时可点击“刷新节点与目录”重新读取状态与目录，恢复后启用发送，不重复追加节点或产生写请求。刷新和初始节点查询均接受页面生命周期的取消信号。
 
-2026-11-23 会话详情补充：原生名称优先、首条用户消息回退、客户端/版本/provider/model 与起始/持续时间展示；Codex snapshots/deltas 和 Claude visible text deltas 按原生消息 ID 投影。source_record 通过 `include_source=0` 从聊天 HTTP 响应排除；隐藏推理内容不会进入消息流。
+2026-11-23 会话详情补充：原生名称优先、首条用户消息回退、客户端/版本/provider/model 与起始/持续时间展示；Codex snapshots/deltas 和 Claude visible text deltas 按原生消息 ID 投影。普通会话的 source_record 通过 `include_source=0` 排除；AGF 终端记录例外见上方流式边界，隐藏推理内容不会作为消息生成。
 
 2026-11-23 操作面板补充：新聊天可直接进入所选节点会话与节点管理；主助手工作面板的节点卡也提供这两个入口。已有会话工作面板分为会话、操作、接力、投递记录：消息/上下文通过输入框注入，配置与运行控制使用既有签名命令队列，接力使用既有证据预览与任务协议。读取权限失败或页面挂起后，下一次验证完成前停用新写入；已入队命令仍可查询，不自动重放。终止/隔离/取消均需明确确认。目录能力筛选现由 PR145 的公开分页 API 查询后续记录，详见下面的目录适配。
 

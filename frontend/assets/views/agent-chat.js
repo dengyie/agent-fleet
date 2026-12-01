@@ -130,7 +130,7 @@ export function mountAgentChat(target, {sessionId, taskId, machine, store, api, 
     picker?.setLocked(busy);
     destination.textContent = session ? [agentName(session.agent_family), session.machine_id].filter(Boolean).join(' · ') : [agentName(targetChoice?.agent_type), targetChoice?.project].filter(Boolean).join(' · ');
     notice.replaceChildren();
-    if (readError) notice.append(el('p', 'err', '读取暂时失败：' + readError), button('重新连接', () => reader.wake()));
+    if (readError) notice.append(el('p', 'err', '读取暂时失败：' + readError), button('重新连接', () => reader.wake({immediate:true})));
     const last = operations.at(-1);
     if (last?.status === 'failed') notice.append(el('p', 'err', last.error || '操作失败，请查看投递记录。'));
     if (sessionId && session && !controls.appendUserTurn && !pending) notice.append(el('p', 'meta', controls.deliveryLabel || '当前会话只可阅读。可用控制以节点确认的权限为准。'));
@@ -173,12 +173,24 @@ export function mountAgentChat(target, {sessionId, taskId, machine, store, api, 
       const budget = mode === 'before' ? events.length + result.page.events.length : Math.max(500, events.length);
       const merged = mergeNativeEvents(events, result.page.events, budget);
       events = merged.events;
-      if (mode !== 'before' && result.cursorSafe !== false) liveCursor = result.page.next_cursor;
-      if (mode !== 'after') hasOlder = result.page.has_more;
-      if (merged.trimmed) hasOlder = true;
-      beforeCursor = events[0]?.cursor || result.page.before_cursor;
+      if (result.cursorSafe !== false) {
+        const previousLiveCursor = liveCursor;
+        if (mode !== 'before') liveCursor = result.page.next_cursor;
+        if (mode !== 'after') {
+          hasOlder = result.page.has_more;
+          // A metadata outage may have rendered a filtered, older page. Its
+          // first visible row is not proof that intervening terminal data was read.
+          beforeCursor = result.page.before_cursor;
+        }
+        if (mode === 'after' && result.page.has_more && !result.error && liveCursor !== previousLiveCursor) reader.wake();
+      }
+      if (merged.trimmed) {
+        hasOlder = true;
+        // Trimming can move the retained boundary forward, never past an
+        // unread gap exposed by an unverified filtered page.
+        if (beforeCursor !== null && BigInt(events[0].cursor) > BigInt(beforeCursor)) beforeCursor = events[0].cursor;
+      }
       if (mode === 'before') olderRequested = false;
-      if (mode === 'after' && result.page.has_more) reader.wake();
     }
     // Status checks never resend messages or control commands.
     for (const op of operations.filter(op => op.command_id && !TERMINAL_RECEIPTS.has(op.status))) {

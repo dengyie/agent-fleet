@@ -215,6 +215,39 @@ const [origin, scenario, sid, taskId] = process.argv.slice(2);
         await page.locator('.native-session-card').first().click();
         await page.locator('.native-chat-view').waitFor();
         await page.getByText('Native answer from persisted transcript', {exact:true}).waitFor();
+      } else if (scenario === 'launch-guide') {
+        await page.goto(origin + '/assistant?view=computer');
+        const guide = page.locator('.native-launch-guide');
+        await guide.locator('summary').click();
+        await page.getByLabel('本机启动 Agent',{exact:true}).selectOption('agy');
+        await page.getByLabel('终端操作',{exact:true}).selectOption('login');
+        assert.match(await guide.locator('pre').textContent(), /agy login --profile work/);
+        await page.getByLabel('终端系统',{exact:true}).selectOption('windows');
+        assert.match(await guide.locator('pre').textContent(), /agf\.cmd" agy login --profile work/);
+        await page.getByLabel('终端操作',{exact:true}).selectOption('fleet-add');
+        assert.equal(await page.getByLabel('本机启动 Agent',{exact:true}).isDisabled(),true);
+        assert.match(await guide.locator('pre').textContent(), /agf\.cmd" login --add/);
+        await page.getByLabel('终端操作',{exact:true}).selectOption('fleet-switch');
+        assert.match(await guide.locator('pre').textContent(), /login --user user@example\.com/);
+        await page.getByLabel('终端操作',{exact:true}).selectOption('fleet-login');
+        assert.match(await guide.locator('pre').textContent(), /agf\.cmd" login$/);
+        await page.getByLabel('终端操作',{exact:true}).selectOption('status');
+        assert.match(await guide.locator('pre').textContent(), /status --json/);
+        assert.match(await guide.locator('pre').textContent(), /agy status --profile work/);
+        await page.getByLabel('终端操作',{exact:true}).selectOption('start');
+        assert.match(await guide.locator('pre').textContent(), /agy use --profile work --/);
+        await page.getByLabel('本机启动 Agent',{exact:true}).selectOption('pi');
+        await page.getByLabel('终端操作',{exact:true}).selectOption('status');
+        assert.match(await guide.locator('pre').textContent(), /run pi info/);
+        await page.getByLabel('终端操作',{exact:true}).selectOption('login');
+        assert.equal(await guide.locator('.native-command-card').isVisible(),false);
+        await guide.getByText('agf 尚未提供此 Agent 的原生登录动作', {exact:false}).waitFor();
+        await page.getByLabel('本机启动 Agent',{exact:true}).selectOption('codex');
+        assert.match(await guide.locator('pre').textContent(), /codex login/);
+        assert.equal(await guide.getByRole('button',{name:'复制命令',exact:true}).isEnabled(),true);
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),true);
+        await page.screenshot({path:'/tmp/fleet-native-web/launch-guide-' + width + '.png',fullPage:true});
+        assert.equal(writes,0); assert.deepEqual(errors,[]); await page.close(); continue;
       } else if (['create', 'task-recovery', 'missing-targets', 'refresh-targets', 'target-links', 'offline-target'].includes(scenario)) {
         let offline = true;
         if (scenario === 'missing-targets') await page.route('**/api/machines/*/task-targets', route =>
@@ -295,6 +328,47 @@ const [origin, scenario, sid, taskId] = process.argv.slice(2);
           await page.reload(); await page.locator('.native-chat-view').waitFor();
         }
       } else {
+        if (scenario === 'agf-history-recovery' || scenario === 'agf-live-recovery') {
+          let metadataFailing = false, failedReads = 0;
+          const historyCursors = [];
+          await page.route('**/api/sessions/' + sid, route => metadataFailing
+            ? route.fulfill({status:503,json:{error:'metadata_unavailable'}}) : route.continue());
+          page.on('request', request => {
+            const url = new URL(request.url());
+            if (!url.pathname.endsWith('/sessions/' + sid + '/events')) return;
+            if (metadataFailing) failedReads++;
+            if (url.searchParams.has('before_cursor')) historyCursors.push(url.searchParams.get('before_cursor'));
+          });
+          await page.goto(origin + '/session/' + sid + '?view=chat');
+          await page.locator('.native-capture-notice').filter({hasText:'本机交互终端'}).waitFor();
+          if (scenario === 'agf-history-recovery') {
+            const older = page.getByRole('button',{name:'加载更早记录',exact:true});
+            await older.waitFor(); metadataFailing = true;
+            await older.click();
+            await page.locator('.native-chat-notice .err').waitFor();
+            assert.equal(await older.isVisible(),true,'unverified filtered history cannot exhaust the terminal history');
+            metadataFailing = false; await older.click();
+            await page.locator('.native-terminal-record').filter({hasText:'HISTORY_RECORD_020'}).waitFor();
+            assert.equal(historyCursors[0],historyCursors[1],'history recovery must reread the original trusted boundary');
+            await older.click();
+            await page.locator('.native-terminal-record').filter({hasText:'HISTORY_RECORD_000'}).waitFor();
+            assert.equal(await page.locator('.native-terminal-record').count(),206,'no terminal record is skipped by metadata failure');
+          } else {
+            const generation = width === 1440 ? 1 : 2;
+            metadataFailing = true;
+            const response = await page.request.post(origin + '/_fixture/native-event');
+            assert.deepEqual((await response.json()).rejected,[]);
+            await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+            await page.locator('.native-chat-notice .err').waitFor();
+            await page.waitForTimeout(450);
+            assert.ok(failedReads <= 2,'metadata outage must back off instead of spinning on the same backlog: ' + failedReads);
+            metadataFailing = false;
+            await page.getByRole('button',{name:'重新连接',exact:true}).click();
+            await page.locator('.native-terminal-record').filter({hasText:'BACKLOG_' + generation + '_001'}).waitFor();
+            await page.getByText('BACKLOG_' + generation + '_150',{exact:true}).waitFor();
+          }
+          assert.equal(writes,0); assert.deepEqual(errors,[]); await page.close(); continue;
+        }
         if (scenario === 'local-profile' || scenario === 'profile-revocation') await page.route('**/api/machines/m1', async route => {
           const response = await route.fetch(), body = await response.json();
           body.current.local_profiles = [

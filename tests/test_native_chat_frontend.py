@@ -200,7 +200,7 @@ assert.equal(maximum, 1); assert.equal(reads, 2); assert.equal(publications, 1, 
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize('scenario', ['read-send', 'lost-response', 'reload-recovery', 'directory', 'directory-pagination', 'directory-lifetime', 'directory-capability-backfill', 'directory-continuation-state', 'directory-failure-state', 'directory-deep-link', 'directory-more-failure', 'directory-stale-filter', 'history-pagination', 'revoked', 'question-draft', 'missing-targets', 'create', 'task-recovery', 'long-message', 'snapshot-revision', 'receipt-failure', 'delivery-disclosure', 'refresh-targets', 'source-record', 'native-metadata', 'directory-metadata', 'local-profile', 'stale-authority', 'target-links', 'control-confirmation', 'profile-revocation', 'offline-target', 'results', 'result-file-concurrency', 'task-results-binding', 'continuation-results', 'zcode-desktop-tools', 'native-stream-interruption', 'cleanup-receipt', 'agf-terminal'])
+@pytest.mark.parametrize('scenario', ['read-send', 'lost-response', 'reload-recovery', 'directory', 'directory-pagination', 'directory-lifetime', 'directory-capability-backfill', 'directory-continuation-state', 'directory-failure-state', 'directory-deep-link', 'directory-more-failure', 'directory-stale-filter', 'history-pagination', 'revoked', 'question-draft', 'missing-targets', 'create', 'task-recovery', 'long-message', 'snapshot-revision', 'receipt-failure', 'delivery-disclosure', 'refresh-targets', 'source-record', 'native-metadata', 'directory-metadata', 'local-profile', 'stale-authority', 'target-links', 'control-confirmation', 'profile-revocation', 'offline-target', 'results', 'result-file-concurrency', 'task-results-binding', 'continuation-results', 'zcode-desktop-tools', 'native-stream-interruption', 'cleanup-receipt', 'agf-terminal', 'agf-history-recovery', 'agf-live-recovery', 'launch-guide'])
 def test_native_chat_browser(tmp_path, scenario):
     if not os.environ.get('FLEET_PLAYWRIGHT_MODULE'):
         pytest.skip('Set FLEET_PLAYWRIGHT_MODULE for native web acceptance')
@@ -284,13 +284,18 @@ def test_native_chat_browser(tmp_path, scenario):
         item = event(6, kind, payload); item.update(session_id=row.session_id,
             event_id='evt_' + scenario.replace('-', '_'))
         assert services['sessions'].ingest_events([item])['rejected'] == []
-    if scenario == 'agf-terminal':
+    if scenario.startswith('agf-'):
         metadata = event(6, 'session_metadata', {'launch_origin':'agf', 'terminal_kind':'pty',
             'native_identity_state':'unbound'})
         metadata.update(session_id=row.session_id, event_id='agf-provenance')
         source = event(7, 'source_record', {'text':'TERMINAL_RECORD_LITERAL <script>not markup</script>\n'})
         source.update(session_id=row.session_id, event_id='agf-terminal-output')
         assert services['sessions'].ingest_events([metadata, source])['rejected'] == []
+    if scenario == 'agf-history-recovery':
+        for index in range(205):
+            item = event(index + 8, 'source_record', {'text':f'HISTORY_RECORD_{index:03}'})
+            item.update(session_id=row.session_id, event_id=f'history_source_{index}')
+            assert services['sessions'].ingest_events([item])['rejected'] == []
     if scenario in {'directory-pagination', 'directory-lifetime', 'directory-capability-backfill', 'directory-more-failure'}:
         for index in range(105):
             services['sessions'].session_repo.upsert_session({
@@ -326,6 +331,21 @@ def test_native_chat_browser(tmp_path, scenario):
     @app.post('/_fixture/native-event')
     def native_event():
         nonlocal snapshot_sequence, stream_generation
+        if scenario == 'agf-live-recovery':
+            # More than one page behind the live checkpoint, with terminal data
+            # interleaved among canonical messages. Reuse the batch on mobile.
+            stream_generation += 1
+            items = []
+            for index in range(151):
+                kind = 'source_record' if index == 1 else 'assistant_message'
+                item = event(index + 8 + 151 * (stream_generation - 1), kind,
+                    {'text':f'BACKLOG_{stream_generation}_{index:03}', 'is_complete':True})
+                item.update(session_id=row.session_id, event_id=f'backlog_{stream_generation}_{index}')
+                items.append(item)
+            rejected = []
+            for start in range(0, len(items), 100):
+                rejected.extend(services['sessions'].ingest_events(items[start:start + 100])['rejected'])
+            return jsonify({'rejected':rejected})
         if scenario == 'native-stream-interruption':
             phase = request.get_json()['phase']
             if phase == 'start':
