@@ -924,6 +924,8 @@ class SessionRepository:
             raise SessionError("invalid_cursor")
         conn = self._connect()
         try:
+            # Keep the cursor fence and its page in one stable WAL read view.
+            conn.execute("BEGIN")
             high_water = int(conn.execute(
                 "SELECT COALESCE(MAX(directory_cursor),0) FROM session_directory").fetchone()[0])
             snapshot = high_water if snapshot_cursor is None else snapshot_cursor
@@ -943,6 +945,7 @@ class SessionRepository:
                 + " AND ".join(predicates)
                 + f" ORDER BY {cursor_column} DESC LIMIT ?",
                 (*params, bounded + 1)).fetchall()
+            conn.commit()
         except SessionError:
             raise
         except (sqlite3.Error, OSError) as exc:

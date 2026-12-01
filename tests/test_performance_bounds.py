@@ -53,6 +53,42 @@ def test_sparse_machine_directory_does_not_scan_other_machines(tmp_path, monkeyp
     assert not page['has_more']
 
 
+def test_directory_snapshot_and_page_share_one_sqlite_read_snapshot(tmp_path, monkeypatch):
+    repo = SessionRepository(tmp_path / 'sessions.db')
+    repo.init()
+    for i in range(3):
+        repo.upsert_session({'session_id': f's{i}', 'machine_id': 'm'})
+    connect = repo._connect
+
+    class InterleavedWriter:
+        def __init__(self, conn):
+            self.conn = conn
+            self.triggered = False
+
+        def execute(self, sql, params=()):
+            result = self.conn.execute(sql, params)
+            if 'MAX(directory_cursor)' in sql and not self.triggered:
+                self.triggered = True
+                with sqlite3.connect(repo.db_path) as writer:
+                    writer.execute("DELETE FROM session_directory WHERE session_id='s1'")
+            return result
+
+        def __getattr__(self, name):
+            return getattr(self.conn, name)
+
+    wrappers = []
+    def interleaved_connect():
+        wrapper = InterleavedWriter(connect())
+        wrappers.append(wrapper)
+        return wrapper
+
+    monkeypatch.setattr(repo, '_connect', interleaved_connect)
+    page = repo.list_sessions_page(machine_id='m', limit=10)
+    assert page['snapshot_cursor'] == 3
+    assert [row['session_id'] for row in page['sessions']] == ['s2', 's1', 's0']
+    assert wrappers[0].triggered
+
+
 @pytest.mark.parametrize('machine,before,expected', [
     ('dense', None, ['s29999', 's29998']),
     ('dense', 100, ['s98', 's97']),
