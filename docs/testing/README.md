@@ -1,5 +1,17 @@
 # 全流程测试与质量门禁
 
+## 性能与内存基线
+
+基线命令、查询计划观察和后续阈值记录在
+[2026-12-01 性能基线](../superpowers/evidence/2026-12-01-performance-baseline.md)。
+运行专项回归：
+
+```sh
+python3 -m pytest tests/test_session_repository.py tests/test_transcript_cursors.py \
+  tests/test_session_spool.py tests/test_acp_transport_bounds.py \
+  tests/test_agy_acp.py tests/test_native_tail_drain.py -q --durations=20
+```
+
 ## 本机交互 CLI `agf`
 
 命令/回执/采集边界见 [`agf` 契约](../native-cli-api.md)，逐平台证据与未完成项见
