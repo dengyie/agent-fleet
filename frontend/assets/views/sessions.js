@@ -66,7 +66,7 @@ export function mountSessions(target, {api, store, machine: initialMachine, capa
     overviewMachines.replaceChildren();
     [...machines.entries()].sort((a, b) => b[1].active - a[1].active || a[0].localeCompare(b[0])).slice(0, 8).forEach(([name, value]) => {
       const chip = el('span', 'native-directory-machine');
-      chip.append(el('span', 'native-directory-machine-dot' + (value.active ? ' is-active' : '')), el('strong', null, name), el('small', null, `${value.count} 个会话`));
+      chip.append(el('span', 'native-directory-machine-dot' + (value.active ? ' is-active' : '')), el('strong', null, name), el('small', null, String(value.count) + ' 个会话'));
       overviewMachines.append(chip);
     });
     overview.hidden = !rows.length;
