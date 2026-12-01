@@ -17,12 +17,20 @@ from urllib.parse import quote
 
 from fleet_core.provider_accounts import account_id, client_token
 from tools import provider_accounts_cli as accounts
+from tools import agf_ui as ui
 
 _ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z')
 _COMMAND = re.compile(r'cmd_[a-f0-9]{32}\Z')
 _TASK = re.compile(r't-[a-f0-9]{12,32}\Z')
 _ACCOUNT_FIELDS = ('account_id', 'machine', 'name', 'state', 'enabled', 'login_command_id', 'error')
 _TERMINAL = {'succeeded', 'failed', 'cancelled', 'expired'}
+_ACCOUNT_STATES = {'ready': '可用', 'signed_out': '未登录', 'disabled': '已停用',
+                   'starting': '正在启动登录', 'waiting': '等待授权',
+                   'verifying': '正在验证', 'failed': '登录失败'}
+
+
+class _SelectionCancelled(Exception):
+    pass
 
 
 def _input(prompt):
@@ -32,12 +40,71 @@ def _input(prompt):
     return input()
 
 
-def _emit(value):
-    print(json.dumps(value, ensure_ascii=False), flush=True)
+def _emit(value, *, as_json=True):
+    if as_json:
+        print(json.dumps(value, ensure_ascii=False), flush=True)
+    elif 'account' in value:
+        row = value['account']
+        _print_accounts([row], row.get('machine', ''), stream=sys.stdout)
+        if not value.get('ok'):
+            ui.error(value.get('error', 'provider_account_not_ready'))
+    else:
+        ui.display(value, stream=sys.stdout if value.get('ok') else sys.stderr)
 
 
 def _public(row):
     return {key: row[key] for key in _ACCOUNT_FIELDS if key in row}
+
+
+def _label(value):
+    # Account labels are untrusted terminal text, including bidi/ANSI controls.
+    return ui.text(value, limit=160)
+
+
+def _account_state(row):
+    if row.get('enabled') is not True or row.get('state') == 'disabled':
+        return '已停用'
+    if row.get('state') == 'failed' and row.get('error') == 'login_expired':
+        return '登录已过期，请重新登录'
+    return _ACCOUNT_STATES.get(row.get('state'), '状态未知')
+
+
+def _print_accounts(rows, machine, *, stream):
+    print(f'AGY 账号（{_label(machine)}）', file=stream)
+    if not rows:
+        print('  尚未添加独立账号。请运行 agf agy login --profile second 登录。', file=stream)
+    for index, row in enumerate(rows, 1):
+        print(f'  [{index}] {_label(row.get("name", ""))}  ·  {_account_state(row)}', file=stream)
+
+
+def _ready(row):
+    return row.get('state') == 'ready' and row.get('enabled') is True
+
+
+def _pick_account(rows, machine):
+    _print_accounts(rows, machine, stream=sys.stderr)
+    if not rows:
+        raise accounts.AccountCliError('profile_not_found_run_login')
+    if not any(_ready(row) for row in rows):
+        print('没有可用账号，请先登录：agf agy login --profile <账号名称>', file=sys.stderr)
+        raise accounts.AccountCliError('provider_account_not_ready')
+    while True:
+        try:
+            choice = _input(f'请选择账号编号（1-{len(rows)}，q 或回车取消）: ').strip()
+        except (KeyboardInterrupt, EOFError):
+            raise _SelectionCancelled() from None
+        if choice.lower() == 'q' or not choice:
+            raise _SelectionCancelled()
+        if (len(choice) > 3 or not choice.isascii() or not choice.isdecimal()
+                or not 1 <= int(choice) <= len(rows)):
+            print('请输入列表中的编号，或输入 q 取消。', file=sys.stderr)
+            continue
+        row = rows[int(choice) - 1]
+        if not _ready(row):
+            print('该账号不可用，请先登录；也可选择其他可用账号。', file=sys.stderr)
+            continue
+        print(f'已选择：{_label(row.get("name", ""))}', file=sys.stderr)
+        return row
 
 
 def _configuration(ns):
@@ -133,11 +200,24 @@ def _select(client, ns, machine, operator):
     rows = _list(client, machine)
     name = ns.profile
     if name is None:
-        if ns.action in (None, 'use') and len(rows) == 1:
-            return rows[0]
-        for row in rows:
-            print(json.dumps(_public(row), ensure_ascii=False), file=sys.stderr)
-        name = _input('独立账号名称（新账号请用新名称，如 second）: ')
+        if ns.action in (None, 'use'):
+            if len(rows) == 1:
+                return rows[0]
+            return _pick_account(rows, machine)
+        if rows:
+            labels = [_label(row.get('name', '')) + ' · ' + _account_state(row) for row in rows]
+            if ns.action == 'login':
+                labels.append('添加新的独立账号')
+            try:
+                index = ui.choose(labels, title=f'AGY 账号（{_label(machine)}）', prompt='请选择账号编号')
+            except ui.SelectionCancelled:
+                raise _SelectionCancelled() from None
+            if index < len(rows):
+                return rows[index]
+        try:
+            name = _input('独立账号名称（新账号请用新名称，如 second）: ')
+        except (KeyboardInterrupt, EOFError):
+            raise _SelectionCancelled() from None
         if not 1 <= len(name) <= 80 or name != name.strip() or any(ord(c) < 32 or ord(c) == 127 for c in name):
             raise ValueError()
     matches = [row for row in rows if row.get('name') == name]
@@ -187,7 +267,7 @@ def _check_task(value, machine, identifier):
     return task
 
 
-def _events(client, session_id, cursor, deadline):
+def _events(client, session_id, cursor, deadline, *, as_json=True):
     from session_schema import is_valid_session_id
     if not is_valid_session_id(session_id):
         raise accounts.AccountCliError('invalid_response')
@@ -205,7 +285,10 @@ def _events(client, session_id, cursor, deadline):
             raise accounts.AccountCliError('invalid_response')
         # JSON quoting protects terminals against control sequences. Hub
         # ingestion cursor is the only event identity, including equal text.
-        print(json.dumps(row, ensure_ascii=False), file=sys.stderr, flush=True)
+        if as_json:
+            print(json.dumps(row, ensure_ascii=False), file=sys.stderr, flush=True)
+        else:
+            ui.event(row)
         cursor = int(current)
     if page.get('next_cursor') != str(cursor):
         raise accounts.AccountCliError('invalid_response')
@@ -213,7 +296,14 @@ def _events(client, session_id, cursor, deadline):
 
 
 def _use(client, ns, machine, project, row, token):
-    instruction = ns.provider_args[0] if ns.provider_args else _input('Agy 任务（最多 2000 字）: ')
+    as_json = getattr(ns, 'json', True)
+    try:
+        instruction = ns.provider_args[0] if ns.provider_args else _input('Agy 任务（最多 2000 字）: ')
+    except (KeyboardInterrupt, EOFError):
+        print('agf: 已取消任务输入，未提交任务。', file=sys.stderr)
+        if as_json:
+            _emit({'ok': False, 'error': 'task_input_cancelled'})
+        return 130
     if not 1 <= len(instruction) <= 2000 or '\x00' in instruction:
         raise ValueError()
     body = {'machine': machine, 'agent_type': 'agy', 'project': project,
@@ -222,7 +312,7 @@ def _use(client, ns, machine, project, row, token):
     print('task_id=' + task['task_id'], file=sys.stderr, flush=True)
     print('任务与审批可在 Fleet 网页查看；Ctrl-C 仅停止本地等待。', file=sys.stderr)
     if ns.detach:
-        _emit({'ok': True, 'accepted': True, 'task': _task_view(task)})
+        _emit({'ok': True, 'accepted': True, 'task': _task_view(task)}, as_json=as_json)
         return 0
     cursor, session = 0, None
     deadline = time.monotonic() + 1800
@@ -232,14 +322,15 @@ def _use(client, ns, machine, project, row, token):
             if session is not None and current != session:
                 raise accounts.AccountCliError('task_session_changed')
             session = current
-            cursor, more = _events(client, session, cursor, deadline)
+            cursor, more = _events(client, session, cursor, deadline, as_json=as_json)
             if more:
                 continue
         if task.get('state') in _TERMINAL or task.get('gate', {}).get('state') == 'pending':
             ok = task['state'] == 'succeeded'
             _emit({'ok': ok, 'task': _task_view(task), 'next_cursor': str(cursor),
                    'capture': 'retained_events_at_read_time',
-                   **({'error': 'task_confirmation_required'} if task.get('gate', {}).get('state') == 'pending' else {})})
+                   **({'error': 'task_confirmation_required'} if task.get('gate', {}).get('state') == 'pending' else {})},
+                  as_json=as_json)
             return 0 if ok else 1
         time.sleep(.5)
         task = _check_task(client.request('/api/tasks/' + task['task_id'], deadline=deadline),
@@ -258,37 +349,69 @@ def run(ns):
             raise accounts.AccountCliError('administrator_required')
         operator = user['id']
         if ns.action == 'accounts' or ns.action == 'status' and not (ns.profile or ns.account):
-            _emit({'ok': True, 'accounts': [_public(row) for row in _list(client, machine)]})
+            rows = _list(client, machine)
+            if ns.json:
+                _emit({'ok': True, 'accounts': [_public(row) for row in rows]})
+            else:
+                _print_accounts(rows, machine, stream=sys.stdout)
+                print('\n运行 agf agy 按编号选择账号并输入任务；加 --json 可输出 JSON。')
             return 0
         token = ns.client_token or 'agf-' + secrets.token_hex(16)
-        if ns.action != 'status':
+        if ns.action == 'login':
             print('client_token=' + token, file=sys.stderr, flush=True)
         row = _select(client, ns, machine, operator)
         if ns.action == 'status':
-            _emit({'ok': True, 'account': _public(row)})
+            if ns.json:
+                _emit({'ok': True, 'account': _public(row)})
+            else:
+                _print_accounts([row], machine, stream=sys.stdout)
+                print('  账号 ID：' + row['account_id'])
             return 0
+        if ns.action == 'cancel-login':
+            print('client_token=' + token, file=sys.stderr, flush=True)
         if ns.action == 'login':
             row = _wait_created(client, row)
             if row.get('state') != 'ready' or ns.client_token:
                 row = accounts.login_account(client, SimpleNamespace(account=row['account_id']), token,
                                       emit=False, interactive_stream=sys.stderr)
             ready = row.get('state') == 'ready' and row.get('enabled') is True
-            _emit({'ok': ready, 'account': _public(row)})
+            _emit({'ok': ready, 'account': _public(row)}, as_json=ns.json)
             return 0 if ready else 1
         if ns.action == 'cancel-login':
             value = client.request('/api/provider-accounts/' + row['account_id'] + '/operations',
                 {'operation': 'cancel_login', 'client_token': token, 'login_command_id': ns.login_command_id})
-            accounts.emit_accounts(value)
+            if ns.json:
+                accounts.emit_accounts(value)
+            else:
+                print('AGY：已提交取消登录请求。')
+                print('  运行 agf agy status 查看账号状态。')
             return 0
+        if not _ready(row):
+            print('该账号不可用，请先登录：agf agy login --account ' + row['account_id'], file=sys.stderr)
+            raise accounts.AccountCliError('provider_account_not_ready')
+        print('client_token=' + token, file=sys.stderr, flush=True)
         return _use(client, ns, machine, project, row, token)
+    except _SelectionCancelled:
+        message = ('已取消账号选择，未提交任务。' if ns.action in (None, 'use')
+                   else '已取消账号选择，未发起新操作。')
+        print('agf: ' + message, file=sys.stderr)
+        if ns.json:
+            _emit({'ok': False, 'error': 'account_selection_cancelled'})
+        return 130
     except (KeyboardInterrupt, EOFError):
         print('agf: 本地等待已中断，远端操作不会自动取消；用原参数和 client_token 恢复。', file=sys.stderr)
         return 130
     except (accounts.AccountCliError, ValueError, OSError) as exc:
         code = str(exc) if isinstance(exc, accounts.AccountCliError) else 'invalid_arguments'
-        _emit({'ok': False, 'error': code})
+        _emit({'ok': False, 'error': code}, as_json=ns.json)
         if code == 'fleet_login_required':
             print('agf: 请先执行 agf login；账号密码登录可用 agf login --method password。', file=sys.stderr)
+        elif code == 'interactive_input_required':
+            print('agf: 请在终端选择账号，或使用 --profile <名称> / --account <ID> 并在 -- 后传入任务。', file=sys.stderr)
+        elif code == 'profile_not_found_run_login':
+            print('agf: 请先执行 agf agy login --profile <账号名称>。', file=sys.stderr)
+        elif code == 'provider_account_not_ready':
+            print('agf: 账号未就绪，未提交任务。', file=sys.stderr)
         else:
             print('agf: 用原参数和 client_token 恢复结果；不要因回执未知而重复发起。', file=sys.stderr)
         return 1

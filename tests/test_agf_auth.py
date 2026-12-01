@@ -98,7 +98,7 @@ def test_login_reuses_valid_token_even_with_stale_pending(auth_server, monkeypat
 def test_unauthenticated_agy_never_prompts(monkeypatch, capsys):
     monkeypatch.setattr(getpass, 'getpass', lambda _: pytest.fail('password prompt'))
     monkeypatch.setattr('tools.agf_agy._input', lambda _: pytest.fail('email prompt'))
-    assert agf.main(['agy', 'accounts', '--hub', 'https://fleet.example.test', '--machine', 'mac']) == 1
+    assert agf.main(['agy', 'accounts', '--hub', 'https://fleet.example.test', '--machine', 'mac', '--json']) == 1
     output = capsys.readouterr()
     assert 'fleet_login_required' in output.out and 'agf login' in output.err
 
