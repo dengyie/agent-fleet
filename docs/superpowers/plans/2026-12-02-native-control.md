@@ -184,7 +184,7 @@ N9 的显式 fallback 使用新 route `POST /api/sessions/<id>/runtime-input/<re
 
 **N1 接点校正（2026-12-02）：** 当前 `SupervisorService.available_actions()` 直接从 `CONTROL_ACTIONS` 派生公开动作，`enqueue()` 对新动作没有专用 gate；节点 `control_client._PAYLOAD_ACTIONS` 也镜像共享集合，旧 `_execute_payload()` 对未知 payload action 会误走 `apply_local_profile` 分支。因此 N1 只新增 `control.RUNTIME_INPUT_ACTIONS`（两项 known/reserved action）与 `validated_control_payload()` 的纯 syntax 分派，**不扩大**活动 `CONTROL_ACTIONS`/`PAYLOAD_ACTIONS`，不修改旧 receipt enum。`command_from_dict()` 和 `validate_command()` 对两项仍拒绝 `unsupported_action`；没有新增能力投影、签发、handler、route 或运行时。N7/N8 必须先实现独立 default-off Hub/node gates、服务签发与 dispatch reauthorization、exact generation/writer fence、专用 handler，再在同一受审集成中提升活动集合；同时同步 `SupervisorService.available_actions/enqueue`、node local action/state/precedence 集合和旧 exact-set tests。不能先提升集合再补 gate。
 
-发布闭包只读核查：`fleet_core.client_release.CLIENT_PATHS` 递归包含整个 `fleet_core/`，`deploy/package-release.sh` 同样打包已跟踪的 `fleet_core/`，因此新增纯合同文件无需修改 manifest/schema。N1 未修改发布配置、未生成或发布制品；上线前仍须由总控提交该文件并按 N10 验收。
+发布闭包只读核查：`fleet_core.client_release.CLIENT_PATHS` 递归包含整个 `fleet_core/`，`deploy/package-release.sh` 同样打包已跟踪的 `fleet_core/`，因此新增纯合同文件无需修改 manifest/schema。N1 未修改发布配置、未生成或发布制品；上线前仍须按 N10 验收。
 
 - [x] **Step 1: Write failing boundary tests.**
 
@@ -249,7 +249,7 @@ def validate_interrupt_payload(raw):
 `SteeringOutcome.__post_init__` 检查 request id、state 和固定 reason codes；`InterruptOutcome` 同样检查，`completion_observed` 为严格 bool。reason codes 为 `native_ack, stale_runtime_generation, stale_turn, no_active_turn, writer_busy, authorization_revoked, account_binding_unverified, unsupported_version, source_unavailable, native_error, native_input_unknown, interrupted`；新增理由必须同步 contract tests。
 
 - [x] **Step 4: Green.** 2026-12-02 fresh：纯合同 `153 passed`；再运行 `tests/test_runtime_input_contract.py tests/test_supervisor_control.py tests/test_node_command_control.py tests/test_provider_account_control.py tests/test_round7_client_release.py`，结果 `308 passed, 5 skipped`，原活动 action 与 receipt 合同不变。新测试覆盖 exact fields、request/generation syntax、2000 codepoints/8000 UTF-8 bytes、surrogate、不可变 outcome、严格 bool、独立 capability syntax、canonical signature/tamper，以及新 action 在旧 command gate 中保持拒绝。
-- [ ] **Step 5: Checkpoint.** 由总控审阅并仅 stage N1 exact files 后统一提交；子 agent 不自行 commit/push。建议 commit `feat: define bounded native runtime input contract`。N2/N3 等待总控集成 W2 后明确授权。
+- [x] **Step 5: Checkpoint.** 总控已审阅并以 `7f889b5 feat: define bounded native runtime input contract` 提交纯合同。N2 原语与 N3 独立 codec 已分别授权；共享 Supervisor/runtime 接点仍需单独集成，不随纯合同启用。
 
 ### Task N2: Cross-process mailbox、generation 和 shared writer fence
 
@@ -258,6 +258,8 @@ def validate_interrupt_payload(raw):
 **Interfaces:**
 - Consumes: N1; `entry.control_lock/control_epoch`、`queue_evidence.writer_lock`、`OwnedLock`、`process_start_identity`、atomic private read/write。
 - Produces: `RuntimeBindingRegistry.bind(session_id, *, native_identity, account_digest, workspace_digest, epoch) -> RuntimeBinding`；`replace_turn(session_id, native_turn) -> RuntimeBinding`；`RuntimeInputMailbox.submit(command) -> SteeringOutcome|InterruptOutcome`；`lookup(command_id) -> dict`；`SessionInputLane.check(binding) -> str|None`。RuntimeBinding 只有 registry/worker 可读取 native fields。
+
+**2026-12-02 实施边界：** 上述四个新增文件已实现默认关闭的 node-private 原语，尚无生产 consumer，也未修改 `model.py`、`supervisor.py`、`continuation_capture.py` 的共享接点。lane 只能接收原 writer seam 提供的 `OwnedLock`；没有 family/owner release verifier 时一律保留 writer。跨进程 fixture 验证了 dispatching-before-write、deadline CAS、未知不重发、迟到 ack 只保留 evidence、exact generation/owner 和短锁；这些结果不表示真实 queue/supervisor 已接通 N2。Step 4 保持未完成，后续由总控结合 N3/N8 实现共享运行时集成。
 
 - [ ] **Step 1: Add independent-process and race evidence.** mailbox test fork a literal owner worker; wrong start identity、wrong incarnation、symlink、extra field、duplicate command with changed text、receipt write exception均拒绝。worker killed after dispatching 时恢复只 lookup，不重新 write。lane tests用 fake adapter记录实际 write 次数。
 
@@ -294,7 +296,7 @@ def recovered_dispatch_state(record):
 写入 `dispatching` 失败时不触碰 native pipe；native write 后 receipt persistence失败仍保留 unknown fence。跨 supervisor instances 使用同一个 native writer key，不能为每种输入动作生成不同 lock。
 
 - [ ] **Step 4: Integrate queue/interrupt race.** Long-lived runtime owner持有既有 native writer至终态/显式释放；queue只在 owner证明 idle且handoff/release后启动新 continuation。accepted steer可提交下一个同 active-turn steer，但队列不能晋升。interrupt一旦 staged阻止后续 steer；两个动作并发由 lane原子排序。unknown steer允许对同一 original turn执行显式 interrupt以停止，但不能因此把原 steer改为 rejected。若adapter已无安全 interrupt handle，拒绝。
-- [ ] **Step 5: Green + P0 regressions.** Run `PYTHONDONTWRITEBYTECODE=1 python3 -m pytest tests/test_runtime_input_mailbox.py tests/test_native_input_lane.py tests/test_prompt_queue_node.py tests/test_continuation_results.py tests/test_native_continuation.py -q -p no:cacheprovider`; persist-failure、unverified escape、cleanup exception和unknown termination原回归必须继续通过。
+- [x] **Step 5: Green + P0 regressions（仅原语范围）.** 总控于 2026-12-02 fresh 运行 `PYTHONDONTWRITEBYTECODE=1 python3 -m pytest tests/test_runtime_input_contract.py tests/test_runtime_input_mailbox.py tests/test_native_input_lane.py tests/test_prompt_queue_node.py tests/test_continuation_results.py tests/test_native_continuation.py tests/test_prompt_queue_lane.py -q -p no:cacheprovider`，结果 `375 passed in 16.24s`。persist-failure、unverified escape、cleanup exception 和 unknown termination 原回归通过；共享运行时接通后仍须重新执行 Step 4 的集成验收。
 - [ ] **Step 6: Checkpoint.** 仅 stage N2 exact files和对应测试；commit `feat: fence native input across worker and control processes`。
 
 ### Task N3: Codex app-server lifecycle、独立 codec 和 exact turn CAS
