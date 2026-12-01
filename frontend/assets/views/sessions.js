@@ -16,6 +16,14 @@ export function mountSessions(target, {api, store, machine: initialMachine, capa
   const heading = el('header', 'native-directory-heading'), copy = el('div');
   copy.append(el('h1', null, '电脑上的 Agent 会话'), el('p', 'meta', '从已同步的会话中查看记录，按当前权限继续工作。'));
   heading.append(copy, link('新建电脑对话', nativeChatPath(), 'button-primary')); root.append(heading);
+  const overview = el('section', 'native-directory-overview');
+  const overviewHeading = el('div', 'native-directory-overview-heading');
+  const overviewCopy = el('div');
+  overviewCopy.append(el('strong', null, '会话概览'), el('span', 'meta', '按节点和状态查看当前已载入记录'));
+  overviewHeading.append(overviewCopy);
+  const overviewMachines = el('div', 'native-directory-machine-list');
+  overview.append(overviewHeading, el('div', 'native-directory-summary'), overviewMachines);
+  root.append(overview);
   root.append(createLaunchGuide());
   const filters = el('div', 'native-directory-filters');
   const machine = el('select'), family = el('select'), capability = el('status-count-tabs', 'native-capability-tabs'), search = el('input');
@@ -37,8 +45,35 @@ export function mountSessions(target, {api, store, machine: initialMachine, capa
   const status = el('p', 'native-directory-status meta'); status.setAttribute('role', 'status');
   const list = el('div', 'native-session-list'); list.setAttribute('aria-label', '电脑会话列表'); root.append(status, list);
   const more = button('加载更多会话', () => load(true)); more.hidden = true; root.append(more);
+  function paintOverview() {
+    const summary = overview.querySelector('.native-directory-summary');
+    const active = rows.filter(row => ['running', 'starting', 'queued', 'busy'].includes(row.current_state)).length;
+    const actionable = rows.filter(row => row.message_delivery?.available === true).length;
+    const machines = new Map();
+    for (const row of rows) {
+      const key = row.machine_id || '未命名节点';
+      const entry = machines.get(key) || {count: 0, active: 0};
+      entry.count += 1;
+      if (['running', 'starting', 'queued', 'busy'].includes(row.current_state)) entry.active += 1;
+      machines.set(key, entry);
+    }
+    const metric = (label, value, tone = '') => {
+      const card = el('div', 'native-directory-metric' + (tone ? ' ' + tone : ''));
+      card.append(el('span', 'meta', label), el('strong', null, String(value)));
+      return card;
+    };
+    summary.replaceChildren(metric('已载入', rows.length), metric('运行中', active, active ? 'is-active' : ''), metric('可继续', actionable, actionable ? 'is-actionable' : ''), metric('节点', machines.size));
+    overviewMachines.replaceChildren();
+    [...machines.entries()].sort((a, b) => b[1].active - a[1].active || a[0].localeCompare(b[0])).slice(0, 8).forEach(([name, value]) => {
+      const chip = el('span', 'native-directory-machine');
+      chip.append(el('span', 'native-directory-machine-dot' + (value.active ? ' is-active' : '')), el('strong', null, name), el('small', null, `${value.count} 个会话`));
+      overviewMachines.append(chip);
+    });
+    overview.hidden = !rows.length;
+  }
   function paint() {
     if (disposed) return;
+    paintOverview();
     more.hidden = !hasMore || !!readError || !rows.length; more.disabled = busy;
     more.textContent = busy ? '正在加载…' : '加载更多会话';
     scope.textContent = currentCapability() === 'message' ? '查找当前可发送消息的原会话。只读历史副本不会替代原会话。'

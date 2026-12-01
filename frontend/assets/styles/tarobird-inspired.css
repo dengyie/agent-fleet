@@ -1,0 +1,98 @@
+/* Conversation inbox polish inspired by TaroBird's calm, messaging-first workspace. */
+.native-directory-overview {
+  display: grid;
+  gap: 14px;
+  margin: 0 0 22px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--panel) 88%, var(--bg));
+  box-shadow: var(--shadow-sm);
+}
+.native-directory-overview-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.native-directory-overview-heading > div { display: grid; gap: 2px; }
+.native-directory-overview-heading strong { font-size: 13px; font-weight: 650; letter-spacing: -.1px; }
+.native-directory-overview-heading .meta { font-size: 10px; }
+.native-directory-summary {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.native-directory-metric {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background: var(--bg);
+}
+.native-directory-metric .meta { font-size: 10px; }
+.native-directory-metric strong { font-size: 20px; line-height: 1.1; font-weight: 650; font-variant-numeric: tabular-nums; }
+.native-directory-metric.is-active strong { color: var(--warn); }
+.native-directory-metric.is-actionable strong { color: var(--ok); }
+.native-directory-machine-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.native-directory-machine {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  color: var(--text-2);
+  background: var(--panel);
+  font-size: 10px;
+}
+.native-directory-machine strong { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-weight: 550; }
+.native-directory-machine small { color: var(--text-3); font-size: 10px; }
+.native-directory-machine-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--text-3); }
+.native-directory-machine-dot.is-active { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-bg); }
+
+/* Keep the chat canvas closer to a focused messenger: a quiet rail and readable turns. */
+.native-chat-view .assistant-heading {
+  min-height: 64px;
+  background: color-mix(in srgb, var(--panel) 72%, var(--bg));
+}
+.native-chat-view .assistant-heading h1 { letter-spacing: -.2px; }
+.native-chat-view .assistant-thread {
+  background: radial-gradient(circle at 50% -20%, color-mix(in srgb, var(--link-bg) 34%, transparent), transparent 52%);
+}
+.native-chat-view .assistant-message.assistant {
+  max-width: 820px;
+  width: 100%;
+  padding: 14px 16px 4px;
+  border: 1px solid transparent;
+  border-radius: 14px;
+  transition: background .16s ease, border-color .16s ease;
+}
+.native-chat-view .assistant-message.assistant:hover {
+  background: color-mix(in srgb, var(--panel) 55%, transparent);
+  border-color: var(--border-subtle);
+}
+.native-chat-view .assistant-message.user {
+  max-width: min(760px, 88%);
+  border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+  box-shadow: 0 1px 2px rgb(24 32 24 / 4%);
+}
+.native-chat-view .composer-dock { padding-bottom: max(18px, env(safe-area-inset-bottom)); }
+.native-chat-view .assistant-composer { box-shadow: 0 10px 30px rgb(24 32 24 / 8%); }
+
+@media (max-width: 767px) {
+  .native-directory-overview { margin-bottom: 16px; padding: 12px; border-radius: 12px; }
+  .native-directory-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .native-directory-metric strong { font-size: 18px; }
+  .native-directory-machine strong { max-width: 130px; }
+  .native-chat-view .assistant-heading { min-height: 58px; }
+  .native-chat-view .assistant-message.assistant { padding: 10px 4px 2px; border-radius: 10px; }
+  .native-chat-view .assistant-message.assistant:hover { background: transparent; border-color: transparent; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .native-chat-view .assistant-message.assistant { transition: none; }
+}
