@@ -30,3 +30,9 @@ The shell and assistant layout were independently implemented after inspecting t
 Request metadata follows Windhub's compact model/token/duration/cost/time hierarchy and disclosure motion. The five token categories were verified from its accessible labels and cost breakdown. The implementation uses native details, stable DOM updates and the existing UiIcon library; no reference application code or user chat data is copied.
 
 Metadata-specific icon geometry is from Tabler Icons revision `96593940f6ec5cfc8078c0e023a181f0778f87e9` (MIT), bundled in UiIcon with `assets/vendor/tabler-LICENSE`; no icon runtime or CDN dependency.
+
+## TaroBird interaction study (2026-12-02)
+
+Reviewed [cloveric/tarobird](https://github.com/cloveric/tarobird) revision `516fea92dcda2930f8271ab8b03a65c98b900728`, especially `ConversationOverview.tsx`, `ConversationList.tsx`, `ConversationPanel.tsx` and the published overview screenshot. The independent session inbox borrows the interaction ideas of host navigation, visible attention states and compact conversation context. Application-owned DOM helpers, existing awesome-ui controls and Fleet theme tokens implement it; no TaroBird source, assets, branding or dependencies are bundled.
+
+Fleet deliberately derives counts only from loaded public directory DTOs. It does not infer unread conversations or node connectivity from session activity. Server capability filtering, pagination and authority remain independent of local activity filters. See [frontend behavior and acceptance](../docs/native-web-frontend.md#会话收件箱).

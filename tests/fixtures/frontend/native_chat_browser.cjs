@@ -8,7 +8,7 @@ const [origin, scenario, sid, taskId] = process.argv.slice(2);
   try {
     for (const width of [1440,390]) {
       const page = await browser.newPage({viewport:{width,height:1000}});
-      if (['local-profile','control-confirmation','directory-continuation-state','directory-failure-state','directory-deep-link'].includes(scenario)) await page.addInitScript(theme => localStorage.setItem('agent-fleet-theme',theme),width === 390 ? 'dark' : 'light');
+      if (['local-profile','control-confirmation','directory-continuation-state','directory-failure-state','directory-deep-link','directory-inbox'].includes(scenario)) await page.addInitScript(theme => localStorage.setItem('agent-fleet-theme',theme),width === 390 ? 'dark' : 'light');
       page.setDefaultTimeout(9000);
       const errors = []; page.on('pageerror', error => errors.push(error.message));
       let writes = 0;
@@ -19,6 +19,22 @@ const [origin, scenario, sid, taskId] = process.argv.slice(2);
       });
       if (scenario.startsWith('directory')) {
         let directoryFailing = scenario === 'directory-failure-state', continuationReads = [];
+        const inboxReads = [];
+        if (scenario === 'directory-inbox') {
+          await page.route('**/api/status', route => route.fulfill({status:503,json:{error:'telemetry unavailable'}}));
+          await page.route('**/api/sessions?*', async route => {
+            const url = new URL(route.request().url());
+            if (url.searchParams.get('limit') === '12') return route.continue();
+            inboxReads.push(url.searchParams.get('machine') || '');
+            const response = await route.fetch(), body = await response.json();
+            // Keep the Hub's real pagination and DTOs; vary only presentation facts.
+            const states = ['waiting_for_user','waiting_for_approval','running','failed','idle','completed','stopped','unknown'];
+            body.sessions = body.sessions.map((row,index) => ({...row,
+              machine_id: url.searchParams.get('machine') || 'inbox-node-' + (index % 10),
+              managed:true,current_state:states[index % states.length]}));
+            await route.fulfill({response,json:body});
+          });
+        }
         if (['directory-continuation-state','directory-failure-state'].includes(scenario)) {
           await page.route('**/api/sessions?*', async route => {
             const url = new URL(route.request().url());
@@ -44,6 +60,46 @@ const [origin, scenario, sid, taskId] = process.argv.slice(2);
           assert.equal(writes,0); assert.deepEqual(errors,[]); await page.close(); continue;
         }
         await page.locator('.native-session-card').first().waitFor();
+        if (scenario === 'directory-inbox') {
+          const overview = page.locator('.native-directory-overview');
+          await page.getByText('当前目录尚有未载入记录，统计仅含已载入会话。',{exact:true}).waitFor();
+          assert.equal(await page.locator('.native-session-card').count(),100);
+          assert.equal(await overview.getByRole('button',{name:'等待处理 26',exact:true}).count(),1);
+          const pending = overview.getByRole('button',{name:'等待处理 26',exact:true});
+          await pending.click();
+          assert.equal(await pending.getAttribute('aria-pressed'),'true');
+          assert.equal(await pending.evaluate(n=>n===document.activeElement),true,'filter updates retain keyboard focus');
+          assert.equal(await page.locator('.native-session-card').count(),26);
+          assert.equal(inboxReads.length,1,'activity filters operate on the loaded snapshot');
+          const search = page.getByLabel('筛选已载入会话');
+          await search.fill('NO_INBOX_MATCH');
+          await page.getByText('没有匹配的已载入会话',{exact:true}).waitFor();
+          assert.equal(await page.getByRole('button',{name:'加载更多会话',exact:true}).isVisible(),true,'local filtering must not hide server continuation');
+          await page.getByRole('button',{name:'清除本地筛选',exact:true}).click();
+          assert.equal(await page.locator('.native-session-card').count(),100,'clear resets activity and text without refetch');
+          assert.equal(inboxReads.length,1);
+          await page.getByRole('button',{name:'加载更多会话',exact:true}).click();
+          await page.waitForFunction(()=>document.querySelectorAll('.native-session-card').length===106);
+          assert.equal(await overview.getByRole('button',{name:'全部状态 106',exact:true}).count(),1);
+          assert.equal(await overview.getByRole('button',{name:'运行中 14',exact:true}).count(),1);
+          assert.equal(await overview.getByRole('button',{name:'执行失败 14',exact:true}).count(),1);
+          assert.equal(await overview.getByRole('button',{name:'已结束或空闲 38',exact:true}).count(),1);
+          // There are more than eight nodes, including ones missing from telemetry.
+          const node = overview.locator('[data-machine="inbox-node-9"]');
+          assert.match(await node.innerText(),/inbox-node-9\s*10 个会话/);
+          await node.click();
+          await page.waitForFunction(()=>document.querySelector('[aria-label="筛选电脑"]').value==='inbox-node-9' && document.querySelector('.native-session-list').getAttribute('aria-busy')==='false');
+          assert.equal(inboxReads.at(-1),'inbox-node-9');
+          assert.match(page.url(),/machine=inbox-node-9/);
+          assert.equal(await node.getAttribute('aria-pressed'),'true');
+          assert.equal(await node.evaluate(n=>n===document.activeElement),true,'node filtering does not replace the focused chip');
+          await overview.getByRole('button',{name:'全部电脑',exact:true}).click();
+          await page.waitForFunction(()=>document.querySelector('[aria-label="筛选电脑"]').value==='' && document.querySelector('.native-session-list').getAttribute('aria-busy')==='false');
+          assert.equal(inboxReads.at(-1),'');
+          assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+          await page.screenshot({path:'/tmp/fleet-native-web/directory-inbox-' + width + '.png',fullPage:false});
+          assert.equal(writes,0); assert.deepEqual(errors,[]); await page.close(); continue;
+        }
         if (scenario === 'directory-continuation-state') {
           await page.getByRole('tab',{name:'可继续对话',exact:true}).click();
           await page.getByText('还有会话等待查找',{exact:true}).waitFor();
