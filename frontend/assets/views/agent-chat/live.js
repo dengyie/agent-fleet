@@ -27,7 +27,7 @@ export function createNativeReader({read, onError, interval = 4000}) {
   }
   return {
     // Background notifications must not turn an outage into a tight retry loop.
-    // Only the explicit reconnect button bypasses the current cooldown.
+    // Explicit user retries may bypass the current cooldown.
     wake({immediate = false} = {}) {
       if (!active || disposed) return;
       if (running) dirty = true;
