@@ -20,6 +20,7 @@ Coverage (from the Task 5 brief):
 
 import tempfile
 import unittest
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -90,6 +91,25 @@ class SessionRepositoryTests(unittest.TestCase):
     def test_init_records_schema_version(self):
         self.assertEqual(SCHEMA_VERSION, 7)
         self.assertEqual(self.repo.schema_version(), 7)
+
+    def test_init_installs_bounded_directory_read_indexes(self):
+        with sqlite3.connect(self.db_path) as connection:
+            indexes = {row[1] for row in connection.execute("PRAGMA index_list(sessions)")}
+            self.assertTrue({"idx_sessions_machine_directory", "idx_sessions_started",
+                             "idx_sessions_machine_started"} <= indexes)
+            self.assertEqual(connection.execute("PRAGMA quick_check").fetchone()[0], "ok")
+            self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_directory_page_uses_cursor_index_for_machine_filter(self):
+        with sqlite3.connect(self.db_path) as connection:
+            plan = list(connection.execute(
+                "EXPLAIN QUERY PLAN SELECT s.* FROM sessions s "
+                "JOIN session_directory d USING(session_id) "
+                "WHERE s.directory_cursor<=? AND s.machine_id=? "
+                "ORDER BY s.directory_cursor DESC LIMIT ?", (100, "m1", 11)))
+        details = " | ".join(row[3] for row in plan)
+        self.assertIn("idx_sessions_machine_directory", details)
+        self.assertNotIn("TEMP B-TREE", details)
 
     def test_upsert_and_get_session(self):
         spec = _spec()

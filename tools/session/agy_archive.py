@@ -94,7 +94,7 @@ def sync_agy(cfg, path, send, *, should_stop=lambda: False):
             if event['event_id'] in state['receipts']:
                 return
             state['pending'] = {'event_id': event['event_id'],
-                                'sequence': spool.status()['next_sequence']}
+                                'sequence': spool.next_sequence}
             atomic_private_json(checkpoint, state)
             if not capture.bridge.ingest_one(event, strict=True):
                 raise RuntimeError('agy_event_not_persisted')
@@ -143,8 +143,7 @@ def sync_agy(cfg, path, send, *, should_stop=lambda: False):
                 state['batch'] = None
                 atomic_private_json(checkpoint, state)
         capture.flush(should_stop=should_stop)
-        status = capture.bridge.spool.status()
-        if capture.bridge.uploader.last_error or status['ack_sequence'] < status['next_sequence'] - 1:
+        if capture.bridge.uploader.last_error or spool.ack_sequence < spool.last_sequence:
             raise RuntimeError('conversation_upload_pending')
         return complete
     finally:

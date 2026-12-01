@@ -1,5 +1,25 @@
 # 全流程测试与质量门禁
 
+## 性能与内存基线
+
+基线命令、查询计划观察和后续阈值记录在
+[2026-12-01 性能基线](../superpowers/evidence/2026-12-01-performance-baseline.md)。
+运行专项回归：
+
+```sh
+python3 -m pytest tests/test_performance_bounds.py tests/test_application_boundaries.py \
+  tests/test_session_repository.py tests/test_transcript_cursors.py \
+  tests/test_session_spool.py tests/test_session_uploader.py tests/test_session_upload_recovery.py \
+  tests/test_agy_native_history.py tests/test_hermes_native_history.py tests/test_acp_transport_bounds.py \
+  tests/test_agy_acp.py tests/test_native_tail_drain.py -q --durations=20
+python3 tests/performance_probe.py --sessions 100000 --events 10000
+```
+
+性能门禁采用 SQLite VM 指令预算、目录扫描次数、缓存条目数和 `tracemalloc`
+（10,000 条真实 SQLite 事件分页、8 MiB 源记录分块），避免跨平台毫秒/RSS 硬阈值。
+新增 suite 同时进入 Windows/macOS CI；ACP 用独立 Python stdio 对端检查重复请求后的
+pending/队列清空和进程/线程回收。迁移覆盖旧库回填、旧 writer、损坏/未来版本拒绝及原子回滚。
+
 ## 本机交互 CLI `agf`
 
 命令/回执/采集边界见 [`agf` 契约](../native-cli-api.md)，逐平台证据与未完成项见

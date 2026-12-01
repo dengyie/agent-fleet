@@ -675,7 +675,10 @@ class SessionService:
             row = {'session_id': session_id, 'managed': False,
                    'started_at': adoption.created_at, 'updated_at': adoption.updated_at}
         else:
-            row["capabilities"] = self.session_repo.get_capabilities(session_id)
+            try:
+                row["capabilities"] = self.session_repo.get_capabilities(session_id)
+            except Exception:
+                raise SessionServiceError("session_unavailable") from None
         return {"session": self._live_session(row, adoption, self._available_actions())}
 
     def _check_control_authority(self, session):

@@ -112,10 +112,10 @@ class SessionUploader:
             guard = nullcontext()
         total = 0
         with guard:
-            high_water = self._spool.status()["last_sequence"]
+            high_water = self._spool.last_sequence
         while should_stop is None or not should_stop():
             with guard:
-                cursor = self._spool.status()["ack_sequence"]
+                cursor = self._spool.ack_sequence
                 if cursor >= high_water:
                     self.last_error = None
                     return total
@@ -185,7 +185,7 @@ class SessionUploader:
         except (TypeError, ValueError):
             self.last_error = "invalid_ack_cursor"
             return 0
-        ack_before = self._spool.status()["ack_sequence"]
+        ack_before = self._spool.ack_sequence
         if accepted > ack_before:
             effective = self._validated_prefix_end(pending, ack_before, accepted)
             if effective is None:
@@ -198,7 +198,7 @@ class SessionUploader:
             # clamped).  When the Hub accepts only a prefix of the batch
             # (e.g. accepted_through=3 for events 1..5) that prefix is the
             # newly-acked delta, never the whole batch length.
-            return self._spool.status()["ack_sequence"] - ack_before
+            return self._spool.ack_sequence - ack_before
         return 0
 
     @staticmethod
