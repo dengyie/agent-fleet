@@ -84,6 +84,9 @@ const [origin, scenario, sid, taskId] = process.argv.slice(2);
           assert.equal(await overview.getByRole('button',{name:'运行中 14',exact:true}).count(),1);
           assert.equal(await overview.getByRole('button',{name:'执行失败 14',exact:true}).count(),1);
           assert.equal(await overview.getByRole('button',{name:'已结束或空闲 38',exact:true}).count(),1);
+          await overview.getByRole('button',{name:'状态未知 12',exact:true}).click();
+          assert.equal(await page.locator('.native-session-card').count(),12,'unknown history remains visible without being mislabeled as idle');
+          await overview.getByRole('button',{name:'全部状态 106',exact:true}).click();
           // There are more than eight nodes, including ones missing from telemetry.
           const node = overview.locator('[data-machine="inbox-node-9"]');
           assert.match(await node.innerText(),/inbox-node-9\s*10 个会话/);

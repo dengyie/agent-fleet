@@ -7,6 +7,7 @@ const ACTIVITIES = [
   {id:'running', label:'运行中', matches:row => row.current_state === 'running'},
   {id:'failed', label:'执行失败', matches:row => row.current_state === 'failed'},
   {id:'resting', label:'已结束或空闲', matches:row => ['idle', 'completed', 'stopped'].includes(row.current_state)},
+  {id:'unknown', label:'状态未知', matches:row => !row.current_state || row.current_state === 'unknown'},
 ];
 
 export function matchesActivity(row, activity) {
