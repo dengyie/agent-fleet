@@ -11,7 +11,7 @@ export function mountProviderAccountPicker(host, {api, onChange}) {
   select.setAttribute('aria-label', 'Google 账号'); label.append(el('span', null, 'Google 账号'), select);
   const status = el('p', 'meta'); status.setAttribute('role', 'status');
   const manage = link('管理 Google 账号', pagePath('settings', 'provider-accounts'));
-  const retry = button('刷新 Google 账号', () => reader.wake());
+  const retry = button('刷新 Google 账号', () => reader.wake({immediate:true}));
   host.append(label, status, retry, manage); host.hidden = true;
   function publish() {
     const row = rows?.find(row => row.account_id === selected);

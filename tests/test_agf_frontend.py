@@ -5,6 +5,31 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_native_reader_outage_backoff_survives_notifications():
+    result = subprocess.run(['node', '--input-type=module'], cwd=ROOT, text=True,
+        capture_output=True, input=r"""
+import assert from 'node:assert/strict';
+import {createNativeReader} from './frontend/assets/views/agent-chat/live.js';
+let reads = 0, errors = 0;
+const reader = createNativeReader({interval:100000, read:async()=>{
+  reads++; reader.wake(); throw new Error('metadata unavailable');
+},onError:()=>{errors++;}});
+try {
+  reader.start();
+  await new Promise(resolve=>setTimeout(resolve,50));
+  assert.equal(reads,1,'coalesced notifications cannot bypass a failed read backoff');
+  for (let n=0;n<3;n++) reader.wake();
+  await new Promise(resolve=>setTimeout(resolve,50));
+  assert.equal(reads,1,'later SSE/focus notifications respect the outage cooldown');
+  reader.wake({immediate:true});
+  await new Promise(resolve=>setTimeout(resolve,50));
+  assert.equal(reads,2,'explicit reconnect can retry immediately');
+  assert.equal(errors,2);
+} finally {reader.dispose();}
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_agf_contract_projection_and_terminal_reading():
     result = subprocess.run(['node', '--input-type=module'], cwd=ROOT, text=True,
         capture_output=True, input=r"""
