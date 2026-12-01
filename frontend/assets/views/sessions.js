@@ -69,7 +69,7 @@ export function mountSessions(target, {api, store, machine: initialMachine, capa
       chip.append(el('span', 'native-directory-machine-dot' + (value.active ? ' is-active' : '')), el('strong', null, name), el('small', null, `${value.count} 个会话`));
       overviewMachines.append(chip);
     });
-    overview.hidden = !rows.length && !busy;
+    overview.hidden = !rows.length;
   }
   function paint() {
     if (disposed) return;
