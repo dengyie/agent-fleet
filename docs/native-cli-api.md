@@ -330,13 +330,50 @@ checkpoint 写入失败后重读仍由原事件 ID 与 Hub receipt 去重。超�
 
 ## 诊断、停止与恢复
 
-`agf status` 只读汇总本机保存的 Fleet 登录、目标节点 provider account、客户端版本与
-常驻进程回执。它不会打开浏览器、提示密码、启动 Agent、读取节点凭据或发起 provider login。
+`agf status` 只读输出五个固定区块：登录态、AGF 版本、AGF 本身信息、AGF 管控的 Agent
+客户端/CLI、以及各 CLI 的账号登录态。它不会打开浏览器、提示密码、创建 Agent 任务/会话、
+读取节点凭据或发起 provider login。JSON 保留 `fleet`、`client`、`runtime`、`provider_accounts`
+等旧字段，并新增 `login`、`agf`、`agent_clients`、`agent_accounts`，便于旧脚本平滑迁移。
 每个保存账号通过 `/api/operator/session` 复核；`--user` 按邮箱/ID 查看该保存账号，且不改变
 当前登录。Provider 目录属于选中账号（默认当前账号），`provider_accounts_user_id` 明确其归属。
 普通用户受到原 HTTP 权限限制；账号目录读取失败返回 `provider_accounts_state=unavailable`。
 节点 `reachable` 来自 `/api/machines/<name>` 的上报；账号目录 200 不作为节点存活证据。
 本地 runtime `state=recorded` 仅证明启动回执存在；不会伪装成进程存活探测。
+
+`agent_clients` 的 `installed`/`version` 来自本机各注册 CLI 的有界 `--version` 探测；各家族
+版本与认证共享六秒预算，并发采集。Claude
+Code 与 Codex 的 `login_state` 分别来自官方只读认证状态命令，可能为 `authenticated`、
+`signed_out` 或 `unknown`；未找到可执行文件显示 `not_installed`。Claude Code 返回的邮箱、
+认证方式、订阅类型只作为本机账号信息白名单；Codex 通常只返回 ChatGPT/API key 认证方式，
+不会猜测邮箱。独立的 `agf claude status` / `agf codex status` 仍维持原脱敏回执。
+Pi、ZCode、Hermes 没有统一的官方登录状态接口，显示
+`unsupported`，不会根据目录或历史运行记录猜测登录。AGY 的 `agent_accounts.agy` 只显示
+当前 Fleet 用户在目标节点的 provider account 目录，每个账号保留 `name`、`state`、`enabled`
+及更新时间和允许的错误码；`ready` 表示节点曾完成认证与 session/new 校验，当前还需 enabled
+且节点在线才可执行任务。目录存在或 `enabled` 不代表已登录。
+
+本机 CLI 与登录态标记 `scope=local_native`；AGY 受管目录标记 `scope=target_node`，有明确
+`machine`。`--machine` 仅更改 HTTP 节点观察及受管账号目录，不远程执行原生 CLI；`--user`
+只选择 Fleet 账号目录，不切换本机 Claude/Codex 原生身份。检测到本机 AGY 默认目录时，
+`native_default` 显示 `discovered=true,state=unknown`；它与 Fleet 受管 profile 独立，目录
+与标签都不能证明 Google 身份。未提供标准认证状态接口时，不为默认账号编造已登录结论。
+人类输出隐藏 runtime 启动回执；诊断证据仍留在 JSON，不再挤占默认详情。
+
+```text
+1. 登录态
+   Fleet: 已登录
+2. AGF 版本
+   <当前签名客户端版本>
+3. AGF 信息
+   Hub: https://fleet.example.com · 节点: mac-local
+4. AGF 管控的 Agent 客户端 / CLI（本机）
+   Claude Code: 已安装 · 2.1.318 (Claude Code)
+5. CLI 账号登录态
+   AGY 受管账号（mac-local）: 已读取节点账号
+      "work" · 已登录并通过验证 · 启用
+   Claude Code（本机原生环境）: 已登录（CLI 确认） · "user@example.com"
+   Codex（本机原生环境）: 已登录（CLI 确认） · "chatgpt"
+```
 
 `fleet.state` 为 `authenticated`、`signed_out`、`unavailable` 或 `unconfigured`；
 各 `fleet.users[]` 状态为 `authenticated`、`revoked` 或 `unavailable`，`current` 标记当前选择。

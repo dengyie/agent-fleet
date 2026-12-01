@@ -222,6 +222,80 @@ def test_login_response_encrypted_recoverable_and_cleared_on_ready(hub):
     assert 'authorization_url' not in fetched.json['account']
 
 
+@pytest.mark.parametrize('legacy', [False, True])
+def test_successful_submit_preserves_original_login_result_after_expiry(hub, legacy):
+    identifier, flow = waiting(hub)
+    submitted = operate(hub, identifier, 'submit_login', 'complete-login',
+                        response='fixture-code', login_command_id=flow['command_id'])
+    dispatch(hub)
+    assert report(hub, submitted.json['operation'], 'ready').json['accepted']
+    if legacy:
+        # Old installations let the original waiting operation expire even
+        # though a later submit completed this exact flow. Do not relogin.
+        with closing(hub[4]._connect()) as conn:
+            conn.execute("UPDATE provider_account_operations SET state='failed' WHERE command_id=?",
+                         (flow['command_id'],))
+            conn.commit()
+    before = counts(hub[4])
+    hub[5][0] += 600
+    result = hub[2].get('/api/provider-accounts/' + identifier + '/operations/' + flow['command_id'])
+    assert result.status_code == 200
+    assert result.json['operation']['state'] == 'ready'
+    assert result.json['operation']['command_id'] == flow['command_id']
+    replay = operate(hub, identifier, 'login', 'login-google')
+    assert replay.status_code == 200
+    assert replay.json['operation']['state'] == 'ready'
+    assert replay.json['account']['state'] == 'ready'
+    assert counts(hub[4]) == before
+
+
+def test_later_login_success_does_not_rewrite_failed_previous_flow(hub):
+    identifier, old = waiting(hub)
+    hub[5][0] += 301
+    assert hub[2].get('/api/provider-accounts/' + identifier).json['account']['state'] == 'failed'
+    current = operate(hub, identifier, 'login', 'fresh-flow').json['operation']
+    dispatch(hub)
+    assert report(hub, current, 'ready').json['accepted']
+    result = hub[2].get('/api/provider-accounts/' + identifier + '/operations/' + old['command_id'])
+    assert result.json['operation']['state'] == 'failed'
+
+
+def test_original_login_completion_survives_later_logout(hub):
+    identifier, flow = waiting(hub)
+    submitted = operate(hub, identifier, 'submit_login', 'complete-before-logout',
+                        response='fixture-code', login_command_id=flow['command_id'])
+    dispatch(hub)
+    assert report(hub, submitted.json['operation'], 'ready').json['accepted']
+    logout = operate(hub, identifier, 'logout', 'later-logout').json['operation']
+    dispatch(hub)
+    assert report(hub, logout, 'signed_out').json['accepted']
+    hub[5][0] += 600
+    result = hub[2].get('/api/provider-accounts/' + identifier + '/operations/' + flow['command_id'])
+    assert result.json['operation']['state'] == 'ready'
+    assert hub[2].get('/api/provider-accounts/' + identifier).json['account']['state'] == 'signed_out'
+
+
+def test_original_login_update_failure_rolls_back_entire_ready_report(hub):
+    identifier, flow = waiting(hub)
+    submitted = operate(hub, identifier, 'submit_login', 'atomic-completion',
+                        response='fixture-code', login_command_id=flow['command_id'])
+    dispatch(hub)
+    with closing(hub[4]._connect()) as conn:
+        conn.execute("CREATE TRIGGER fail_flow_completion BEFORE UPDATE OF state ON provider_account_operations "
+                     "WHEN OLD.operation='login' AND NEW.state='ready' "
+                     "BEGIN SELECT RAISE(ABORT,'private fixture failure'); END")
+        conn.commit()
+    response = report(hub, submitted.json['operation'], 'ready')
+    assert response.status_code == 503
+    assert 'private fixture failure' not in response.get_data(as_text=True)
+    assert hub[2].get('/api/provider-accounts/' + identifier).json['account']['state'] == 'verifying'
+    with closing(hub[4]._connect()) as conn:
+        rows = dict(conn.execute('SELECT operation,state FROM provider_account_operations WHERE account_id=?',
+                                 (identifier,)))
+    assert rows['login'] == 'waiting'
+    assert rows['submit_login'] == 'verifying'
+
+
 def test_response_flow_state_and_deadline_validation(hub):
     identifier, flow = waiting(hub)
     wrong = 'https://antigravity.google/oauth-callback?state=wrong&code=private'

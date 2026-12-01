@@ -1,10 +1,14 @@
 """Read-only Fleet login and runtime evidence, composed from public HTTP DTOs."""
 import json
+import platform
 import re
 import sys
 import time
 
 from tools import agf_auth as auth
+from tools.agf_inventory import (
+    collect as _client_statuses, DISPLAY_NAMES as _DISPLAY_NAMES, FAMILIES as _STATUS_FAMILIES,
+)
 from tools.agf_auth_store import AuthStore, public_user
 from tools.client_update import runtime
 from tools.provider_accounts_cli import AccountCliError
@@ -53,6 +57,8 @@ def _release(value):
         result['version'] = value['version']
     if type(value.get('sequence')) is int and 0 <= value['sequence'] <= 2**53:
         result['sequence'] = value['sequence']
+    if isinstance(value.get('channel'), str) and re.fullmatch(r'[A-Za-z0-9._-]{1,64}', value['channel']):
+        result['channel'] = value['channel']
     if type(value.get('managed')) is bool:
         result['managed'] = value['managed']
     return result
@@ -81,7 +87,42 @@ def _account(row, machine):
     if (not isinstance(row.get('name'), str) or not 1 <= len(row['name']) <= 80
             or row.get('state') not in ACCOUNT_STATES or type(row.get('enabled')) is not bool):
         raise ValueError()
-    return {key: row[key] for key in ('account_id', 'machine', 'name', 'provider', 'state', 'enabled')}
+    result = {key: row[key] for key in ('account_id', 'machine', 'name', 'provider', 'state', 'enabled')}
+    for key in ('created_at', 'updated_at'):
+        if isinstance(row.get(key), str) and re.fullmatch(r'[0-9T:Z.+-]{10,35}', row[key]):
+            result[key] = row[key]
+    if row.get('error') in {'login_expired', 'login_failed', 'login_interrupted',
+                            'provider_authentication_failed', 'provider_account_failed'}:
+        result['error'] = row['error']
+    return result
+
+
+def _decorate(result, origin, machine):
+    """Add the five public status sections while retaining legacy DTO aliases."""
+    clients = _client_statuses()
+    result['login'] = result['fleet']
+    result['agf'] = {
+        'version': result['client'].get('version', 'unknown'),
+        'sequence': result['client'].get('sequence', 0),
+        'channel': result['client'].get('channel', 'unknown'),
+        'managed': result['client'].get('managed') is True,
+        'platform': platform.system(),
+        'architecture': platform.machine(),
+        'hub': origin,
+        'machine': machine,
+        'node': result['machine'],
+        'runtime': result['runtime'],
+    }
+    result['agent_clients'] = clients
+    result['agent_accounts'] = {
+        'agy': {'state': result['provider_accounts_state'], 'accounts': result['provider_accounts'],
+                'scope': 'target_node', 'machine': machine,
+                'native_default': clients['agy'].get('native_default', {'state': 'unknown'})},
+        **{family: {'state': clients[family]['login_state'], 'login_state': clients[family]['login_state'],
+                    'scope': 'local_native', **clients[family].get('account', {})}
+           for family in _STATUS_FAMILIES if family != 'agy'},
+    }
+    return result
 
 
 def collect(ns):
@@ -95,7 +136,7 @@ def collect(ns):
               'provider_accounts': [], 'provider_accounts_state': 'unavailable'}
     if origin is None:
         result['fleet']['state'] = 'unconfigured'
-        return result
+        return _decorate(result, origin, machine)
     with AuthStore(origin).reading() as cache:
         record = cache.read()
     entries = list(record.get('accounts', []))
@@ -156,30 +197,72 @@ def collect(ns):
             result['provider_accounts_state'] = 'available'
         except (AccountCliError, ValueError, TypeError):
             result['provider_accounts_state'] = 'unavailable'
-    return result
+    return _decorate(result, origin, machine)
 
 
 def _quoted(value):
     return json.dumps(value, ensure_ascii=False)
 
 
+_LABELS = {'authenticated': '已登录（CLI 确认）', 'signed_out': '未登录',
+           'revoked': '已撤销', 'unavailable': '暂不可用', 'unconfigured': '未配置',
+           'unknown': '未能确认', 'unsupported': '暂不支持登录态检测',
+           'not_installed': '未发现 CLI', 'available': '已读取节点账号',
+           'ready': '已登录并通过验证', 'failed': '失败', 'disabled': '已停用',
+           'starting': '启动中', 'waiting': '等待登录', 'verifying': '验证中'}
+
+
 def display(value):
-    print('Fleet: ' + value['fleet']['state'] + ' · ' + (value['hub'] or '未配置'))
-    for user in value['fleet']['users']:
-        print(('  * ' if user['current'] else '    ') + _quoted(user.get('name') or user.get('email') or '未知账号')
-              + ' · ' + _quoted(user.get('email', '')) + ' · ' + user['state'])
-    if value['fleet']['state'] == 'signed_out':
-        print('使用 agf login 登录；agf login --user 邮箱 切换已保存账号。')
-    machine = value['machine']
-    print('节点: ' + (machine['name'] or '未配置') + ' · '
-          + ('上报在线' if machine['reachable'] is True else '上报离线' if machine['reachable'] is False else '状态未知'))
-    print('Agent 账号: ' + value['provider_accounts_state'])
-    for account in value['provider_accounts']:
-        print('    ' + _quoted(account['name']) + ' · ' + account['provider'] + ' · ' + account['state'])
-    print('CLI 版本: ' + value['client'].get('version', 'unknown'))
-    for role, receipt in value['runtime'].items():
-        print('运行时记录 ' + role + ': ' + receipt['state'] + ' · ' + receipt.get('version', 'unknown'))
-    print('运行时记录仅表示曾启动，不代表进程当前存活。')
+    login = value['login']
+    agf = value['agf']
+    print('1. 登录态')
+    print('   Fleet: ' + {'authenticated': '已登录', 'signed_out': '未登录'}.get(
+        login['state'], _LABELS.get(login['state'], '未能确认')))
+    for user in login['users']:
+        marker = '* ' if user.get('current') else '  '
+        label = user.get('name') or user.get('email') or user.get('id') or '未知账号'
+        state = '已登录' if user['state'] == 'authenticated' else _LABELS.get(user['state'], '未能确认')
+        print('   ' + marker + _quoted(label) + ' · ' + _quoted(user.get('email', ''))
+              + ' · ' + state)
+    if login['state'] == 'signed_out':
+        print('   使用 agf login 登录；agf login --user 邮箱 切换已保存账号。')
+
+    print('2. AGF 版本')
+    print('   ' + agf['version'])
+
+    print('3. AGF 信息')
+    print('   Hub: ' + (agf['hub'] or '未配置') + ' · 节点: ' + (agf['machine'] or '未配置'))
+    node = agf['node']
+    print('   节点上报: ' + ('在线' if node['reachable'] is True else '离线' if node['reachable'] is False else '未知'))
+    print('   本机: ' + agf['platform'] + ' / ' + agf['architecture']
+          + ' · 安装: ' + ('受管发布' if agf['managed'] else '开发或非受管安装'))
+
+    print('4. AGF 管控的 Agent 客户端 / CLI（本机）')
+    for family, client in value['agent_clients'].items():
+        version = client.get('version') or '版本未能确认'
+        installed = ('已安装' if client.get('installed') is True else
+                     '未发现' if client.get('installation_state') == 'missing' else '未能确认')
+        print('   ' + client['name'] + ': ' + installed + ' · ' + str(version))
+
+    print('5. CLI 账号登录态')
+    for family, account in value['agent_accounts'].items():
+        name = value['agent_clients'].get(family, {}).get('name', _DISPLAY_NAMES.get(family, family))
+        if family == 'agy':
+            print('   ' + name + ' 受管账号（' + (account.get('machine') or '节点未配置') + '）: '
+                  + _LABELS.get(account['state'], '未能确认'))
+            for row in account['accounts']:
+                suffix = ' · ' + ('登录超时' if row['error'] == 'login_expired' else '认证失败') if row.get('error') else ''
+                print('      ' + _quoted(row['name']) + ' · ' + _LABELS.get(row['state'], '未能确认')
+                      + ' · ' + ('启用' if row['enabled'] else '停用') + suffix)
+            if account['state'] == 'available' and not account['accounts']:
+                print('      尚未创建受管账号')
+            if account.get('native_default', {}).get('discovered') is True:
+                print('   AGY 本机默认账号: 已发现原生目录，登录态未核验（与受管账号独立）')
+        else:
+            label = _LABELS.get(account['login_state'], '未能确认')
+            identity = account.get('email') or account.get('authMethod')
+            print('   ' + name + '（本机原生环境）: ' + label
+                  + (' · ' + _quoted(identity) if identity else ''))
 
 
 def run(ns):

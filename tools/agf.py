@@ -136,7 +136,7 @@ def build_parser() -> argparse.ArgumentParser:
             auth.add_argument('--method', choices=('browser', 'password'), default='browser', help='默认使用浏览器授权')
             auth.add_argument('--operator', help='密码登录时的 Fleet 用户名或邮箱')
             auth.add_argument('--no-browser', action='store_true', help='显示授权地址，在另一台设备浏览器打开')
-    status = sub.add_parser('status', help='只读查看 Fleet 多用户、节点和本机运行时详情')
+    status = sub.add_parser('status', help='查看登录态、AGF 版本和信息、本机 Agent CLI 与账号状态')
     status.add_argument('--hub', help='Fleet HTTPS origin；默认读取 runner.yaml')
     status.add_argument('--config', type=Path, default=None)
     status.add_argument('--machine', help='目标节点；默认读取 runner.yaml 的 machine')

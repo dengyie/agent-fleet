@@ -17,6 +17,16 @@ from tools.interactive.provider_args import (
 )
 
 
+@pytest.fixture(autouse=True)
+def isolated_cli_inventory(monkeypatch):
+    from tools import agf_status
+    monkeypatch.setattr(agf_status, '_client_statuses', lambda: {
+        family: {'name': agf_status._DISPLAY_NAMES[family], 'installed': None,
+                 'login_state': 'unknown', 'scope': 'local_native'}
+        for family in agf_status._STATUS_FAMILIES
+    })
+
+
 def test_alias_and_run_parse_fleet_options_before_separator():
     alias = agf.build_parser().parse_args(['claude', '--mode', 'local-only', '--', '--model', '中文'])
     explicit = agf.build_parser().parse_args(['run', 'claude', '--mode', 'local-only', '--', '--model', '中文'])
@@ -35,7 +45,12 @@ def test_top_level_status_is_distinct_from_provider_status():
 
 
 def test_status_signed_out_is_read_only_and_stable(monkeypatch, capsys):
+    from tools import agf_status
     from tools.provider_accounts_cli import ProviderAccountClient
+    monkeypatch.setattr(agf_status, '_client_statuses', lambda: {
+        family: {'name': family, 'installed': False, 'login_state': 'unknown'}
+        for family in agf_status._STATUS_FAMILIES
+    })
     monkeypatch.setattr(ProviderAccountClient, 'request', lambda *a, **kw: pytest.fail('signed out status opened network'))
     monkeypatch.setattr('webbrowser.open', lambda *a, **kw: pytest.fail('status opened browser'))
     monkeypatch.setattr(subprocess, 'Popen', lambda *a, **kw: pytest.fail('status spawned process'))
@@ -46,7 +61,34 @@ def test_status_signed_out_is_read_only_and_stable(monkeypatch, capsys):
     assert payload['command'] == 'status'
     assert 'token' not in json.dumps(payload).lower()
     assert agf.main(['status', '--hub', 'https://fleet.example.test']) == 0
-    assert 'Fleet: signed_out' in capsys.readouterr().out
+    assert 'Fleet: 未登录' in capsys.readouterr().out
+
+
+def test_status_has_five_bounded_sections_and_separate_cli_login_states(monkeypatch, capsys):
+    from tools import agf_status
+    fake = {
+        family: {'name': {'claude_code': 'Claude Code', 'codex': 'Codex', 'agy': 'AGY'}.get(family, family),
+                 'installed': family in {'agy', 'claude_code', 'codex'},
+                 'version': '1.2.3',
+                 'login_state': {'agy': 'managed_accounts', 'claude_code': 'authenticated',
+                                 'codex': 'signed_out'}.get(family, 'unsupported')}
+        for family in agf_status._STATUS_FAMILIES
+    }
+    monkeypatch.setattr(agf_status, '_client_statuses', lambda: fake)
+    assert agf.main(['status', '--hub', 'https://fleet.example.test', '--json']) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert set(('login', 'agf', 'agent_clients', 'agent_accounts')) <= payload.keys()
+    assert payload['agent_accounts']['claude_code']['login_state'] == 'authenticated'
+    assert payload['agent_accounts']['codex']['login_state'] == 'signed_out'
+    assert payload['agent_accounts']['pi']['login_state'] == 'unsupported'
+    assert payload['agent_accounts']['agy']['state'] == 'unavailable'
+    assert agf.main(['status', '--hub', 'https://fleet.example.test']) == 0
+    output = capsys.readouterr().out
+    for heading in ('1. 登录态', '2. AGF 版本', '3. AGF 信息',
+                    '4. AGF 管控的 Agent 客户端 / CLI', '5. CLI 账号登录态'):
+        assert heading in output
+    assert 'Claude Code（本机原生环境）: 已登录' in output
+    assert 'Codex（本机原生环境）: 未登录' in output
 
 
 def test_status_user_filter_rejects_unknown_without_echoing_identifier(capsys):

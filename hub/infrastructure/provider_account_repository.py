@@ -199,7 +199,25 @@ class ProviderAccountRepository:
         row = conn.execute('SELECT o.*,c.status AS command_status,c.receipt_status,c.receipt_reason,c.dispatched_s '
                            'FROM provider_account_operations o JOIN supervisor_commands c USING(command_id) '
                            'WHERE o.command_id=?', (command_id,)).fetchone()
-        return dict(row) if row is not None else None
+        if row is None:
+            return None
+        result = dict(row)
+        # Old releases expired the initial login operation after its matching
+        # submit had already succeeded. Repair only this exact, currently
+        # verified flow using indexed account/revision lookups; a later login
+        # or an enabled account alone cannot prove an earlier flow succeeded.
+        if result['operation'] == 'login' and result['state'] != 'ready':
+            completed = conn.execute(
+                'SELECT 1 FROM provider_accounts a JOIN provider_account_operations done '
+                'ON done.account_id=a.account_id AND done.revision=a.revision '
+                "WHERE a.account_id=? AND a.login_command_id=? AND a.state='ready' "
+                "AND done.operation='submit_login' AND done.state='ready' AND done.login_command_id=?",
+                (result['account_id'], command_id, command_id)).fetchone()
+            if completed is not None:
+                conn.execute("UPDATE provider_account_operations SET state='ready',secret=NULL WHERE command_id=?",
+                             (command_id,))
+                result['state'], result['secret'] = 'ready', None
+        return result
 
     def get(self, identifier, actor):
         with self._transaction() as conn:
@@ -386,4 +404,8 @@ class ProviderAccountRepository:
                          (state, url, expires, error, now, op['account_id']))
             conn.execute('UPDATE provider_account_operations SET state=?,secret=CASE WHEN ? THEN NULL ELSE secret END WHERE command_id=?',
                          (state, int(state in {'ready', 'failed', 'signed_out', 'disabled'}), op['command_id']))
+            if state == 'ready' and op['operation'] == 'submit_login':
+                conn.execute("UPDATE provider_account_operations SET state='ready',secret=NULL "
+                             "WHERE command_id=? AND account_id=? AND operation='login'",
+                             (op['login_command_id'], op['account_id']))
             return True

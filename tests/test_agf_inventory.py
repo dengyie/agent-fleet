@@ -1,0 +1,158 @@
+"""Real inert CLI processes for status; never execute installed Agents or OAuth."""
+import json
+import sys
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from tools import agf_inventory as inventory, agf_provider as provider, agf_status
+
+
+@pytest.fixture
+def native(tmp_path, monkeypatch):
+    script = tmp_path / 'native.py'
+    script.write_text('''import json,sys,time
+family,mode=sys.argv[1:3]
+argv=sys.argv[3:]
+if mode=='timeout': time.sleep(10)
+if argv==['--version']:
+ print('2.1.318 (Claude Code)' if family=='claude_code' else '1.2.3')
+elif family=='claude_code' and argv==['auth','status','--json']:
+ if mode=='garbage': print('DO_NOT_PRINT');sys.exit(2)
+ print(json.dumps({'loggedIn':mode!='signed_out','email':'person@example.test',
+ 'authMethod':'claude.ai','apiProvider':'firstParty','subscriptionType':'max',
+ 'apiKey':'DO_NOT_PRINT','accessToken':'DO_NOT_PRINT'}))
+ sys.exit(1 if mode=='signed_out' else 0)
+elif family=='codex' and argv==['login','status']:
+ print('Not logged in' if mode=='signed_out' else 'Logged in using an API key - DO_NOT_PRINT',file=sys.stderr)
+ sys.exit(1 if mode=='signed_out' else 0)
+else:
+ print('UNEXPECTED_SUBCOMMAND');sys.exit(97)
+''', encoding='utf-8')
+    modes = {}
+    monkeypatch.setattr(provider, 'command_for', lambda family, env: [sys.executable, str(script), family, modes.get(family, 'ready')])
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('USERPROFILE', str(tmp_path))
+    monkeypatch.setenv('GEMINI_HOME', str(tmp_path / '.gemini'))
+    return modes
+
+
+def test_inventory_collects_native_versions_and_logins_without_credentials(native, capsys):
+    rows = inventory.collect()
+    assert tuple(rows) == inventory.FAMILIES
+    assert all(row['installed'] is True for row in rows.values())
+    assert rows['codex']['version'] == '1.2.3'
+    assert rows['claude_code']['login_state'] == 'authenticated'
+    assert rows['claude_code']['account']['email'] == 'person@example.test'
+    assert rows['codex']['account'] == {'authMethod': 'api_key'}
+    assert rows['agy']['login_state'] == 'unsupported'
+    assert rows['pi']['login_state'] == 'unsupported'
+    assert all(row['scope'] == 'local_native' for row in rows.values())
+    assert 'DO_NOT_PRINT' not in json.dumps(rows) + capsys.readouterr().out
+
+
+@pytest.mark.parametrize('family', ['claude_code', 'codex'])
+def test_native_signed_out_does_not_publish_account_identity(native, family):
+    native[family] = 'signed_out'
+    row = inventory._probe(family)
+    assert row['login_state'] == 'signed_out'
+    assert 'account' not in row
+
+
+def test_unrecognized_native_response_is_unknown(native):
+    native['claude_code'] = 'garbage'
+    row = inventory._probe('claude_code')
+    assert row['login_state'] == 'unknown'
+    assert 'DO_NOT_PRINT' not in json.dumps(row)
+
+
+def test_missing_launcher_is_not_a_signed_out_account(monkeypatch):
+    monkeypatch.setattr(provider.shutil, 'which', lambda *a, **kw: None)
+    row = inventory._probe('codex')
+    assert row['installed'] is False
+    assert row['installation_state'] == 'missing'
+    assert row['login_state'] == 'not_installed'
+
+
+def test_windows_batch_is_installed_but_not_executed(monkeypatch):
+    def batch(*args):
+        raise provider.ProviderActionError('windows_batch_unsupported')
+    monkeypatch.setattr(provider, 'command_for', batch)
+    row = inventory._probe('agy')
+    assert row['installed'] is True
+    assert row['installation_state'] == 'unsupported_launcher'
+    assert row['version'] is None
+    assert row['login_state'] == 'unknown'
+
+
+def test_slow_version_uses_one_provider_deadline_and_reaps_process(native, monkeypatch):
+    native['codex'] = 'timeout'
+    monkeypatch.setattr(inventory, 'PROBE_BUDGET_S', .15)
+    started = time.monotonic()
+    row = inventory._probe('codex')
+    assert time.monotonic() - started < 3
+    assert row['installed'] is True
+    assert row['version'] is None
+    assert row['login_state'] == 'unknown'
+
+
+def test_auth_failure_retains_proven_installation(native, monkeypatch):
+    monkeypatch.setattr(provider, 'status', lambda *a, **kw: (_ for _ in ()).throw(OSError('DO_NOT_PRINT')))
+    row = inventory._probe('claude_code')
+    assert row['installed'] is True
+    assert row['version'] == '2.1.318 (Claude Code)'
+    assert row['login_state'] == 'unknown'
+    assert 'DO_NOT_PRINT' not in json.dumps(row)
+
+
+def test_native_agy_directory_is_not_login_evidence(native, tmp_path):
+    profile = tmp_path / '.gemini/antigravity-cli'
+    profile.mkdir(parents=True)
+    marker = profile / 'credential'
+    marker.write_text('DO_NOT_READ')
+    before = marker.read_bytes()
+    row = inventory._probe('agy')
+    assert row['native_default']['discovered'] is True
+    assert row['native_default']['state'] == 'unknown'
+    assert marker.read_bytes() == before
+    assert 'DO_NOT_READ' not in json.dumps(row)
+
+
+def test_status_keeps_local_native_identity_separate_from_target_node(native, monkeypatch):
+    value = {'fleet': {'state': 'signed_out', 'users': []}, 'client': {}, 'runtime': {},
+             'machine': {'name': 'remote', 'reachable': False, 'state': 'reported'},
+             'provider_accounts': [], 'provider_accounts_state': 'available'}
+    monkeypatch.setattr(agf_status, '_client_statuses', inventory.collect)
+    result = agf_status._decorate(value, 'https://fleet.example.test', 'remote')
+    assert result['agent_accounts']['agy']['machine'] == 'remote'
+    assert result['agent_accounts']['agy']['scope'] == 'target_node'
+    assert result['agent_accounts']['claude_code']['scope'] == 'local_native'
+    assert result['agent_accounts']['claude_code']['email'] == 'person@example.test'
+    assert result['machine']['reachable'] is False
+
+
+def test_status_unconfigured_still_returns_five_sections(native, tmp_path, monkeypatch):
+    monkeypatch.setattr('tools.agf.DEFAULT_CONFIG_PATH', tmp_path / 'missing.yaml')
+    value = agf_status.collect(SimpleNamespace(hub=None, machine=None, config=None, user=None))
+    assert value['fleet']['state'] == 'unconfigured'
+    assert value['agent_accounts']['codex']['login_state'] == 'authenticated'
+    assert value['agf']['hub'] is None
+
+
+def test_local_cli_status_default_still_omits_identity(native):
+    row = provider.status('claude_code')
+    assert row['auth_state'] == 'authenticated'
+    assert 'account' not in row
+
+
+def test_agy_public_account_error_is_allowlisted():
+    row = {'account_id': 'pa_' + 'a' * 32, 'machine': 'local', 'name': 'old',
+           'provider': 'agy', 'state': 'failed', 'enabled': True, 'error': 'login_expired',
+           'updated_at': '2026-12-01T09:09:42Z', 'credential': 'DO_NOT_PRINT'}
+    projected = agf_status._account(row, 'local')
+    assert projected['error'] == 'login_expired'
+    assert projected['updated_at'] == row['updated_at']
+    row['error'] = 'DO_NOT_PRINT'
+    assert 'error' not in agf_status._account(row, 'local')
+    assert 'DO_NOT_PRINT' not in json.dumps(projected)

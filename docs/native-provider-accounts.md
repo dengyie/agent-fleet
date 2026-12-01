@@ -278,6 +278,17 @@ asynchronous flow started; inspect account state for task readiness. New
 operations increment revision; old reports cannot restore ready after a newer
 disable/logout. Stale reports return `accepted:false` and stop retrying.
 
+When a `submit_login` operation reports `ready`, its original login operation
+also retains `state=ready` atomically. Its short handoff deadline no longer turns
+that completed flow into a failed operation. Original command IDs, receipt status
+and expiry fields are preserved; `status=succeeded` still describes command
+delivery, while `state=ready` describes the completed authentication flow.
+For older records, reading/replaying an original login repairs a falsely expired
+state only if the current account and its exact matching submit revision prove
+that same flow completed. Success in a later login never rewrites an older failed
+flow. This correction uses existing indexed records and needs no schema migration,
+new command, OAuth attempt or renewal of the original deadline.
+
 Mutation tokens are 1–128 ASCII characters, starting alphanumeric and then
 allowing alphanumerics, `.`, `_`, `:`, `-`. They bind actor, machine, account,
 operation and normalized request, including flow/response. Concurrent equal
