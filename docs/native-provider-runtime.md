@@ -67,6 +67,10 @@ broker, provider database writer or general RPC compatibility layer is added.
    print/session selectors and shell launchers; instructions are JSON text blocks,
    never part of the vendor command. Preserve allowed provider environment keys
    without forwarding runner, node or Hub credentials.
+   Personal ACP also discards ambient Google/Gemini API and GCP configuration
+   at the adapter and worker boundary, including retained default-account
+   recipes. Normal execution disables browser launch and self-update while
+   preserving the original default home/keyring. It never implicitly logs in.
    For an explicitly selected Google account, pass the account-private
    `--gemini-dir <profile> --app-data-dir antigravity-acp` on every vendor launch,
    including exact continuation and authentication/cleanup probes. Place them

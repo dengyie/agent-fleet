@@ -15,6 +15,12 @@ Each profile is an explicit personal account choice. Multiple profiles do not
 form a shared account pool, quota rotation or a downstream model API. Login,
 prompt and native permission answers require explicit operator interaction;
 discovery, status, release and acceptance never start OAuth or model prompts.
+The default native-account adapter and the actual ACP worker both discard
+ambient Gemini/Google API keys, GCP authentication/project variables and Fleet
+credentials. Normal execution suppresses browser launch and CLI self-update;
+Google login remains the separate explicit operation. The default native home
+and OS keyring selection are preserved; default execution does not create,
+move or migrate credentials into a managed profile.
 
 An AGY session's new messages and question answers must
 resolve to its exact original Runner task: machine, attempt and derived session

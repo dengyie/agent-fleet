@@ -7,6 +7,7 @@ from contextlib import ExitStack
 import json
 import os
 import signal
+import shlex
 import subprocess
 import sys
 import threading
@@ -19,6 +20,7 @@ if __package__ in (None, ''):
 from fleet_core.process.local_process import popen as popen_local
 from tools.providers.acp_mailbox import AcpMailbox, _atomic
 from tools.providers.agy_runtime import AgyRuntime
+from tools.spawn_policy import build_child_env
 
 
 def main(argv=None):
@@ -58,7 +60,17 @@ def main(argv=None):
     lease = None
     owned = ExitStack()
     try:
-        environment = dict(os.environ)
+        # Recheck at the actual vendor boundary too: retained recipes and
+        # direct worker invocation may predate the adapter's environment policy.
+        # Preserve the default native home/keyring; do not force SSH/file
+        # storage or create/migrate a profile unless an account was selected.
+        environment = build_child_env(('GEMINI_HOME',), source=os.environ)
+        environment.update({
+            'AGY_CLI_DISABLE_AUTO_UPDATE': 'true',
+            'BROWSER': shlex.quote(sys.executable.replace('\\', '/')) + ' -c ' + shlex.quote('raise SystemExit(0)') + ' %s',
+            'ELECTRON_RUN_AS_NODE': '1',
+            'PYTHONUNBUFFERED': '1',
+        })
         if any((args.account_root, args.account_id, args.account_owner)):
             if not all((args.account_root, args.account_id, args.account_owner)):
                 raise ValueError('invalid_provider_account')

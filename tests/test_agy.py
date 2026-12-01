@@ -33,6 +33,18 @@ def test_agy_registered_native_command_and_exact_discovery():
     assert json.loads(argv[argv.index('--vendor-command') + 1])[-1] == 'acp'
 
 
+def test_default_agy_adapter_does_not_forward_api_authentication(monkeypatch):
+    ambient = {'GEMINI_API_KEY': 'fixture-not-a-secret', 'GOOGLE_API_KEY': 'fixture-key',
+        'GOOGLE_APPLICATION_CREDENTIALS': '/fixture/gcp.json',
+        'GOOGLE_CLOUD_PROJECT': 'fixture-project', 'GOOGLE_CLOUD_LOCATION': 'fixture-location'}
+    for key, value in ambient.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv('GEMINI_HOME', '/fixture/default-personal-home')
+    environment = create('agy').child_env()
+    assert not set(ambient) & environment.keys()
+    assert environment['GEMINI_HOME'] == '/fixture/default-personal-home'
+
+
 def test_agy_exact_resume_uses_owned_acp_without_print_fallback():
     command = ['agy', '--output-format', 'stream-json', '--project', 'my-project',
                '--model', 'observed-model', '--effort', 'high', '--mode', 'plan',

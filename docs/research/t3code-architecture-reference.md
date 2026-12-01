@@ -72,6 +72,15 @@ provider account inventory 在复核时均为空，所以没有线上账号数�
 可用性，覆盖网页和助手入口；在问题预约前拒绝，保留管理停止和普通消息原回执恢复。
 这是 Fleet 多管理员拓扑自身需要的授权边界，不复制 T3 的控制面或身份。
 
+进一步按当日上游main
+[`3763606d20cd834ebfb419ef1525695b397af793`](https://github.com/pingdotgg/t3code/commit/3763606d20cd834ebfb419ef1525695b397af793)
+重新获取上述五份小文本源码并记录SHA256。guide/auth未变，另外三份主要调整临时目录、
+已记住的版本/命令元数据和prompt outcome起点；个人认证、ACP/profile启动合同未变。
+Fleet的显式profile原已清理ambient Google认证，但默认adapter仍放行API/GCP环境。
+两条红测证实adapter继承及实际子进程污染，现按同一原则在adapter/worker移除，禁止
+执行时弹浏览器和自更新；保留默认home/keyring，不新建或迁移默认凭据。新源码清单见
+本机`~/.cache/agent-fleet/research/t3code-20261201/`；不采用上游其它API-key认证分支。
+
 | 关注点 | T3 Code | agent-fleet | 结论 |
 |---|---|---|---|
 | 执行归属 | Provider 进程、工作区、Git、terminal、checkpoint 在拥有工作区的 T3 server 环境。Web、Desktop、Mobile 是连到该环境的客户端。 | Hub 负责授权、目录、排队与持久回执；VM/电脑节点主动 poll 已签名命令，启动本机 Agent 并把脱敏的事件与结果回传。浏览器只用公开 HTTP。 | 两边都坚持执行环境拥有文件和凭据；Fleet 由节点出站拉取命令、回传数据的拓扑是安全边界，不能替换成 Hub 直接 SSH/远程文件访问。 |

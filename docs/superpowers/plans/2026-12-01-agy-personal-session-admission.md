@@ -30,6 +30,13 @@ Files: `hub/application/task_service.py`, `hub/application/session_service.py`, 
 - [x] Run focused tests and required integration gates; lint/diff/encoding checks pass.
 - [ ] Rebase current main, publish, and verify production with the existing release chain.
 
+## Task 2: Keep default-account execution on personal native authentication
+
+- [x] Fetch and compare the same five upstream files at current T3 main `3763606d20cd834ebfb419ef1525695b397af793`; personal ACP/login contract unchanged.
+- [x] Reproduce ambient API/GCP credentials reaching both the default adapter and a directly invoked ACP worker: two failing tests, including an actual independent native-protocol peer process.
+- [x] Remove API/GCP environment grants from the default adapter; sanitize again at the actual vendor spawn boundary with the existing environment allowlist. Disable execution-time browser launch/self-update, preserve default home/keyring, and keep explicit profile isolation unchanged.
+- [ ] Rerun focused/integration/platform gates and install the new signed client after successful main deployment. Preserve prior releases, runtime configuration and all default/profile authentication state.
+
 ## Review boundaries
 
 Fleet's administrative session reads and stop operations remain administrative. This change grants no Google account sharing. It cannot prove which human typed an authenticated HTTP request or that differently named profiles contain distinct Google identities. Workflow/assistant task sources remain explicit application commands and do not become a model API proxy; an unattended AGY scheduler or shared-account product is outside this supported use.
@@ -39,4 +46,6 @@ Fleet's administrative session reads and stop operations remain administrative. 
 - Before implementation: `uv run --with-requirements requirements-test.txt python -m pytest -q tests/test_agy_session_admission.py` — 4 failed, all four misuse paths queued or accepted unexpectedly.
 - After implementation: the 19-suite AGY/session/task regression command recorded in the delivery report — 530 passed in 40.75s.
 - `git diff --check`; `uv run --with ruff==0.17.3 ruff check --select E9,F63,F7,F82,F401 hub tools connectors fleet_core`; all 10 changed/new files UTF-8 without BOM — passed.
-- No schema fields, migrations, frontend product files, provider/runtime or deployment logic changed. Generic model takeover is already unavailable for AGY and remains unavailable. Native answer replay requires current admission; ordinary accepted-message receipts remain read-only recoverable.
+- No schema fields, migrations, frontend product files or deployment logic changed. Default ACP runtime environment is additionally tightened by Task 2. Generic model takeover is already unavailable for AGY and remains unavailable. Native answer replay requires current admission; ordinary accepted-message receipts remain read-only recoverable.
+
+- Task 2 fresh verification: the same two new failing tests pass, followed by the complete 19-suite regression command — 532 passed in 41.62s (JUnit retained privately). Updated the old default-env fixture expectation to the personal-authentication contract. Lint/diff and all 15 changed files UTF-8 without BOM pass.
