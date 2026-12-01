@@ -108,6 +108,7 @@ class ReleaseLayoutTests(unittest.TestCase):
                         'assets/views/agent-chat/launch-guide.js',
                         'assets/views/agent-chat/paths.js', 'assets/views/agent-chat/state.js',
                         'assets/views/agent-chat/directory.js',
+                        'assets/views/agent-chat/session-overview.js',
                         'assets/views/agent-chat/service.js', 'assets/views/agent-chat/live.js',
                         'assets/views/agent-chat/messages.js', 'assets/views/agent-chat/inspector.js',
                         'assets/views/agent-chat/operations.js'})

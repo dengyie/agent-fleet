@@ -20,7 +20,7 @@
 .native-directory-overview-heading .meta { font-size: 10px; }
 .native-directory-summary {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 8px;
 }
 .native-directory-metric {
@@ -31,12 +31,19 @@
   border: 1px solid var(--border-subtle);
   border-radius: 10px;
   background: var(--bg);
+  text-align: left;
+  color: var(--text);
+  cursor: pointer;
+  transition: background .15s ease, border-color .15s ease;
 }
 .native-directory-metric .meta { font-size: 10px; }
 .native-directory-metric strong { font-size: 20px; line-height: 1.1; font-weight: 650; font-variant-numeric: tabular-nums; }
-.native-directory-metric.is-active strong { color: var(--warn); }
-.native-directory-metric.is-actionable strong { color: var(--ok); }
-.native-directory-machine-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.native-directory-metric[data-activity="attention"] strong { color: var(--warn); }
+.native-directory-metric[data-activity="failed"] strong { color: var(--bad); }
+.native-directory-metric[aria-pressed="true"], .native-directory-machine[aria-pressed="true"] { border-color: var(--text-2); background: var(--panel-hover); }
+.native-directory-metric:hover, .native-directory-machine:hover { background: var(--panel-hover); }
+.native-directory-metric:focus-visible, .native-directory-machine:focus-visible { outline: 2px solid var(--text-2); outline-offset: 3px; }
+.native-directory-machine-list { display: flex; gap: 6px; overflow-x: auto; padding: 4px; margin: -4px; scrollbar-width: thin; }
 .native-directory-machine {
   display: inline-flex;
   align-items: center;
@@ -48,11 +55,17 @@
   color: var(--text-2);
   background: var(--panel);
   font-size: 10px;
+  flex: none;
+  min-height: 36px;
+  cursor: pointer;
 }
 .native-directory-machine strong { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-weight: 550; }
 .native-directory-machine small { color: var(--text-3); font-size: 10px; }
-.native-directory-machine-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--text-3); }
-.native-directory-machine-dot.is-active { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-bg); }
+.native-session-card[data-state="waiting_for_user"], .native-session-card[data-state="waiting_for_approval"] { box-shadow: inset 3px 0 var(--warn); padding-left: 16px; }
+.native-session-card:is([data-state="waiting_for_user"], [data-state="waiting_for_approval"]) .native-session-state-label { color: var(--warn); }
+.native-session-card[data-state="failed"] .native-session-state-label { color: var(--bad); }
+.native-session-card[data-state="running"] .native-session-state-label { color: var(--ok); }
+.native-directory > .native-launch-guide { margin-top: 20px; }
 
 /* Keep the chat canvas closer to a focused messenger: a quiet rail and readable turns. */
 .native-chat-view .assistant-heading {
@@ -84,8 +97,13 @@
 .native-chat-view .assistant-composer { box-shadow: 0 10px 30px rgb(24 32 24 / 8%); }
 
 @media (max-width: 767px) {
+  .native-directory-heading { flex-direction: row; gap: 12px; }
+  .native-directory-heading > div { min-width: 0; }
+  .native-directory-heading h1 { font-size: 19px; }
+  .native-directory-heading > a { flex: none; font-size: 11px; padding-inline: 10px; }
   .native-directory-overview { margin-bottom: 16px; padding: 12px; border-radius: 12px; }
-  .native-directory-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .native-directory-summary { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .native-directory-metric { padding: 10px 8px; }
   .native-directory-metric strong { font-size: 18px; }
   .native-directory-machine strong { max-width: 130px; }
   .native-chat-view .assistant-heading { min-height: 58px; }
@@ -94,5 +112,5 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .native-chat-view .assistant-message.assistant { transition: none; }
+  .native-chat-view .assistant-message.assistant, .native-directory-metric { transition: none; }
 }
