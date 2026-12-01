@@ -1,4 +1,6 @@
 # Native provider runtime development contract
+> Performance and memory ownership, read budgets, retention boundaries, and verification commands are maintained in [Performance and memory boundaries](architecture/performance-and-memory-boundaries.md).
+
 
 Status: implementation on `codex/native-provider-runtime`, 2026-11-24; full release
 gates and publication are pending. This contract is the implementation successor

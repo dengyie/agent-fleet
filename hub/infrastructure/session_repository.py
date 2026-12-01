@@ -169,6 +169,28 @@ class SessionRepository:
                 raise sqlite3.DatabaseError('invalid interactive evidence cursor')
 
     @staticmethod
+    def _migrate_indexes(conn) -> None:
+        """Install additive read-path indexes.
+
+        These indexes contain no derived data and are safe for older readers:
+        an index-only migration can therefore be replayed during rollback and
+        does not require a schema-version bump.  Keep the directory cursor as
+        the leading key so keyset pages never sort the filtered session join.
+        """
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_session_directory_cursor"
+            " ON session_directory(directory_cursor DESC, session_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_started"
+            " ON sessions(started_at DESC, session_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_machine_started"
+            " ON sessions(machine_id, started_at DESC, session_id)"
+        )
+
+    @staticmethod
     def _migrate_v4(conn) -> None:
         """Add immutable session-directory order and backfill old sessions."""
         conn.execute("CREATE TABLE IF NOT EXISTS session_directory ("
@@ -288,6 +310,7 @@ class SessionRepository:
                 self._migrate_v5(conn)
                 self._migrate_v6(conn)
                 self._migrate_v7(conn)
+                self._migrate_indexes(conn)
                 conn.execute("INSERT INTO meta (key,value) VALUES ('schema_version',?) "
                              "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                              (str(SCHEMA_VERSION),))
@@ -836,12 +859,24 @@ class SessionRepository:
         """Resolve actual task bindings independently of a bounded archive list."""
         if not attempt_ids:
             return []
+        if (not isinstance(attempt_ids, list)
+                or len(attempt_ids) > 5000
+                or any(not isinstance(value, str) or not value or len(value) > 256
+                       for value in attempt_ids)):
+            raise SessionError("invalid_attempt_ids")
         conn = self._connect()
         try:
-            rows = conn.execute(
-                'SELECT * FROM sessions WHERE machine_id=? AND attempt_id IN (' +
-                ','.join('?' for _ in attempt_ids) + ') ORDER BY started_at DESC',
-                [machine_id, *attempt_ids]).fetchall()
+            rows = []
+            # SQLite's variable limit is build-dependent. Chunking keeps this
+            # read bounded on both the stock macOS build and Linux CI while
+            # preserving one deterministic newest-first projection.
+            for offset in range(0, len(attempt_ids), 500):
+                batch = attempt_ids[offset:offset + 500]
+                rows.extend(conn.execute(
+                    'SELECT * FROM sessions WHERE machine_id=? AND attempt_id IN (' +
+                    ','.join('?' for _ in batch) + ')',
+                    [machine_id, *batch]).fetchall())
+            rows.sort(key=lambda row: ((row["started_at"] or ""), row["session_id"]), reverse=True)
             return [self._clean_row(row) for row in rows]
         finally:
             conn.close()
@@ -918,8 +953,9 @@ class SessionRepository:
                 predicates.append("s.machine_id=?")
                 params.append(machine_id)
             rows = conn.execute(
-                "SELECT s.*,d.directory_cursor FROM sessions s "
-                "JOIN session_directory d USING(session_id) WHERE "
+                "SELECT s.*,d.directory_cursor FROM session_directory d "
+                "INDEXED BY idx_session_directory_cursor "
+                "JOIN sessions s USING(session_id) WHERE "
                 + " AND ".join(predicates)
                 + " ORDER BY d.directory_cursor DESC LIMIT ?",
                 (*params, bounded + 1)).fetchall()
