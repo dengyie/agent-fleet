@@ -94,58 +94,22 @@ class SessionRepositoryTests(unittest.TestCase):
 
     def test_init_installs_bounded_directory_read_indexes(self):
         with sqlite3.connect(self.db_path) as connection:
-            indexes = {
-                row[1] for row in connection.execute(
-                    "PRAGMA index_list(session_directory)")
-            }
-            self.assertIn("idx_session_directory_cursor", indexes)
-            self.assertIn("idx_sessions_started", {
-                row[1] for row in connection.execute(
-                    "PRAGMA index_list(sessions)")
-            })
-            self.assertIn("idx_sessions_machine_started", {
-                row[1] for row in connection.execute(
-                    "PRAGMA index_list(sessions)")
-            })
+            indexes = {row[1] for row in connection.execute("PRAGMA index_list(sessions)")}
+            self.assertTrue({"idx_sessions_machine_directory", "idx_sessions_started",
+                             "idx_sessions_machine_started"} <= indexes)
             self.assertEqual(connection.execute("PRAGMA quick_check").fetchone()[0], "ok")
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_directory_page_uses_cursor_index_for_machine_filter(self):
         with sqlite3.connect(self.db_path) as connection:
             plan = list(connection.execute(
-                "EXPLAIN QUERY PLAN SELECT s.session_id FROM session_directory d "
-                "INDEXED BY idx_session_directory_cursor JOIN sessions s USING(session_id) "
-                "WHERE d.directory_cursor<=? AND s.machine_id=? "
-                "ORDER BY d.directory_cursor DESC LIMIT ?", (100, "m1", 11)))
+                "EXPLAIN QUERY PLAN SELECT s.* FROM sessions s "
+                "JOIN session_directory d USING(session_id) "
+                "WHERE s.directory_cursor<=? AND s.machine_id=? "
+                "ORDER BY s.directory_cursor DESC LIMIT ?", (100, "m1", 11)))
         details = " | ".join(row[3] for row in plan)
-        self.assertIn("idx_session_directory_cursor", details)
+        self.assertIn("idx_sessions_machine_directory", details)
         self.assertNotIn("TEMP B-TREE", details)
-
-    def test_index_migration_rolls_back_atomically(self):
-        with sqlite3.connect(self.db_path) as connection:
-            for index in ("idx_sessions_started", "idx_sessions_machine_started",
-                          "idx_session_directory_cursor"):
-                connection.execute(f"DROP INDEX {index}")
-        original = self.repo._migrate_indexes
-
-        def fail_after_indexes(connection):
-            original(connection)
-            raise sqlite3.OperationalError("index migration probe")
-
-        self.repo._migrate_indexes = fail_after_indexes
-        self.repo.init()
-        self.assertFalse(self.repo.management_available)
-        with sqlite3.connect(self.db_path) as connection:
-            session_indexes = {
-                row[1] for row in connection.execute("PRAGMA index_list(sessions)")
-            }
-            directory_indexes = {
-                row[1] for row in connection.execute(
-                    "PRAGMA index_list(session_directory)")
-            }
-        self.assertNotIn("idx_sessions_started", session_indexes)
-        self.assertNotIn("idx_sessions_machine_started", session_indexes)
-        self.assertNotIn("idx_session_directory_cursor", directory_indexes)
 
     def test_upsert_and_get_session(self):
         spec = _spec()

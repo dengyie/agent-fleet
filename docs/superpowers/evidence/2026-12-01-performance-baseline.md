@@ -27,10 +27,55 @@ can make SQLite choose `idx_sessions_machine_attempt` and build a temporary
 B-tree for ordering. The legacy `list_sessions` query also scans sessions and
 sorts by `started_at`.
 
-The first optimization target is therefore additive session directory and
-started-time ordering indexes plus a forced directory-cursor access path for
-filtered keyset pages. The migration will be atomic and verified with
-`EXPLAIN QUERY PLAN`, `PRAGMA quick_check`, and `PRAGMA foreign_key_check`.
+The first candidate forced a global directory-cursor access path. Final review
+rejected that candidate: a sparse node with only three old sessions among
+30,000 rows exhausted a 50,000 SQLite VM-step budget. A historical page with
+two upper bounds could also scan from the snapshot down to `before`.
+
+The final implementation uses a trigger-maintained directory-cursor projection
+on sessions and `(machine_id,directory_cursor DESC)`, plus a single effective
+page upper bound. `tests/test_performance_bounds.py` covers sparse, dense,
+absent-machine, unfiltered and deep pages under the same VM-step budget.
+Atomic migration, damaged/unknown schema rejection and old-writer rollback
+compatibility are covered there as well.
+
+## Final reproducible probe (2026-12-02)
+
+```sh
+python3 tests/performance_probe.py --sessions 100000 --events 10000
+```
+
+On this macOS host, median of 21 SQL reads (101-row lookahead; sparse has 3):
+
+| Shape | Previous join/sort | Final projection index |
+| --- | ---: | ---: |
+| Dense node (about 10,000 sessions) | 4.7785 ms | 0.2051 ms |
+| Sparse node (3 old sessions) | 0.0296 ms | 0.0272 ms |
+| Historical page (`snapshot=100000`, `before=1000`) | 4.5288 ms | 0.2637 ms |
+
+All final plans use `idx_sessions_machine_directory` without a temporary sort.
+These are synthetic host-local timings; the prior 8.94x dense-only candidate
+measurement is superseded, not a general performance guarantee.
+
+10,000 SQLite events with 2 KiB visible payloads read in 100 pages retained
+680 traced Python bytes after GC, with 526,494-byte peak and 0.140 s page-read
+time. This probe bulk-seeds fixture SQL to isolate reads; the ingest/RSS probe
+below separately covers validated ingestion. Permanent heap tests permit a
+generous cross-version 4 MiB peak and 1 MiB retained bound, below the 20 MiB
+history. Source chunking separately has a 128 KiB temporary-overhead budget
+for an 8 MiB input, excluding mandatory whole-record redaction and input.
+
+Additional reproduced regressions: three one-event upload batches triggered
+11 machine quota scans merely for cursor reads; 100 inactive roots left 100
+quota locks; 40 ACKed/compacted segments left 39 cache entries. These now pass
+zero diagnostic scans, reclaimed lock and bounded segment-cache checks.
+AGY/Hermes archive and uncertain-append recovery also avoid diagnostic scans.
+
+Final broad local command covers 29 suites (repository, HTTP, ingest,
+application boundaries, spool/upload recovery, native history, ACP and
+retention): **605 passed, 10 subtests passed in 30.08 s**. Ruff and diff checks
+pass. Exact release SHA, three-platform CI and production results are recorded
+in the delivery evidence after the final rebase.
 
 ## Resource-bound observations
 

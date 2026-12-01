@@ -43,7 +43,7 @@
 - Modify: `hub/infrastructure/sqlite.py` or the existing schema initializer used by these repositories
 - Modify: `tests/test_session_repository.py`
 - Modify: `tests/test_transcript_cursors.py`
-- Create: `tests/test_performance_query_plans.py`
+- Create: `tests/test_performance_bounds.py`
 
 **Interfaces:**
 - Consumes: existing session directory cursors and Hub ingestion cursors.
@@ -62,16 +62,16 @@
 - Modify: `hub/infrastructure/transcript_repository.py`
 - Modify: `tools/session/bridge.py`
 - Modify: `tools/session/runner_capture.py`
-- Create: `tests/test_session_memory_bounds.py`
+- Create: `tests/test_performance_bounds.py`
 
 **Interfaces:**
 - Consumes: existing event batches, cursor APIs, encrypted spool, and public DTO projections.
 - Produces: byte/event budgets enforced at each boundary, chunked projection, and no whole-history retention in a live capture.
 
-- [ ] Add a permanent automated 10,000-event page byte-budget test; the temporary 10,000-event probe is recorded but does not replace this regression.
+- [x] Add a permanent 10,000-event SQLite page heap-budget test and a reproducible 100,000-session query/heap probe; both passed.
 - [x] Change source-record chunk generation to stream one 4 KiB chunk at a time while preserving order and completion markers.
-- [ ] Keep exact/structured quota failures explicit and preserve capture-gap behavior for best-effort events.
-- [ ] Add a permanent RSS-growth regression around repeated ACP turns; existing ACP queue bounds remain verified by the focused suite.
+- [x] Re-run existing structured/exact quota rejection and best-effort capture-gap tests in spool/transcript suites; admission still scans real disk usage.
+- [x] Verify six real stdio peer lifecycles / 120 requests with empty pending/outgoing queues and reaped owned threads/processes. Use deterministic resource checks and traced heap bounds instead of a flaky cross-platform RSS threshold; the host-local RSS probe remains separate.
 - [x] Run session, spool, bridge, ACP, and page-memory probe verification.
 
 ### Task 4: Supervisor, outbox, and spool lifecycle controls
@@ -88,11 +88,11 @@
 - Consumes: signed command/receipt states and existing ACK checkpoints.
 - Produces: bounded cleanup policies with explicit retention windows, no deletion of pending or unacknowledged data, and restart-safe cleanup.
 
-- [ ] Add failing tests for pending, failed, acknowledged, and expired receipts/spool segments.
-- [ ] Implement cleanup as an explicit policy method called from existing maintenance/recovery paths, with deterministic limits per invocation.
-- [ ] Preserve recovery of lost HTTP responses and never compact unacknowledged or in-flight records.
-- [ ] Document retention windows, operator-visible status codes, and rollback behavior.
-- [ ] Run lifecycle and recovery suites.
+- [x] Review existing ACK/expiry/retention contracts: `test_review_node_runner_capture`, `test_review_runner_control`, `test_review_store_retention`, `test_session_upload_recovery` already cover pending/terminal/expired/restart states; rerun these rather than introduce another cleanup policy.
+- [x] Reproduce and fix uploader/native-archive cursor reads triggering full quota scans; expose cheap cursor properties and retain actual disk scans for admission.
+- [x] Reproduce and fix inactive quota-lock registry retention and stale sealed-segment cache entries; verify waiting threads still share a live lock.
+- [x] Preserve lost-response recovery, ACK fsync and finite upload snapshots; existing closed-capture expiry remains unchanged. No command/idempotency rows receive a new deletion policy.
+- [x] Document cursor ownership, cache eviction, existing retention, and rollback behavior; run lifecycle/recovery suites.
 
 ### Task 5: Application read/write boundary cleanup
 
@@ -106,10 +106,10 @@
 - Consumes: repository query objects and existing public DTO helpers.
 - Produces: one bounded authorization/query/projection path per request, without duplicate JSON encode/decode or N+1 capability reads.
 
-- [ ] Add regression tests counting repository calls for session list/detail and task target reads.
-- [ ] Extract only repeated read projections into focused private helpers with stable return types.
-- [ ] Ensure authorization is checked before expensive projection and no secrets/paths enter DTOs.
-- [ ] Run application/API regression suites.
+- [x] Add list/page capability-call-count tests: one bounded batch query and no per-row query. Review TaskService targets: it already composes bounded existing repositories; no duplicate implementation.
+- [x] Review existing `_live_session`/`project_session_access` abstraction and retain it; isolate SQL read-projection schema work in `session_query_schema.py`, owned by the repository transaction.
+- [x] Preserve route authorization before service reads and DTO allowlists; reproduce and fix capability-store exceptions escaping detail as raw errors. Policy response explicitly declares the latest window.
+- [x] Run application/API regression suites, including the new `test_application_boundaries.py`.
 
 ### Task 6: Cross-platform node process and provider memory review
 
@@ -122,9 +122,9 @@
 - Consumes: bounded process/ACP/session contracts.
 - Produces: verified thread/process/queue cleanup on macOS and Windows without changing AGY login or ACP semantics.
 
-- [ ] Inspect thread counts, pending queues, stderr drains, and child process reaping under repeated fixture turns.
-- [ ] Fix only reproducible leaks or unbounded buffers; preserve platform-specific signal and ConPTY behavior.
-- [ ] Run macOS/Linux suites locally and record Windows CI-only commands for native checks.
+- [x] Inspect existing bounded transport/launch/terminal implementations and verify pending/outgoing queues plus worker-thread/process reap under repeated fixture turns; no provider process change was justified.
+- [x] Fix only reproduced spool registry/cache and diagnostic-read overhead; preserve process signals, ConPTY, AGY official ACP and native login contracts.
+- [x] Run cross-platform fixture suites locally on macOS and include the new resource/application suites in Windows/macOS CI. Linux and native Windows release verification remain required below.
 
 ### Task 7: Architecture and test documentation
 
@@ -152,6 +152,6 @@
 
 - [x] Run diff/BOM/ruff/focused suite/query/RSS checks; full local pytest baseline has 11 known environment-dependent failures recorded above.
 - [x] Rebase onto latest `origin/main` before push and rerun impacted focused tests.
-- [ ] Push and PR completed; merge waits for the full Linux gate and a clean Windows rerun.
+- [ ] Push final changes to PR #170 after rebasing current main; wait for exact-SHA Linux, Windows and macOS gates before merge.
 - [ ] Verify CI, deployment receipt, service health, schema checks, and client version without real Agent/OAuth/model calls.
 - [ ] Record unresolved boundaries and rollback anchor in the final report.

@@ -41,6 +41,7 @@ from session_schema import (
     normalize_managed,
 )
 from hub.infrastructure.sqlite import connect as sqlite_connect
+from hub.infrastructure.session_query_schema import migrate_session_queries
 from fleet_core.agent_evidence import OBSERVED_FEATURES, RUNTIME_PROTOCOLS, observed_event_features
 
 SCHEMA_VERSION = 7
@@ -169,38 +170,20 @@ class SessionRepository:
                 raise sqlite3.DatabaseError('invalid interactive evidence cursor')
 
     @staticmethod
-    def _migrate_indexes(conn) -> None:
-        """Install additive read-path indexes.
-
-        These indexes contain no derived data and are safe for older readers:
-        an index-only migration can therefore be replayed during rollback and
-        does not require a schema-version bump.  Keep the directory cursor as
-        the leading key so keyset pages never sort the filtered session join.
-        """
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_session_directory_cursor"
-            " ON session_directory(directory_cursor DESC, session_id)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_sessions_started"
-            " ON sessions(started_at DESC, session_id)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_sessions_machine_started"
-            " ON sessions(machine_id, started_at DESC, session_id)"
-        )
-
-    @staticmethod
-    def _migrate_v4(conn) -> None:
+    def _migrate_v4(conn) -> bool:
         """Add immutable session-directory order and backfill old sessions."""
+        existed = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND "
+                               "name='session_directory'").fetchone()
         conn.execute("CREATE TABLE IF NOT EXISTS session_directory ("
                      "directory_cursor INTEGER PRIMARY KEY AUTOINCREMENT,"
                      "session_id TEXT NOT NULL UNIQUE REFERENCES sessions(session_id) ON DELETE CASCADE)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_session_directory_id "
                      "ON session_directory(session_id,directory_cursor)")
-        conn.execute("INSERT OR IGNORE INTO session_directory(session_id) "
-                     "SELECT session_id FROM sessions "
-                     "ORDER BY COALESCE(updated_at,started_at,''),session_id")
+        if not existed:
+            conn.execute("INSERT INTO session_directory(session_id) "
+                         "SELECT session_id FROM sessions "
+                         "ORDER BY COALESCE(updated_at,started_at,''),session_id")
+        return not existed
 
     @staticmethod
     def _migrate_v5(conn) -> None:
@@ -306,11 +289,11 @@ class SessionRepository:
                 # cannot downgrade a schema upgraded by a concurrent process.
                 self._stored_schema_version(conn)
                 self._migrate_v3(conn)
-                self._migrate_v4(conn)
+                directory_created = self._migrate_v4(conn)
                 self._migrate_v5(conn)
                 self._migrate_v6(conn)
                 self._migrate_v7(conn)
-                self._migrate_indexes(conn)
+                migrate_session_queries(conn, directory_created=directory_created)
                 conn.execute("INSERT INTO meta (key,value) VALUES ('schema_version',?) "
                              "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                              (str(SCHEMA_VERSION),))
@@ -864,8 +847,10 @@ class SessionRepository:
                 or any(not isinstance(value, str) or not value or len(value) > 256
                        for value in attempt_ids)):
             raise SessionError("invalid_attempt_ids")
+        attempt_ids = list(dict.fromkeys(attempt_ids))
         conn = self._connect()
         try:
+            conn.execute("BEGIN")
             rows = []
             # SQLite's variable limit is build-dependent. Chunking keeps this
             # read bounded on both the stock macOS build and Linux CI while
@@ -944,20 +929,19 @@ class SessionRepository:
             snapshot = high_water if snapshot_cursor is None else snapshot_cursor
             if snapshot > high_water or (before_cursor is not None and before_cursor > snapshot):
                 raise SessionError("invalid_cursor")
-            predicates = ["d.directory_cursor<=?"]
-            params: list[Any] = [snapshot]
-            if before_cursor is not None:
-                predicates.append("d.directory_cursor<?")
-                params.append(before_cursor)
+            cursor_column = "s.directory_cursor" if machine_id else "d.directory_cursor"
+            # before is already <= snapshot. One effective upper bound lets
+            # SQLite seek directly to a deep page instead of seeking to the
+            # snapshot and filtering every intervening cursor.
+            predicates = [f"{cursor_column}" + ("<=?" if before_cursor is None else "<?")]
+            params: list[Any] = [snapshot if before_cursor is None else before_cursor]
             if machine_id:
                 predicates.append("s.machine_id=?")
                 params.append(machine_id)
             rows = conn.execute(
-                "SELECT s.*,d.directory_cursor FROM session_directory d "
-                "INDEXED BY idx_session_directory_cursor "
-                "JOIN sessions s USING(session_id) WHERE "
+                "SELECT s.* FROM sessions s JOIN session_directory d USING(session_id) WHERE "
                 + " AND ".join(predicates)
-                + " ORDER BY d.directory_cursor DESC LIMIT ?",
+                + f" ORDER BY {cursor_column} DESC LIMIT ?",
                 (*params, bounded + 1)).fetchall()
         except SessionError:
             raise

@@ -6,12 +6,11 @@ def recover_append(capture, state, save, *, error):
     if pending is None:
         return state
     spool, sequence = capture.bridge.spool, pending['sequence']
-    info = spool.status()
-    if (info['last_sequence'] not in {sequence - 1, sequence}
-            or info['ack_sequence'] >= sequence):
+    if (spool.last_sequence not in {sequence - 1, sequence}
+            or spool.ack_sequence >= sequence):
         raise ValueError(error)
     accepted = False
-    if info['last_sequence'] == sequence:
+    if spool.last_sequence == sequence:
         rows = spool.read_after(sequence - 1, 1, 65536)
         if not rows or rows[0]['sequence'] != sequence:
             raise ValueError(error)

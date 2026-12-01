@@ -263,7 +263,7 @@ def sync_hermes(cfg, path, send, *, should_stop=lambda: False):
         def emit(event):
             if event['event_id'] in state['receipts']:
                 return
-            state['pending'] = {'event_id': event['event_id'], 'sequence': capture.bridge.spool.status()['next_sequence']}
+            state['pending'] = {'event_id': event['event_id'], 'sequence': capture.bridge.spool.next_sequence}
             save()
             if not capture.bridge.ingest_one(event, strict=True):
                 raise RuntimeError('hermes_event_not_persisted')
@@ -305,8 +305,8 @@ def sync_hermes(cfg, path, send, *, should_stop=lambda: False):
                 state['cursor'], state['receipts'] = idx, []
                 save()
         capture.flush(should_stop=should_stop)
-        info = capture.bridge.spool.status()
-        if capture.bridge.uploader.last_error or info['ack_sequence'] < info['next_sequence'] - 1:
+        spool = capture.bridge.spool
+        if capture.bridge.uploader.last_error or spool.ack_sequence < spool.last_sequence:
             raise RuntimeError('conversation_upload_pending')
         return done
     finally:

@@ -57,6 +57,12 @@ invent newer evidence. This does not add another command queue or event store.
 
 ## Ordinary message delivery
 
+`GET /api/sessions/<id>/policy-signals` returns the latest **1,000** signals
+in chronological order (`emitted_at`, insertion order for ties). Its response
+keeps `signals` and declares `"scope":"latest","limit":1000`; this diagnostic
+window is not a complete audit history. No stored signals are deleted by this
+read bound. Event history continues to use the cursor API below.
+
 `POST /api/sessions/<session_id>/messages` accepts an ordinary user turn:
 
 ```json

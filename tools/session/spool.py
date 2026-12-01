@@ -41,6 +41,7 @@ import os
 import re
 import struct
 import threading
+import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -81,7 +82,7 @@ _IS_WINDOWS = os.name == "nt"
 _OWNER_LOCK_NAME = ".owner.lock"
 #: Default bound on waiting for another holder of a spool's owner lock.
 OWNER_WAIT_S = 60.0
-_QUOTA_LOCKS: dict[str, threading.RLock] = {}
+_QUOTA_LOCKS = weakref.WeakValueDictionary()
 _QUOTA_LOCKS_GUARD = threading.Lock()
 
 
@@ -419,6 +420,20 @@ class LocalSpool:
     @property
     def machine_id(self) -> str:
         return self._machine_id
+
+    @property
+    def last_sequence(self) -> int:
+        """Durable append cursor; caller uses the same guard as spool writes."""
+        return self._last_sequence
+
+    @property
+    def ack_sequence(self) -> int:
+        """Confirmed ACK cursor without walking quota/segment directories."""
+        return self._ack_sequence
+
+    @property
+    def next_sequence(self) -> int:
+        return self._next_sequence()
 
     def append(self, event) -> AppendResult:
         """Validate, sequence and durably persist one event.
@@ -786,16 +801,21 @@ class LocalSpool:
         ``<= after`` 时直接跳过；段内已确认帧只读帧头并 seek 过密文。
         """
         cache = self.__dict__.setdefault("_sealed_max_seq", {})
-        for path in self._segment_paths():
+        paths = self._segment_paths()
+        names = {path.name for path in paths}
+        for name in tuple(cache):
+            if name not in names:
+                del cache[name]
+        for path in paths:
             if after > 0 and path.suffix == ".sealed":
                 try:
                     st = path.stat()
-                    key = (path.name, st.st_size, st.st_mtime_ns)
+                    key = (st.st_size, st.st_mtime_ns)
                 except OSError:
                     key = None
-                if key is not None and key not in cache:
-                    cache[key] = self._frame_max_seq(path)
-                if key is not None and cache[key] <= after:
+                if key is not None and cache.get(path.name, (None, None))[0] != key:
+                    cache[path.name] = (key, self._frame_max_seq(path))
+                if key is not None and cache[path.name][1] <= after:
                     continue
             reader = _FrameReader(path, self._box, self._session_id)
             for seq, plain in reader.frames(after=after):
@@ -973,6 +993,7 @@ class LocalSpool:
             try:
                 if self._frame_max_seq(path) <= self._ack_sequence:
                     path.unlink()
+                    self.__dict__.get("_sealed_max_seq", {}).pop(path.name, None)
             except OSError:
                 pass
 
