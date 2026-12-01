@@ -70,6 +70,8 @@ def configure_app(app, config, platform, sessions, control):
     app.config["TASKS_ENABLED"] = bool(config.tasks_enabled)
     app.config["SERVE_FRONTEND"] = bool(config.serve_frontend)
     app.config["FRONTEND_DIR"] = str(config.frontend_dir)
+    app.config["PROMPT_QUEUE_ENABLED"] = bool(config.prompt_queue_enabled)
+    app.config["PROMPT_QUEUE_DISPATCH_ENABLED"] = bool(config.prompt_queue_dispatch_enabled)
     app.config["SUPERVISOR_ENABLED"] = bool(config.supervisor_enabled)
     app.config["SUPERVISOR_TTL_S"] = float(config.supervisor_ttl_s or 3600.0)
     app.config["APPEND_USER_TURN_ENABLED"] = bool(

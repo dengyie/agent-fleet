@@ -954,7 +954,8 @@ class SessionBridge:
                        "title", "model", "provider", "client_version",
                        "native_started_at", "interactive_questions", "runtime_protocol",
                        "native_resume", "resumed", "desktop_bridge",
-                       "model_takeover", "fill_missing")
+                       "model_takeover", "fill_missing", "provider_account_id",
+                       "queued_followup_v1", "workspace_registration_identity", "native_binding_revision")
             allowed = allowed + ("launch_origin", "terminal_kind", "native_identity_state")
             ev["payload"] = {key: raw[key] for key in allowed if key in raw}
             if rtype == "session_start":

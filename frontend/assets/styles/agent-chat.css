@@ -130,3 +130,33 @@ body[data-page=agent-chat] .page-heading, body[data-page=sessions] .page-heading
 .native-terminal-record .native-message-time { padding: 0 12px 8px; }
 .native-session-state .native-session-delivery { max-width: 180px; text-align: right; white-space: normal; }
 @media (max-width: 767px) { .native-session-state .native-session-delivery { max-width: 90px; } }
+
+/* Persistent queue shares the native composer and existing status-card palette. */
+.native-queue-host:empty { display: none; }
+.native-prompt-queue { margin-bottom: 12px; padding: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); font-size: 12px; }
+.native-prompt-queue[hidden] { display: none; }
+.native-queue-heading { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.native-queue-heading>strong { font-size: 13px; }
+.native-queue-heading>button { margin-left: auto; }
+.native-prompt-queue button { min-height: 32px; padding: 5px 9px; font-size: 11px; }
+.native-queue-status p { margin: 8px 0; }
+.native-queue-barrier { color: var(--text-2); }
+.native-queue-items { max-height: 210px; overflow-y: auto; overscroll-behavior: contain; }
+.native-queue-item { min-width: 0; padding: 10px 0; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.native-queue-item:first-child { margin-top: 10px; }
+.native-queue-item-status { font-size: 11px; color: var(--text-2); }
+.native-queue-item[data-state="unknown"] .native-queue-item-status { color: var(--danger, #b53e3e); }
+.native-queue-item p { margin: 5px 0; white-space: pre-wrap; }
+.native-queue-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+.native-queue-edit { display: block; box-sizing: border-box; width: 100%; margin: 8px 0; padding: 10px; resize: vertical; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 8px; font: inherit; }
+.native-queue-edit~button { margin-right: 6px; }
+.native-queue-operation { margin: 10px 0; }
+.native-queue-history { margin-top: 10px; max-height: 210px; overflow-y: auto; }
+.native-queue-history>summary { cursor: pointer; color: var(--text-2); }
+.native-queue-history>button { margin-top: 10px; }
+@media (max-width: 600px) {
+  .native-prompt-queue { padding: 10px; }
+  .native-queue-items { max-height: 180px; }
+  .native-queue-actions button { min-height: 36px; }
+  .native-chat-view .native-composer-target { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+}

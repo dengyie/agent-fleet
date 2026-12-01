@@ -391,6 +391,14 @@ class ControlClient:
         try:
             request = ({"adoption_recovery_after": self._adoption_recovery_after}
                        if self._adoption_recovery_after is not None else None)
+            observe = getattr(self.continuation, 'queue_observations', None)
+            if callable(observe):
+                from fleet_core.prompt_queue_node import validate_queue_observations
+                try:
+                    observations = validate_queue_observations(observe())
+                    request = {**(request or {}), 'queue_observations': observations}
+                except Exception:
+                    pass  # Unavailable proof must not refresh Hub freshness.
             status, body = self._transport(
                 "/api/supervisor/poll", request, self._headers())
         except Exception:
@@ -588,7 +596,8 @@ class ControlClient:
             status, reason = self._execute_adopt(command, cid, session_id)
         elif action in _PAYLOAD_ACTIONS:
             status, reason = self._execute_payload(action, cid, session_id,
-                                                   command.get("payload"))
+                                                   command.get("payload"),
+                                                   require_queue=command.get("reason_code") == "queued_followup")
         else:
             status, reason = self._execute(action, cid, session_id)
         self._receipt(cid, status, reason)
@@ -758,7 +767,7 @@ class ControlClient:
         return list(self._bridges.values())
 
     def _execute_payload(self, action: str, cid: str, session_id: str,
-                         payload: Any):
+                         payload: Any, *, require_queue=False):
         """Execute a Phase 4/5 action from a bounded signed payload.
 
         Extra keys were already refused by ``validate_command``.  This path
@@ -773,10 +782,18 @@ class ControlClient:
         try:
             if action == "append_user_turn":
                 if self.desktop is not None and self._supervisor.get(session_id).capability_manifest.get('desktop_bridge'):
+                    if require_queue:
+                        return 'rejected', 'native_session_unbound'
                     return self.desktop.send(session_id, cid, clean['text'])
                 if self.continuation is not None and session_id.startswith("runner_"):
-                    result = self.continuation.send(session_id, clean["text"], command_id=cid)
+                    if require_queue:
+                        result = self.continuation.send(session_id, clean["text"], command_id=cid,
+                                                        require_queue=True)
+                    else:
+                        result = self.continuation.send(session_id, clean["text"], command_id=cid)
                 else:
+                    if require_queue:
+                        return 'rejected', 'native_session_unbound'
                     result = self._supervisor.append_user_turn(session_id, clean["text"])
             elif action == 'configure_model':
                 code, response = self._transport('/api/supervisor/model-configuration',

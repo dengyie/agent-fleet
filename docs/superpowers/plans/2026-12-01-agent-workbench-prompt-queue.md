@@ -1,6 +1,6 @@
 # Agent Workbench Prompt Queue Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use `executing-plans` to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking. 当前仅编写计划，不启动实施或自动委派。
+> **实施状态（2026-12-01）：** Q1–Q7 已在 `codex/agent-workbench-prompt-queue` 功能分支实现；Q8 已完成本地专项、集成和文档验收，真实供应商/跨平台试点、rebase、CI 发布与生产部署仍待执行。原始检查项保留为可审计的实施计划，实际证据以 [P0 验收记录](../../testing/prompt-queue-acceptance.md) 为准。
 
 **Goal:** 为受管、精确绑定的非交互原生会话提供可编辑的持久待发队列，复用签名 command 和原结果证据，避免重复执行。
 

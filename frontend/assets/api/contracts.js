@@ -1,3 +1,4 @@
+import {parseInputCapabilities} from './prompt-queue-contracts.js';
 /* frontend/assets/api/contracts.js — 公开 DTO 契约（Task 13）
  *
  * 只描述浏览器可见的 public DTO 与 SSE public event DTO。所有解析器：
@@ -1270,6 +1271,7 @@ function parseSessionRow(row) {
     out.agent_evidence = parseAgentEvidence(row.agent_evidence);
     if (!managed) out.agent_evidence.capture.quality = 'best_effort';
   }
+  if (row.input_capabilities !== undefined) out.input_capabilities = parseInputCapabilities(row.input_capabilities);
   if (row.message_delivery !== undefined) {
     requireObject(row.message_delivery, 'message_delivery');
     rejectInternalKey(row.message_delivery, 'message_delivery');

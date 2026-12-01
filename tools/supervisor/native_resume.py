@@ -269,6 +269,19 @@ class NativeResumeMixin:
         can still resume after ``_release_handle``.
         """
         m = entry.manifest
+        queue_generation = None
+        preflight = getattr(entry, '_queue_preflight', None)
+        if preflight is not None:
+            from tools.supervisor.queue_evidence import load_identity, prove_binding
+            try:
+                cfg, task, writer = preflight
+                identity = load_identity(cfg, session_id)
+                current = prove_binding(cfg, task, m, identity)
+                if not writer.held or current != task.get('queue_binding'):
+                    return 'native_session_unbound'
+                queue_generation = current['account_generation']
+            except Exception:
+                return 'native_session_unbound'
         if m.capability_manifest.get('launch_origin') == 'agf':
             if m.state not in TERMINAL_STATES:
                 return 'session_busy'
@@ -310,7 +323,18 @@ class NativeResumeMixin:
             options, env = effective_model_config(entry, self._continuations.root)
         except (ValueError, OSError, TypeError):
             return 'model_config_unavailable'
+        if preflight is not None:
+            # Restoration and model routing are independent mutable sources.
+            # Compare the actual invocation identity, not only the disk proof
+            # sampled before those steps, while holding the native writer lock.
+            actual = {'session_id': m.session_id, 'machine_id': m.machine_id, 'agent': family,
+                'cwd': cwd, 'env': env, 'exe_path': exe, 'resume_token': token,
+                'resume_options': options, 'model_config': entry.model_config}
+            if prove_binding(cfg, task, m, actual) != task.get('queue_binding'):
+                return 'native_session_unbound'
         argv = build_resume_argv(family, exe, token, text, options)
+        if queue_generation is not None and argv:
+            argv.extend(['--account-generation', str(queue_generation)])
         if not validate_command(argv) or not cwd:
             return "unsupported_action"
         return m, entry.handle, argv, cwd, env

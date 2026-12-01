@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
+import secrets
 import re
 import threading
 import time
@@ -24,11 +26,78 @@ class ContinuationCapture:
         self.results = ContinuationResultUpload(cfg, post)
         self._replay_worker = None
         self._active_commands = set()
+        self.node_boot_id = 'boot_' + secrets.token_hex(16)
+        self._observation_sequence = 0
+        self._queue_scan = None
+        self._queue_writers = {}
 
     @property
     def active(self):
         with self._lock:
             return any(thread.is_alive() for thread in self._threads.values())
+
+    def queue_observations(self):
+        """Bounded fresh local samples; retained transcripts cannot invent idle."""
+        from fleet_core.prompt_queue_node import validate_queue_observations
+        from tools.session.runner_capture import session_prefix
+        from tools.supervisor.queue_evidence import load_identity, prove_binding, writer_lock
+        from fleet_core.locking import LockBusy
+        rows = []
+        root = Path(self.cfg.cache_dir) / 'conversations'
+        if not root.exists():
+            return rows
+        with self._lock:
+            if self._queue_scan is None:
+                self._queue_scan = os.scandir(root)
+            for _ in range(32):
+                try:
+                    path = root / next(self._queue_scan).name
+                except StopIteration:
+                    self._queue_scan.close()
+                    self._queue_scan = None
+                    break
+                if not path.name.startswith(session_prefix(self.cfg.machine)) or path.suffix != '.json':
+                    continue
+                try:
+                    from tools.runner_source import private_read
+                    task = json.loads(private_read(path, 131072))
+                    frozen = task.get('queue_binding')
+                    if task.get('queue_protocol_version') != 1 or not isinstance(frozen, dict):
+                        continue
+                    manifest = self.supervisor.get(path.stem)
+                    identity = load_identity(self.cfg, path.stem)
+                    current = prove_binding(self.cfg, task, manifest, identity)
+                    supported = current == frozen
+                    state = 'unsupported'
+                    end = task.get('queue_end')
+                    if supported and manifest.state == 'terminated' and manifest.reason == 'completed':
+                        if (task.get('closed') is True and isinstance(end, dict)
+                                and end.get('process_group_id') == manifest.process_group_id
+                                and end.get('native_binding_revision') == frozen['native_binding_revision']):
+                            probe = writer_lock(self.cfg, identity)
+                            try:
+                                probe.acquire(timeout=0)
+                            except LockBusy:
+                                state = 'busy'
+                            else:
+                                probe.release()
+                                state = 'idle'
+                    elif supported and manifest.state == 'running':
+                        handle = self.supervisor._handle_of(path.stem)
+                        if handle is not None and self.supervisor._ops.group_alive(handle):
+                            state = 'busy'
+                    self._observation_sequence += 1
+                    rows.append({k: frozen[k] for k in ('version', 'machine_id', 'session_id',
+                        'attempt_id', 'provider_account_id', 'workspace_registration_identity', 'native_binding_revision')})
+                    rows[-1].update(process_group_id=manifest.process_group_id,
+                        queued_followup_v1=state != 'unsupported',
+                        native_identity_state='verified' if state != 'unsupported' else 'unbound',
+                        state=state, end_observed=state == 'idle', node_boot_id=self.node_boot_id,
+                        observation_sequence=self._observation_sequence)
+                except Exception:
+                    # Missing/corrupt local proof does not renew Hub freshness.
+                    continue
+        return validate_queue_observations(rows)
 
     def replay_results(self):
         # Called from the existing control-client poll loop. Network retries
@@ -46,12 +115,15 @@ class ContinuationCapture:
             logging.getLogger(__name__).warning('Continuation result recovery pending')
 
     def _draft(self, command_id, session_id, task, baseline, manifest, *, phase):
-        return {'version': 1, 'command_id': command_id, 'session_id': session_id,
+        value = {'version': 1, 'command_id': command_id, 'session_id': session_id,
             'task_id': task['task_id'], 'attempt_id': task['attempt_id'], 'project': task.get('project'),
             'process_group_id': manifest.process_group_id, 'phase': phase, 'started_at': time.time(),
             'before_tree': baseline[2] if isinstance(baseline, tuple) else None,
             'collection_reason': baseline.get('reason', 'result_unavailable') if isinstance(baseline, dict)
                 else '' if baseline is not None else 'result_unavailable'}
+        if isinstance(task.get('_queue_context'), dict):
+            value['queue_context'] = task['_queue_context']
+        return value
 
     def _recover_results(self, *, session_id=None):
         """Resolve saved drafts without launching, waiting for or signalling Agents."""
@@ -66,12 +138,47 @@ class ContinuationCapture:
                 identifiers = ('command_id', 'session_id', 'task_id', 'attempt_id', 'process_group_id')
                 if (draft.get('version') != 1 or any(not isinstance(draft.get(key), str)
                         or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', draft[key]) is None for key in identifiers)
-                        or draft.get('phase') not in {'prepared', 'dispatched'}
+                        or draft.get('phase') not in {'prepared', 'dispatched', 'ended'}
                         or type(draft.get('started_at')) not in (int, float)
                         or not 0 <= draft['started_at'] <= 2**53
                         or not math.isfinite(draft['started_at'])):
                     logging.getLogger(__name__).warning('Continuation result draft invalid')
                     self.results.reject_draft(cid)
+                    continue
+                if draft['phase'] != 'ended' and draft.get('queue_context'):
+                    # Another controller may be capturing this same child. A
+                    # second process cannot convert its live draft into an
+                    # immutable unknown result before that owner finishes.
+                    try:
+                        from fleet_core.locking import LockBusy
+                        from tools.supervisor.queue_evidence import load_identity, writer_lock
+                        probe = writer_lock(self.cfg, load_identity(self.cfg, draft['session_id']))
+                        try:
+                            probe.acquire(timeout=0)
+                        except LockBusy:
+                            continue
+                        else:
+                            probe.release()
+                    except Exception:
+                        continue  # Unverifiable writer ownership is not an end.
+                if draft['phase'] == 'ended':
+                    # The authoritative end journal is written after the child
+                    # group was reaped, before optional workspace collection.
+                    # Recovery uploads its saved bounded result without a new
+                    # Agent invocation or collecting changes made later.
+                    try:
+                        from fleet_core.continuation_result import validate_result
+                        ended = validate_result(draft.get('end_result'))
+                        completion = ended.get('completion')
+                        if (not isinstance(completion, dict)
+                                or any(ended[k] != draft[k] for k in ('command_id', 'session_id', 'task_id'))
+                                or completion['attempt_id'] != draft['attempt_id']
+                                or completion['process_group_id'] != draft['process_group_id']):
+                            raise ValueError('invalid_result_draft')
+                        self.results.save(ended)
+                        self.results.finish_draft(cid)
+                    except (ValueError, TypeError, KeyError):
+                        self.results.reject_draft(cid)
                     continue
                 baseline = {'reason': 'result_unavailable'}
                 task = {'task_id': draft['task_id'], 'attempt_id': draft['attempt_id'], 'project': draft.get('project')}
@@ -100,7 +207,7 @@ class ContinuationCapture:
                     request_replay=False)
                 self.results.finish_draft(cid)
 
-    def send(self, session_id, text, command_id=None):
+    def send(self, session_id, text, command_id=None, *, require_queue=False):
         with self._lock:
             manifest = self.supervisor.get(session_id)
             interactive = getattr(manifest, 'capability_manifest', {}).get('launch_origin') == 'agf'
@@ -119,7 +226,31 @@ class ContinuationCapture:
             spawned = False
             try:
                 task = json.loads(record.read_text(encoding='utf-8'))
+                queue_binding = task.get('queue_binding')
+                if require_queue or queue_binding is not None:
+                    from tools.supervisor.queue_evidence import load_identity, prove_binding, writer_lock
+                    from fleet_core.locking import LockBusy
+                    identity = load_identity(self.cfg, session_id)
+                    binding = prove_binding(self.cfg, task, manifest, identity)
+                    end = task.get('queue_end')
+                    if (task.get('queue_protocol_version') != 1 or not isinstance(queue_binding, dict)
+                            or binding != queue_binding or not command_id or task.get('closed') is not True
+                            or not isinstance(end, dict)
+                            or end.get('process_group_id') != manifest.process_group_id
+                            or end.get('native_binding_revision') != queue_binding.get('native_binding_revision')):
+                        return 'native_session_unbound'
+                    writer = writer_lock(self.cfg, identity)
+                    try:
+                        writer.acquire(timeout=0)
+                    except LockBusy:
+                        return 'session_busy'
+                    self._queue_writers[session_id] = writer
+                    task['_queue_context'] = {'version': 1, 'machine_id': manifest.machine_id,
+                        'attempt_id': manifest.attempt_id, 'process_group_id': manifest.process_group_id,
+                        'native_binding_revision': binding['native_binding_revision'],
+                        'node_boot_id': self.node_boot_id}
                 if task.get('pruned') or not task.get('resumable'):
+                    self._release_queue_writer(session_id)
                     return 'capture_unavailable'
                 taskless_interactive = (task.get('task_id') == ''
                     and task.get('launch_origin') == 'agf'
@@ -132,6 +263,7 @@ class ContinuationCapture:
                 else:
                     if (not isinstance(task.get('task_id'), str)
                             or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', task['task_id']) is None):
+                        self._release_queue_writer(session_id)
                         return 'capture_unavailable'
                     # Finalize orphaned earlier task results before another
                     # turn can invalidate that task workspace's baseline.
@@ -139,7 +271,8 @@ class ContinuationCapture:
                         self._recover_results(session_id=session_id)
                 capture = RunnerCapture(self.cfg, task, post,
                     process_group_id=manifest.process_group_id, replay=True)
-            except (OSError, ValueError, RuntimeError):
+            except Exception:
+                self._release_queue_writer(session_id)
                 return 'capture_unavailable'
             try:
                 baseline = self._baseline(session_id, task) if command_id else None
@@ -148,12 +281,23 @@ class ContinuationCapture:
                     self._active_commands.add(command_id)
                     draft = self._draft(command_id, session_id, task, baseline, manifest, phase='prepared')
                     self.results.save_draft(draft)
-                outcome = self.supervisor.append_user_turn(session_id, text)
+                if task.get('_queue_context'):
+                    # The native resume preflight independently rechecks the
+                    # frozen identity while the cooperative native lock is held.
+                    entry = self.supervisor._entries[session_id]
+                    entry._queue_preflight = (self.cfg, task, self._queue_writers[session_id])
+                try:
+                    outcome = self.supervisor.append_user_turn(session_id, text)
+                finally:
+                    entry = getattr(self.supervisor, '_entries', {}).get(session_id)
+                    if entry is not None and hasattr(entry, '_queue_preflight'):
+                        del entry._queue_preflight
                 if outcome != 'appended':
                     if command_id:
                         self.results.finish_draft(command_id)
                         self._active_commands.discard(command_id)
                     capture.bridge.close()
+                    self._release_queue_writer(session_id)
                     return outcome
                 spawned = True
                 if draft is not None:
@@ -177,10 +321,16 @@ class ContinuationCapture:
                 self._active_commands.discard(command_id)
                 capture.stop_upload()
                 capture.bridge.close()
+                self._release_queue_writer(session_id)
                 # A failed capture setup after spawn must not orphan a writer.
                 if spawned:
                     self.supervisor.terminate_session(session_id, grace_s=1)
                 raise
+
+    def _release_queue_writer(self, session_id):
+        writer = self._queue_writers.pop(session_id, None)
+        if writer is not None:
+            writer.release()
 
     @staticmethod
     def _sync_native(capture):
@@ -216,10 +366,7 @@ class ContinuationCapture:
         except Exception:
             return None
 
-    def _store_result(self, session_id, task, command_id, baseline, started, result, *, request_replay=True):
-        if not command_id:
-            return
-        from tools.continuation_results import compare_trees, snapshot_tree
+    def _result_value(self, session_id, task, command_id, started, result):
         exit_code = result.exit_code if result is not None else -1
         value = {'command_id': command_id, 'session_id': session_id,
             'task_id': task['task_id'], 'execution_state':
@@ -230,6 +377,21 @@ class ContinuationCapture:
             'finished_at': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
             'diff_stat': '', 'diff_patch': '', 'test_summary': None,
             'diff_truncated': False, 'stat_truncated': False, 'redacted': False}
+        completion = (task or {}).get('_queue_context')
+        if result is not None and isinstance(completion, dict):
+            manifest = self.supervisor.get(session_id)
+            if (manifest.state == 'terminated' and manifest.attempt_id == completion['attempt_id']
+                    and manifest.process_group_id == completion['process_group_id']
+                    and getattr(result, 'outcome', None) == 'finished'):
+                value['completion'] = {**completion, 'end_observed': True}
+        return value
+
+    def _store_result(self, session_id, task, command_id, baseline, started, result, *, request_replay=True):
+        if not command_id:
+            return
+        from tools.continuation_results import compare_trees, snapshot_tree
+        value = dict(task['_ended_result']) if (task or {}).get('_ended_result') else self._result_value(
+            session_id, task, command_id, started, result)
         if isinstance(baseline, dict):
             value['collection_reason'] = baseline['reason']
         elif baseline is not None:
@@ -257,6 +419,15 @@ class ContinuationCapture:
                 on_line=source_line if native_bound else capture.line)
             if native_bound:
                 self._sync_native(capture)
+            if command_id and (task or {}).get('_queue_context'):
+                ended = self._result_value(session_id, task, command_id,
+                    started or time.monotonic(), result)
+                if ended.get('completion'):
+                    manifest = self.supervisor.get(session_id)
+                    draft = self._draft(command_id, session_id, task, baseline, manifest, phase='ended')
+                    draft['end_result'] = ended
+                    self.results.save_draft(draft)
+                    task['_ended_result'] = ended
             capture.finish(result.exit_code, resumable=self.supervisor.continuation_ready(session_id))
         except Exception:
             logging.getLogger(__name__).exception('Continuation failed: %s', session_id)
@@ -274,3 +445,4 @@ class ContinuationCapture:
             capture.bridge.close()
             with self._lock:
                 self._active_commands.discard(command_id)
+                self._release_queue_writer(session_id)

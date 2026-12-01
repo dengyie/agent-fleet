@@ -89,7 +89,11 @@ class RunnerCapture:
                 from tools.runner_source import atomic_private_json
                 atomic_private_json(self.record, {k: task[k] for k in
                     ('attempt_id', 'agent_type', 'task_id', 'project', 'launch_origin',
-                     'terminal_kind', 'native_binding') if k in task})
+                     'terminal_kind', 'native_binding', 'provider_account_id') if k in task})
+                if (not interactive and task.get('agent_type') == 'agy'
+                        and task.get('provider_account_id') and process_group_id):
+                    index = json.loads(self.record.read_text(encoding='utf-8'))
+                    atomic_private_json(self.record, dict(index, queue_protocol_version=1))
                 self.bridge.start()
                 metadata = {'task_id': task['task_id']}
                 if task.get('agent_type') == 'agy' and task.get('provider_account_id'):
@@ -310,6 +314,16 @@ class RunnerCapture:
                 self.bridge.ingest_one({'kind': 'session_metadata', 'payload': {
                     'native_resume': resumable,
                     'model_takeover': bool(resumable and task.get('agent_type') in AGENT_PROTOCOLS)}})
+                try:
+                    from tools.supervisor.queue_evidence import retain_capture_end
+                    binding = retain_capture_end(self, task, exit_code, resumable)
+                    if binding is not None:
+                        self.bridge.ingest_one({'kind': 'session_metadata', 'payload': {
+                            'queued_followup_v1': True, 'native_identity_state': 'verified',
+                            **{k: binding[k] for k in ('workspace_registration_identity',
+                                'provider_account_id', 'native_binding_revision')}}})
+                except Exception:
+                    log.warning('Queue completion evidence unavailable: session=%s', self.session_id)
                 self.bridge.ingest_one({'kind': 'process_exit', 'payload': {'exit_code': exit_code}})
                 self.bridge.ingest_one({'kind': 'session_close', 'payload': {'reason': 'completed' if exit_code == 0 else 'failed', 'exit_code':exit_code}})
             except Exception:

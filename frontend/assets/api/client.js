@@ -39,6 +39,7 @@ import {
 } from './contracts.js';
 import {parseContinuationResults} from './continuation-results.js';
 import {parseProviderAccounts} from './provider-account-contracts.js';
+import {parsePromptQueueSnapshot, parsePromptQueueSubmission, parsePromptQueueMutation, parsePromptQueueLookup, parsePromptQueueHistory} from './prompt-queue-contracts.js';
 
 /* 公开 API 路径的唯一来源；动态段由 encodeURIComponent 编码。
  * 保持字面量 "/status" "/machines/" "/tasks" "/events" 便于 source 契约校验。 */
@@ -239,8 +240,11 @@ async function request(path, options) {
       errBody = { ok: false, error: 'http_error',
                   detail: '服务返回异常，请稍后重试', request_id: null };
     }
-    throw new ApiError('http', response.status, errBody.error,
-      errBody.detail, errBody.request_id);
+    const failure = new ApiError('http', response.status, errBody.error, errBody.detail, errBody.request_id);
+    const retryAfter = response.headers?.get('Retry-After');
+    if (retryAfter && /^\d{1,6}$/.test(retryAfter)) failure.retryAfter = Number(retryAfter);
+    else if (Number.isInteger(data?.retry_after) && data.retry_after > 0 && data.retry_after <= 86400) failure.retryAfter = data.retry_after;
+    throw failure;
   }
   return data;
 }
@@ -569,4 +573,22 @@ export async function controlSession(sessionId, action, reasonCode, payload) {
 export async function getControlReceipt(commandId, options) {
   return parseControlReceipt(await request(
     API.supervisorReceipts + '/' + encodeURIComponent(commandId), options));
+}
+
+// Queue writes never fall back to /messages. Operation lookup is a read-only POST.
+const promptQueuePath = sessionId => API.sessions + '/' + encodeURIComponent(sessionId) + '/prompt-queue';
+export async function getPromptQueue(sessionId, options) {
+  return parsePromptQueueSnapshot(await request(promptQueuePath(sessionId), options));
+}
+export async function submitPromptQueue(sessionId, body, options = {}) {
+  return parsePromptQueueSubmission(await request(promptQueuePath(sessionId) + '/items', {...options, method:'POST',headers:JSON_HEADERS,body}));
+}
+export async function mutatePromptQueue(sessionId, body, options = {}) {
+  return parsePromptQueueMutation(await request(promptQueuePath(sessionId) + '/mutations', {...options,method:'POST',headers:JSON_HEADERS,body}));
+}
+export async function lookupPromptQueueOperation(sessionId, body, options = {}) {
+  return parsePromptQueueLookup(await request(promptQueuePath(sessionId) + '/operations/lookup', {...options,method:'POST',headers:JSON_HEADERS,body}));
+}
+export async function getPromptQueueHistory(sessionId, {before, signal} = {}) {
+  return parsePromptQueueHistory(await request(promptQueuePath(sessionId) + '/history' + queryString({limit:20,before}), {signal}));
 }

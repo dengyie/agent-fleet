@@ -16,6 +16,9 @@ def register_http(app, config, platform, sessions, control):
         # an accepted queue entry does not survive administrator revocation.
         provider_accounts.authorize = accounts.is_active_admin
 
+    prompt_queue = app.extensions['fleet']['services'].get('prompt_queue')
+    if prompt_queue is not None and accounts is not None:
+        prompt_queue.authorize = accounts.is_active_admin
     _register_blueprints(app, config, platform, sessions, control)
 
     # 每个请求在 transport 边界打上不透明 request_id（错误响应携带）
@@ -60,6 +63,9 @@ def _register_blueprints(app, config, platform, sessions, control):
 
         app.register_blueprint(session_bp)
         app.register_blueprint(session_v1_bp)
+        if config.prompt_queue_enabled:
+            from hub.http.prompt_queue_routes import bp as prompt_queue_bp
+            app.register_blueprint(prompt_queue_bp)
         from hub.http.continuation_result_routes import bp as continuation_result_bp
         app.register_blueprint(continuation_result_bp)
 

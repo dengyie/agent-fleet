@@ -166,6 +166,7 @@ class SessionService:
         self.supervisor = None
         self.adoptions = None
         self.account_admission = None
+        self.prompt_queue = None
 
     # -- write use case -----------------------------------------------------
 

@@ -144,6 +144,11 @@ class FleetConfig:
     # Retention horizon (days) for operational history: finished tasks and
     # their audit, execution windows, transcript audit and policy signals.
     history_retention_days: float = 90.0
+    # Persistent native prompt management and promotion are separate gates.
+    prompt_queue_enabled: bool = False
+    prompt_queue_dispatch_enabled: bool = False
+    prompt_queue_interval_s: float = 1.0
+    prompt_queue_batch_size: int = 32
     extra: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @classmethod
@@ -232,6 +237,10 @@ class FleetConfig:
         platform_artifact_transfer_enabled: bool = False,
         platform_artifact_transfer_max_bytes: int = 64 * 1024 * 1024,
         history_retention_days: float = 90.0,
+        prompt_queue_enabled: bool = False,
+        prompt_queue_dispatch_enabled: bool = False,
+        prompt_queue_interval_s: float = 1.0,
+        prompt_queue_batch_size: int = 32,
         **extra: Any,
     ) -> "FleetConfig":
         root = Path(root).expanduser()
@@ -347,7 +356,19 @@ class FleetConfig:
                 or any(not isinstance(arg, str) or not arg or len(arg) > 4096 or "\x00" in arg
                        for arg in platform_sandbox_launcher)):
             raise ValueError("platform_sandbox_launcher must be an argv list")
+        if prompt_queue_dispatch_enabled and not prompt_queue_enabled:
+            raise ValueError("prompt queue dispatch requires queue gate")
+        if (type(prompt_queue_batch_size) is not int or not 1 <= prompt_queue_batch_size <= 32
+                or isinstance(prompt_queue_interval_s, bool)):
+            raise ValueError("invalid prompt queue scheduler bounds")
+        queue_interval = float(prompt_queue_interval_s)
+        if not math.isfinite(queue_interval) or not 1.0 <= queue_interval <= 60.0:
+            raise ValueError("invalid prompt queue scheduler bounds")
         return cls(
+            prompt_queue_enabled=bool(prompt_queue_enabled),
+            prompt_queue_dispatch_enabled=bool(prompt_queue_dispatch_enabled),
+            prompt_queue_interval_s=queue_interval,
+            prompt_queue_batch_size=prompt_queue_batch_size,
             root=root,
             state_dir=state,
             hosts_file=Path(hosts_file).expanduser() if hosts_file is not None else root / "hosts.yaml",

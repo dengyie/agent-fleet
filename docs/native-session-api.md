@@ -55,6 +55,19 @@ failed migration rolls back additions and the version update. Provenance
 ordering uses Hub cursors so replayed older start metadata cannot revoke or
 invent newer evidence. This does not add another command queue or event store.
 
+The P0 durable prompt queue is implemented on the feature branch
+`codex/agent-workbench-prompt-queue` behind `prompt_queue_enabled` and
+`prompt_queue_dispatch_enabled` (both default to false). It shares the
+Supervisor command database and execution lane: saving an item is not a native
+turn, `accepted`/`appended` receipts do not prove completion, and only a
+command-bound v1 completion envelope can release the slot. The implementation
+adds encrypted bodies, CAS mutations, actor-scoped lookup, unknown barriers,
+and legacy direct compatibility for sessions with no queue participation
+record. Its currently verified node family is the explicit-account AGY ACP
+fixture; see the [P0 acceptance record](testing/prompt-queue-acceptance.md).
+There is no production deployment or real vendor pilot evidence for this
+branch.
+
 ## Ordinary message delivery
 
 `POST /api/sessions/<session_id>/messages` accepts an ordinary user turn:

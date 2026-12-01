@@ -83,6 +83,8 @@ def create_app(
         workflow_dependencies = dict(repositories)
         workflow_dependencies["task_repository"] = core.task_repository
         wire_workflows(app, config, workflow_dependencies)
+    from hub.composition.prompt_queue import wire_prompt_queue
+    wire_prompt_queue(app, config)
     register_http(app, config, platform, sessions, control)
     from hub.composition.assistant_management import wire_assistant_management
     wire_assistant_management(app, config, platform, sessions, core, control)
@@ -198,6 +200,11 @@ def start_background_jobs(
         stops["platform_worker"] = start_platform_worker(app)
     if fleet.get("services", {}).get("workflow_coordinator") is not None:
         stops["workflow_coordinator"] = start_platform_workflow_coordinator(app)
+    queue_dispatcher = fleet.get("services", {}).get("prompt_queue_dispatcher")
+    if queue_dispatcher is not None:
+        from hub.application.prompt_queue_dispatcher import start_prompt_queue_dispatcher
+        stops["prompt_queue"] = start_prompt_queue_dispatcher(queue_dispatcher,
+            interval_s=fleet_config.prompt_queue_interval_s)
     return stops
 
 

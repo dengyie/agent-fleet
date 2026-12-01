@@ -111,3 +111,14 @@ export function createTaskJournal(storage, key) {
     clear() { try { storage?.removeItem(key); } catch (_) {} },
   };
 }
+
+// Session and account binding are retained by this view-specific adapter.
+export function createPromptQueueService(api,sessionId) {
+  return {
+    read: options => api.getPromptQueue(sessionId,options),
+    submit:(body,options) => api.submitPromptQueue(sessionId,body,options),
+    mutate:(body,options) => api.mutatePromptQueue(sessionId,body,options),
+    lookup:(body,options) => api.lookupPromptQueueOperation(sessionId,body,options),
+    history:options => api.getPromptQueueHistory(sessionId,options),
+  };
+}
