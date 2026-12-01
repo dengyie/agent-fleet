@@ -101,6 +101,34 @@ try {
 """)
 
 
+@pytest.mark.parametrize('error_body', ['html', 'json'])
+def test_queue_http_retry_after_survives_edge_error_body(error_body):
+    node(r"""
+import assert from 'node:assert/strict';
+import {createPromptQueueController} from './frontend/assets/views/agent-chat/prompt-queue.js';
+globalThis.window={location:{href:'https://fleet.test/'},sessionStorage:{getItem(){return null;}}};
+const {platformRequest}=await import('./frontend/assets/api/client.js');
+const body=ERROR_BODY === 'html' ? '<html>Too many requests</html>' : JSON.stringify({ok:false,error:'rate_limited',detail:'Wait',request_id:null});
+globalThis.fetch=async()=>new Response(body,{status:429,headers:{'Retry-After':'60'}});
+await assert.rejects(platformRequest('/queue'),error=>error.status===429 && error.retryAfter===60,
+  'HTTP header must survive non-JSON edge response');
+const originalNow=Date.now,originalSetTimeout=globalThis.setTimeout,originalClearTimeout=globalThis.clearTimeout;
+let now=1000,reads=0,nextTimer=0;
+const timers=new Map();
+Date.now=()=>now;
+globalThis.setTimeout=(fn,delay)=>{const id=++nextTimer;timers.set(id,{fn,delay});return id;};
+globalThis.clearTimeout=id=>timers.delete(id);
+const queue=createPromptQueueController({sessionId:'s',interval:5,
+  service:{async read(){reads++;return platformRequest('/queue');}},
+  journal:{async read(){return {draft:'',operations:[]};}}});
+try {
+  await queue.mount({supported:true,available:true,schema_version:1});
+  assert.equal(reads,1);assert.equal([...timers.values()].at(-1).delay,60000);
+  now+=5000;await queue.refresh();assert.equal(reads,1,'edge limit cannot be retried at the default delay');
+} finally {queue.dispose();Date.now=originalNow;globalThis.setTimeout=originalSetTimeout;globalThis.clearTimeout=originalClearTimeout;}
+""".replace('ERROR_BODY', repr(error_body)))
+
+
 def test_queue_read_failures_back_off_with_cap_and_reset_after_success():
     node(r"""
 import assert from 'node:assert/strict';

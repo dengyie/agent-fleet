@@ -123,6 +123,13 @@ function boundedTimeout(timeoutMs) {
   return DEFAULT_TIMEOUT_MS;
 }
 
+function attachRetryAfter(failure, response, data) {
+  const retryAfter = response.headers?.get('Retry-After');
+  if (retryAfter && /^\d{1,6}$/.test(retryAfter)) failure.retryAfter = Number(retryAfter);
+  else if (Number.isInteger(data?.retry_after) && data.retry_after > 0 && data.retry_after <= 86400) failure.retryAfter = data.retry_after;
+  return failure;
+}
+
 function makeClientToken() {
   // 浏览器幂等值（防重复提交），不是凭据。secure context 用 crypto.randomUUID，
   // 其余环境退化为随机串。
@@ -220,8 +227,8 @@ async function request(path, options) {
       failure = new ApiError('timeout', 0, 'request_timeout',
         '请求超时，请稍后重试', null);
     } else if (!response.ok) {
-      failure = new ApiError('http', response.status, 'http_error',
-        '服务返回异常，请稍后重试', null);
+      failure = attachRetryAfter(new ApiError('http', response.status, 'http_error',
+        '服务返回异常，请稍后重试', null), response, null);
     } else {
       failure = new ApiError('parse', response.status, 'invalid_json', '响应不是合法 JSON', null);
     }
@@ -240,11 +247,7 @@ async function request(path, options) {
       errBody = { ok: false, error: 'http_error',
                   detail: '服务返回异常，请稍后重试', request_id: null };
     }
-    const failure = new ApiError('http', response.status, errBody.error, errBody.detail, errBody.request_id);
-    const retryAfter = response.headers?.get('Retry-After');
-    if (retryAfter && /^\d{1,6}$/.test(retryAfter)) failure.retryAfter = Number(retryAfter);
-    else if (Number.isInteger(data?.retry_after) && data.retry_after > 0 && data.retry_after <= 86400) failure.retryAfter = data.retry_after;
-    throw failure;
+    throw attachRetryAfter(new ApiError('http', response.status, errBody.error, errBody.detail, errBody.request_id), response, data);
   }
   return data;
 }
