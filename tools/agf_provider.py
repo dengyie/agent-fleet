@@ -43,11 +43,29 @@ def command_for(family, env):
     return [found, *command[1:]]
 
 
-def info(family):
+def info(family, *, timeout_s=8, zcode_command=None):
     # No config or credential file reads, and --version is the only probe.
     env = build_child_env()
     try:
-        command = command_for(family, env)
+        if family == 'zcode' and zcode_command is not None:
+            # The inventory may use the registered bundled ZCode launcher.
+            # Only this native two-argument recipe is eligible for --version;
+            # no arbitrary runner command or task argv is executed here.
+            if (not isinstance(zcode_command, (list, tuple)) or len(zcode_command) != 2
+                    or not all(isinstance(arg, str) for arg in zcode_command)):
+                raise ProviderActionError('provider_executable_missing')
+            executable, script = zcode_command
+            path = Path(script).expanduser()
+            if (executable.lower() not in {'node', 'node.exe'} or not path.is_absolute()
+                    or path.name != 'zcode.cjs' or path.parent.name != 'glm'
+                    or path.parent.parent.name.lower() != 'resources' or not path.is_file()):
+                raise ProviderActionError('provider_executable_missing')
+            found = shutil.which(executable, path=env.get('PATH'))
+            if not found:
+                raise ProviderActionError('provider_executable_missing')
+            command = [found, str(path)]
+        else:
+            command = command_for(family, env)
     except ProviderActionError as exc:
         return {'ok': False, 'agent_family': family, 'installed': False, 'error': exc.code}
     result = {'ok': True, 'agent_family': family, 'installed': True,
@@ -55,7 +73,7 @@ def info(family):
               'use': 'fleet_acp_task' if family == 'agy' else 'native_terminal'}
     try:
         completed = run_bounded([*command, '--version'], cwd=Path.home(), env=env,
-                                timeout_s=8, stdout_limit=513, stderr_limit=0)
+                                timeout_s=timeout_s, stdout_limit=513, stderr_limit=0)
         version = completed.stdout.decode('utf-8', 'strict').strip()
         if completed.returncode == 0 and len(completed.stdout) <= 512 and _VERSION.fullmatch(version):
             result['version'] = version
@@ -66,17 +84,17 @@ def info(family):
     return result
 
 
-def status(family):
+def status(family, *, timeout_s=10, details=False):
     if family not in _AUTH:
         raise ProviderActionError('provider_auth_unsupported')
     env = environment(family)
     command = command_for(family, env)
     try:
         completed = run_bounded([*command, *_AUTH[family]['status']], cwd=Path.home(), env=env,
-                                timeout_s=10, stdout_limit=8193, stderr_limit=8193)
+                                timeout_s=timeout_s, stdout_limit=8193, stderr_limit=8193)
     except subprocess.TimeoutExpired:
         raise ProviderActionError('provider_status_timeout') from None
-    state = 'unknown'
+    state, account = 'unknown', {}
     if len(completed.stdout) <= 8192 and len(completed.stderr) <= 8192:
         if family == 'claude_code':
             try:
@@ -84,6 +102,12 @@ def status(family):
                 if (isinstance(body, dict) and type(body.get('loggedIn')) is bool
                         and completed.returncode == (0 if body['loggedIn'] else 1)):
                     state = 'authenticated' if body['loggedIn'] else 'signed_out'
+                    if details and state == 'authenticated':
+                        for key in ('email', 'authMethod', 'apiProvider', 'subscriptionType'):
+                            value = body.get(key)
+                            if (isinstance(value, str) and 0 < len(value) <= 254
+                                    and not any(ord(c) < 32 or ord(c) == 127 for c in value)):
+                                account[key] = value
             except (ValueError, UnicodeError):
                 pass
         else:
@@ -92,10 +116,22 @@ def status(family):
             text = (completed.stdout + completed.stderr).decode('utf-8', 'replace').strip()
             if completed.returncode == 0 and text.startswith('Logged in using '):
                 state = 'authenticated'
+                if details:
+                    if text.startswith('Logged in using ChatGPT'):
+                        account['authMethod'] = 'chatgpt'
+                    elif text.startswith('Logged in using an API key'):
+                        account['authMethod'] = 'api_key'
             elif completed.returncode == 1 and text == 'Not logged in':
                 state = 'signed_out'
-    return {'ok': state == 'authenticated', 'command': 'status', 'agent_family': family,
-            'auth_state': state, 'provider_exit_code': completed.returncode}
+            elif completed.returncode == 0 and text.startswith('API key configured'):
+                # Codex 0.167 reports local key configuration separately from
+                # an authenticated session. This does not verify the endpoint.
+                state = 'configured'
+                if details:
+                    account['authMethod'] = 'api_key'
+    return {'ok': state in {'authenticated', 'configured'}, 'command': 'status', 'agent_family': family,
+            'auth_state': state, 'provider_exit_code': completed.returncode,
+            **({'account': account} if details and account else {})}
 
 
 def login(family, *, terminal, device_auth=False):

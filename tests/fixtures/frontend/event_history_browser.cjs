@@ -8,11 +8,18 @@ const [origin, conversation, state] = process.argv.slice(2);
     page.setDefaultTimeout(6000);
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
-    const finalPage = () => page.waitForResponse(response => {
-      const url = new URL(response.url());
-      return url.pathname.endsWith('/events') && url.searchParams.get('after') === '106' && response.status() === 200;
-    });
-    const loaded = finalPage();
+    const finalPage = (requiredHistoryReads = 1) => {
+      let historyReads = 0;
+      return page.waitForResponse(response => {
+        const url = new URL(response.url());
+        if (!url.pathname.endsWith('/events') || response.status() !== 200) return false;
+        if (url.searchParams.get('after') === '0') historyReads += 1;
+        return historyReads >= requiredHistoryReads && url.searchParams.get('after') === '106';
+      });
+    };
+    // A live empty poll can precede the final full history rebuild. Its
+    // terminal page only counts after the second after=0 history request.
+    const loaded = finalPage(state === 'running' ? 2 : 1);
     await page.goto(origin + '/conversation/' + conversation, {waitUntil: 'domcontentloaded'});
     await page.locator('[data-command-id="pagination-104"]').waitFor({state: 'attached'});
     if (state === 'running') {

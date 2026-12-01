@@ -11,7 +11,7 @@ macOS 上可执行的 Win32 故障替身测试不能替代真实 Windows ConPTY 
 ```sh
 PYTHONPATH=. python3 -m pytest \
   tests/test_agf_cli_contract.py tests/test_agf_posix_terminal.py \
-  tests/test_agf_auth.py tests/test_agf_multiuser.py tests/test_account_cli_login.py \
+  tests/test_agf_auth.py tests/test_agf_multiuser.py tests/test_agf_inventory.py tests/test_account_cli_login.py \
   tests/test_agf_windows_terminal.py tests/test_agf_windows_launcher.py tests/test_agf_launcher.py \
   tests/test_agf_supervisor.py tests/test_agf_control_recovery.py \
   tests/test_agf_packaging.py -q
@@ -22,6 +22,11 @@ PYTHONPATH=. python3 -m pytest \
 控制终端与信号、进程树清理、ConPTY 资源失败回收、精确原生绑定、终端 source 与消息分离、
 脱敏及溢出、离线/丢响应重放、原 checkpoint 事件去重、只读 doctor、跨实例停止所有权、
 签名消息/问题回答拒绝回执恢复、Hub operator 鉴权、v6→v7 原子迁移/损坏回滚和发布闭包。
+
+`test_agf_inventory.py` 使用实际 Python 替身进程验证五区块状态、本机 CLI 版本/认证、
+缺失/超时/未知区分、Windows batch 检出与拒绝执行、原生 AGY 目录仅作为发现证据、
+本机与目标节点的身份归属及密钥输出过滤。`test_provider_accounts.py` 额外覆盖成功登录
+超过 handoff TTL 后原命令仍为 ready、旧版本错误状态的精确恢复、后续登录不能改写旧失败。
 
 相关现有回归：
 

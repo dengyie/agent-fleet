@@ -10,6 +10,16 @@ from tools.agf_auth_store import AuthStore
 from tools.provider_accounts_cli import AccountCliError, ProviderAccountClient
 
 
+@pytest.fixture(autouse=True)
+def isolated_cli_inventory(monkeypatch):
+    from tools import agf_status
+    monkeypatch.setattr(agf_status, '_client_statuses', lambda *a: {
+        family: {'name': agf_status._DISPLAY_NAMES[family], 'installed': None,
+                 'login_state': 'unknown', 'scope': 'local_native'}
+        for family in agf_status._STATUS_FAMILIES
+    })
+
+
 def other_user(app):
     from hub.accounts.store import password_hash
     with app.extensions['accounts'].connect() as db:
