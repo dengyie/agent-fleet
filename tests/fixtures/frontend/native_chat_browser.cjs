@@ -328,7 +328,7 @@ const [origin, scenario, sid, taskId] = process.argv.slice(2);
           await page.reload(); await page.locator('.native-chat-view').waitFor();
         }
       } else {
-        if (scenario === 'agf-history-recovery' || scenario === 'agf-live-recovery') {
+        if (['agf-history-recovery','agf-live-recovery','agf-window-recovery'].includes(scenario)) {
           let metadataFailing = false, failedReads = 0;
           const historyCursors = [];
           await page.route('**/api/sessions/' + sid, route => metadataFailing
@@ -341,7 +341,33 @@ const [origin, scenario, sid, taskId] = process.argv.slice(2);
           });
           await page.goto(origin + '/session/' + sid + '?view=chat');
           await page.locator('.native-capture-notice').filter({hasText:'本机交互终端'}).waitFor();
-          if (scenario === 'agf-history-recovery') {
+          if (scenario === 'agf-window-recovery') {
+            const older = page.getByRole('button',{name:'加载更早记录',exact:true});
+            // Load a full retained window, then let an outage's readable page
+            // displace old records. Those discarded rows must stay reloadable.
+            let count = await page.locator('.native-terminal-record').count();
+            while (count < 500) {
+              await older.click();
+              count += 100;
+              await page.waitForFunction(expected=>document.querySelectorAll('.native-terminal-record').length===expected,count);
+            }
+            const retained = page.locator('.native-terminal-record').filter({hasText:'HISTORY_RECORD_150'});
+            await retained.waitFor(); metadataFailing = true;
+            const response = await page.request.post(origin + '/_fixture/native-event');
+            assert.deepEqual((await response.json()).rejected,[]);
+            await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+            await page.locator('.native-chat-notice .err').waitFor();
+            assert.equal(await retained.count(),0,'the bounded live window actually discarded this old record');
+            metadataFailing = false;
+            await page.getByRole('button',{name:'重新连接',exact:true}).click();
+            await page.waitForFunction(()=>!document.querySelector('.native-chat-notice .err'));
+            // Mobile may have one additional retained batch from desktop.
+            for (let n=0;n<3 && !await retained.count();n++) {
+              await older.click();
+              await page.waitForFunction(()=>!document.querySelector('.native-thread > button:not([hidden])')?.disabled);
+            }
+            await retained.waitFor();
+          } else if (scenario === 'agf-history-recovery') {
             const older = page.getByRole('button',{name:'加载更早记录',exact:true});
             await older.waitFor(); metadataFailing = true;
             await older.click();

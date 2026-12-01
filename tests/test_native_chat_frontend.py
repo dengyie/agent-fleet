@@ -200,7 +200,7 @@ assert.equal(maximum, 1); assert.equal(reads, 2); assert.equal(publications, 1, 
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize('scenario', ['read-send', 'lost-response', 'reload-recovery', 'directory', 'directory-pagination', 'directory-lifetime', 'directory-capability-backfill', 'directory-continuation-state', 'directory-failure-state', 'directory-deep-link', 'directory-more-failure', 'directory-stale-filter', 'history-pagination', 'revoked', 'question-draft', 'missing-targets', 'create', 'task-recovery', 'long-message', 'snapshot-revision', 'receipt-failure', 'delivery-disclosure', 'refresh-targets', 'source-record', 'native-metadata', 'directory-metadata', 'local-profile', 'stale-authority', 'target-links', 'control-confirmation', 'profile-revocation', 'offline-target', 'results', 'result-file-concurrency', 'task-results-binding', 'continuation-results', 'zcode-desktop-tools', 'native-stream-interruption', 'cleanup-receipt', 'agf-terminal', 'agf-history-recovery', 'agf-live-recovery', 'launch-guide'])
+@pytest.mark.parametrize('scenario', ['read-send', 'lost-response', 'reload-recovery', 'directory', 'directory-pagination', 'directory-lifetime', 'directory-capability-backfill', 'directory-continuation-state', 'directory-failure-state', 'directory-deep-link', 'directory-more-failure', 'directory-stale-filter', 'history-pagination', 'revoked', 'question-draft', 'missing-targets', 'create', 'task-recovery', 'long-message', 'snapshot-revision', 'receipt-failure', 'delivery-disclosure', 'refresh-targets', 'source-record', 'native-metadata', 'directory-metadata', 'local-profile', 'stale-authority', 'target-links', 'control-confirmation', 'profile-revocation', 'offline-target', 'results', 'result-file-concurrency', 'task-results-binding', 'continuation-results', 'zcode-desktop-tools', 'native-stream-interruption', 'cleanup-receipt', 'agf-terminal', 'agf-history-recovery', 'agf-live-recovery', 'agf-window-recovery', 'launch-guide'])
 def test_native_chat_browser(tmp_path, scenario):
     if not os.environ.get('FLEET_PLAYWRIGHT_MODULE'):
         pytest.skip('Set FLEET_PLAYWRIGHT_MODULE for native web acceptance')
@@ -291,8 +291,8 @@ def test_native_chat_browser(tmp_path, scenario):
         source = event(7, 'source_record', {'text':'TERMINAL_RECORD_LITERAL <script>not markup</script>\n'})
         source.update(session_id=row.session_id, event_id='agf-terminal-output')
         assert services['sessions'].ingest_events([metadata, source])['rejected'] == []
-    if scenario == 'agf-history-recovery':
-        for index in range(205):
+    if scenario in {'agf-history-recovery', 'agf-window-recovery'}:
+        for index in range(600 if scenario == 'agf-window-recovery' else 205):
             item = event(index + 8, 'source_record', {'text':f'HISTORY_RECORD_{index:03}'})
             item.update(session_id=row.session_id, event_id=f'history_source_{index}')
             assert services['sessions'].ingest_events([item])['rejected'] == []
@@ -331,14 +331,15 @@ def test_native_chat_browser(tmp_path, scenario):
     @app.post('/_fixture/native-event')
     def native_event():
         nonlocal snapshot_sequence, stream_generation
-        if scenario == 'agf-live-recovery':
-            # More than one page behind the live checkpoint, with terminal data
-            # interleaved among canonical messages. Reuse the batch on mobile.
+        if scenario in {'agf-live-recovery', 'agf-window-recovery'}:
+            # Add a distinct backlog on each viewport pass, using bounded
+            # protocol batches and interleaved terminal/canonical records.
             stream_generation += 1
             items = []
-            for index in range(151):
-                kind = 'source_record' if index == 1 else 'assistant_message'
-                item = event(index + 8 + 151 * (stream_generation - 1), kind,
+            count = 100 if scenario == 'agf-window-recovery' else 151
+            for index in range(count):
+                kind = 'source_record' if index == 1 and scenario == 'agf-live-recovery' else 'assistant_message'
+                item = event(index + (608 if scenario == 'agf-window-recovery' else 8) + count * (stream_generation - 1), kind,
                     {'text':f'BACKLOG_{stream_generation}_{index:03}', 'is_complete':True})
                 item.update(session_id=row.session_id, event_id=f'backlog_{stream_generation}_{index}')
                 items.append(item)
