@@ -97,8 +97,13 @@
 .native-chat-view .assistant-composer { box-shadow: 0 10px 30px rgb(24 32 24 / 8%); }
 
 @media (max-width: 767px) {
+  .native-directory-heading { flex-direction: row; gap: 12px; }
+  .native-directory-heading > div { min-width: 0; }
+  .native-directory-heading h1 { font-size: 19px; }
+  .native-directory-heading > a { flex: none; font-size: 11px; padding-inline: 10px; }
   .native-directory-overview { margin-bottom: 16px; padding: 12px; border-radius: 12px; }
-  .native-directory-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .native-directory-summary { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .native-directory-metric { padding: 10px 8px; }
   .native-directory-metric strong { font-size: 18px; }
   .native-directory-machine strong { max-width: 130px; }
   .native-chat-view .assistant-heading { min-height: 58px; }

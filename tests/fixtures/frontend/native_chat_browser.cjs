@@ -6,7 +6,7 @@ const [origin, scenario, sid, taskId] = process.argv.slice(2);
   const browser = await chromium.launch({channel:process.env.FLEET_BROWSER_CHANNEL || 'chrome', headless:true});
   fs.mkdirSync('/tmp/fleet-native-web', {recursive:true});
   try {
-    for (const width of [1440,390]) {
+    for (const width of scenario === 'directory-inbox' ? [1440,390,320] : [1440,390]) {
       const page = await browser.newPage({viewport:{width,height:1000}});
       if (['local-profile','control-confirmation','directory-continuation-state','directory-failure-state','directory-deep-link','directory-inbox'].includes(scenario)) await page.addInitScript(theme => localStorage.setItem('agent-fleet-theme',theme),width === 390 ? 'dark' : 'light');
       page.setDefaultTimeout(9000);
