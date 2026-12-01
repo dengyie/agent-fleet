@@ -43,6 +43,7 @@ from hub.domain.session_ports import (
 from hub.domain.interaction import normalize_answer, validate_answer_ids
 from hub.domain.session_access import AdoptionAccess, project_session_access
 from hub.application.adoption_service import AdoptionServiceError
+from hub.application.errors import ApplicationError
 from fleet_core.session.redact import Redactor
 from fleet_core.control import canonical_json_bytes, validated_control_payload
 
@@ -164,6 +165,7 @@ class SessionService:
         self.search_service = search_service
         self.supervisor = None
         self.adoptions = None
+        self.account_admission = None
 
     # -- write use case -----------------------------------------------------
 
@@ -718,6 +720,8 @@ class SessionService:
             raise SessionServiceError("feature_unavailable")
         session = self.get_session(session_id)['session']
         self._check_action(session, action)
+        if action in {'append_user_turn', 'answer_native_request'}:
+            self._check_personal_account(session, actor)
         if action == 'configure_model' and (not isinstance(payload, dict) or payload.get('owner_id') != actor):
             raise SessionServiceError('session_action_unavailable')
         if session.get('adoption_status'):
@@ -736,6 +740,20 @@ class SessionService:
         command = self.supervisor.enqueue(session['machine_id'], session_id,
             session.get('attempt_id'), action, reason_code, **kwargs)
         return {'session_id': session_id, 'command_id': command['command_id'], 'status': 'pending'}
+
+    def _check_personal_account(self, session, actor):
+        if session.get('agent_family') != 'agy':
+            return
+        if self.account_admission is None:
+            raise SessionServiceError('native_session_unbound')
+        try:
+            self.account_admission(session, actor)
+        except ApplicationError as exc:
+            # Only the bounded application code crosses this boundary. Never
+            # propagate task instructions, account identifiers or store paths.
+            error = SessionServiceError(exc.code)
+            error.status = exc.status
+            raise error from None
 
     def answer_interaction(self, session_id: str, data: Mapping, *, actor: str = '') -> dict:
         """Reserve one answer; native requests use their own fixed signed action."""
@@ -763,6 +781,7 @@ class SessionService:
             action = 'answer_native_request' if native else 'append_user_turn'
             self._check_action(session, action)
             answer, text = normalize_answer(question, data)
+            self._check_personal_account(session, actor)
             if native:
                 if len(answer['selected']) != 1 or answer['text']:
                     raise ValueError('invalid_interaction_answer')

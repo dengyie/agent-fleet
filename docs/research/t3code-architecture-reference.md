@@ -58,6 +58,20 @@ provider account inventory 在复核时均为空，所以没有线上账号数�
 更新的上游小文本源码和 SHA-256 清单保存在本机研究缓存
 `~/.cache/agent-fleet/research/t3code-20261129/`，没有把上游代码加入运行时依赖。
 
+### 2026-12-01 Personal ACP boundary review
+
+再次核验上述固定 commit 的 guide、auth support、driver、auth 和 V2 adapter 五个
+缓存源码的 SHA-256，均与下载清单一致。执行仍为官方 `agy acp`，登录仍为原生
+`--login` / `oauth-personal`，每个实例显式绑定独立目录并清理 ambient Google
+认证环境。T3 的多实例是个人账号选择方式；本项目不据此提供共享账号池、自动轮换
+或下游模型 API。上游支持多 thread，不能把“单人使用”误述为 T3 只允许一个进程。
+
+本次 Fleet 权限复核发现：新任务检查账号所有者，但旧会话追加/审批沿用 Fleet
+管理员通用控制权限。新增真实 HTTP/SQLite 失败测试重现跨管理员追加、审批以及
+停用后继续发送。修复在应用服务按原 Runner task/attempt 重新校验个人所有权与账号
+可用性，覆盖网页和助手入口；在问题预约前拒绝，保留管理停止和普通消息原回执恢复。
+这是 Fleet 多管理员拓扑自身需要的授权边界，不复制 T3 的控制面或身份。
+
 | 关注点 | T3 Code | agent-fleet | 结论 |
 |---|---|---|---|
 | 执行归属 | Provider 进程、工作区、Git、terminal、checkpoint 在拥有工作区的 T3 server 环境。Web、Desktop、Mobile 是连到该环境的客户端。 | Hub 负责授权、目录、排队与持久回执；VM/电脑节点主动 poll 已签名命令，启动本机 Agent 并把脱敏的事件与结果回传。浏览器只用公开 HTTP。 | 两边都坚持执行环境拥有文件和凭据；Fleet 由节点出站拉取命令、回传数据的拓扑是安全边界，不能替换成 Hub 直接 SSH/远程文件访问。 |
