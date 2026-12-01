@@ -10,7 +10,7 @@
 
 ## Global Constraints
 
-- 计划基线为当前 `origin/main=08c4afc188888d603915c360111482c12c0d17b3`；每个执行任务开始前重新核对 main、PR169 状态和对应文件接点。
+- 计划基线为当前 `origin/main=c3c31943ca6cdf4e804333d4716fb11f185f1fc8`；每个执行任务开始前重新核对 main、已合入 PR169/171/172 状态和对应文件接点。
 - 只在功能分支或独立 worktree 执行；主工作树受保护。所有文件 UTF-8、无 BOM。
 - W1–W5 是五个独立 gate；默认 `workbench_enabled=false`、`workbench_migrations_enabled=false`，关闭时不注册新 route、不启动 worker、不打开新 store，也不改变旧 API。
 - 不创建第二个全局数据库：W1 使用现有 `platform.db` 与 `session_db`，W2 使用现有 `task_db`（默认 `root/state/fleet.db`），W3 使用现有 `platform.db`，W4 只使用浏览器 IndexedDB，W5 使用现有 `platform.db` 的 Muse projection 与现有 `MuseService`。
@@ -22,7 +22,7 @@
 - pending operation 只恢复原操作的 lookup；刷新、恢复、点击和离线回收都不能自动 POST 业务操作。没有稳定 authenticated account id 的 token/edge 模式只能 memory-only。
 - W1 首屏验收使用 5000 条 mixed directory fixture，单次首屏最多读取/返回 50 条，不扫描 transcript；W4 单窗最多保留 500 条 visible events、最多 4 窗格。
 - 每个 gate 必须提供 feature-off 回归、迁移失败回滚、权限隔离、性能边界和可执行 rollback；没有真实引擎/真实浏览器设备证据的能力保持 `unsupported`。
-- PR169（当前 open head `d89d5b5dcfd646a624bad8262fee9c68369bafeb`）只改善已经载入 rows 的 session overview/chip 样式；不能声称它提供 typed backend aggregation、profile、inbox、draft 或 pane persistence。若 PR169 合入，W1/W4 只整合现有统计，不重复实现或称为全局统计。
+- PR169 已合入当前 main（`70095cd` 及后续 `e0b8da3`、`c3c3194`）；它只改善已经载入 rows 的 session overview/chip 样式，不能声称提供 typed backend aggregation、profile、inbox、draft 或 pane persistence。W1/W4 只能整合现有 loaded-row 统计，不重复实现或称为全局统计。
 
 ## 参考结论与边界
 
@@ -49,7 +49,7 @@
 | workflow routes | unchanged admin/operator boundary, acceptance invalidation and `delivery_digest` | `tests/test_workflow_http.py`, `tests/test_workflow_coordinator.py` |
 | Muse routes | unchanged `account_id` + `connection_revision` contract and approval/send/cancel fences | existing Muse route/service tests plus W5 regression |
 | frontend identity/reader lifecycle | reuse `app.js` `identityLifetime`, abort generation, single reader and route suspend/resume | `tests/test_frontend_contracts.py` and W4 browser fixture |
-| PR169 overview | merge existing loaded-row overview/chips when available; never treat it as global aggregation | PR169 integration assertion in W4 fixture |
+| PR169 overview | reuse the merged loaded-row overview/chips when available; never treat it as global aggregation | PR169 integration assertion in W4 fixture |
 
 ## Persistent storage and migration plan
 
@@ -86,7 +86,7 @@ W1 只交付 typed source adapters、stable directory 和受限首屏查询；�
 - Modify: `hub/composition/routes.py`, `hub/composition/extensions.py`, `hub/composition/app_config.py`, `hub/config.py`
 - Modify: `hub/accounts/http.py` to allow the `workbench` blueprint for ordinary users only when the service has returned an owner-scoped platform/Muse surface; do not add native/workflow permissions
 - Modify: `frontend/assets/api/client.js`, `frontend/assets/api/contracts.js`, `frontend/assets/app.js`, `frontend/assets/shell/navigation.js`, `hub/http/pages.py`
-- Modify: `frontend/assets/views/sessions.js` only after PR169 is merged, to reuse its loaded-row overview
+- Modify: `frontend/assets/views/sessions.js` only if W1/W4 needs additional integration with the merged loaded-row overview; do not duplicate the existing chips
 
 **Interfaces:**
 
@@ -332,7 +332,7 @@ Routes are `GET /api/workbench/inbox?limit=1..100&cursor=<opaque>` and `POST /ap
 - Create: `tests/fixtures/frontend/workbench_browser.cjs`
 - Create: `tests/test_workbench_frontend.py`
 - Modify: `frontend/assets/api/client.js`, `frontend/assets/api/contracts.js`, `frontend/assets/app.js`, `frontend/assets/shell/navigation.js`, `frontend/assets/routes.js`, `frontend/assets/views/conversation-target.js`, `hub/http/pages.py`
-- Modify: `frontend/assets/views/sessions.js` only to integrate PR169 loaded-row overview without duplicating global stats
+- Modify: `frontend/assets/views/sessions.js` only to integrate the merged PR169 loaded-row overview without duplicating global stats
 
 **Interfaces:**
 
@@ -366,7 +366,7 @@ IndexedDB database is `fleet-workbench-v1` with stores `drafts`, `pending_operat
 - [ ] **Step 6: Implement four independent panes.** Each pane owns its typed ref, draft, transport cursor, read position, event buffer and focus. The active pane uses the existing live reader rate; background panes use summary/slow wake. Closing a pane only removes its layout entry and never calls cancel/stop. Mobile uses one active pane while preserving layout refs for return.
 - [ ] **Step 7: Bound event and scroll state.** Keep transport cursor separate from user read position; cap visible events at 500 per pane; load older history only from the source cursor with bounded pages. Reuse `app.js` suspend/resume, `identityLifetime`, and abort generation. Persist scroll/read positions by typed ref and account scope; never merge histories by display name.
 - [ ] **Step 8: Apply the UI component gate and accessibility checks.** Before custom markup, run the awesome-ui-kit lookup required by the UI skill and record the selected existing ChatPromptInput/pane/timeline primitives in the implementation PR. The fixture must cover keyboard navigation, focus restoration, screen-reader labels, 1440px and 390px layouts, and no horizontal overflow. This is a lookup/reuse requirement, not permission to copy tarobird code.
-- [ ] **Step 9: Add end-to-end browser fixture.** `tests/fixtures/frontend/workbench_browser.cjs` must simulate platform/native cards, four panes, independent input/drafts/scroll, refresh/navigation/back, offline draft recovery, account switch, stale response, close-without-cancel, draft quota, pending lookup with zero POST count, a ten-minute four-pane stream with bounded DOM/event memory, and PR169 overview integration when its assets are present.
+- [ ] **Step 9: Add end-to-end browser fixture.** `tests/fixtures/frontend/workbench_browser.cjs` must simulate platform/native cards, four panes, independent input/drafts/scroll, refresh/navigation/back, offline draft recovery, account switch, stale response, close-without-cancel, draft quota, pending lookup with zero POST count, a ten-minute four-pane stream with bounded DOM/event memory, and integration with the already-merged PR169 overview assets.
 - [ ] **Step 10: Verify frontend and old navigation.** Run:
 
   ```sh
