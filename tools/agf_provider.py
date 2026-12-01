@@ -56,7 +56,7 @@ def info(family, *, timeout_s=8, zcode_command=None):
                 raise ProviderActionError('provider_executable_missing')
             executable, script = zcode_command
             path = Path(script).expanduser()
-            if (Path(executable).name.lower() not in {'node', 'node.exe'} or not path.is_absolute()
+            if (executable.lower() not in {'node', 'node.exe'} or not path.is_absolute()
                     or path.name != 'zcode.cjs' or path.parent.name != 'glm'
                     or path.parent.parent.name.lower() != 'resources' or not path.is_file()):
                 raise ProviderActionError('provider_executable_missing')

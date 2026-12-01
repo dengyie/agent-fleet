@@ -191,6 +191,19 @@ def test_status_never_executes_unreviewed_runner_recipe(monkeypatch, recipe):
     assert value['installed'] is False
 
 
+@pytest.mark.parametrize('executable', ['absolute', 'relative', 'windows', 'posix_backslash'])
+def test_status_rejects_path_qualified_node_recipe(tmp_path, monkeypatch, executable):
+    script = tmp_path / 'resources/glm/zcode.cjs'
+    script.parent.mkdir(parents=True)
+    script.write_text('DO_NOT_EXECUTE', encoding='utf-8')
+    launcher = {'absolute': str(tmp_path / 'node'), 'relative': 'bin/node',
+                'windows': r'C:\untrusted\node.exe', 'posix_backslash': r'bin\node'}[executable]
+    monkeypatch.setattr(provider.shutil, 'which', lambda value, **kw: sys.executable)
+    monkeypatch.setattr(provider, 'run_bounded', lambda *a, **kw: pytest.fail('path-qualified command executed'))
+    value = provider.info('zcode', zcode_command=[launcher, str(script)])
+    assert value['installed'] is False
+
+
 def test_agy_public_account_error_is_allowlisted():
     row = {'account_id': 'pa_' + 'a' * 32, 'machine': 'local', 'name': 'old',
            'provider': 'agy', 'state': 'failed', 'enabled': True, 'error': 'login_expired',
