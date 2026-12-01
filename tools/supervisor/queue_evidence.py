@@ -97,11 +97,15 @@ def prove_binding(cfg: Any, task: Mapping[str, Any], manifest: Any,
         account_index = options.index("--account-id") if "--account-id" in options else -1
         owner_index = options.index("--account-owner") if "--account-owner" in options else -1
         root_index = options.index("--account-root") if "--account-root" in options else -1
-        if min(account_index, owner_index, root_index) < 0 or account_index + 1 >= len(options) or owner_index + 1 >= len(options) or root_index + 1 >= len(options):
+        generation_index = options.index('--account-generation') if '--account-generation' in options else -1
+        if (min(account_index, owner_index, root_index, generation_index) < 0
+                or any(index + 1 >= len(options) for index in
+                    (account_index, owner_index, root_index, generation_index))):
             return None
         recipe_account, owner = options[account_index + 1], options[owner_index + 1]
         account_root = options[root_index + 1]
-        if (any(options.count(x) != 1 for x in ("--account-id", "--account-owner", "--account-root"))
+        if (any(options.count(x) != 1 for x in
+                    ("--account-id", "--account-owner", "--account-root", '--account-generation'))
                 or not options or Path(options[0]).resolve() != Path(__file__).resolve().parents[1] / "providers" / "agy_worker.py"
                 or Path(account_root).resolve() != (Path(cfg.supervisor_manifest_dir) / "provider-accounts").resolve()
                 or recipe_account != account or not _valid_hex(owner) or not os.path.isabs(account_root)):
@@ -112,7 +116,8 @@ def prove_binding(cfg: Any, task: Mapping[str, Any], manifest: Any,
         if state.get("account_id") not in (None, account) or state.get("owner_digest") != owner:
             return None
         generation = state.get("generation")
-        if type(generation) is not int or generation < 1:
+        if (type(generation) is not int or generation < 1
+                or options[generation_index + 1] != str(generation)):
             return None
         project_name = task.get("project")
         projects = getattr(cfg, "projects", {})

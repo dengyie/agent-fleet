@@ -21,23 +21,24 @@ import time
 from cryptography.exceptions import InvalidTag
 
 from fleet_core.prompt_queue import (
-    ACTIVE_STATES, ACTOR_CAPACITY, BODY_RETENTION_S, GLOBAL_CAPACITY, ITEM_TTL_S, MUTABLE_STATES,
-    RATE_LIMIT, RATE_WINDOW_S, SESSION_CAPACITY, QueueError, QueueMutation,
-    QueueSubmission, canonical_bytes, content_digest, mutation_digest,
+    ACTOR_CAPACITY, BODY_RETENTION_S, GLOBAL_CAPACITY, ITEM_TTL_S, MUTABLE_STATES,
+    RATE_LIMIT, RATE_WINDOW_S, SESSION_CAPACITY, QueueError, canonical_bytes, content_digest, mutation_digest,
     parse_mutation, parse_submission, token_digest, validate_token,
 )
 from fleet_core.result_files import redact_content
 from fleet_core.session.crypto import AeadBox
-from hub.domain.prompt_queue import CompletionEvidence, QueueScope
+from hub.application.prompt_queue_telemetry import PromptQueueTelemetry, record
+from hub.domain.prompt_queue import QueueScope
 from hub.infrastructure import prompt_queue_schema as schema
 
 
 class PromptQueueRepository:
-    def __init__(self, db_path: Path, *, key: bytes | None, clock=time.time):
+    def __init__(self, db_path: Path, *, key: bytes | None, clock=time.time, telemetry=None):
         self.db_path = Path(db_path)
         self._box = AeadBox(key) if isinstance(key, bytes) and len(key) == 32 else None
         self._cursor_key = hashlib.sha256(b'prompt-queue-cursor-v1\0'+key).digest() if self._box else None
         self._clock = clock
+        self.telemetry = telemetry if telemetry is not None else PromptQueueTelemetry()
 
     def _now(self):
         now = float(self._clock())
@@ -164,7 +165,7 @@ class PromptQueueRepository:
         actions = []
         if controls and row['state'] in MUTABLE_STATES:
             actions.append('cancel')
-            if row['operator_id'] == scope.actor:
+            if scope.can_enqueue and row['operator_id'] == scope.actor:
                 if row['state'] in {'pending', 'paused'}:
                     actions.extend(['edit', 'move', 'pause' if row['state'] == 'pending' else 'resume'])
         text, reason = None, row['reason_code']
@@ -194,8 +195,9 @@ class PromptQueueRepository:
         barrier = barrier or (active['state'] if active else '') or (rows[0]['reason_code'] or rows[0]['state'] if rows and rows[0]['state'] in {'paused', 'blocked'} else '') or scope.reason_code
         return {'schema_version': 1, 'session_id': scope.session_id,
                 'revision': str(lane['revision']) if lane else '1',
-                'capabilities': {'enqueue': scope.can_enqueue, **{key: bool(control) for key in ('edit','move','cancel','pause','resume')},
-                                 'acknowledge_failure': bool(control and lane and lane['barrier_code']=='review_required' and active is None)},
+                'capabilities': {'enqueue': scope.can_enqueue, 'cancel': bool(control),
+                                 **{key: bool(control and scope.can_enqueue) for key in ('edit','move','pause','resume')},
+                                 'acknowledge_failure': bool(control and scope.can_enqueue and lane and lane['barrier_code']=='review_required' and active is None)},
                 'barrier': {'code': barrier, 'command_id': lane['barrier_command_id'] if lane else None},
                 'active': self._dto(active, scope) if active else None,
                 'items': [self._dto(row, scope) for row in rows]}
@@ -280,7 +282,9 @@ class PromptQueueRepository:
                         or old['initial_content_digest'] != content_digest(submission.text)):
                     raise QueueError('idempotency_conflict', 409)
                 lane = self._lane(conn, scope)
-                return {'item': self._dto(old, scope), 'revision': str(lane['revision']), 'replayed': True}
+                result = {'item': self._dto(old, scope), 'revision': str(lane['revision']), 'replayed': True}
+                record(self.telemetry, 'increment', 'recovered_operation')
+                return result
             self._enqueueable(scope)
             lane = self._lane(conn, scope, create=True)
             if lane['target_digest'] != scope.target_digest:
@@ -319,8 +323,11 @@ class PromptQueueRepository:
         receipt = self._receipt(row, request_id)
         if row['outcome'] == 'rejected':
             retry = max(1, math.ceil((int(row['created_s'])//RATE_WINDOW_S+1)*RATE_WINDOW_S-self._now())) if row['error_code']=='queue_rate_limited' else None
+            record(self.telemetry, 'increment', 'recovered_operation')
             raise QueueError(row['error_code'], row['http_status'], receipt=receipt,retry_after=retry)
-        return {'receipt': receipt, 'snapshot': self._snapshot(conn, scope)}
+        result = {'receipt': receipt, 'snapshot': self._snapshot(conn, scope)}
+        record(self.telemetry, 'increment', 'recovered_operation')
+        return result
 
     def mutate(self, scope, mutation):
         self._readable(scope)
@@ -336,6 +343,8 @@ class PromptQueueRepository:
                     raise QueueError('idempotency_conflict', 409)
                 return self._mutation_replay(conn, scope, old, mutation.request_id)
             self._controllable(scope)
+            if mutation.action['type'] == 'acknowledge_failure':
+                self._enqueueable(scope)
             lane = self._lane(conn, scope, create=True)
             action = mutation.action
             item = None
@@ -417,6 +426,8 @@ class PromptQueueRepository:
             else:
                 result = {'receipt': receipt, 'snapshot': self._snapshot(conn, scope)}
         if error:
+            if error.code == 'queue_changed':
+                record(self.telemetry, 'increment', 'mutation_conflict')
             raise error
         return result
 
@@ -503,6 +514,34 @@ class PromptQueueRepository:
             raise QueueError('invalid_queue_action', 400)
         with self._transaction() as conn:
             return [r[0] for r in conn.execute(f'SELECT DISTINCT session_id FROM prompt_queue_items WHERE state IN ({schema.MUTABLE},{schema.ACTIVE}) AND session_id>? ORDER BY session_id LIMIT ?', (after or '',limit))]
+
+    def telemetry_gauges(self, *, limit=GLOBAL_CAPACITY):
+        """Read at most two fixed index windows, without bodies or identities.
+
+        Existing indexes order by session/position, not age. Take a bounded
+        window in that order and compute the age only when the whole mutable
+        set was observed. LIMIT does not hide an unbounded SQL sort or COUNT.
+        Unknowns are counted from a bounded active-index window, so a large
+        number of non-unknown active items cannot cause an unbounded scan.
+        """
+        if type(limit) is not int or not 1 <= limit <= GLOBAL_CAPACITY:
+            raise ValueError('invalid queue gauge limit')
+        now = self._now()
+        with self._transaction() as conn:
+            pending = conn.execute(
+                f'SELECT created_s FROM prompt_queue_items INDEXED BY idx_prompt_queue_pending '
+                f'WHERE state IN ({schema.MUTABLE}) ORDER BY session_id,position,item_id LIMIT ?',
+                (limit + 1,)).fetchall()
+            active = conn.execute(
+                f'SELECT state FROM prompt_queue_items INDEXED BY uq_prompt_queue_active '
+                f'WHERE state IN ({schema.ACTIVE}) ORDER BY session_id LIMIT ?',
+                (limit + 1,)).fetchall()
+        pending_complete, active_complete = len(pending) <= limit, len(active) <= limit
+        return {'pending_count': len(pending) if pending_complete else None,
+                'oldest_pending_age': (max(0.0, now - min(row['created_s'] for row in pending))
+                                       if pending_complete and pending else 0.0 if pending_complete else None),
+                'unknown_count': sum(row['state'] == 'unknown' for row in active) if active_complete else None,
+                'gauges_complete': pending_complete and active_complete}
 
     def _binding(self, session_id, states):
         with self._transaction() as conn:
@@ -593,6 +632,15 @@ class PromptQueueRepository:
                 self._event(conn, scope, head, 'blocked', 'queue_body_unavailable')
                 return None
             from hub.application.supervisor_service import SupervisorServiceError
+            # Only an existing durable command plus a different durable result
+            # proves a duplicate. Ordinary idempotent reuse must remain zero.
+            existing_command_id = None
+            try:
+                existing = conn.execute('SELECT command_id FROM supervisor_commands WHERE idempotency_key=?',
+                                        ('prompt-queue:' + head['item_id'],)).fetchone()
+                existing_command_id = existing['command_id'] if existing else None
+            except Exception:
+                pass  # An observational probe cannot gate native issuance.
             try:
                 wire = enqueue(conn, scope, text, head['item_id'])
             except SupervisorServiceError as exc:
@@ -616,4 +664,21 @@ class PromptQueueRepository:
             conn.execute("UPDATE prompt_queue_items SET state='committed',command_id=?,reason_code='',updated_s=? WHERE item_id=?", (command_id, self._now(), head['item_id']))
             self._event(conn, scope, head, 'committed')
             updated = conn.execute('SELECT * FROM prompt_queue_items WHERE item_id=?', (head['item_id'],)).fetchone()
-            return {'item_id': head['item_id'], 'command_id': command_id, 'item': self._dto(updated, scope)}
+            result = {'item_id': head['item_id'], 'command_id': command_id, 'item': self._dto(updated, scope)}
+            created_s = head['created_s']
+            duplicate = False
+            if existing_command_id is not None and existing_command_id != command_id:
+                try:
+                    duplicate = conn.execute('SELECT 1 FROM supervisor_commands WHERE command_id=?',
+                                             (existing_command_id,)).fetchone() is not None
+                except Exception:
+                    pass
+        # The surrounding queue/command transaction has committed. Rollback,
+        # including a failure after Supervisor insertion, contributes nothing.
+        try:
+            record(self.telemetry, 'promoted', max(0.0, self._now() - created_s))
+        except Exception:
+            pass
+        if duplicate:
+            record(self.telemetry, 'increment', 'duplicate_command_created')
+        return result

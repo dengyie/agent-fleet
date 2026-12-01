@@ -32,7 +32,7 @@ def binding_fixture(tmp_path):
         'resume_options': [str(Path('tools/providers/agy_worker.py').resolve()),
             '--vendor-command', '["agy","acp"]', '--account-root',
             str(cfg.supervisor_manifest_dir / 'provider-accounts'), '--account-id', account,
-            '--account-owner', owner], 'model_config': None}
+            '--account-owner', owner, '--account-generation', '1'], 'model_config': None}
     account_state = {'state': 'ready', 'logged_in': True, 'owner_digest': owner, 'generation': 1}
     return cfg, task, manifest, identity, account_state
 
@@ -65,8 +65,9 @@ def test_account_generation_or_owner_change_invalidates_frozen_binding(tmp_path,
     cfg, task, manifest, identity, account = binding_fixture(tmp_path)
     monkeypatch.setattr(queue, '_account_state', lambda *_: account)
     frozen = queue.prove_binding(cfg, task, manifest, identity)
+    assert frozen is not None
     account['generation'] += 1
-    assert queue.prove_binding(cfg, task, manifest, identity)['native_binding_revision'] != frozen['native_binding_revision']
+    assert queue.prove_binding(cfg, task, manifest, identity) is None
     account['owner_digest'] = 'd' * 64
     assert queue.prove_binding(cfg, task, manifest, identity) is None
     account.update(owner_digest='b' * 64, state='disabled')
@@ -86,6 +87,16 @@ def test_legacy_and_adopted_identity_never_gain_queue_capability(tmp_path, monke
     assert queue.prove_binding(cfg, task, manifest, identity) is None
 
 
+def test_missing_or_ambiguous_launch_generation_never_gains_queue_proof(tmp_path, monkeypatch):
+    from tools.supervisor import queue_evidence as queue
+    cfg, task, manifest, identity, account = binding_fixture(tmp_path)
+    monkeypatch.setattr(queue, '_account_state', lambda *_: account)
+    options = identity['resume_options'][:-2]
+    for changed in (options, [*options, '--account-generation', '01'],
+            [*options, '--account-generation', '1', '--account-generation', '1']):
+        assert queue.prove_binding(cfg, task, manifest, {**identity, 'resume_options': changed}) is None
+
+
 def test_completion_schema_requires_exact_binding_and_end_observation():
     from fleet_core.continuation_result import validate_result
     from tests.test_continuation_results import result
@@ -100,7 +111,7 @@ def test_completion_schema_requires_exact_binding_and_end_observation():
 
 
 @pytest.fixture
-def queue_runtime(tmp_path, monkeypatch):
+def queue_runtime(tmp_path, monkeypatch, request):
     """Real ACP worker, private account and original task worktree; no vendor API."""
     from tools.adapters.agy import AgyAdapter
     from tools.providers.agy_accounts import AgyAccounts
@@ -126,7 +137,7 @@ def queue_runtime(tmp_path, monkeypatch):
     release.write_text('release initial turn', encoding='utf-8')
     peer = Path(__file__).parent / 'fixtures/providers/agy_acp_peer.py'
     adapter = AgyAdapter(command=[sys.executable, str(peer.resolve()), 'stream_barrier', str(trace)])
-    adapter.bind_account(accounts.root, account, owner)
+    adapter.bind_account(accounts.root, account, owner, generation=accounts.read(account)['generation'])
     argv = adapter.build_argv('initial')
     argv[2:2] = ['--request-timeout', '3', '--settle-gap', '.05']
     task = {'task_id': 'task_queue', 'attempt_id': 'attempt_queue', 'agent_type': 'agy',
@@ -146,6 +157,12 @@ def queue_runtime(tmp_path, monkeypatch):
     capture = RunnerCapture(cfg, task, post, process_group_id=manifest.process_group_id)
     result = supervisor.wait_session(sid, timeout_s=6, on_line=capture.line)
     assert result.exit_code == 0
+    if getattr(request, 'param', None) == 'rotate_before_first_finish':
+        # A completed process can no longer observe cancellation. Its retained
+        # native identity must not gain proof for a subsequent account login.
+        accounts.apply(account, 'logout', 3, owner_digest=owner)
+        accounts.apply(account, 'login', 4, owner_digest=owner)
+        accounts.set_state(account, 4, 'ready')
     capture.finish(0, resumable=supervisor.continuation_ready(sid))
     release.unlink()  # Exact temporary fixture barrier, created above and regenerated below.
     controller = ContinuationCapture(cfg, supervisor)
@@ -169,6 +186,135 @@ def observation(controller, sid):
         if match is not None:
             return match
     return None
+
+
+def test_observation_scan_rotates_beyond_32_sessions_with_nontarget_noise(tmp_path, monkeypatch):
+    from tools.runner_source import atomic_private_json
+    from tools.session.runner_capture import session_prefix
+    from tools.supervisor.continuation_capture import ContinuationCapture
+    from tools.supervisor import queue_evidence
+    cfg = SimpleNamespace(machine='fixture-node', cache_dir=tmp_path / 'cache')
+    root = cfg.cache_dir / 'conversations'
+    root.mkdir(parents=True)
+    prefix = session_prefix(cfg.machine)
+    manifests = {}
+    observed_proofs = []
+    for index in range(97):
+        (root / f'noise-{index}.txt').write_text('nontarget', encoding='utf-8')
+    def retain(index):
+        sid = prefix + f'attempt_{index}'
+        frozen = {'version': 1, 'machine_id': cfg.machine, 'session_id': sid,
+            'attempt_id': f'attempt_{index}', 'provider_account_id': 'pa_'+'a'*32,
+            'workspace_registration_identity': 'b'*64, 'native_binding_revision': 'c'*64}
+        atomic_private_json(root / (sid + '.json'), {'queue_protocol_version': 1,
+            'queue_binding': frozen, 'closed': True, 'queue_end': {
+                'process_group_id': f'grp_{index}', 'native_binding_revision': 'c'*64}})
+        manifests[sid] = SimpleNamespace(state='terminated', reason='completed',
+            process_group_id=f'grp_{index}')
+        return sid
+    expected = {retain(index) for index in range(75)}
+    monkeypatch.setattr(queue_evidence, 'load_identity', lambda *_: {})
+    def prove(_cfg, task, manifest, identity):
+        observed_proofs.append(task['queue_binding']['session_id'])
+        return task['queue_binding']
+    monkeypatch.setattr(queue_evidence, 'prove_binding', prove)
+    monkeypatch.setattr(queue_evidence, 'writer_lock', lambda *_:
+        SimpleNamespace(acquire=lambda **_: None, release=lambda: None))
+    controller = ContinuationCapture(cfg, SimpleNamespace(get=manifests.__getitem__))
+    rows = []
+    counts = {}
+    for _ in range(18):
+        before = len(observed_proofs)
+        batch = controller.queue_observations()
+        assert len(batch) <= 32 and len(observed_proofs) - before <= 32
+        assert len({row['session_id'] for row in batch}) == len(batch)
+        rows.extend(batch)
+        for row in batch:
+            counts[row['session_id']] = counts.get(row['session_id'], 0) + 1
+    assert set(counts) == expected and min(counts.values()) >= 2
+    assert [row['observation_sequence'] for row in rows] == list(range(1, len(rows) + 1))
+    added = retain(75)
+    refreshed = set()
+    for _ in range(12):
+        refreshed.update(row['session_id'] for row in controller.queue_observations())
+    assert expected | {added} == refreshed
+    if controller._queue_scan is not None:
+        controller._queue_scan.close()
+
+
+def test_controller_restart_rotates_boot_and_samples_original_binding(queue_runtime):
+    from tools.supervisor.continuation_capture import ContinuationCapture
+    r = queue_runtime
+    first = observation(r.controller, r.sid)
+    again = observation(r.controller, r.sid)
+    assert again['node_boot_id'] == first['node_boot_id']
+    assert again['observation_sequence'] > first['observation_sequence']
+    restarted = ContinuationCapture(r.cfg, r.supervisor)
+    fresh = observation(restarted, r.sid)
+    assert fresh['node_boot_id'] != first['node_boot_id']
+    assert fresh['observation_sequence'] == 1
+    for key in ('session_id', 'attempt_id', 'process_group_id', 'native_binding_revision'):
+        assert fresh[key] == first[key]
+
+
+@pytest.mark.parametrize('queue_runtime', ['rotate_before_first_finish'], indirect=True)
+def test_initial_capture_cannot_rebind_completed_native_identity_to_new_account_generation(queue_runtime):
+    r = queue_runtime
+    task = json.loads(r.capture.record.read_text(encoding='utf-8'))
+    assert task.get('queue_binding') is None
+    assert task.get('queue_end') is None
+    assert observation(r.controller, r.sid) is None
+    wire = r.trace.read_bytes()
+    assert r.controller.send(r.sid, 'must never resume a changed account', 'cmd_initial_rotated',
+        require_queue=True) == 'native_session_unbound'
+    assert r.trace.read_bytes() == wire
+
+
+@pytest.mark.parametrize('rotate_account', [False, True])
+def test_managed_cli_runner_freezes_initial_account_generation(queue_runtime, monkeypatch, rotate_account):
+    from tests.test_provider_account_binding import load_runner
+    from tools.supervisor.queue_evidence import load_identity
+    from tools.session.runner_capture import session_prefix
+    r = queue_runtime
+    runner = load_runner()
+    task = {'task_id': 'task_cli', 'attempt_id': 'attempt_cli', 'nonce': 'nonce_cli',
+        'agent_type': 'agy', 'instruction': 'initial CLI fixture', 'project': 'registered',
+        'provider_account_id': r.account, 'provider_account_owner': 'b'*64}
+    project = r.cfg.projects['registered']
+    cwd = project.parent / (project.name + '.fleet-worktrees') / task['task_id']
+    cwd.mkdir()
+    peer = Path(__file__).parent / 'fixtures/providers/agy_acp_peer.py'
+    r.cfg.agents = {'agy': {'command': [sys.executable, str(peer.resolve()), 'echo',
+        str(r.trace.with_name('cli-wire.jsonl'))], 'timeout_s': 6}}
+    initial_generation = r.accounts.read(r.account)['generation']
+    monkeypatch.setattr(runner.worktree, 'create_worktree', lambda *_: cwd)
+    monkeypatch.setattr(runner.worktree, 'cleanup_worktree', lambda *_: None)
+    monkeypatch.setattr(runner, '_collect_outputs', lambda *_:
+        {'diff': '', 'files': [], 'patch': '', 'summary': ''})
+    monkeypatch.setattr(runner, '_submit_result', lambda *_, **__: None)
+    monkeypatch.setattr(runner, 'post_json', lambda *_: (503, {}))
+    wait = r.supervisor.wait_session
+    def completed(*args, **kwargs):
+        result = wait(*args, **kwargs)
+        assert result.outcome == 'finished' and result.exit_code == 0
+        if rotate_account:
+            r.accounts.apply(r.account, 'logout', 3, owner_digest='b'*64)
+            r.accounts.apply(r.account, 'login', 4, owner_digest='b'*64)
+            r.accounts.set_state(r.account, 4, 'ready')
+        return result
+    monkeypatch.setattr(r.supervisor, 'wait_session', completed)
+    assert runner.run_task_managed(r.cfg, task, r.supervisor) == {'exit_code': 0}
+    sid = session_prefix(r.cfg.machine) + task['attempt_id']
+    recipe = load_identity(r.cfg, sid)['resume_options']
+    assert recipe.count('--account-generation') == 1
+    assert recipe[recipe.index('--account-generation') + 1] == str(initial_generation)
+    retained = json.loads((r.cfg.cache_dir / 'conversations' / (sid + '.json')).read_text(encoding='utf-8'))
+    if rotate_account:
+        assert retained.get('queue_binding') is None and retained.get('queue_end') is None
+        assert observation(r.controller, sid) is None
+    else:
+        assert retained['queue_binding']['account_generation'] == initial_generation
+        assert observation(r.controller, sid)['state'] == 'idle'
 
 
 def test_appended_is_live_until_exact_command_end_and_retries_never_respawn(queue_runtime):
@@ -219,6 +365,40 @@ def test_external_writer_and_changed_account_fail_before_native_launch(queue_run
     assert r.trace.read_bytes() == wire
     revoked = observation(r.controller, r.sid)
     assert revoked['state'] == 'unsupported' and revoked['queued_followup_v1'] is False
+
+
+def test_native_writer_process_death_releases_kernel_lock(queue_runtime):
+    import subprocess
+    from fleet_core.locking import LockBusy
+    from tools.supervisor.queue_evidence import writer_lock, load_identity
+    r = queue_runtime
+    identity = load_identity(r.cfg, r.sid)
+    child = subprocess.Popen([sys.executable, '-c', '''
+import json, sys
+from types import SimpleNamespace
+from tools.supervisor.queue_evidence import writer_lock
+lock = writer_lock(SimpleNamespace(supervisor_manifest_dir=sys.argv[1]), json.loads(sys.argv[2]))
+lock.acquire(timeout=0)
+print('locked', flush=True)
+sys.stdin.buffer.read(1)
+''', str(r.cfg.supervisor_manifest_dir), json.dumps(identity)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        cwd=Path(__file__).resolve().parents[1])
+    try:
+        assert child.stdout.readline().rstrip(b'\r\n') == b'locked'
+        with pytest.raises(LockBusy):
+            writer_lock(r.cfg, identity).acquire(timeout=0)
+        child.kill()
+        child.wait(timeout=3)
+        with writer_lock(r.cfg, identity):
+            pass
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=3)
+        child.stdin.close()
+        child.stdout.close()
+        child.stderr.close()
 
 
 def test_historical_index_without_new_end_proof_cannot_advertise(queue_runtime):
@@ -284,10 +464,12 @@ def test_worker_checks_original_account_generation_before_vendor_process(queue_r
     r = queue_runtime
     identity = load_identity(r.cfg, r.sid)
     generation = r.accounts.read(r.account)['generation']
+    options = list(identity['resume_options'])
+    assert options.count('--account-generation') == 1
+    options[options.index('--account-generation') + 1] = str(generation + 1)
     wire = r.trace.read_bytes()
-    invoked = subprocess.run([identity['exe_path'], *identity['resume_options'],
-        '--resume-session', identity['resume_token'], '--instruction=must never reach vendor',
-        '--account-generation', str(generation + 1)], cwd=identity['cwd'],
+    invoked = subprocess.run([identity['exe_path'], *options,
+        '--resume-session', identity['resume_token'], '--instruction=must never reach vendor'], cwd=identity['cwd'],
         capture_output=True, text=True, encoding='utf-8', timeout=5)
     assert invoked.returncode == 127
     assert 'provider_unavailable' in invoked.stdout and not invoked.stderr
@@ -345,6 +527,59 @@ def test_second_controller_never_finalizes_live_owner_draft_unknown(queue_runtim
     peer._recover_results()
     assert not peer.results.retained('cmd_owned')
     assert peer.results.drafts(session_id=r.sid)[0]['phase'] == 'dispatched'
+
+
+def test_capture_setup_failure_holds_native_writer_until_child_cleanup(queue_runtime, monkeypatch):
+    from fleet_core.locking import LockBusy
+    from tools.session.runner_capture import RunnerCapture
+    from tools.supervisor.queue_evidence import writer_lock, load_identity
+    r = queue_runtime
+    identity = load_identity(r.cfg, r.sid)
+    owned_during_stop = []
+    terminate = r.supervisor.terminate_session
+    def stop(*args, **kwargs):
+        probe = writer_lock(r.cfg, identity)
+        try:
+            probe.acquire(timeout=0)
+        except LockBusy:
+            owned_during_stop.append(True)
+        else:
+            owned_during_stop.append(False)
+            probe.release()
+        return terminate(*args, **kwargs)
+    monkeypatch.setattr(r.supervisor, 'terminate_session', stop)
+    monkeypatch.setattr(RunnerCapture, 'begin_turn', lambda *args, **kwargs:
+        (_ for _ in ()).throw(RuntimeError('fixture capture setup failed after spawn')))
+    with pytest.raises(RuntimeError, match='fixture capture setup failed'):
+        r.controller.send(r.sid, 'one failed setup', 'cmd_setup_failed', require_queue=True)
+    assert owned_during_stop == [True]
+    assert r.supervisor.get(r.sid).state != 'running'
+    with writer_lock(r.cfg, identity):
+        pass  # A stopped child releases its cooperative writer for recovery.
+
+
+def test_unconfirmed_capture_setup_cleanup_keeps_native_writer_closed(queue_runtime, monkeypatch):
+    from fleet_core.locking import LockBusy
+    from tools.session.runner_capture import RunnerCapture
+    from tools.supervisor.queue_evidence import writer_lock, load_identity
+    r = queue_runtime
+    identity = load_identity(r.cfg, r.sid)
+    terminate = r.supervisor.terminate_session
+    monkeypatch.setattr(r.supervisor, 'terminate_session', lambda *_, **__: 'liveness_unknown')
+    monkeypatch.setattr(RunnerCapture, 'begin_turn', lambda *_, **__:
+        (_ for _ in ()).throw(RuntimeError('fixture capture setup failed')))
+    try:
+        with pytest.raises(RuntimeError, match='fixture capture setup failed'):
+            r.controller.send(r.sid, 'unconfirmed child', 'cmd_setup_unknown', require_queue=True)
+        with pytest.raises(LockBusy):
+            writer_lock(r.cfg, identity).acquire(timeout=0)
+        assert r.controller.send(r.sid, 'second child', 'cmd_setup_second',
+            require_queue=True) == 'session_busy'
+    finally:
+        terminate(r.sid, grace_s=1)
+        r.controller._release_queue_writer(r.sid, after_spawn=True)
+    with writer_lock(r.cfg, identity):
+        pass
 
 
 def test_metadata_keeps_only_opaque_queue_binding_fields():

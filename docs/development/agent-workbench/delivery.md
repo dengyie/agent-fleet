@@ -1,6 +1,6 @@
 # 分期交付、测试与验收
 
-> 2026-12-01 · P0/Q 已在功能分支实现并完成本地验收，默认 gate 关闭；W/N/R/C/D/G/S/O 仍是设计。详细证据见 [P0 验收记录](../../testing/prompt-queue-acceptance.md)。
+> 2026-12-02 · P0/Q 已在功能分支实现，正进行最终集成回归，默认 gate 关闭；W/N/R/C/D/G/S/O 仍是设计。详细证据见 [P0 验收记录](../../testing/prompt-queue-acceptance.md)。
 
 ## 1. 工作包依赖与交付方式
 
@@ -91,7 +91,7 @@ W 可在 Q 之前交付基础只读工作台；Q 完成后启用队列操作。S
 | Q-A27 | node 同 writer／账号、结束事件和进程边界 | 不并发启动；同 native ID；command-bound 结果 | Mac/Windows node fixture |
 | Q-A28 | 全局 10000 pending、32 session tick | 查询有索引，单 tick 有界，轮转公平 | performance fixture |
 
-性能验收使用临时数据库和伪时钟：10000 pending／1000 session／单 worker，记录硬件与 SQLite 版本；列表最多 50 条，promotion tick p95 ≤500ms，保存 p95 ≤200ms（8 个并发 writer），writer 锁事务不含网络。阈值是发布目标；不达标先给测量与原因，不能删除故障测试以通过。当前没有实测结果。
+性能验收使用临时数据库和伪时钟：10000 pending／1000 session／单 worker，记录硬件与 SQLite 版本；列表最多 50 条，promotion tick p95 ≤500ms，保存 p95 ≤200ms（8 个并发 writer），writer 锁事务不含网络。阈值是发布目标；不达标先给测量与原因，不能删除故障测试以通过。本机测量与适用边界见 [P0 验收记录](../../testing/prompt-queue-acceptance.md#性能与查询证据)。
 
 ## 4. 后续工作包最小验收矩阵
 
@@ -119,13 +119,14 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m pytest \
   tests/test_workflow_coordinator.py -q -p no:cacheprovider
 ```
 
-Q 实现后新增专项命令（当前测试文件尚未创建，不能当现成命令已通过）：
+Q 专项命令（实际结果与环境见验收记录）：
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 -m pytest \
   tests/test_prompt_queue_contract.py tests/test_prompt_queue_repository.py \
-  tests/test_prompt_queue_service.py tests/test_prompt_queue_http.py \
+  tests/test_prompt_queue_service.py tests/test_prompt_queue_authority.py tests/test_prompt_queue_http.py \
   tests/test_prompt_queue_dispatcher.py tests/test_prompt_queue_node.py \
+  tests/test_prompt_queue_lane.py tests/test_prompt_queue_integration.py \
   tests/test_prompt_queue_frontend.py -q -p no:cacheprovider
 ```
 
@@ -155,7 +156,7 @@ Q 发布顺序：Hub schema＋gate off → 单节点新 capability → API on／
 
 | 工作包 | 规格状态 | 实现 commit | 验证级别与证据 | 发布状态 |
 |---|---|---|---|---|
-| Q 持久队列 | v1 已实现（功能分支） | `codex/agent-workbench-prompt-queue`（待提交） | L1/L2 本地验收；Q-A01–Q-A28 映射见验收记录；真实供应商与生产未验证 | 未发布，gate off |
+| Q 持久队列 | v1 已实现（功能分支） | `a3db684` + 账号准入／节点代际补强（待提交） | L1/L2 本地验收；Q-A01–Q-A28 映射见验收记录；真实供应商与生产未验证 | 未发布，gate off |
 | W 工作台 | v1 子系统规格 | 尚未实现 | 未执行新增验收 | 未发布 |
 | N 原生控制 | v1 子系统规格 | 尚未实现 | 未执行新增验收 | 未发布 |
 | R 审查回送 | v1 子系统规格 | 尚未实现 | 未执行新增验收 | 未发布 |

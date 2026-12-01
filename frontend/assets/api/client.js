@@ -309,7 +309,9 @@ export async function getOperatorSession({deferUnauthorized = false} = {}) {
   // The shell may have a newer session check queued behind this response.
   // Let that caller adjudicate stale 401s; other callers keep the global event.
   var data = await request('/operator/session', {deferUnauthorized});
-  if (!data || data.authenticated !== true) {
+  var hasContext = typeof data?.auth_context === 'string' && /^oc1_[a-f0-9]{64}$/.test(data.auth_context);
+  if (!data || data.authenticated !== true || (!data.user && !hasContext) ||
+      (data.auth_context !== undefined && !hasContext)) {
     throw new ApiError('contract', 200, 'invalid_session', '登录状态响应无效', null);
   }
   return data;

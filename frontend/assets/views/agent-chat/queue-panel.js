@@ -16,12 +16,13 @@ export function mountPromptQueuePanel(host,{controller}) {
   }
   function render(state) {
     const focus = root.contains(document.activeElement) ? document.activeElement?.dataset.queueFocus : null;
+    if (state.revoked) {editing = null;editDraft = '';historyOpen = false;}
     root.replaceChildren();
     const heading = el('div','native-queue-heading');
     heading.append(el('strong',null,'待发队列'),el('span','meta',state.snapshot ? state.snapshot.items.length + ' 条待发' : '正在读取…'));
     const refresh = button('刷新队列',() => controller.refresh());refresh.disabled = state.loading || state.revoked;heading.append(refresh);root.append(heading);
     const notice = el('div','native-queue-status');notice.setAttribute('role','status');notice.setAttribute('aria-live','polite');root.append(notice);
-    for (const text of [state.historyLoading,Date.now() >= state.retryAt,state.error,state.readError,state.storageWarning]) if (text) notice.append(el('p','meta',text));
+    for (const text of [state.error,state.readError,state.storageWarning]) if (typeof text === 'string' && text) notice.append(el('p','meta',text));
     if (state.revoked) return;
     const snapshot = state.snapshot;
     if (snapshot?.barrier) {
@@ -46,7 +47,9 @@ export function mountPromptQueuePanel(host,{controller}) {
       if (op.status !== 'conflict') {
         const query = button('查询原操作',() => controller.lookup(queueOperationKey(op)));query.disabled = state.writing;card.append(query);
       }
-      if (['not_found','retryable'].includes(op.status)) {const retry = button('重试相同原请求',() => controller.retry(queueOperationKey(op)));retry.disabled = !state.available || state.writing || Date.now() < state.retryAt;card.append(retry);}
+      if (['not_found','retryable'].includes(op.status)) {const retry = button('重试相同原请求',() => controller.retry(queueOperationKey(op)));
+        const permitted = op.kind === 'mutation' && op.body.action?.type === 'cancel' ? state.snapshot?.capabilities.cancel === true : state.available;
+        retry.disabled = !permitted || state.writing || Date.now() < state.retryAt;card.append(retry);}
       root.append(card);
     }
     const history = el('details','native-queue-history');history.open = historyOpen;history.append(el('summary',null,'已处理的队列消息'));
@@ -76,9 +79,9 @@ export function mountPromptQueuePanel(host,{controller}) {
       card.append(editor,save,cancel);return card;
     }
     const actions = el('div','native-queue-actions'), allowed = row.allowed_actions;
-    const add = (name,action,key,disabled = false) => {
+    const add = (name,action,key,disabled = false,permitted = state.available) => {
       const control = button(name,action);control.dataset.queueFocus = (key || name) + '-' + row.item_id;
-      control.disabled = disabled || !state.available || state.writing || !!state.operations.length;actions.append(control);
+      control.disabled = disabled || !permitted || state.writing || !!state.operations.length;actions.append(control);
     };
     if (allowed.includes('edit')) add('编辑',() => {editing = row.item_id;editDraft = row.text;signature = '';update(controller.getState());root.querySelector('.native-queue-edit')?.focus();},'edit');
     if (allowed.includes('pause')) add('暂停',() => controller.mutate({type:'pause',item_id:row.item_id}));
@@ -87,7 +90,7 @@ export function mountPromptQueuePanel(host,{controller}) {
       add('上移',() => controller.mutate({type:'move',item_id:row.item_id,before_id:state.snapshot.items[index-1]?.item_id || null}),'up',index === 0);
       add('下移',() => controller.mutate({type:'move',item_id:row.item_id,before_id:state.snapshot.items[index+2]?.item_id || null}),'down',index === state.snapshot.items.length-1);
     }
-    if (allowed.includes('cancel')) add('取消待发',() => controller.mutate({type:'cancel',item_id:row.item_id}));
+    if (allowed.includes('cancel')) add('取消待发',() => controller.mutate({type:'cancel',item_id:row.item_id}),null,false,state.snapshot.capabilities.cancel === true);
     if (actions.childNodes.length) card.append(actions);
     return card;
   }

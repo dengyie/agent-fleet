@@ -30,6 +30,15 @@ def app(tmp_path):
         supervisor_signing_raw=bytes(range(32)), session_encryption_raw=bytes(range(32)),
         supervisor_credentials={'m1':'test-secret'}, prompt_queue_enabled=True))
     services = app.extensions['fleet']['services']
+    # These contract fixtures exercise queue/lane behavior independently from
+    # the AGY personal-account admission suite. Production composition wires
+    # the real TaskService.assert_session_account; this fixture explicitly
+    # supplies a permissive test authority for its synthetic session.
+    services['sessions'].account_admission = lambda session, actor: {
+        'machine_id': session['machine_id'], 'session_id': session['session_id'],
+        'attempt_id': session['attempt_id'], 'owner_id': actor,
+        'provider_account_id': session.get('provider_account_id') or 'pa_' + 'c' * 32,
+    }
     repo = services['sessions'].session_repo
     repo.upsert_session(dict(session_id=SID, machine_id='m1', attempt_id='a1',
         process_group_id='g1', managed=True, agent_family='agy', capture_quality='structured'))

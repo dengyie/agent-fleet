@@ -219,7 +219,24 @@ class ProviderAccountRepository:
                 result['state'], result['secret'] = 'ready', None
         return result
 
-    def get(self, identifier, actor):
+    def get(self, identifier, actor, *, connection=None):
+        if connection is not None:
+            # Queue promotion already owns commands.db with BEGIN IMMEDIATE.
+            # Reuse that transaction; opening a second writer here deadlocks
+            # on the same SQLite file and can turn a valid promotion into a
+            # bounded queue_unavailable error.
+            if not isinstance(connection, sqlite3.Connection) or not connection.in_transaction:
+                raise ProviderAccountStoreError()
+            try:
+                database = connection.execute("PRAGMA database_list").fetchall()
+                main = next((row[2] for row in database if row[1] == 'main'), '')
+                same_file = (main and Path(main).resolve(strict=False)
+                             == self.db_path.resolve(strict=False))
+            except (sqlite3.Error, OSError, TypeError):
+                same_file = False
+            if not same_file:
+                raise ProviderAccountStoreError()
+            return dict(self._owned(connection, identifier, actor))
         with self._transaction() as conn:
             self._expire(conn, self.clock())
             return dict(self._owned(conn, identifier, actor))

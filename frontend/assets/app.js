@@ -47,6 +47,7 @@ function protectConsole() {
   let sessionResetPending = false;
   let loggingOut = false;
   let identityLifetime = null;
+  let authContext = null;
   function routeKey(value) {
     if (value.page === 'agent-chat') return value.page + ':' + value.nativeKind + ':' + (value.id || value.machine || '');
     if (value.page === 'sessions') return value.page + ':' + JSON.stringify([value.machine || '', value.capability || '']);
@@ -95,8 +96,14 @@ function protectConsole() {
     routeViews.delete(view.key);
     if (activeRouteView === view) activeRouteView = null;
   }
-  function disposeView() {
-    identityLifetime?.abort();
+  function disposeView({revokeIdentity = false} = {}) {
+    // Authentication loss/account changes must revoke the identity before
+    // tearing down views so they synchronously clear sensitive journals and
+    // abort all work. A normal document unload is only lifecycle disposal:
+    // teardown removes each view's identity listener first, preserving its
+    // session-scoped recovery journal for a subsequent reload.
+    const lifetime = identityLifetime;
+    if (revokeIdentity) lifetime?.abort();
     shell.hidden = true; sse.stop();
     if (disposeNavigation) disposeNavigation();
     disposeNavigation = undefined;
@@ -112,11 +119,12 @@ function protectConsole() {
     for (const id of ['route-view', 'sidebar-conversations']) {
       document.getElementById(id).replaceChildren();
     }
+    if (!revokeIdentity) lifetime?.abort();
   }
   function requireLogin() {
     if (redirecting) return;
     showAccessState('正在前往登录页…');
-    redirecting = true; disposeView();
+    redirecting = true; disposeView({revokeIdentity: true});
     redirectToLogin();
   }
   function adoptConversation(view, conversationId) {
@@ -307,16 +315,19 @@ function protectConsole() {
       const session = await api.getOperatorSession({deferUnauthorized: true});
       if (redirecting || loggingOut || sessionRecheckPending) return;
       const nextAccount = session.user || null;
-      if (mounted && (account?.id !== nextAccount?.id || account?.role !== nextAccount?.role)) {
+      const nextAuthContext = session.auth_context || null;
+      if (mounted && (account?.id !== nextAccount?.id || account?.role !== nextAccount?.role ||
+          (!account && !nextAccount && authContext !== nextAuthContext))) {
         // A session may have changed in another tab. The old view, async work,
         // navigation and store belong to that identity; recreate the document.
         redirecting = true;
         showAccessState('账号已切换，正在更新工作空间…');
-        disposeView();
+        disposeView({revokeIdentity: true});
         window.location.reload();
         return;
       }
       account = nextAccount;
+      authContext = nextAuthContext;
       sessionResetPending = false;
       document.getElementById('account-menu-name').textContent = account?.name || account?.email || '操作员';
       document.getElementById('account-menu-role').textContent = account ? (account.role === 'admin' ? '管理员' : '个人账号') : '令牌访问';

@@ -1,22 +1,21 @@
 # Prompt Queue P0 验收记录
 
-> 2026-12-01 · `codex/agent-workbench-prompt-queue`
+> 2026-12-02 · `codex/agent-workbench-prompt-queue`
 
 本文记录本分支 P0 持久消息队列的可复核证据。队列 gate 默认关闭；本文不表示已部署生产或已验证真实供应商节点。
 
 ## 已验证结果
 
-专项及受影响回归在 macOS 本地完成：
+最终工作树的专项及受影响回归在 macOS 本地完成：
 
 ```text
-prompt_queue_contract/repository/service/http/dispatcher/lane: 409 passed + 45 subtests
-node/control/session/schema/client regression: 427 passed + 45 subtests
-prompt_queue_node: 15 tests passed
-frontend queue/contracts/package/layout/xss: 173 passed + 2 subtests
-combined queue and affected regression: 414 passed, 4 skipped, 7 subtests
+python3 -m pytest tests/test_prompt_queue_*.py -q: 176 passed, 4 skipped
+authority/account/session/frontend/node/continuation regression: 140 passed
+fresh browser smoke (Muse workspace, native reload recovery, token queue): 3 passed
+git diff --check, Python compileall, Node syntax checks: passed
 ```
 
-前端真实浏览器验证使用 Chromium/Chrome，覆盖 1440px 和 390px；截图保留在 `/tmp/fleet-prompt-queue/queue-1440.png` 与 `/tmp/fleet-prompt-queue/queue-390.png`。真实 Hub+SQLite 恢复场景中，刷新恢复只执行原 submission/mutation 的只读 lookup，业务 POST 为零。
+前端真实浏览器验证使用本机 Chrome，覆盖 1440px 和 390px；此前截图保留在 `/tmp/fleet-prompt-queue/queue-1440.png` 与 `/tmp/fleet-prompt-queue/queue-390.png`。真实 Hub+SQLite 恢复场景中，刷新恢复只执行原 submission/mutation 的只读 lookup，业务 POST 为零。浏览器 smoke 使用显式 `FLEET_BROWSER_EXECUTABLE=/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`；缺少该可执行文件时不能把测试结果当作通过。
 
 ## Q-A 映射
 
@@ -53,7 +52,9 @@ combined queue and affected regression: 414 passed, 4 skipped, 7 subtests
 
 ## 性能与查询证据
 
-基准脚本在临时 SQLite 中建立 1000 个 session、10000 条 pending，使用真实 AEAD、Ed25519 SupervisorService 签名和 production dispatcher；没有连接模型或用户节点。macOS arm64、Python 3.14.8、SQLite 3.53.4 的一次测量结果保存在 `/tmp/fleet-prompt-queue/benchmark.json`：保存 64 个样本、8 个 writer 的 p95 为 118.84ms（最大 151.015ms）；完整 tick 31 个样本、每次最多 32 session 的 p95 为 114.055ms（最大 116.671ms）。查询计划命中 `idx_prompt_queue_dispatch`、`idx_prompt_queue_pending`、`idx_prompt_queue_expiry`。这些是本机测量，不是跨平台性能承诺。
+基准脚本在临时 SQLite 中建立 1000 个 session、10000 条 pending，使用真实 AEAD、Ed25519 SupervisorService 签名和 production dispatcher；没有连接模型或用户节点。macOS arm64、Python 3.14.8、SQLite 3.53.4 的一次测量结果保存在 `/tmp/fleet-prompt-queue/benchmark.json`：保存 64 个样本、8 个 writer 的 p95 为 93.698ms（最大 157.596ms）；完整 tick 31 个样本、每次最多 32 session 的 p95 为 94.960ms（最大 126.844ms），共创建 992 条命令。查询计划命中 `idx_prompt_queue_dispatch`、`idx_prompt_queue_pending`、`idx_prompt_queue_expiry`。
+
+这是存储、签名与 dispatcher 的微基准：读取侧身份、任务账号准入和空闲证据由可信 fixture scope 提供，不包含真实 Task/account store 的额外读取、浏览器网络或原生引擎时延。先把 64 条 item 标为 cancelled、保留 tombstone，以腾出全局容量供定时保存；没有删除 ledger。结果仅说明该机器此负载下的核心路径，不能替代包含真实准入的端到端性能或跨平台承诺。
 
 ## 支持范围和未覆盖范围
 

@@ -25,7 +25,8 @@ export function createQueueJournal({apiOrigin,accountId,sessionId,indexedDB = gl
   // DTO. Never invent an actor scope from a token or email: keep that view's
   // drafts and frozen operations in memory only. Stable account IDs enable
   // IndexedDB persistence and cross-refresh recovery.
-  let memory = empty(), dbPromise, unavailable = !indexedDB || !accountId || !sessionId, revoked = false, epoch = 0, clearPromise = Promise.resolve();
+  let durabilityReason = !accountId ? 'account_identity_unavailable' : !indexedDB || !sessionId ? 'storage_unavailable' : '';
+  let memory = empty(), dbPromise, unavailable = !!durabilityReason, revoked = false, epoch = 0, clearPromise = Promise.resolve();
   async function database() {
     if (unavailable) throw new Error('local_storage_unavailable');
     if (!dbPromise) dbPromise = new Promise((resolve,reject) => {
@@ -61,7 +62,7 @@ export function createQueueJournal({apiOrigin,accountId,sessionId,indexedDB = gl
           if (!read) {result = change(result);store.put({...result,accountScope},scope);}
         };
       });
-    } catch (_) { unavailable = true; return null; }
+    } catch (_) { unavailable = true;durabilityReason ||= 'storage_unavailable';return null; }
   }
   async function update(change) {
     if (revoked) return false;
@@ -73,7 +74,8 @@ export function createQueueJournal({apiOrigin,accountId,sessionId,indexedDB = gl
     return result !== null && !revoked && version === epoch;
   }
   return {
-    async read() { if (revoked) return {...empty(),durable:false};const version = epoch;const result = await transaction(null,{read:true}); if (result && version === epoch && !revoked) memory = result; return {...clone(memory),durable:result !== null}; },
+    durabilityReason:() => durabilityReason,
+    async read() { if (revoked) return {...empty(),durable:false,durabilityReason};const version = epoch;const result = await transaction(null,{read:true}); if (result && version === epoch && !revoked) memory = result; return {...clone(memory),durable:result !== null,durabilityReason}; },
     setDraft(text) { return update(record => ({...record,draft:[...String(text)].slice(0,2000).join('')})); },
     saveOperation(operation) { const saved = safeOperation(operation); if (!saved) return Promise.resolve(false);
       return update(record => ({...record,operations:[...record.operations.filter(op => queueOperationKey(op) !== queueOperationKey(saved)),saved].slice(-10)})); },

@@ -4,17 +4,19 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import replace
 import sqlite3
+import re
 import time
 
 from fleet_core.prompt_queue import (FRESHNESS_S, QueueError, parse_submission,
                                      parse_mutation, validate_token)
-from hub.domain.prompt_queue import queue_scope, completion_evidence
+from hub.domain.prompt_queue import queue_scope, completion_evidence, target_digest_from_session
 
 
 class PromptQueueService:
     def __init__(self, repository, sessions, supervisor, observations, *, results=None,
                  authorize=None, clock=time.time):
         self.repository, self.sessions, self.supervisor = repository, sessions, supervisor
+        self.telemetry = repository.telemetry
         self.observations, self.results = observations, results
         self.authorize = authorize or (lambda actor: bool(actor))
         self.clock = clock
@@ -29,6 +31,49 @@ class PromptQueueService:
             raise
         except Exception:
             raise QueueError('queue_unavailable',503) from None
+
+    @staticmethod
+    def _admission_error(exc):
+        code = getattr(exc, 'code', '')
+        status = getattr(exc, 'status', 0)
+        if (isinstance(code, str) and code in {
+                'provider_account_forbidden', 'provider_account_not_ready',
+                'provider_accounts_unavailable', 'tasks_unavailable',
+                'native_session_unbound'}
+                and status in {403, 409, 503}):
+            return QueueError(code, status)
+        return QueueError('queue_unavailable', 503)
+
+    def _account_binding(self, row, actor, *, connection=None):
+        if row.get('agent_family') != 'agy':
+            return None
+        checker = getattr(self.sessions, '_check_personal_account', None)
+        if not callable(checker):
+            raise QueueError('native_session_unbound', 409)
+        try:
+            binding = checker(row, actor, connection=connection) if connection is not None else checker(row, actor)
+        except Exception as exc:
+            raise self._admission_error(exc) from None
+        required = {'machine_id', 'session_id', 'attempt_id', 'owner_id', 'provider_account_id'}
+        if not isinstance(binding, Mapping) or not required.issubset(binding):
+            raise QueueError('native_session_unbound', 409)
+        for key in ('machine_id', 'session_id', 'attempt_id', 'owner_id'):
+            if not isinstance(binding[key], str) or not 1 <= len(binding[key]) <= 512:
+                raise QueueError('native_session_unbound', 409)
+        if any(binding[key] != row.get(key) for key in ('machine_id', 'session_id', 'attempt_id')):
+            raise QueueError('native_session_unbound', 409)
+        if binding['owner_id'] != actor:
+            raise QueueError('provider_account_forbidden', 403)
+        account = binding['provider_account_id']
+        if (not isinstance(account, str)
+                or not re.fullmatch(r'pa_[a-f0-9]{32}', account)):
+            raise QueueError('native_session_unbound', 409)
+        # The original Task account owns the launch. A machine observation
+        # proves the runtime identity, but cannot replace that account grant.
+        observed_account = row.get('provider_account_id')
+        if account != observed_account:
+            raise QueueError('queue_target_changed', 409)
+        return binding
 
     def _observed_row(self, row):
         try:
@@ -68,6 +113,14 @@ class PromptQueueService:
         scope = queue_scope(row, actor=actor, can_read=True,
             can_control=can_control,
             available='append_user_turn' in self.supervisor.available_actions())
+        try:
+            self._account_binding(row, actor)
+        except QueueError as exc:
+            # Retained token recovery and operational cancellation remain
+            # available. A lost account grant only disables new native use.
+            row['_account_error'] = exc
+            scope = replace(scope, can_read=exc.code == 'provider_account_not_ready',
+                            can_enqueue=False, reason_code=exc.code)
         return row, scope
 
     def project_capability(self, row):
@@ -93,13 +146,35 @@ class PromptQueueService:
 
     def submit(self, session_id, raw, actor):
         value = parse_submission(raw)
-        _,scope = self.read_context(session_id,actor)
+        row,scope = self.read_context(session_id,actor)
+        if row.get('_account_error') is not None:
+            if not scope.can_read:
+                raise row['_account_error']
+            # The repository validates the original content digest on replay.
+            # A lookup here gates fresh tokens without creating a new item.
+            self._recover_or_raise(scope, row['_account_error'], client_token=value.client_token)
         return self.repository.submit(scope,value)
 
     def mutate(self, session_id, raw, actor):
         value = parse_mutation(raw)
-        _,scope = self.read_context(session_id,actor)
+        row,scope = self.read_context(session_id,actor)
+        if row.get('_account_error') is not None:
+            if not scope.can_read:
+                raise row['_account_error']
+            if value.action['type'] != 'cancel':
+                self._recover_or_raise(scope, row['_account_error'], request_id=value.request_id)
+                # Receipt replay still validates the immutable request digest;
+                # this scope cannot authorize a new mutation in any race.
+                scope = replace(scope, can_control=False)
         return self.repository.mutate(scope,value)
+
+    def _recover_or_raise(self, scope, error, **token):
+        try:
+            return self.repository.find_operation(scope, **token)
+        except QueueError as exc:
+            if exc.code != 'queue_operation_not_found':
+                raise
+            raise error from None
 
     def snapshot(self, session_id, actor):
         _,scope = self.read_context(session_id,actor)
@@ -110,7 +185,10 @@ class PromptQueueService:
             raise QueueError('invalid_queue_action',400)
         key = next(iter(raw)); value = validate_token(raw[key])
         _,scope = self.read_context(session_id,actor)
-        return self.repository.find_operation(scope,**{key:value})
+        result = self.repository.find_operation(scope,**{key:value})
+        from hub.application.prompt_queue_telemetry import record
+        record(self.telemetry, 'increment', 'recovered_operation')
+        return result
 
     def history(self, session_id, actor, *, limit=20, before=None):
         _,scope = self.read_context(session_id,actor)
@@ -169,6 +247,14 @@ class PromptQueueService:
         return scope,evidence
 
     def issue(self, conn, scope, text, item_id):
+        # This executes inside the command writer transaction, after the
+        # dispatcher sample. Recheck the original Task owner/account just
+        # before issuing a command; cross-store failures roll promotion back.
+        row = self._observed_row(self._row(scope.session_id))
+        self._account_binding(row, scope.actor, connection=conn)
+        if (any(row.get(key) != getattr(scope, key) for key in ('machine_id', 'session_id', 'attempt_id'))
+                or target_digest_from_session(row) != scope.target_digest):
+            raise QueueError('queue_target_changed', 409)
         return self.supervisor.enqueue(scope.machine_id,scope.session_id,scope.attempt_id,
             'append_user_turn','queued_followup',payload={'text':text},
             idempotency_key='prompt-queue:'+item_id,connection=conn,queue_item_id=item_id)

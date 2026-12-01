@@ -226,6 +226,28 @@ def test_cross_operator_cancel_records_both_actors(store):
         assert conn.execute("SELECT actor_id,submitter_id FROM prompt_queue_events WHERE kind='cancel'").fetchone() == ('other','owner')
 
 
+def test_lost_native_grant_projects_cancel_only_and_cannot_acknowledge(store):
+    repo, scope, _ = store
+    first = submit(repo, scope)
+    denied = replace(scope, can_enqueue=False, can_control=True,
+                     reason_code='provider_account_not_ready')
+    snapshot = repo.snapshot(denied)
+    assert snapshot['items'][0]['allowed_actions'] == ['cancel']
+    assert snapshot['capabilities'] == {
+        'enqueue': False, 'edit': False, 'move': False, 'cancel': True,
+        'pause': False, 'resume': False, 'acknowledge_failure': False}
+    with sqlite3.connect(repo.db_path) as conn:
+        conn.execute("UPDATE prompt_queue_sessions SET barrier_code='review_required',barrier_command_id='c1'")
+    snapshot = repo.snapshot(denied)
+    assert not snapshot['capabilities']['acknowledge_failure']
+    with pytest.raises(QueueError, match='provider_account_not_ready'):
+        mutate(repo, denied, snapshot['revision'], {'type': 'acknowledge_failure', 'command_id': 'c1'})
+    cancelled = mutate(repo, denied, snapshot['revision'],
+                       {'type': 'cancel', 'item_id': first['item']['item_id']}, token='cancel1')
+    assert cancelled['snapshot']['items'] == []
+    assert repo.history(denied)['items'][0]['state'] == 'cancelled'
+
+
 def test_target_change_blocks_never_rebinds_and_can_be_cancelled(store):
     repo, scope, _ = store
     first = submit(repo, scope)

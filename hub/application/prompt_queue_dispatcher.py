@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import logging
 import threading
 
@@ -29,7 +30,28 @@ class PromptQueueDispatcher:
 
     def tick(self):
         with self._lock:
-            return self._tick()
+            try:
+                return self._tick()
+            finally:
+                self._emit_telemetry()
+
+    def _emit_telemetry(self):
+        # Claim on the shared telemetry object, so multiple dispatchers in one
+        # Hub cannot multiply summary frequency. No new public metrics route.
+        try:
+            telemetry = self.service.repository.telemetry
+            if not telemetry.claim_summary():
+                return
+            telemetry.gauges({'pending_count': None, 'oldest_pending_age': None,
+                              'unknown_count': None, 'gauges_complete': False})
+            try:
+                telemetry.gauges(self.service.repository.telemetry_gauges())
+            except Exception:
+                pass
+            logger.info('%s', json.dumps({'event': 'prompt_queue_telemetry', **telemetry.snapshot()},
+                                        ensure_ascii=True, separators=(',', ':'), allow_nan=False))
+        except Exception:
+            pass  # Metrics and log sinks never block reconciliation/promotion.
 
     def _tick(self):
         repo=self.service.repository

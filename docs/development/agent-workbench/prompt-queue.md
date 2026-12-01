@@ -1,6 +1,6 @@
 # P0 原生会话待发送队列合同
 
-> 规格 v1 · 2026-12-01 · **待实现**。新增名称均为设计值。入口：[开发文档](README.md)；实施：[Q1–Q8](../../superpowers/plans/2026-12-01-agent-workbench-prompt-queue.md)。
+> 规格 v1 · 2026-12-01 · **功能分支已实现**。接口与验收以[验收文档](../../testing/prompt-queue-acceptance.md)为准；实施计划仅保留为设计背景。入口：[开发文档](README.md)。
 
 ## 1. 交付范围与身份
 
@@ -163,7 +163,7 @@ token 1–128 字符，禁止控制字符／首尾空白；前端生成高熵唯
 
 ### 5.3 修改
 
-编辑、暂停、恢复、移动只允许原提交者且其当前仍有会话控制权限；任何当前被允许控制该会话的 operator 可显式取消未派发项或确认对应已知失败屏障，审计必须记录实际操作者与原提交者。读取权限本身不授予修改权。前端逐 item 使用后端 `allowed_actions`，不能仅用全局 capabilities 推导。
+编辑、暂停、恢复、移动只允许原提交者且其当前仍有会话控制权限；个人 AGY 会话的原账号准入失效后，原提交者只能恢复原操作或取消待发项，不能保存、编辑、暂停、恢复、移动或确认失败屏障。其他 actor 在 `provider_account_forbidden` 下不能读取该队列、取消其 item 或看到正文；lookup 仍按原 actor/session 作用域返回 404。读取权限本身不授予修改权。前端逐 item 使用后端 `allowed_actions`，不能仅用全局 capabilities 推导。
 
 ```http
 POST /api/sessions/<session_id>/prompt-queue/mutations
@@ -246,7 +246,7 @@ append queue event and audit; increment revision
 COMMIT
 ```
 
-这段是事务顺序规格，不是已实现代码。现有 enqueue 支持同库外部 connection；queue repository 必须验证连接属于同一文件、已在事务内，复用原签名、优先级与审计。严禁先调用 `SessionService.send_message()` 单独提交，再回写 item。
+这段是事务顺序规格伪代码，对应实现接点是 queue repository 的 `promote()` 与 service 的 `issue()`。现有 enqueue 支持同库外部 connection；queue repository 验证连接属于同一文件、已在事务内，复用原签名、优先级与审计。严禁先调用 `SessionService.send_message()` 单独提交，再回写 item。
 
 ### 6.3 统一执行槽与旧入口
 
@@ -287,16 +287,17 @@ receipt `succeeded/appended`、文本中“完成了”、另一个 session 的�
 
 - 默认明确标注“排入下一轮”。忙碌时仍可编写；unsupported 时保留只读说明，不诱导尝试发送。
 - 待发列表显示顺序、暂停、阻塞、剩余期限和当前可用动作。编辑保留原 token 对应的 item，使用新的 mutation request_id。
-- POST 前将冻结操作保存到当前账号的 IndexedDB journal；P0 只恢复 queue 操作和草稿，不要求缓存全部历史。
+- POST 前将冻结操作保存到当前账号的 IndexedDB journal；P0 只恢复 queue 操作和草稿，不要求缓存全部历史。只有稳定 `account.id` 才进入 `API origin + account + session` 命名空间；edge/token 操作员使用当前页面内存，并明确提示刷新或关闭后无法找回本地正文。
 - 刷新先调用只读 lookup 找回、再读队列；业务写 POST 不自动重放。浏览器离线只保存本地草稿，必须在线确认入队。
 - 响应未知保留原操作；在找到 item 前不提供新 token 自动重试。取消与派发冲突必须显示实际 command。
-- 切账号、退出、撤销读取权限时清除对应缓存正文；API origin + authenticated owner + session 是存储命名空间。存储失败明确提示草稿仅在内存。
+- 切账号、退出、撤销读取权限时清除对应缓存正文。非账户模式 `/api/operator/session` 返回 `auth_context`，由 12 小时 host-only、HttpOnly、SameSite=Lax nonce cookie 与当前真实 operator 计算 opaque HMAC；TLS 使用 Secure 与 `__Host-` cookie。nonce 可由客户端控制，context 只是同 document 的内存隔离提示，不是认证凭据、授权、actor 或持久 journal key。context 变化／失效时，现有 `identityLifetime` 中止异步工作、销毁所有 route cache 并重载；账户模式仍按 `user.id/role` 比较且身份读取不写登录 cookie。存储失败明确提示草稿仅在内存。
+- 队列 snapshot polling 和显式“刷新队列”均遵守服务端 `Retry-After`；其他连续读取失败使用 1、2、4、8、15 秒封顶退避，成功读取后恢复普通间隔。读取退避不冒充写入结果，也不触发业务 POST。
 - 1440px 显示队列侧栏；390px 使用独立 sheet，键盘可完成编辑／移动／取消。不能只依赖拖拽或颜色。
 - 视图 suspend/dispose 停读与释放订阅；迟到结果不得写入其他会话。queue cursor 与 transcript cursor 分开保存。
 
 ## 9. 配置、迁移与回滚
 
-拟新增 `FleetConfig` 字段：`prompt_queue_enabled=False`、`prompt_queue_dispatch_enabled=False`、`prompt_queue_interval_s=1.0`、`prompt_queue_batch_sessions=32`。容量、期限、freshness 首版作为验证过的固定常量，后续需要配置化时另加范围校验。API/schema/加密依赖失败返回明确 unavailable；不得自动使用临时数据库。
+`FleetConfig` 字段：`prompt_queue_enabled=False`、`prompt_queue_dispatch_enabled=False`、`prompt_queue_interval_s=1.0`、`prompt_queue_batch_size=32`。环境变量分别为 `AGENT_FLEET_PROMPT_QUEUE_ENABLED`、`AGENT_FLEET_PROMPT_QUEUE_DISPATCH_ENABLED`、`AGENT_FLEET_PROMPT_QUEUE_INTERVAL_S`、`AGENT_FLEET_PROMPT_QUEUE_BATCH_SIZE`；interval 允许 1–60 秒，batch 允许 1–32 个会话。dispatch 开启而 API gate 关闭时拒绝启动。容量、期限、freshness 首版作为验证过的固定常量，后续需要配置化时另加范围校验。API/schema/加密依赖失败返回明确 unavailable；不得自动使用临时数据库。
 
 迁移顺序：
 
@@ -314,4 +315,8 @@ receipt `succeeded/appended`、文本中“完成了”、另一个 session 的�
 
 日志只记录 item_id、session_id、command_id、状态、reason、耗时、计数与 request_id。指标标签避免 session／item 高基数，使用 family、reason、state。至少记录：pending_count、oldest_pending_age、promotion_latency、unknown_count、mutation_conflict、recovered_operation、duplicate_command_created。
 
-`duplicate_command_created` 必须为 0；无法证明唯一性的故障为阻断发布缺陷。P0 完成需通过 [Q 验收矩阵](delivery.md#3-p0-故障与验收矩阵)，包括数据库重启／并发、旧入口竞争、跨平台 node fixture、真实引擎边界、1440/390 浏览器及 feature-off 回归。
+当前实现每个 Hub 进程使用固定字段计数和固定桶的时延直方图，标记 `process_lifetime=true`，重启后归零；不是持久审计或跨 worker 汇总。`promotion_latency` 以 item 保存至 command/item 同库提交的秒数计，只在提交成功后记录；`mutation_conflict` 只计第一次持久保存的 `queue_changed` 拒绝，回放不重复计冲突；`recovered_operation` 记录对外找回原提交、mutation 或 lookup 的次数，内部权限预查不计。
+
+Dispatcher 每 30 秒最多输出一条 `prompt_queue_telemetry` 固定 JSON 摘要，不含 actor、session、item、command、token 或正文。pending 和 active gauge 各通过已有 partial index 最多读取 10001 条；超过窗口时相应值为 `null` 且 `gauges_complete=false`，禁止把局部计数当全量。采样或日志失败不会中断派发与核对。
+
+`duplicate_command_created` 只计此进程在一次已提交 promotion 中观察到同一 item 对应两个不同持久命令，正常复用原 command 不计；`duplicate_command_audit_complete=false` 表示没有进行全库审计。此计数必须为 0，但 0 不能单独证明全库无重复，唯一性仍依赖同库事务、唯一约束和故障测试。无法证明唯一性的故障为阻断发布缺陷。P0 完成需通过 [Q 验收矩阵](delivery.md#3-p0-故障与验收矩阵)，包括数据库重启／并发、旧入口竞争、跨平台 node fixture、真实引擎边界、1440/390 浏览器及 feature-off 回归。

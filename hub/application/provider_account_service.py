@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import inspect
 import re
 
 from fleet_core.provider_accounts import ACCOUNT_STATES, OPERATIONS, account_id, client_token
@@ -164,11 +165,20 @@ class ProviderAccountService:
             raise ApplicationError('invalid_provider_report', '', 400)
         return {'ok': True, 'accepted': self._call(self.repository.report, machine, data, self.authorize)}
 
-    def assert_ready(self, identifier, machine, actor):
+    def assert_ready(self, identifier, machine, actor, *, connection=None):
         self._identifier(identifier)
         if self.authorize is not None and not self.authorize(actor):
             raise ApplicationError('forbidden', '', 403)
-        row = self._call(self.repository.get, identifier, actor)
+        getter = self.repository.get
+        if connection is not None:
+            try:
+                supports_connection = 'connection' in inspect.signature(getter).parameters
+            except (TypeError, ValueError):
+                supports_connection = False
+            row = (self._call(getter, identifier, actor, connection=connection)
+                   if supports_connection else self._call(getter, identifier, actor))
+        else:
+            row = self._call(getter, identifier, actor)
         if row['machine'] != machine:
             raise ApplicationError('provider_account_not_found', '', 404)
         self._supported(machine)

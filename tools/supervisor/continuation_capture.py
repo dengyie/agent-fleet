@@ -321,13 +321,20 @@ class ContinuationCapture:
                 self._active_commands.discard(command_id)
                 capture.stop_upload()
                 capture.bridge.close()
-                self._release_queue_writer(session_id)
                 # A failed capture setup after spawn must not orphan a writer.
                 if spawned:
                     self.supervisor.terminate_session(session_id, grace_s=1)
+                self._release_queue_writer(session_id, after_spawn=spawned)
                 raise
 
-    def _release_queue_writer(self, session_id):
+    def _release_queue_writer(self, session_id, *, after_spawn=False):
+        if after_spawn:
+            try:
+                manifest = self.supervisor.get(session_id)
+                if manifest.state != 'terminated' or manifest.reason == 'escape_unverified':
+                    return  # Unknown cleanup cannot open a second native writer.
+            except Exception:
+                return
         writer = self._queue_writers.pop(session_id, None)
         if writer is not None:
             writer.release()
@@ -445,4 +452,4 @@ class ContinuationCapture:
             capture.bridge.close()
             with self._lock:
                 self._active_commands.discard(command_id)
-                self._release_queue_writer(session_id)
+                self._release_queue_writer(session_id, after_spawn=True)

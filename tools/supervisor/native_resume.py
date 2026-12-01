@@ -269,7 +269,6 @@ class NativeResumeMixin:
         can still resume after ``_release_handle``.
         """
         m = entry.manifest
-        queue_generation = None
         preflight = getattr(entry, '_queue_preflight', None)
         if preflight is not None:
             from tools.supervisor.queue_evidence import load_identity, prove_binding
@@ -279,7 +278,6 @@ class NativeResumeMixin:
                 current = prove_binding(cfg, task, m, identity)
                 if not writer.held or current != task.get('queue_binding'):
                     return 'native_session_unbound'
-                queue_generation = current['account_generation']
             except Exception:
                 return 'native_session_unbound'
         if m.capability_manifest.get('launch_origin') == 'agf':
@@ -333,8 +331,6 @@ class NativeResumeMixin:
             if prove_binding(cfg, task, m, actual) != task.get('queue_binding'):
                 return 'native_session_unbound'
         argv = build_resume_argv(family, exe, token, text, options)
-        if queue_generation is not None and argv:
-            argv.extend(['--account-generation', str(queue_generation)])
         if not validate_command(argv) or not cwd:
             return "unsupported_action"
         return m, entry.handle, argv, cwd, env

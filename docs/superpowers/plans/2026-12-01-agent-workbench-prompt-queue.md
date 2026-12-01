@@ -1,6 +1,6 @@
 # Agent Workbench Prompt Queue Implementation Plan
 
-> **实施状态（2026-12-01）：** Q1–Q7 已在 `codex/agent-workbench-prompt-queue` 功能分支实现；Q8 已完成本地专项、集成和文档验收，真实供应商/跨平台试点、rebase、CI 发布与生产部署仍待执行。原始检查项保留为可审计的实施计划，实际证据以 [P0 验收记录](../../testing/prompt-queue-acceptance.md) 为准。
+> **实施状态（2026-12-01）：** Q1–Q7 已在 `codex/agent-workbench-prompt-queue` 功能分支实现；已 rebase 至 main `08c4afc` 并补强 AGY 原 task 账号准入与节点启动代际。Q8 的最终门禁、跨平台 CI、真实供应商试点与生产发布分别记录，不将本地 fixture 视为真实供应商支持。原始检查项保留为可审计的实施计划，实际证据以 [P0 验收记录](../../testing/prompt-queue-acceptance.md) 为准。
 
 **Goal:** 为受管、精确绑定的非交互原生会话提供可编辑的持久待发队列，复用签名 command 和原结果证据，避免重复执行。
 
@@ -215,4 +215,4 @@ def test_mutation_revision_is_canonical_decimal_string():
 - [ ] 没有通过UI、主助手、恢复接口或旧节点绕过执行槽。
 - [ ] 当前gate、支持family、schema及回滚边界都已记录。
 
-计划当前仅完成设计交接。下一开发动作是执行Q1；不把本文件的检查框当作已经完成的软件交付。
+本文件保留最初的任务拆分与验收要求；未逐项勾选的历史步骤不表示代码仍未实施，也不表示其发布门槛已经满足。Q1–Q7 的实现、后续整合修复与实际执行证据统一维护在 [P0 验收记录](../../testing/prompt-queue-acceptance.md)；Q8 的跨平台 CI、真实引擎试点和生产验证分别登记。真实引擎未验证的范围继续保持 unsupported。

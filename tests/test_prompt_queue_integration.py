@@ -22,7 +22,7 @@ from hub.infrastructure.continuation_result_repository import ContinuationResult
 from tests.test_prompt_queue_service import OWNER, app, observation  # noqa: F401
 
 
-def _real_target(app, *, session_id="runner_queue_integration"):
+def _real_target(app, *, session_id=None):
     """Add a task/session pair whose attempt binding comes from the task store."""
     services = app.extensions["fleet"]["services"]
     account = "pa_" + "a" * 32
@@ -33,6 +33,9 @@ def _real_target(app, *, session_id="runner_queue_integration"):
     )
     assert created
     attempt = task["attempt_id"]
+    if session_id is None:
+        import hashlib
+        session_id = "runner_" + hashlib.sha256(b"m1").hexdigest()[:16] + "_" + attempt
     group = "group_queue_integration"
     session_repo = services["sessions"].session_repo
     session_repo.upsert_session({
@@ -137,7 +140,7 @@ def test_main_assistant_direct_append_shares_queue_lane(app):
     from hub.application.agent_session_service import AgentSessionService
     from hub.application.errors import ApplicationError
 
-    _, raw = _real_target(app, session_id="runner_queue_assistant")
+    _, raw = _real_target(app)
     services = app.extensions["fleet"]["services"]
     services["prompt_queue"].submit(raw["session_id"], {"client_token": "assistant-q", "text": "queued"}, OWNER)
     assistant = AgentSessionService(
