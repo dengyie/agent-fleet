@@ -19,6 +19,7 @@ returns an HTTP response.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import logging
 import threading
 import time
@@ -206,21 +207,37 @@ class TaskService:
             self._emit("task_queued", task["machine"], task["task_id"], "queued")
         return {"ok": True, "created": created, "task": self._public_task(task)}
 
-    def _assert_provider_account(self, task, actor):
+    def _assert_provider_account(self, task, actor, *, connection=None):
         if not task.get("provider_account_id"):
             return
         if task.get("requested_by") != actor:
             raise ApplicationError("forbidden", "", 403)
         if self.provider_accounts is None:
             raise ApplicationError("provider_accounts_unavailable", "", 409)
-        self.provider_accounts.assert_ready(task["provider_account_id"], task["machine"], actor)
+        if connection is None:
+            self.provider_accounts.assert_ready(task["provider_account_id"], task["machine"], actor)
+        else:
+            try:
+                supports_connection = 'connection' in inspect.signature(
+                    self.provider_accounts.assert_ready).parameters
+            except TypeError:
+                supports_connection = False
+            except ValueError:
+                supports_connection = False
+            if supports_connection:
+                self.provider_accounts.assert_ready(task["provider_account_id"], task["machine"], actor,
+                                                    connection=connection)
+            else:
+                # Compatibility for injected legacy test doubles; production
+                # ProviderAccountService supports the connection keyword.
+                self.provider_accounts.assert_ready(task["provider_account_id"], task["machine"], actor)
 
     def _assert_existing_provider_account(self, task_id, actor):
         task = self._task_op(self.task_repo.get_task, task_id)
         if task is not None:
             self._assert_provider_account(task, actor)
 
-    def assert_session_account(self, session, actor):
+    def assert_session_account(self, session, actor, *, connection=None):
         """Admit personal AGY use from the exact original Runner task only.
 
         Session metadata is observational, so it cannot grant access to a
@@ -241,7 +258,14 @@ class TaskService:
             raise ApplicationError('native_session_unbound', '', 409)
         if not actor or task.get('requested_by') != actor:
             raise ApplicationError('provider_account_forbidden', '', 403)
-        self._assert_provider_account(task, actor)
+        self._assert_provider_account(task, actor, connection=connection)
+        return {
+            'machine_id': machine,
+            'session_id': session['session_id'],
+            'attempt_id': attempt,
+            'owner_id': task['requested_by'],
+            'provider_account_id': task.get('provider_account_id'),
+        }
 
     # -- read use cases ------------------------------------------------------
 

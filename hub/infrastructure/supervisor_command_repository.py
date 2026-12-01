@@ -8,10 +8,12 @@ receipt wins. Delivery uses a short lease so an interrupted poll can retry.
 from __future__ import annotations
 
 import json
+import hashlib
 import math
 import os
 import secrets
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any, Mapping
 from hub.infrastructure.sqlite import connect as sqlite_connect
@@ -555,13 +557,183 @@ class SupervisorCommandRepository:
             if connection is None:
                 conn.close()
 
+    @staticmethod
+    def _queue_target_digest(observation: Mapping[str, Any]) -> str:
+        identity = {key: observation.get(key, '') for key in (
+            'machine_id', 'session_id', 'attempt_id',
+            'workspace_registration_identity', 'provider_account_id',
+            'native_binding_revision')}
+        payload = json.dumps(identity, ensure_ascii=False, sort_keys=True,
+                             separators=(',', ':'), allow_nan=False).encode('utf-8')
+        return hashlib.sha256(payload).hexdigest()
+
+    def assert_followup_lane(self, conn: sqlite3.Connection, session_id: str,
+                             attempt_id: str | None, *, queue_item_id: str | None = None,
+                             machine_id: str | None = None,
+                             idempotency_key: str | None = None,
+                             issued_s: float | None = None) -> None:
+        """Prove a fresh idle lane before any ordinary native append.
+
+        This guard is inert on databases that have never opted into the prompt
+        queue schema. Once opted in, both direct sends and queue promotion use
+        the command insertion transaction as the single-writer decision point.
+        """
+        if not conn.in_transaction:
+            raise SupervisorCommandRepositoryError('command_transaction_required')
+        database = conn.execute('PRAGMA database_list').fetchone()[2]
+        if not database or Path(database).resolve() != self.db_path.resolve():
+            raise SupervisorCommandRepositoryError('command_transaction_required')
+        version = conn.execute("SELECT value FROM supervisor_meta WHERE key='prompt_queue_schema'").fetchone()
+        if version is None:
+            if queue_item_id is not None:
+                raise SupervisorCommandRepositoryError('queue_changed')
+            return
+        if version['value'] != '1':
+            raise SupervisorCommandRepositoryError('command_unavailable')
+        if queue_item_id is not None:
+            if (not isinstance(queue_item_id, str) or not queue_item_id
+                    or idempotency_key != 'prompt-queue:' + queue_item_id):
+                raise SupervisorCommandRepositoryError('queue_changed')
+        elif idempotency_key and idempotency_key.startswith('prompt-queue:'):
+            raise SupervisorCommandRepositoryError('queue_changed')
+
+        lane = conn.execute('SELECT * FROM prompt_queue_sessions WHERE session_id=?',
+                            (session_id,)).fetchone()
+        observation_exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_followup_observations'").fetchone()
+        known_observation = (conn.execute('SELECT observation_json FROM native_followup_observations WHERE session_id=?',
+                                         (session_id,)).fetchone() if observation_exists else None)
+        unsupported_observation = False
+        if known_observation is not None:
+            try:
+                known_value = json.loads(known_observation['observation_json'])
+                unsupported_observation = (isinstance(known_value, Mapping)
+                                           and known_value.get('queued_followup_v1') is False)
+            except (ValueError, TypeError, UnicodeError):
+                pass
+        if queue_item_id is None and lane is None and (known_observation is None or unsupported_observation):
+            # Opting another session into queue support must not turn every
+            # legacy node into an unsupported queue participant. Once a lane or
+            # authenticated observation exists, stale/revoked data never falls
+            # back through this compatibility path.
+            return
+
+        tables = {row['name'] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+            "('prompt_queue_sessions','prompt_queue_items','native_followup_observations',"
+            "'native_followup_boots','native_followup_completions')")}
+        if tables != {'prompt_queue_sessions', 'prompt_queue_items',
+                      'native_followup_observations', 'native_followup_boots',
+                      'native_followup_completions'}:
+            raise SupervisorCommandRepositoryError('command_unavailable')
+
+        if lane is not None and lane['barrier_code']:
+            raise SupervisorCommandRepositoryError('session_busy')
+
+        mutable = conn.execute("SELECT * FROM prompt_queue_items WHERE session_id=? "
+                               "AND state IN ('pending','paused','blocked') "
+                               "ORDER BY position,item_id", (session_id,)).fetchall()
+        active = conn.execute("SELECT 1 FROM prompt_queue_items WHERE session_id=? "
+                              "AND state IN ('committed','running','unknown') LIMIT 1",
+                              (session_id,)).fetchone()
+        expected_target_digest = None
+        if queue_item_id is None:
+            if mutable:
+                raise SupervisorCommandRepositoryError('queue_pending')
+            if active:
+                raise SupervisorCommandRepositoryError('session_busy')
+        else:
+            if (active or not mutable or mutable[0]['item_id'] != queue_item_id
+                    or mutable[0]['state'] != 'pending'
+                    or mutable[0]['attempt_id'] != (attempt_id or '')
+                    or mutable[0]['machine_id'] != (machine_id or '')
+                    or (issued_s is not None and mutable[0]['expires_s'] <= issued_s)
+                    or lane is None):
+                raise SupervisorCommandRepositoryError('queue_changed')
+            expected_target_digest = mutable[0]['target_digest']
+
+        observation_row = conn.execute(
+            "SELECT o.*,b.retired FROM native_followup_observations o "
+            "JOIN native_followup_boots b ON b.machine_id=o.machine_id "
+            "AND b.node_boot_id=o.node_boot_id WHERE o.session_id=?", (session_id,)).fetchone()
+        try:
+            observation = json.loads(observation_row['observation_json']) if observation_row else None
+            now = float(issued_s) if issued_s is not None else time.time()
+            age = now - float(observation_row['received_s']) if observation_row else math.inf
+        except (TypeError, ValueError, json.JSONDecodeError, OverflowError):
+            observation, age = None, math.inf
+        if (not isinstance(observation, Mapping) or observation_row['retired']
+                or observation.get('state') != 'idle' or observation.get('end_observed') is not True
+                or observation.get('machine_id') != machine_id
+                or observation.get('session_id') != session_id
+                or observation.get('attempt_id') != (attempt_id or '')
+                or observation.get('native_identity_state') != 'verified'
+                or observation.get('queued_followup_v1') is not True
+                or not 0 <= age <= 120):
+            raise SupervisorCommandRepositoryError('session_busy')
+        observed_digest = self._queue_target_digest(observation)
+        if expected_target_digest is not None and expected_target_digest != observed_digest:
+            raise SupervisorCommandRepositoryError('queue_target_changed')
+        if lane is not None and lane['target_digest'] not in {'0'*64, observed_digest}:
+            raise SupervisorCommandRepositoryError('queue_target_changed')
+
+        # A receipt such as appended is not a turn boundary. Every earlier
+        # append needs the exact durable completion ledger; failed/rejected
+        # commands release the slot only after an explicit acknowledgement.
+        unresolved = conn.execute(
+            "SELECT c.command_id FROM supervisor_commands c "
+            "LEFT JOIN native_followup_completions f ON f.command_id=c.command_id "
+            "WHERE c.session_id=? AND c.attempt_id=? AND c.action='append_user_turn' "
+            "AND (f.command_id IS NULL OR f.target_digest<>? OR "
+            "(f.execution IN ('failed','rejected') AND f.acknowledged<>1)) LIMIT 1",
+            (session_id, attempt_id, observed_digest)).fetchone()
+        if unresolved is not None:
+            raise SupervisorCommandRepositoryError('session_busy')
+
+    def _set_queue_stop_barrier(self, conn: sqlite3.Connection, session_id: str,
+                                command_id: str, action: str, now_s: float) -> None:
+        version = conn.execute("SELECT value FROM supervisor_meta WHERE key='prompt_queue_schema'").fetchone()
+        if version is None:
+            return
+        if version['value'] != '1':
+            raise SupervisorCommandRepositoryError('command_unavailable')
+        lane = conn.execute('SELECT * FROM prompt_queue_sessions WHERE session_id=?',
+                            (session_id,)).fetchone()
+        if lane is None:
+            # A zero digest is a permanent fail-closed sentinel for a stop that
+            # arrived before the first queue snapshot could establish identity.
+            conn.execute('INSERT INTO prompt_queue_sessions(session_id,target_digest,revision,barrier_code,barrier_command_id,next_position,updated_s) VALUES(?,?,1,?,?,1,?)',
+                         (session_id, '0'*64, 'session_stopping', command_id, now_s))
+        else:
+            conn.execute("UPDATE prompt_queue_sessions SET barrier_code='session_stopping',barrier_command_id=?,revision=revision+1,updated_s=? WHERE session_id=?",
+                         (command_id, now_s, session_id))
+        items = conn.execute("SELECT * FROM prompt_queue_items WHERE session_id=? "
+                             "AND state IN ('pending','paused','blocked') ORDER BY position,item_id",
+                             (session_id,)).fetchall()
+        for item in items:
+            conn.execute("UPDATE prompt_queue_items SET state='blocked',reason_code='session_stopping',updated_s=? WHERE item_id=?",
+                         (now_s, item['item_id']))
+            conn.execute('UPDATE prompt_queue_sessions SET revision=revision+1,updated_s=? WHERE session_id=?',
+                         (now_s, session_id))
+            revision = conn.execute('SELECT revision FROM prompt_queue_sessions WHERE session_id=?',
+                                    (session_id,)).fetchone()[0]
+            conn.execute('INSERT INTO prompt_queue_events(session_id,revision,item_id,kind,reason_code,actor_id,submitter_id,created_s) VALUES(?,?,?,?,?,?,?,?)',
+                         (session_id, revision, item['item_id'], 'blocked', 'session_stopping', '',
+                          item['operator_id'], now_s))
+        revision = conn.execute('SELECT revision FROM prompt_queue_sessions WHERE session_id=?',
+                                (session_id,)).fetchone()[0]
+        conn.execute('INSERT INTO prompt_queue_events(session_id,revision,item_id,kind,reason_code,actor_id,submitter_id,created_s) VALUES(?,?,?,?,?,?,?,?)',
+                     (session_id, revision, None, action, 'session_stopping', '', '', now_s))
+
     def insert(self, *, command_id: str, machine: str, session_id: str,
                attempt_id: str | None, action: str, nonce: str,
                idempotency_key: str | None, wire: Mapping[str, Any],
                issued_s: float, expires_s: float,
                audit_row: Mapping[str, Any] | None = None,
                message_binding: Mapping[str, str] | None = None,
-               connection: sqlite3.Connection | None = None) -> dict[str, Any]:
+               connection: sqlite3.Connection | None = None,
+               queue_item_id: str | None = None) -> dict[str, Any]:
+        if queue_item_id is not None and (connection is None or action != 'append_user_turn'):
+            raise SupervisorCommandRepositoryError('command_transaction_required')
         # Provider management shares its operation and command commit. A foreign
         # or autocommit connection can never smuggle a partially persisted job.
         if connection is not None:
@@ -569,17 +741,26 @@ class SupervisorCommandRepository:
             if not connection.in_transaction or Path(database).resolve() != self.db_path.resolve():
                 raise SupervisorCommandRepositoryError('command_transaction_required')
         conn = connection if connection is not None else self._connect()
+        finalized = False
         def commit():
+            nonlocal finalized
+            if finalized:
+                return
             if connection is None:
                 conn.commit()
             else:
                 conn.execute('RELEASE provider_account_command')
+            finalized = True
         def rollback():
+            nonlocal finalized
+            if finalized:
+                return
             if connection is None:
                 conn.rollback()
             else:
                 conn.execute('ROLLBACK TO provider_account_command')
                 conn.execute('RELEASE provider_account_command')
+            finalized = True
         binding = None
         try:
             conn.execute("BEGIN IMMEDIATE" if connection is None else "SAVEPOINT provider_account_command")
@@ -606,10 +787,14 @@ class SupervisorCommandRepository:
                         raise SupervisorCommandRepositoryError("idempotency_conflict")
                     commit()
                     return self._decode(existing)  # type: ignore[return-value]
+            if action == 'append_user_turn':
+                self.assert_followup_lane(conn, session_id, attempt_id,
+                    queue_item_id=queue_item_id, machine_id=machine,
+                    idempotency_key=idempotency_key, issued_s=issued_s)
             target = conn.execute(
                 "SELECT action FROM supervisor_commands WHERE session_id=? AND "
                 "((attempt_id IS NULL AND ? IS NULL) OR attempt_id=?) AND "
-                "status IN ('queued','delivered') ORDER BY issued_s DESC LIMIT 1",
+                "status IN ('queued','delivered','accepted','executing') ORDER BY issued_s DESC LIMIT 1",
                 (session_id, attempt_id, attempt_id),
             ).fetchone()
             if (target and target["action"] in ("terminate_session", "quarantine_session")
@@ -647,6 +832,8 @@ class SupervisorCommandRepository:
             )
             row = conn.execute("SELECT * FROM supervisor_commands WHERE command_id=?",
                                (command_id,)).fetchone()
+            if action in ('terminate_session', 'quarantine_session'):
+                self._set_queue_stop_barrier(conn, session_id, command_id, action, float(issued_s))
             if message_binding is not None:
                 conn.execute(
                     "INSERT INTO session_message_operations(token_digest,operator_id,session_id,"
@@ -664,6 +851,9 @@ class SupervisorCommandRepository:
                 self._append_audit_rows(conn, audit_rows)
             commit()
             return self._decode(row)  # type: ignore[return-value]
+        except SupervisorCommandRepositoryError:
+            rollback()
+            raise
         except sqlite3.IntegrityError as exc:
             rollback()
             if message_binding is not None:

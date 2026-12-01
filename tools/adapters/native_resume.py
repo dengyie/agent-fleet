@@ -19,7 +19,7 @@ def continuation_options(family: str, command: list[str]) -> list[str]:
         result = [command[1]]
         valued = {'--vendor-command', '--control-dir', '--request-timeout', '--settle-gap',
                   '--requested-model', '--requested-mode', '--account-root',
-                  '--account-id', '--account-owner'}
+                  '--account-id', '--account-owner', '--account-generation'}
         args = iter(command[2:])
         for arg in args:
             if arg in valued:

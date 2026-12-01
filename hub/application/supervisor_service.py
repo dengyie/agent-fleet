@@ -251,7 +251,8 @@ class SupervisorService:
                 payload: Mapping | None = None,
                 idempotency_key: str | None = None,
                 message_binding: Mapping[str, str] | None = None,
-                connection: sqlite3.Connection | None = None) -> dict:
+                connection: sqlite3.Connection | None = None,
+                queue_item_id: str | None = None) -> dict:
         """Create a signed control command for one machine/session/attempt.
 
         Returns the full signed envelope (with ``signature``).  Raises
@@ -347,6 +348,7 @@ class SupervisorService:
                 idempotency_key=idempotency_key, wire=body,
                 issued_s=now, expires_s=expires_at_s,
                 message_binding=message_binding,
+                queue_item_id=queue_item_id,
                 **({"connection": connection} if connection is not None else {}),
                 audit_row=_bound_row({
                     "event": "enqueue", "ts": _iso(now),
@@ -355,7 +357,8 @@ class SupervisorService:
                 }))
         except SupervisorCommandRepositoryError as exc:
             status = 409 if exc.code in {
-                "resume_superseded", "command_conflict", "idempotency_conflict"} else 503
+                "resume_superseded", "command_conflict", "idempotency_conflict",
+                "session_busy", "queue_pending", "queue_changed", "queue_target_changed"} else 503
             raise SupervisorServiceError(exc.code, "", status) from exc
         if stored["command_id"] != command_id:
             return dict(stored["wire"])

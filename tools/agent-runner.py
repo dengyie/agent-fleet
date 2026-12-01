@@ -559,8 +559,17 @@ def run_task_managed(cfg, task, supervisor):
             if account_id is not None:
                 if task.get('agent_type') != 'agy' or cfg.supervisor_manifest_dir is None:
                     raise UnsafeInstruction('invalid_provider_account')
-                adapter.bind_account(Path(cfg.supervisor_manifest_dir) / 'provider-accounts',
-                                     account_id, task.get('provider_account_owner'))
+                # Freeze the account generation before launch. The worker
+                # checks it under its runtime lease before spawning the vendor,
+                # and retained native proof must refer to this same login.
+                from tools.providers.agy_accounts import AgyAccounts
+                account_root = Path(cfg.supervisor_manifest_dir) / 'provider-accounts'
+                try:
+                    account_generation = AgyAccounts(account_root).read(account_id)['generation']
+                except (OSError, ValueError, KeyError):
+                    raise UnsafeInstruction('provider_account_unavailable') from None
+                adapter.bind_account(account_root, account_id, task.get('provider_account_owner'),
+                                     generation=account_generation)
             env = adapter.execution_env(wt)
             argv = adapter.build_argv(str(task["instruction"]))
             refuse_windows_batch(argv, str(task["instruction"]), env)

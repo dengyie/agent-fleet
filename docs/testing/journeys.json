@@ -3332,6 +3332,26 @@
         "tests/test_provider_accounts_frontend.py::test_provider_account_browser_contract_and_task_recovery",
         "tests/test_provider_accounts_frontend.py::test_provider_accounts_settings_and_bound_task_browser"
       ]
+    },
+    {
+      "id": "PROMPT-QUEUE-01",
+      "title": "原生会话待发队列与恢复",
+      "layer": "browser",
+      "acceptance": "队列仅在明确能力下接管原生会话消息；提交与变更使用不可变原操作；刷新、丢回执、冲突、失权、令牌无账号 DTO、跨账号隔离和主助手边界均可验证；所有后端队列模块与浏览器回归实际通过。",
+      "boundary": "local Hub/SQLite and mocked or fixture Agent observations; no external model or OAuth",
+      "tests": [
+        "tests/test_prompt_queue_contract.py",
+        "tests/test_prompt_queue_dispatcher.py",
+        "tests/test_prompt_queue_service.py",
+        "tests/test_prompt_queue_http.py",
+        "tests/test_prompt_queue_authority.py",
+        "tests/test_prompt_queue_integration.py",
+        "tests/test_prompt_queue_node.py",
+        "tests/test_prompt_queue_lane.py",
+        "tests/test_prompt_queue_repository.py",
+        "tests/test_prompt_queue_telemetry.py",
+        "tests/test_prompt_queue_frontend.py"
+      ]
     }
   ],
   "external_checks": [

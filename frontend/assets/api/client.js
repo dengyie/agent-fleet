@@ -39,6 +39,8 @@ import {
 } from './contracts.js';
 import {parseContinuationResults} from './continuation-results.js';
 import {parseProviderAccounts} from './provider-account-contracts.js';
+import {parsePromptQueueSnapshot, parsePromptQueueSubmission, parsePromptQueueMutation, parsePromptQueueLookup, parsePromptQueueHistory} from './prompt-queue-contracts.js';
+import {parseWorkbenchCapabilities, parseWorkbenchPage, parseWorkbenchOpen, parseWorkbenchRef} from './workbench-contracts.js';
 
 /* 公开 API 路径的唯一来源；动态段由 encodeURIComponent 编码。
  * 保持字面量 "/status" "/machines/" "/tasks" "/events" 便于 source 契约校验。 */
@@ -120,6 +122,13 @@ function boundedTimeout(timeoutMs) {
     return Math.min(timeoutMs, MAX_TIMEOUT_MS);
   }
   return DEFAULT_TIMEOUT_MS;
+}
+
+function attachRetryAfter(failure, response, data) {
+  const retryAfter = response.headers?.get('Retry-After');
+  if (retryAfter && /^\d{1,6}$/.test(retryAfter)) failure.retryAfter = Number(retryAfter);
+  else if (Number.isInteger(data?.retry_after) && data.retry_after > 0 && data.retry_after <= 86400) failure.retryAfter = data.retry_after;
+  return failure;
 }
 
 function makeClientToken() {
@@ -219,8 +228,8 @@ async function request(path, options) {
       failure = new ApiError('timeout', 0, 'request_timeout',
         '请求超时，请稍后重试', null);
     } else if (!response.ok) {
-      failure = new ApiError('http', response.status, 'http_error',
-        '服务返回异常，请稍后重试', null);
+      failure = attachRetryAfter(new ApiError('http', response.status, 'http_error',
+        '服务返回异常，请稍后重试', null), response, null);
     } else {
       failure = new ApiError('parse', response.status, 'invalid_json', '响应不是合法 JSON', null);
     }
@@ -239,8 +248,7 @@ async function request(path, options) {
       errBody = { ok: false, error: 'http_error',
                   detail: '服务返回异常，请稍后重试', request_id: null };
     }
-    throw new ApiError('http', response.status, errBody.error,
-      errBody.detail, errBody.request_id);
+    throw attachRetryAfter(new ApiError('http', response.status, errBody.error, errBody.detail, errBody.request_id), response, data);
   }
   return data;
 }
@@ -255,6 +263,23 @@ export async function platformRequest(path, options) {
     path = path.slice(base.length) || '/';
   }
   return request(path, options);
+}
+
+export async function getWorkbenchCapabilities(options) {
+  return parseWorkbenchCapabilities(await request('/workbench/capabilities', options));
+}
+
+export async function listWorkbenchSessions({kind, limit = 50, cursor = null, signal} = {}) {
+  if (!['platform', 'native'].includes(kind) || !Number.isInteger(limit) || limit < 1 || limit > 100) {
+    throw new ApiError('contract', 0, 'invalid_workbench_query', '目录来源或读取上限无效', null);
+  }
+  return parseWorkbenchPage(await request('/workbench/sessions' + queryString({kind, limit, cursor}), {signal}), kind);
+}
+
+export async function openWorkbenchSession(value, options) {
+  const ref = parseWorkbenchRef(value);
+  return parseWorkbenchOpen(await request('/workbench/sessions/' + encodeURIComponent(ref.id) + '/open' +
+    queryString({kind: ref.kind}), options), ref.kind);
 }
 
 // Finite authenticated SSE. Views receive DTO snapshots and own only the abort
@@ -305,7 +330,9 @@ export async function getOperatorSession({deferUnauthorized = false} = {}) {
   // The shell may have a newer session check queued behind this response.
   // Let that caller adjudicate stale 401s; other callers keep the global event.
   var data = await request('/operator/session', {deferUnauthorized});
-  if (!data || data.authenticated !== true) {
+  var hasContext = typeof data?.auth_context === 'string' && /^oc1_[a-f0-9]{64}$/.test(data.auth_context);
+  if (!data || data.authenticated !== true || (!data.user && !hasContext) ||
+      (data.auth_context !== undefined && !hasContext)) {
     throw new ApiError('contract', 200, 'invalid_session', '登录状态响应无效', null);
   }
   return data;
@@ -569,4 +596,22 @@ export async function controlSession(sessionId, action, reasonCode, payload) {
 export async function getControlReceipt(commandId, options) {
   return parseControlReceipt(await request(
     API.supervisorReceipts + '/' + encodeURIComponent(commandId), options));
+}
+
+// Queue writes never fall back to /messages. Operation lookup is a read-only POST.
+const promptQueuePath = sessionId => API.sessions + '/' + encodeURIComponent(sessionId) + '/prompt-queue';
+export async function getPromptQueue(sessionId, options) {
+  return parsePromptQueueSnapshot(await request(promptQueuePath(sessionId), options));
+}
+export async function submitPromptQueue(sessionId, body, options = {}) {
+  return parsePromptQueueSubmission(await request(promptQueuePath(sessionId) + '/items', {...options, method:'POST',headers:JSON_HEADERS,body}));
+}
+export async function mutatePromptQueue(sessionId, body, options = {}) {
+  return parsePromptQueueMutation(await request(promptQueuePath(sessionId) + '/mutations', {...options,method:'POST',headers:JSON_HEADERS,body}));
+}
+export async function lookupPromptQueueOperation(sessionId, body, options = {}) {
+  return parsePromptQueueLookup(await request(promptQueuePath(sessionId) + '/operations/lookup', {...options,method:'POST',headers:JSON_HEADERS,body}));
+}
+export async function getPromptQueueHistory(sessionId, {before, signal} = {}) {
+  return parsePromptQueueHistory(await request(promptQueuePath(sessionId) + '/history' + queryString({limit:20,before}), {signal}));
 }

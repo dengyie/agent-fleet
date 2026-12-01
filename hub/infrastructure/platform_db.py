@@ -15,6 +15,7 @@ from hub.infrastructure.platform_db_base import (  # noqa: F401 - re-exported AP
     MAX_JSON_BYTES, PlatformRepositoryError, _decode, _json, freeze_run_request_summary,
 )
 from hub.infrastructure.platform_db_catalog import PlatformCatalogMixin
+from hub.infrastructure.platform_db_workbench import PlatformWorkbenchMixin
 from hub.infrastructure.platform_db_conversations import PlatformConversationMixin
 from hub.infrastructure.platform_db_legacy_tasks import PlatformLegacyTaskMixin
 from hub.infrastructure.platform_db_node_auth import (  # noqa: F401 - re-exported API
@@ -33,6 +34,7 @@ MAX_READER_VERSION = 5
 
 class PlatformRepository(
     PlatformCatalogMixin,
+    PlatformWorkbenchMixin,
     PlatformNodeAuthMixin,
     PlatformConversationMixin,
     PlatformLegacyTaskMixin,
@@ -75,6 +77,14 @@ class PlatformRepository(
                 inspect_catalog_schema(conn)
             except MCPCatalogError as exc:
                 raise PlatformRepositoryError(exc.code) from exc
+            # Existing optional domain schemas remain reader obligations even
+            # when their route gate is off. Validate before baseline DDL so an
+            # incomplete/future directory is never silently repaired or used.
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name IN "
+                            "('workbench_schema_meta','platform_conversation_directory',"
+                            "'idx_workbench_runs_owner_conversation_activity') LIMIT 1").fetchone():
+                from hub.infrastructure.platform_db_workbench import inspect_workbench_directory
+                inspect_workbench_directory(conn)
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS meta (
                     key TEXT PRIMARY KEY, value TEXT NOT NULL

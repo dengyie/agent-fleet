@@ -10,6 +10,7 @@ import subprocess
 import xml.etree.ElementTree as ET
 
 from tools.testing.png_evidence import verify_png
+from tools.testing.journey_selectors import valid_selector
 
 
 _REVISION = re.compile(r"^[0-9a-f]{40}$")
@@ -66,8 +67,7 @@ def _validate_matrix(matrix: dict) -> None:
                 or not isinstance(journey.get("layer"), str)
                 or journey["layer"] not in _LAYERS
                 or not isinstance(tests, list) or not tests
-                or any(not isinstance(test, str) or not test.startswith("tests/")
-                       or "::test_" not in test for test in tests)
+                or any(not valid_selector(test) for test in tests)
                 or len(set(tests)) != len(tests)):
             raise EvidenceError("matrix_invalid")
         seen_journeys.add(journey_id)

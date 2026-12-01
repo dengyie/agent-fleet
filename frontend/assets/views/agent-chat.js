@@ -3,7 +3,10 @@ import {sessionControls} from '../ui/session-capabilities.js';
 import {conversationTargets, mountTargetPicker} from './conversation-target.js';
 import {el, button, link, errorText} from './agent-chat/dom.js';
 import {nativeDirectoryPath} from './agent-chat/paths.js';
-import {createNativeChatService, createMessageJournal, createTaskJournal} from './agent-chat/service.js';
+import {createNativeChatService, createMessageJournal, createTaskJournal, createPromptQueueService} from './agent-chat/service.js';
+import {createQueueJournal} from './agent-chat/queue-journal.js';
+import {createPromptQueueController} from './agent-chat/prompt-queue.js';
+import {mountPromptQueuePanel} from './agent-chat/queue-panel.js';
 import {createNativeReader} from './agent-chat/live.js';
 import {mergeNativeEvents, nativeCaptureNotice, sessionTitle, agentName, AGENT_LABELS, TERMINAL_RECEIPTS, RECEIPT_LABELS, operationStatus, operationFailure, uncertainWrite} from './agent-chat/state.js';
 import {createNativeMessages} from './agent-chat/messages.js';
@@ -19,7 +22,7 @@ export function mountAgentChat(target, {sessionId, taskId, machine, store, api, 
   let disposed = false, suspended = false, submitting = false, targetChoice = null, frozenTask = null;
   let session = null, task = null, events = [], liveCursor = null, beforeCursor = null, hasOlder = false, olderRequested = false;
   let readError = '', operations = [], readVersion = 0, authorityVerified = false;
-  let journal, taskJournal;
+  let journal, taskJournal, queue = null, queuePanel = null, queueState = null, queueSelected = false, queueInputValue = null;
   function restoreMessage() {
     let storage;
     try { if (account?.id) storage = window.sessionStorage; } catch (_) {}
@@ -62,7 +65,8 @@ export function mountAgentChat(target, {sessionId, taskId, machine, store, api, 
   const actions = el('div', 'composer-tools'), destination = el('span', 'native-composer-target meta');
   const send = el('button'); send.type = 'submit'; send.setAttribute('aria-label', '发送给电脑 Agent'); send.append(uiIcon('arrow-up', {size: 17}), el('span', null, '发送'));
   actions.append(destination, send); prompt.append(input, actions); form.append(prompt);
-  dock.append(captureNotice, notice, form, el('p', 'composer-hint', 'Enter 发送 · Shift + Enter 换行 · 切换页面后任务继续运行')); chat.append(dock); root.append(chat);
+  const queueHost = el('div','native-queue-host');
+  dock.append(captureNotice, queueHost, notice, form, el('p', 'composer-hint', 'Enter 发送 · Shift + Enter 换行 · 切换页面后任务继续运行')); chat.append(dock); root.append(chat);
   const sourceLinks = conversationTargets('computer'); intro.prepend(sourceLinks);
   const inspector = mountNativeInspector(root, heading, {api, onControl: control, service});
   const renderMessages = createNativeMessages(messageHost);
@@ -70,6 +74,36 @@ export function mountAgentChat(target, {sessionId, taskId, machine, store, api, 
   const directoryLink = link('打开已有电脑会话', nativeDirectoryPath(), 'native-directory-link'); intro.append(directoryLink);
   intro.append(createLaunchGuide());
 
+  function ensureQueue() {
+    const capability = session?.input_capabilities?.queue;
+    if (capability?.supported === true && capability.schema_version === 1) queueSelected = true;
+    if (!queue && queueSelected) {
+      // Edge/token operators may not receive an account object. They still
+      // have an authenticated operator identity at the API boundary, so the
+      // queue remains usable; the journal deliberately falls back to memory
+      // only when no stable account scope is available.
+      queue = createPromptQueueController({sessionId,service:createPromptQueueService(api,sessionId),
+        journal:createQueueJournal({apiOrigin:window.FleetConfig?.apiBaseUrl || '/api',accountId:account?.id || null,sessionId}),
+        onChange(state) {
+          if (disposed || suspended || document.hidden) return;
+          queueState = state;
+          if (state.draft !== queueInputValue) {
+            if (input.value === queueInputValue || queueInputValue === null && !input.value || state.revoked) {
+              input.value = state.draft;input.dispatchEvent(new Event('input'));
+            }
+            queueInputValue = state.draft;
+          }
+          queuePanel?.update(state);paint({preserveScroll:true});
+        }});
+      queuePanel = mountPromptQueuePanel(queueHost,{controller:queue});
+      queue.mount({...capability,available:authorityVerified && capability.available});
+    } else queue?.updateAuthority({...capability,available:authorityVerified && capability?.available === true});
+  }
+  input.addEventListener('input',() => {
+    if (!queueSelected || !queue) return;
+    if ([...input.value].length > 2000) input.value = [...input.value].slice(0,2000).reduce((text,character) => text + character, '');
+    if (input.value !== queueState?.draft) queue.setDraft(input.value);
+  });
   function features() { return store?.getState().status?.features || {}; }
   function pendingOperation() { return operations.find(op => op.status === 'submitting' || op.status === 'unknown' || op.command_id && !TERMINAL_RECEIPTS.has(op.status)); }
   function questionKey() {
@@ -123,17 +157,22 @@ export function mountAgentChat(target, {sessionId, taskId, machine, store, api, 
       renderedQuestionKey = questionKey();
     }
     const busy = submitting || !!pending || !!frozenTask;
-    input.readOnly = busy || !!taskId && !sessionId;
-    const canSend = sessionId ? authorityVerified && controls.appendUserTurn : !taskId && targetChoice?.ready;
-    input.disabled = !!sessionId && !controls.appendUserTurn && !busy;
-    send.disabled = busy || !canSend;
+    input.maxLength = queueSelected ? 4000 : 2000;
+    input.readOnly = queueSelected ? false : busy || !!taskId && !sessionId;
+    const canSend = queueSelected ? authorityVerified && queueState?.available && queueState?.snapshot?.capabilities.enqueue === true
+      : sessionId ? authorityVerified && controls.appendUserTurn : !taskId && targetChoice?.ready;
+    input.disabled = queueSelected ? !queueState || queueState.revoked : !!sessionId && !controls.appendUserTurn && !busy;
+    send.disabled = queueSelected ? !canSend || queueState.writing || !!queueState.operations.length : busy || !canSend;
+    send.setAttribute('aria-label',queueSelected ? '加入待发队列' : '发送给电脑 Agent');
+    send.querySelector('span').textContent = queueSelected ? '加入待发' : '发送';
+    input.placeholder = queueSelected ? '写下下一条消息，确认后加入待发队列…' : '描述你希望 Agent 完成的工作…';
     picker?.setLocked(busy);
     destination.textContent = session ? [agentName(session.agent_family), session.machine_id].filter(Boolean).join(' · ') : [agentName(targetChoice?.agent_type), targetChoice?.project].filter(Boolean).join(' · ');
     notice.replaceChildren();
     if (readError) notice.append(el('p', 'err', '读取暂时失败：' + readError), button('重新连接', () => reader.wake({immediate:true})));
     const last = operations.at(-1);
     if (last?.status === 'failed') notice.append(el('p', 'err', last.error || '操作失败，请查看投递记录。'));
-    if (sessionId && session && !controls.appendUserTurn && !pending) notice.append(el('p', 'meta', controls.deliveryLabel || '当前会话只可阅读。可用控制以节点确认的权限为准。'));
+    if (!queueSelected && sessionId && session && !controls.appendUserTurn && !pending) notice.append(el('p', 'meta', controls.deliveryLabel || '当前会话只可阅读。可用控制以节点确认的权限为准。'));
     if (frozenTask && !submitting) notice.append(el('p', 'meta', '启动提交结果待确认，重试将沿用原启动标识和内容。'), button('查询或重试同一启动', submit));
     const resultTaskId = task?.task_id || events.find(event =>
       ['session_start', 'session_metadata'].includes(event.kind) && event.payload?.task_id)?.payload.task_id;
@@ -166,6 +205,8 @@ export function mountAgentChat(target, {sessionId, taskId, machine, store, api, 
     const result = await service.readSession(id, {position, signal});
     if (!current() || version !== readVersion || sessionId !== id) return;
     session = result.session || session; authorityVerified = result.authorityVerified;
+    ensureQueue();
+    if ([401,403,404].includes(result.error?.status)) queue?.clearSensitive();
     readError = result.error ? errorText(result.error) : '';
     if (result.page) {
       // History grows only on explicit page requests. Live reads retain that
@@ -207,7 +248,7 @@ export function mountAgentChat(target, {sessionId, taskId, machine, store, api, 
     if (mode === 'before') thread.scrollTop = scrollTop + thread.scrollHeight - scrollHeight;
     if (result.error) throw result.error;
   }
-  const reader = createNativeReader({read, onError(error) { authorityVerified = false; readError = errorText(error); olderRequested = false; paint({preserveScroll: true}); }});
+  const reader = createNativeReader({read, onError(error) { authorityVerified = false; queue?.updateAuthority({...session?.input_capabilities?.queue,available:false});if ([401,403,404].includes(error?.status)) queue?.clearSensitive(); readError = errorText(error); olderRequested = false; paint({preserveScroll: true}); }});
 
   async function deliverMessage(op) {
     if (disposed || submitting) return;
@@ -235,6 +276,10 @@ export function mountAgentChat(target, {sessionId, taskId, machine, store, api, 
 
   async function submit(event) {
     event?.preventDefault();
+    if (queueSelected) {
+      if (disposed || suspended || !authorityVerified || !queue) return;
+      await queue.setDraft(input.value);await queue.enqueue(input.value);return;
+    }
     if (disposed || submitting || pendingOperation()) return;
     const text = frozenTask?.instruction || input.value.trim();
     if (!text || [...text].length > 2000) return;
@@ -303,20 +348,24 @@ export function mountAgentChat(target, {sessionId, taskId, machine, store, api, 
   });
   const visibility = () => {
     questionState.suspended = document.hidden || suspended;
-    if (questionState.suspended) { authorityVerified = false; reader.stop(); picker?.suspend(); suspendQuestions(questionState); paint({preserveScroll: true}); }
-    else { reader.start(); if (!sessionId && !taskId) picker?.resume(); renderedQuestionKey = ''; paint(); }
+    if (questionState.suspended) { authorityVerified = false; queue?.suspend();reader.stop(); picker?.suspend(); suspendQuestions(questionState); paint({preserveScroll: true}); }
+    else { queue?.resume({...session?.input_capabilities?.queue,available:false});reader.start(); if (!sessionId && !taskId) picker?.resume(); renderedQuestionKey = ''; paint(); }
   };
-  const focus = () => reader.wake();
+  const focus = () => {reader.wake();queue?.refresh();};
+  const authenticationLost = () => {if (queue) {queue.clearSensitive();input.value = '';}};
+  window.addEventListener('fleet-auth-required',authenticationLost);
   document.addEventListener('visibilitychange', visibility); window.addEventListener('focus', focus);
   const dispose = () => {
     if (disposed) return; disposed = true; questionState.disposed = true;
-    reader.dispose(); unsubscribe(); picker?.dispose(); inspector.dispose(); disposeQuestions(questionState);
+    queue?.dispose();queuePanel?.dispose();reader.dispose(); unsubscribe(); picker?.dispose(); inspector.dispose(); disposeQuestions(questionState);
     document.removeEventListener('visibilitychange', visibility); window.removeEventListener('focus', focus);
-    identitySignal?.removeEventListener('abort', dispose);
+    window.removeEventListener('fleet-auth-required',authenticationLost);
+    identitySignal?.removeEventListener('abort', revokeIdentity);
   };
-  dispose.suspend = () => { suspended = true; authorityVerified = false; questionState.suspended = true; reader.stop(); picker?.suspend(); suspendQuestions(questionState); inspector.suspend(); paint({preserveScroll: true}); };
+  dispose.suspend = () => { queue?.suspend();suspended = true; authorityVerified = false; questionState.suspended = true; reader.stop(); picker?.suspend(); suspendQuestions(questionState); inspector.suspend(); paint({preserveScroll: true}); };
   dispose.resume = () => { suspended = false; questionState.suspended = false; inspector.resume(); visibility(); };
-  identitySignal?.addEventListener('abort', dispose, {once: true});
+  const revokeIdentity = () => {queue?.clearSensitive();journal?.clear();taskJournal?.clear();input.value = '';dispose();};
+  identitySignal?.addEventListener('abort', revokeIdentity, {once: true});
   if (!sessionId && !taskId) picker = mountTargetPicker(pickerHost, {api, store, machine, onChange(choice) { targetChoice = choice; paint(); }});
   paint(); visibility(); return dispose;
 }

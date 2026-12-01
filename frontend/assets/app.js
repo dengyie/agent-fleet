@@ -13,6 +13,8 @@ import { mountTask } from './views/task.js';
 import { mountSession } from './views/session.js';
 import { mountSessionSearch } from './views/session-search.js';
 import {mountAgentChat} from './views/agent-chat.js';
+import {clearNativeRecoveryJournals} from './views/agent-chat/service.js';
+import {clearQueueJournalAccount} from './views/agent-chat/queue-journal.js';
 import {mountSessions} from './views/sessions.js';
 import {nativeChatPath, nativeDirectoryPath} from './views/agent-chat/paths.js';
 import { mountUsage } from './views/usage.js';
@@ -20,6 +22,7 @@ import { mountAssistant } from './views/assistant.js';
 import { mountMuse } from './views/muse.js';
 import { mountMonitoring } from './views/monitoring.js';
 import { mountPlugins } from './views/plugins.js';
+import { mountWorkbench } from './views/workbench.js';
 import { mountLogin, redirectToLogin, showAccessState } from './shell/operator.js';
 import './ui/ChatPromptInput.js';
 import './ui/StreamMarkdown.js';
@@ -47,12 +50,15 @@ function protectConsole() {
   let sessionResetPending = false;
   let loggingOut = false;
   let identityLifetime = null;
+  let authContext = null;
   function routeKey(value) {
+    if (value.page === 'workbench') return value.page + ':' + value.kind + ':' + (value.ref || '');
     if (value.page === 'agent-chat') return value.page + ':' + value.nativeKind + ':' + (value.id || value.machine || '');
     if (value.page === 'sessions') return value.page + ':' + JSON.stringify([value.machine || '', value.capability || '']);
     return value.page + ':' + (value.id || '');
   }
   function routeUrl(value) {
+    if (value.page === 'workbench') return '/workbench' + (value.kind !== 'platform' || value.ref ? '?kind=' + encodeURIComponent(value.kind) + (value.ref ? '&ref=' + encodeURIComponent(value.ref) : '') : '');
     if (value.page === 'agent-chat') return nativeChatPath(value.nativeKind === 'session' ? {sessionId: value.id} : value.nativeKind === 'task' ? {taskId: value.id} : {machine: value.machine});
     if (value.page === 'sessions') return nativeDirectoryPath(value.machine, value.capability);
     if (value.page === 'assistant') return value.id ? pagePath('conversation', value.id) : pagePath('assistant');
@@ -95,8 +101,25 @@ function protectConsole() {
     routeViews.delete(view.key);
     if (activeRouteView === view) activeRouteView = null;
   }
-  function disposeView() {
-    identityLifetime?.abort();
+  function disposeView({revokeIdentity = false} = {}) {
+    // Authentication loss/account changes must revoke the identity before
+    // tearing down views so they synchronously clear sensitive journals and
+    // abort all work. A normal document unload is only lifecycle disposal:
+    // teardown removes each view's identity listener first, preserving its
+    // session-scoped recovery journal for a subsequent reload.
+    const lifetime = identityLifetime;
+    let journalCleanup = Promise.resolve();
+    if (revokeIdentity) {
+      // Route teardown is an LRU concern. Account cleanup belongs to the
+      // identity lifetime, otherwise an evicted native route can leave its
+      // IndexedDB/sessionStorage recovery body behind until the next reload.
+      lifetime?.abort();
+      if (account?.id) {
+        const apiOrigin = window.FleetConfig?.apiBaseUrl || '/api';
+        clearNativeRecoveryJournals({apiOrigin, accountId: account.id});
+        journalCleanup = clearQueueJournalAccount({apiOrigin, accountId: account.id});
+      }
+    }
     shell.hidden = true; sse.stop();
     if (disposeNavigation) disposeNavigation();
     disposeNavigation = undefined;
@@ -112,11 +135,13 @@ function protectConsole() {
     for (const id of ['route-view', 'sidebar-conversations']) {
       document.getElementById(id).replaceChildren();
     }
+    if (!revokeIdentity) lifetime?.abort();
+    return journalCleanup;
   }
-  function requireLogin() {
+  async function requireLogin() {
     if (redirecting) return;
     showAccessState('正在前往登录页…');
-    redirecting = true; disposeView();
+    redirecting = true; await disposeView({revokeIdentity: true});
     redirectToLogin();
   }
   function adoptConversation(view, conversationId) {
@@ -172,6 +197,10 @@ function protectConsole() {
     else if (route.page === 'muse') view.teardown = mountMuse(target);
     else if (route.page === 'monitoring') view.teardown = mountMonitoring(target, client);
     else if (route.page === 'plugins') view.teardown = mountPlugins(target);
+    else if (route.page === 'workbench') view.teardown = mountWorkbench(target, {
+      api: client, identitySignal: identityLifetime.signal, kind: route.kind, ref: route.ref,
+      onFilterChange: filters => adoptRoute(view, {page: 'workbench', ...filters}),
+    });
     else if (route.page === 'session-search') view.teardown = mountSessionSearch(target, client);
     else if (route.page === 'usage') view.teardown = mountUsage(target, client);
     else if (route.page === 'session' && route.id) {
@@ -307,16 +336,19 @@ function protectConsole() {
       const session = await api.getOperatorSession({deferUnauthorized: true});
       if (redirecting || loggingOut || sessionRecheckPending) return;
       const nextAccount = session.user || null;
-      if (mounted && (account?.id !== nextAccount?.id || account?.role !== nextAccount?.role)) {
+      const nextAuthContext = session.auth_context || null;
+      if (mounted && (account?.id !== nextAccount?.id || account?.role !== nextAccount?.role ||
+          (!account && !nextAccount && authContext !== nextAuthContext))) {
         // A session may have changed in another tab. The old view, async work,
         // navigation and store belong to that identity; recreate the document.
         redirecting = true;
         showAccessState('账号已切换，正在更新工作空间…');
-        disposeView();
+        await disposeView({revokeIdentity: true});
         window.location.reload();
         return;
       }
       account = nextAccount;
+      authContext = nextAuthContext;
       sessionResetPending = false;
       document.getElementById('account-menu-name').textContent = account?.name || account?.email || '操作员';
       document.getElementById('account-menu-role').textContent = account ? (account.role === 'admin' ? '管理员' : '个人账号') : '令牌访问';
@@ -371,7 +403,7 @@ function protectConsole() {
     logout.setAttribute('aria-label', '正在退出…');
     const status = document.getElementById('account-menu-status');
     status.hidden = false; status.textContent = '正在安全退出登录…';
-    try { if (account) await accountRequest('logout', {}); requireLogin(); }
+    try { if (account) await accountRequest('logout', {}); await requireLogin(); }
     catch (error) {
       if (error.status === 401) requireLogin();
       else status.textContent = '退出登录失败，请重试';

@@ -356,6 +356,17 @@ def test_each_unsnapshotted_storage_dependency_requires_identical_bytes(tmp_path
     release.validate_unsnapshotted_code(live, candidate, [])
 
 
+def test_workbench_reader_metadata_change_requires_database_restore(tmp_path):
+    path = tmp_path / 'platform.db'
+    with sqlite3.connect(path) as db:
+        db.execute('CREATE TABLE workbench_schema_meta(singleton INTEGER PRIMARY KEY, schema_version INTEGER, minimum_reader_version INTEGER)')
+        db.execute('INSERT INTO workbench_schema_meta VALUES(1,1,1)')
+    before = release.database_schema_fingerprint(path)
+    with sqlite3.connect(path) as db:
+        db.execute('UPDATE workbench_schema_meta SET minimum_reader_version=2')
+    assert release.database_schema_fingerprint(path) != before
+
+
 def test_real_muse_destructive_migration_restores_old_account_and_receipt_schema(deployment):
     from hub.infrastructure.muse_repository import MuseRepository
 

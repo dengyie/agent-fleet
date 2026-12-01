@@ -138,7 +138,8 @@ _GENERIC_PAYLOAD_FIELDS: dict[str, tuple[str, ...]] = {
                          'title', 'model', 'provider', 'client_version',
                          'native_started_at', 'interactive_questions', 'native_resume',
                          'resumed', 'desktop_bridge', 'model_takeover', 'runtime_protocol', 'fill_missing',
-                         'launch_origin', 'terminal_kind', 'native_identity_state'),
+                         'launch_origin', 'terminal_kind', 'native_identity_state', 'queued_followup_v1',
+                         'workspace_registration_identity', 'native_binding_revision'),
     'process_spawn': ('process_family', 'owner', 'group_binding',
                       'process_group_id'),
     'process_exit': ('exit_code', 'duration_s', 'reason'),
@@ -532,7 +533,7 @@ def _generic_payload(payload: Mapping[str, Any], kind: str) -> dict[str, Any]:
             continue
         if field in payload:
             value = payload[field]
-            if field in {'interactive_questions', 'native_resume', 'resumed', 'desktop_bridge', 'fill_missing'}:
+            if field in {'interactive_questions', 'native_resume', 'resumed', 'desktop_bridge', 'fill_missing', 'queued_followup_v1'}:
                 if not isinstance(value, bool):
                     raise SessionValidationError('invalid_payload_type', 'metadata flag must be boolean')
                 clean[field] = value
@@ -547,6 +548,10 @@ def _generic_payload(payload: Mapping[str, Any], kind: str) -> dict[str, Any]:
 def _session_metadata_payload(payload: Mapping[str, Any], kind: str) -> dict[str, Any]:
     """Keep bounded, explicitly observed session metadata only."""
     clean = _generic_payload(payload, kind)
+    for field in ('workspace_registration_identity', 'native_binding_revision'):
+        if field in clean and (not isinstance(clean[field], str)
+                or not re.fullmatch(r'[a-f0-9]{64}', clean[field])):
+            raise SessionValidationError('invalid_payload_type', 'queue identity must be a digest')
     if 'provider_account_id' in clean:
         value = clean['provider_account_id']
         if not isinstance(value, str) or not re.fullmatch(r'pa_[a-f0-9]{32}', value):

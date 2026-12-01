@@ -117,7 +117,103 @@ jobs:
           pip install -r requirements-lock.txt
       - name: Check existing Node runtime
         run: node --version
-      # Use runner temp to avoid inheriting the broad write ACL of C:\.
+      - name: Prepare private NTFS Windows test temp
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Hosted Windows D: moved to ReFS on 2026-11-30 (runner-images#15315).
+          # Keep native NTFS/ACL tests on the user profile's C: volume.
+          Write-Host "runner.os=${{ runner.os }} runner.arch=${{ runner.arch }} ImageOS=$env:ImageOS ImageVersion=$env:ImageVersion"
+          Write-Host "runner.temp=$env:RUNNER_TEMP local.appdata=$env:LOCALAPPDATA"
+
+          $tempParent = Join-Path $env:LOCALAPPDATA 'Temp'
+          $testTemp = Join-Path $tempParent "fleet-tests-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT)"
+          $volumeRoot = [System.IO.Path]::GetPathRoot($tempParent)
+          if (-not $volumeRoot.StartsWith('C:\', [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Windows test temp must be on C:, got '$volumeRoot'"
+          }
+
+          Add-Type -TypeDefinition @"
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public static class FleetRunnerVolume {
+              [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+              public static extern bool GetVolumeInformationW(
+                  string rootPathName, StringBuilder volumeNameBuffer, uint volumeNameSize,
+                  out uint volumeSerialNumber, out uint maximumComponentLength,
+                  out uint fileSystemFlags, StringBuilder fileSystemNameBuffer,
+                  uint fileSystemNameSize);
+          }
+          "@
+          $volumeName = [System.Text.StringBuilder]::new(64)
+          $fileSystemName = [System.Text.StringBuilder]::new(64)
+          [uint32]$volumeSerial = 0
+          [uint32]$maximumComponentLength = 0
+          [uint32]$volumeFlags = 0
+          $volumeOk = [FleetRunnerVolume]::GetVolumeInformationW(
+            $volumeRoot, $volumeName, $volumeName.Capacity, [ref]$volumeSerial,
+            [ref]$maximumComponentLength, [ref]$volumeFlags, $fileSystemName,
+            $fileSystemName.Capacity)
+          if (-not $volumeOk) {
+            $win32Error = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+            throw [System.ComponentModel.Win32Exception]::new($win32Error)
+          }
+          Write-Host "test.temp.volume=$volumeRoot filesystem=$($fileSystemName.ToString()) flags=0x$($volumeFlags.ToString('X8'))"
+          if ($fileSystemName.ToString() -ne 'NTFS' -or ($volumeFlags -band 8) -eq 0) {
+            throw "Windows tests require NTFS with persistent ACLs; got '$($fileSystemName.ToString())' flags=0x$($volumeFlags.ToString('X8'))"
+          }
+
+          if (-not (Test-Path -LiteralPath $tempParent -PathType Container)) {
+            throw "Windows user temp directory is unavailable: '$tempParent'"
+          }
+          if (Test-Path -LiteralPath $testTemp) {
+            throw "Refusing to reuse existing Windows test temp: '$testTemp'"
+          }
+          $userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+          $systemSid = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+          $administratorsSid = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+          $inheritance = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor `
+            [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+          $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+          $acl.SetAccessRuleProtection($true, $false)
+          $acl.SetOwner($userSid)
+          foreach ($sid in @($userSid, $systemSid, $administratorsSid)) {
+            $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+              $sid, [System.Security.AccessControl.FileSystemRights]::FullControl,
+              $inheritance, [System.Security.AccessControl.PropagationFlags]::None,
+              [System.Security.AccessControl.AccessControlType]::Allow)
+            $acl.AddAccessRule($rule)
+          }
+          [System.IO.FileSystemAclExtensions]::CreateDirectory($acl, $testTemp) | Out-Null
+
+          $verifiedAcl = Get-Acl -LiteralPath $testTemp
+          $verifiedRules = @($verifiedAcl.GetAccessRules(
+            $true, $false, [System.Security.Principal.SecurityIdentifier]))
+          $expectedSids = @($userSid.Value, $systemSid.Value, $administratorsSid.Value)
+          if (-not $verifiedAcl.AreAccessRulesProtected -or
+              $verifiedAcl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $userSid.Value -or
+              $verifiedRules.Count -ne $expectedSids.Count) {
+            throw "Windows test temp ACL owner/protection/rule count is unsafe: '$testTemp'"
+          }
+          foreach ($rule in $verifiedRules) {
+            if ($rule.IsInherited -or
+                $rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow -or
+                $rule.IdentityReference.Value -notin $expectedSids -or
+                $rule.FileSystemRights -ne [System.Security.AccessControl.FileSystemRights]::FullControl -or
+                $rule.InheritanceFlags -ne $inheritance -or
+                $rule.PropagationFlags -ne [System.Security.AccessControl.PropagationFlags]::None) {
+              throw "Windows test temp ACL contains an unexpected rule: '$($rule.IdentityReference.Value)'"
+            }
+          }
+          $aclSummary = $verifiedRules | ForEach-Object {
+            "$($_.IdentityReference.Value):$($_.FileSystemRights):$($_.AccessControlType):inherited=$($_.IsInherited)"
+          } | Sort-Object
+          Write-Host "test.temp.path=$testTemp acl.owner=$($verifiedAcl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value) acl.protected=$($verifiedAcl.AreAccessRulesProtected)"
+          Write-Host "test.temp.acl=$($aclSummary -join '; ')"
+
+          $envLines = "FLEET_WINDOWS_TEST_TEMP=$testTemp`nTEMP=$testTemp`nTMP=$testTemp`n"
+          [System.IO.File]::AppendAllText(
+            $env:GITHUB_ENV, $envLines, [System.Text.UTF8Encoding]::new($false))
       - name: Run Windows process and workspace tests
         env:
           PYTHONPATH: .
@@ -179,8 +275,8 @@ jobs:
           tests/test_agy_accounts.py tests/test_provider_accounts.py
           tests/test_provider_account_binding.py tests/test_provider_account_control.py
           tests/test_provider_account_e2e.py
-          tests/test_continuation_results.py
-          --basetemp="$env:RUNNER_TEMP/fleet-tests"
+          tests/test_continuation_results.py tests/test_prompt_queue_node.py
+          --basetemp="$env:FLEET_WINDOWS_TEST_TEMP/pytest"
           --junitxml=windows-results.xml
       - name: Verify AGY credential DACL inheritance
         env:
@@ -243,7 +339,7 @@ jobs:
           tests/test_agy_accounts.py tests/test_provider_accounts.py
           tests/test_provider_account_binding.py tests/test_provider_account_control.py
           tests/test_provider_account_e2e.py
-          tests/test_continuation_results.py -q --junitxml=macos-agent-results.xml
+          tests/test_continuation_results.py tests/test_prompt_queue_node.py -q --junitxml=macos-agent-results.xml
       - name: Preserve macOS Agent test evidence
         if: always()
         uses: actions/upload-artifact@v4

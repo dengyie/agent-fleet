@@ -166,6 +166,7 @@ class SessionService:
         self.supervisor = None
         self.adoptions = None
         self.account_admission = None
+        self.prompt_queue = None
 
     # -- write use case -----------------------------------------------------
 
@@ -578,8 +579,11 @@ class SessionService:
         snapshot = None if adoption is None else AdoptionAccess(
             machine_id=adoption.machine_id, agent_family=adoption.agent_family,
             status=adoption.status, native_file_path=adoption.native_file_path)
-        return project_session_access(row, snapshot, actions,
-                                      adoption_available=self.adoptions is not None)
+        dto = project_session_access(row, snapshot, actions,
+                                     adoption_available=self.adoptions is not None)
+        if self.prompt_queue is not None:
+            dto['input_capabilities'] = {'queue': self.prompt_queue.project_capability(row)}
+        return dto
 
     def _available_actions(self):
         return self.supervisor.available_actions() if self.supervisor is not None else frozenset()
@@ -744,13 +748,28 @@ class SessionService:
             session.get('attempt_id'), action, reason_code, **kwargs)
         return {'session_id': session_id, 'command_id': command['command_id'], 'status': 'pending'}
 
-    def _check_personal_account(self, session, actor):
+    def _check_personal_account(self, session, actor, *, connection=None):
         if session.get('agent_family') != 'agy':
             return
         if self.account_admission is None:
             raise SessionServiceError('native_session_unbound')
         try:
-            self.account_admission(session, actor)
+            admission = self.account_admission
+            if connection is not None:
+                try:
+                    return admission(session, actor, connection=connection)
+                except TypeError as exc:
+                    # Legacy injected fixtures still expose the old two-arg
+                    # callback. Inspect before falling back so real callback
+                    # TypeErrors are never hidden.
+                    try:
+                        supports = 'connection' in inspect.signature(admission).parameters
+                    except (TypeError, ValueError):
+                        supports = False
+                    if supports:
+                        raise
+                    return admission(session, actor)
+            return admission(session, actor)
         except ApplicationError as exc:
             # Only the bounded application code crosses this boundary. Never
             # propagate task instructions, account identifiers or store paths.

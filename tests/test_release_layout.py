@@ -112,6 +112,10 @@ class ReleaseLayoutTests(unittest.TestCase):
                         'assets/views/agent-chat/service.js', 'assets/views/agent-chat/live.js',
                         'assets/views/agent-chat/messages.js', 'assets/views/agent-chat/inspector.js',
                         'assets/views/agent-chat/operations.js'})
+        allowed.update({'assets/api/prompt-queue-contracts.js',
+                        'assets/views/agent-chat/prompt-queue.js',
+                        'assets/views/agent-chat/queue-journal.js',
+                        'assets/views/agent-chat/queue-panel.js'})
         allowed.update({'assets/views/agent-chat/results.js', 'assets/views/agent-chat/turn-results.js',
                         'assets/api/continuation-results.js'})
         allowed.update({'assets/views/muse.js', 'assets/views/muse/cards.js', 'assets/views/muse/model.js', 'assets/api/muse.js'})

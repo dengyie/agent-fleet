@@ -18,6 +18,8 @@
 
 ## 最新更新
 
+2026-12-02：原生会话待发队列在明确受管能力下支持持久保存、编辑、暂停、恢复、取消和重排；刷新或丢失回执后按原操作只读找回，未知结果不会自动重放或换账号。补充账号代际、身份切换清理、限流退避和脱敏运行摘要；W1–W5 Agent 工作台实施计划已形成，后续工作包仍按独立 gate 开发。完整历史见 [Release Notes](docs/releases/release-notes.md)。
+
 2026-11-30（Fleet CLI 登录）：`agf login` 支持网页授权与 `--method password`，登录态跨命令复用；`agf whoami/logout` 查看和撤销登录，Agy 命令不再重复询问 Fleet 密码。见 [登录 SOP](docs/native-cli-api.md#fleet-登录先登录一次)。
 
 2026-11-30（统一 CLI 命令）：`agf claude/codex login|status|info|use` 与 `agf agy login|status|accounts|info|use`。Agy 命名账号和任务复用网页现有账号/ACP 链路，支持第二账号隔离与断线回执恢复。见 [CLI 操作说明](docs/native-cli-api.md#登录账号和使用)。
@@ -185,6 +187,7 @@ The **Muse** workspace (`/muse`) connects native Muse sessions directly without 
 
 ## Advanced Documentation
 
+- [Agent Workbench Development Specification](docs/development/agent-workbench/README.md) — tarobird-informed architecture, prompt queue contracts, subsystem roadmap and acceptance plan; proposed capabilities are marked as pending implementation.
 - [ZCode desktop conversation bridge](integrations/zcode/README.md) — send to an existing desktop session and observe its original command receipt.
 
 - [Agent Capability Layers & Extension Guide](docs/agent-capability-architecture.md)
