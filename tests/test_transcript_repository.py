@@ -473,6 +473,7 @@ class PolicySignalAndAuditTests(unittest.TestCase):
         repo.init()
         for index in range(5):
             repo.append_policy_signal("sess_pol", "warn", f"reason-{index}")
+        self.assertEqual(len(repo.read_policy_signals("sess_pol")), 5)
         signals = repo.read_policy_signals("sess_pol", limit=2)
         self.assertEqual([row["reason"] for row in signals], ["reason-3", "reason-4"])
         with self.assertRaises(TranscriptError) as ctx:
@@ -485,6 +486,7 @@ class PolicySignalAndAuditTests(unittest.TestCase):
         repo.init()
         for index in range(5):
             repo.append_audit("supervisor", f"action-{index}", target="sess_pol")
+        self.assertEqual(len(repo.read_audit()), 5)
         audit = repo.read_audit(limit=2)
         self.assertEqual([row["action"] for row in audit], ["action-3", "action-4"])
         with self.assertRaises(TranscriptError) as ctx:

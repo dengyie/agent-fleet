@@ -27,8 +27,8 @@ ACP framing, capture, spool quota, and upload retry.
 - Event tail/before/after reads are bounded to 1,000 public rows plus one
   lookahead and use the Hub ingestion cursor. Source sequence is used only for
   deep-link translation.
-- Policy-signal reads default to 100 and accept at most 1,000 rows. Audit reads
-  default to the newest 200 and accept at most 1,000 rows. Both preserve
+- Policy-signal reads default to and accept at most 1,000 rows. Audit reads
+  default to the newest 1,000 and accept at most 1,000 rows. Both preserve
   chronological order inside the returned newest window.
 - `LocalSpool.read_after` is bounded by event count and encoded byte budget and
   skips acknowledged encrypted frames by frame header.
