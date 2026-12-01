@@ -558,6 +558,204 @@ def test_capture_setup_failure_holds_native_writer_until_child_cleanup(queue_run
         pass  # A stopped child releases its cooperative writer for recovery.
 
 
+def test_escape_unverified_outcome_keeps_native_writer_fenced(queue_runtime, monkeypatch):
+    from fleet_core.locking import LockBusy
+    from tools.supervisor.queue_evidence import writer_lock, load_identity
+    r = queue_runtime
+    identity = load_identity(r.cfg, r.sid)
+    create = r.supervisor._ops.create
+    group_kill = r.supervisor._ops.group_kill
+    group_reap = r.supervisor._ops.group_reap
+    spawned = []
+    def race_create(*args, **kwargs):
+        handle = create(*args, **kwargs)
+        spawned.append(handle)
+        r.supervisor._entries[r.sid].control_epoch += 1
+        return handle
+    monkeypatch.setattr(r.supervisor._ops, 'create', race_create)
+    monkeypatch.setattr(r.supervisor._ops, 'group_kill', lambda *_: False)
+    monkeypatch.setattr(r.supervisor, '_wait_gone', lambda *_, **__: False)
+    monkeypatch.setattr(r.supervisor._ops, 'group_reap', lambda *_, **__: False)
+    try:
+        assert r.controller.send(r.sid, 'uncertain child', 'cmd_escape_unverified', require_queue=True) == 'escape_unverified'
+        assert len(spawned) == 1
+        assert r.supervisor.get(r.sid).reason == 'escape_unverified'
+        probe = writer_lock(r.cfg, identity)
+        with pytest.raises(LockBusy):
+            probe.acquire(timeout=0)
+        draft = r.controller.results.drafts(session_id=r.sid)[0]
+        assert draft['command_id'] == 'cmd_escape_unverified'
+        assert draft['phase'] == 'prepared'
+        assert r.controller.send(r.sid, 'second uncertain child', 'cmd_escape_unverified_2', require_queue=True) == 'session_busy'
+        r.controller._release_queue_writer(r.sid, after_spawn=True)
+        with pytest.raises(LockBusy):
+            writer_lock(r.cfg, identity).acquire(timeout=0)
+    finally:
+        for handle in spawned:
+            group_kill(handle, 9)
+            assert group_reap(handle, timeout=3)
+            r.supervisor._ops.close(handle)
+
+
+@pytest.mark.parametrize('cleanup', ['unknown', 'raises'])
+def test_append_persist_failure_after_spawn_keeps_writer_fenced_and_draft(queue_runtime, monkeypatch, cleanup):
+    from fleet_core.locking import LockBusy
+    from tools.supervisor.queue_evidence import writer_lock, load_identity
+    r = queue_runtime
+    identity = load_identity(r.cfg, r.sid)
+    original_persist = r.supervisor._persist
+
+    def interrupted(manifest):
+        if manifest.reason == 'appended':
+            raise OSError('fixture disk write interrupted after child spawn')
+        return original_persist(manifest)
+
+    monkeypatch.setattr(r.supervisor, '_persist', interrupted)
+    terminate = r.supervisor.terminate_session
+    def unconfirmed(*_, **__):
+        if cleanup == 'raises':
+            raise RuntimeError('fixture cleanup interrupted')
+        return 'liveness_unknown'
+    monkeypatch.setattr(r.supervisor, 'terminate_session', unconfirmed)
+    try:
+        with pytest.raises(OSError, match='interrupted after child spawn'):
+            r.controller.send(r.sid, 'persist interrupted', 'cmd_persist_interrupted', require_queue=True)
+        probe = writer_lock(r.cfg, identity)
+        with pytest.raises(LockBusy):
+            probe.acquire(timeout=0)
+        assert r.supervisor._handle_of(r.sid) is not None
+        draft = r.controller.results.drafts(session_id=r.sid)[0]
+        assert draft['command_id'] == 'cmd_persist_interrupted'
+        assert draft['phase'] == 'prepared'
+        assert r.controller.send(r.sid, 'second persist turn', 'cmd_persist_second', require_queue=True) == 'session_busy'
+        r.controller._recover_results(session_id=r.sid)
+        assert not r.controller.results.retained('cmd_persist_interrupted')
+        assert r.controller.results.drafts(session_id=r.sid)[0] == draft
+    finally:
+        monkeypatch.setattr(r.supervisor, 'terminate_session', terminate)
+        terminate(r.sid, grace_s=1)
+        r.controller._release_queue_writer(r.sid, after_spawn=True)
+
+
+def test_append_persist_failure_cleans_child_before_releasing_native_writer(queue_runtime, monkeypatch):
+    from fleet_core.locking import LockBusy
+    from tools.supervisor.queue_evidence import writer_lock, load_identity
+    r = queue_runtime
+    identity = load_identity(r.cfg, r.sid)
+    original_persist = r.supervisor._persist
+    terminated = []
+    terminate = r.supervisor.terminate_session
+    def interrupted(manifest):
+        if manifest.reason == 'appended':
+            raise OSError('fixture disk write interrupted after child spawn')
+        return original_persist(manifest)
+    def stop(*args, **kwargs):
+        with pytest.raises(LockBusy):
+            writer_lock(r.cfg, identity).acquire(timeout=0)
+        terminated.append(r.supervisor._handle_of(r.sid))
+        return terminate(*args, **kwargs)
+    monkeypatch.setattr(r.supervisor, '_persist', interrupted)
+    monkeypatch.setattr(r.supervisor, 'terminate_session', stop)
+    with pytest.raises(OSError, match='interrupted after child spawn'):
+        r.controller.send(r.sid, 'persist cleanup', 'cmd_persist_cleanup', require_queue=True)
+    monkeypatch.setattr(r.supervisor, 'terminate_session', terminate)
+    assert len(terminated) == 1 and terminated[0] is not None
+    assert not r.supervisor._ops.group_alive(terminated[0])
+    assert r.supervisor._handle_of(r.sid) is None
+    with writer_lock(r.cfg, identity):
+        pass
+    r.controller._recover_results(session_id=r.sid)
+    result = r.controller.results._read(r.controller.results.root / 'cmd_persist_cleanup.json')['result']
+    assert result['execution_state'] == 'unknown' and 'completion' not in result
+
+
+def test_second_send_cannot_release_fence_when_append_left_startup_manifest(queue_runtime, monkeypatch):
+    from fleet_core.locking import LockBusy
+    from tools.supervisor import queue_evidence
+    r = queue_runtime
+    identity = queue_evidence.load_identity(r.cfg, r.sid)
+    def interrupted(*_):
+        raise OSError('fixture append outcome unavailable')
+    monkeypatch.setattr(r.supervisor, 'append_user_turn', interrupted)
+    with pytest.raises(OSError, match='append outcome unavailable'):
+        r.controller.send(r.sid, 'unknown append', 'cmd_append_unknown', require_queue=True)
+    held = r.controller._queue_writers[r.sid]
+    calls = []
+    def identity_unavailable(*_):
+        calls.append('identity')
+        raise OSError('fixture identity unavailable')
+    monkeypatch.setattr(queue_evidence, 'load_identity', identity_unavailable)
+    try:
+        assert r.controller.send(r.sid, 'must stay fenced', 'cmd_append_unknown_2', require_queue=True) == 'session_busy'
+        assert calls == []
+        with pytest.raises(LockBusy):
+            queue_evidence.writer_lock(r.cfg, identity).acquire(timeout=0)
+        assert r.controller.results.drafts(session_id=r.sid)[0]['command_id'] == 'cmd_append_unknown'
+    finally:
+        held.release()
+
+
+@pytest.mark.parametrize('failing_cleanup', ['stop_upload', 'close'])
+def test_capture_cleanup_failure_preserves_original_error_and_native_fence(queue_runtime, monkeypatch, failing_cleanup):
+    from fleet_core.locking import LockBusy
+    from tools.session.runner_capture import RunnerCapture
+    from tools.supervisor.queue_evidence import writer_lock, load_identity
+    r = queue_runtime
+    identity = load_identity(r.cfg, r.sid)
+    cleanups = []
+    def begin(capture, *_args, **_kwargs):
+        owner = capture if failing_cleanup == 'stop_upload' else capture.bridge
+        original = getattr(owner, failing_cleanup)
+        cleanups.append(original)
+        monkeypatch.setattr(owner, failing_cleanup, lambda: (_ for _ in ()).throw(RuntimeError('fixture cleanup error')))
+        raise OSError('fixture original setup error')
+    monkeypatch.setattr(RunnerCapture, 'begin_turn', begin)
+    try:
+        with pytest.raises(OSError, match='fixture original setup error'):
+            r.controller.send(r.sid, 'cleanup failure', 'cmd_cleanup_failure', require_queue=True)
+        assert r.supervisor._handle_of(r.sid) is None
+        with pytest.raises(LockBusy):
+            writer_lock(r.cfg, identity).acquire(timeout=0)
+        assert r.controller.results.drafts(session_id=r.sid)[0]['command_id'] == 'cmd_cleanup_failure'
+    finally:
+        for cleanup in cleanups:
+            cleanup()
+        r.controller._release_queue_writer(r.sid, after_spawn=True)
+
+
+@pytest.mark.parametrize('cleanup', ['unknown', 'raises'])
+def test_finish_failure_keeps_unknown_child_draft_recoverable(queue_runtime, monkeypatch, cleanup):
+    from fleet_core.locking import LockBusy
+    from tools.supervisor.queue_evidence import writer_lock, load_identity
+    r = queue_runtime
+    identity = load_identity(r.cfg, r.sid)
+    terminate = r.supervisor.terminate_session
+    def unavailable(*_, **__):
+        raise OSError('fixture wait interrupted')
+    def unconfirmed(*_, **__):
+        if cleanup == 'raises':
+            raise RuntimeError('fixture cleanup interrupted')
+        return 'liveness_unknown'
+    monkeypatch.setattr(r.supervisor, 'wait_session', unavailable)
+    monkeypatch.setattr(r.supervisor, 'terminate_session', unconfirmed)
+    try:
+        assert r.controller.send(r.sid, 'finish unknown child', 'cmd_finish_unknown', require_queue=True) == 'appended'
+        r.controller._threads[r.sid].join(3)
+        assert not r.controller.active
+        assert r.supervisor._handle_of(r.sid) is not None
+        with pytest.raises(LockBusy):
+            writer_lock(r.cfg, identity).acquire(timeout=0)
+        assert not r.controller.results.retained('cmd_finish_unknown')
+        draft = r.controller.results.drafts(session_id=r.sid)[0]
+        assert draft['phase'] == 'dispatched' and draft['command_id'] == 'cmd_finish_unknown'
+        r.controller._recover_results(session_id=r.sid)
+        assert not r.controller.results.retained('cmd_finish_unknown')
+    finally:
+        monkeypatch.setattr(r.supervisor, 'terminate_session', terminate)
+        terminate(r.sid, grace_s=1)
+        r.controller._release_queue_writer(r.sid, after_spawn=True)
+
+
 def test_unconfirmed_capture_setup_cleanup_keeps_native_writer_closed(queue_runtime, monkeypatch):
     from fleet_core.locking import LockBusy
     from tools.session.runner_capture import RunnerCapture

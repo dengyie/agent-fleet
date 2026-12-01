@@ -16,6 +16,13 @@ from tools.session.runner_capture import RunnerCapture
 from tools.session.sync import post
 
 
+# These Supervisor outcomes either precede create() or follow verified child
+# cleanup. An unfamiliar outcome must retain the same fence as an exception.
+_SAFE_APPEND_REJECTIONS = frozenset({'unsupported_action', 'native_session_unbound',
+    'session_busy', 'model_config_unavailable', 'resume_unverified', 'control_failed',
+    'terminated', 'adoption_revoked', 'pid_reused', 'exe_changed', 'no_permission'})
+
+
 class ContinuationCapture:
     def __init__(self, cfg, supervisor):
         self.cfg = cfg
@@ -209,6 +216,10 @@ class ContinuationCapture:
 
     def send(self, session_id, text, command_id=None, *, require_queue=False):
         with self._lock:
+            if session_id in self._queue_writers:
+                # A prior attempt may have an unchanged terminal manifest but
+                # unknown child liveness. Its fence belongs to that command.
+                return 'session_busy'
             manifest = self.supervisor.get(session_id)
             interactive = getattr(manifest, 'capability_manifest', {}).get('launch_origin') == 'agf'
             if not interactive:
@@ -224,6 +235,9 @@ class ContinuationCapture:
                 return 'native_session_unbound'
             record = self.cfg.cache_dir / 'conversations' / (session_id + '.json')
             spawned = False
+            may_have_spawned = False
+            append_entry = None
+            prior_handle = None
             try:
                 task = json.loads(record.read_text(encoding='utf-8'))
                 queue_binding = task.get('queue_binding')
@@ -287,17 +301,27 @@ class ContinuationCapture:
                     entry = self.supervisor._entries[session_id]
                     entry._queue_preflight = (self.cfg, task, self._queue_writers[session_id])
                 try:
+                    append_entry = getattr(self.supervisor, '_entries', {}).get(session_id)
+                    prior_handle = getattr(append_entry, 'handle', None)
+                    # create() and manifest persistence both happen inside
+                    # append. An exception need not mean the child is absent.
+                    may_have_spawned = True
                     outcome = self.supervisor.append_user_turn(session_id, text)
                 finally:
                     entry = getattr(self.supervisor, '_entries', {}).get(session_id)
                     if entry is not None and hasattr(entry, '_queue_preflight'):
                         del entry._queue_preflight
                 if outcome != 'appended':
+                    may_have_spawned = outcome not in _SAFE_APPEND_REJECTIONS
                     if command_id:
-                        self.results.finish_draft(command_id)
+                        if not may_have_spawned:
+                            self.results.finish_draft(command_id)
                         self._active_commands.discard(command_id)
                     capture.bridge.close()
-                    self._release_queue_writer(session_id)
+                    # Unknown child cleanup retains both the original command
+                    # draft and cooperative writer; neither is a completed turn.
+                    if not may_have_spawned:
+                        self._release_queue_writer(session_id)
                     return outcome
                 spawned = True
                 if draft is not None:
@@ -319,20 +343,64 @@ class ContinuationCapture:
                 return outcome
             except Exception:
                 self._active_commands.discard(command_id)
-                capture.stop_upload()
-                capture.bridge.close()
-                # A failed capture setup after spawn must not orphan a writer.
-                if spawned:
-                    self.supervisor.terminate_session(session_id, grace_s=1)
-                self._release_queue_writer(session_id, after_spawn=spawned)
+                capture_closed = self._close_capture(capture)
+                cleanup_checked = not may_have_spawned
+                if may_have_spawned:
+                    try:
+                        current = getattr(self.supervisor, '_entries', {}).get(session_id)
+                        # Only this append's current entry/child may be
+                        # signalled. An unchanged startup manifest cannot prove
+                        # what an interrupted create() did with its child.
+                        if current is append_entry and current is not None:
+                            with current.control_lock:
+                                handle = current.handle
+                                if (self.supervisor._entries.get(session_id) is current
+                                        and (spawned or (handle is not None and handle is not prior_handle))):
+                                    self.supervisor.terminate_session(session_id, grace_s=1)
+                                    cleanup_checked = True
+                    except Exception:
+                        logging.getLogger(__name__).warning('Continuation child cleanup pending')
+                if capture_closed and cleanup_checked:
+                    self._release_queue_writer(session_id, after_spawn=may_have_spawned)
                 raise
 
+    @staticmethod
+    def _close_capture(capture):
+        closed = True
+        for cleanup in (capture.stop_upload, capture.bridge.close):
+            try:
+                cleanup()
+            except Exception:
+                closed = False
+                logging.getLogger(__name__).warning('Continuation capture cleanup pending')
+        return closed
+
+    def _queue_child_stopped(self, session_id):
+        try:
+            entry = self.supervisor._entries.get(session_id)
+            if entry is None:
+                return False
+            with entry.control_lock:
+                manifest = self.supervisor.get(session_id)
+                return (self.supervisor._entries.get(session_id) is entry
+                    and manifest.state == 'terminated' and manifest.reason != 'escape_unverified'
+                    and entry.handle is None and entry.resume_pending is None)
+        except Exception:
+            return False
+
     def _release_queue_writer(self, session_id, *, after_spawn=False):
+        if session_id not in self._queue_writers:
+            return
         if after_spawn:
             try:
-                manifest = self.supervisor.get(session_id)
-                if manifest.state != 'terminated' or manifest.reason == 'escape_unverified':
-                    return  # Unknown cleanup cannot open a second native writer.
+                entry = self.supervisor._entries.get(session_id)
+                if entry is None:
+                    return
+                with entry.control_lock:
+                    if not self._queue_child_stopped(session_id):
+                        return  # Unknown cleanup cannot open a second native writer.
+                    self._queue_writers.pop(session_id).release()
+                    return
             except Exception:
                 return
         writer = self._queue_writers.pop(session_id, None)
@@ -418,12 +486,17 @@ class ContinuationCapture:
 
     def _finish(self, session_id, capture, command_id=None, baseline=None, started=None, task=None):
         result = None
+        queued = bool((task or {}).get('_queue_context'))
+        end_verified = not queued
         try:
             native_bound = (task or {}).get('launch_origin') == 'agf' and isinstance((task or {}).get('native_binding'), dict)
             def source_line(line):
                 return capture.line(line, source_only=True)
             result = self.supervisor.wait_session(session_id, timeout_s=float('inf'),
                 on_line=source_line if native_bound else capture.line)
+            end_verified = not queued or self._queue_child_stopped(session_id)
+            if not end_verified:
+                return  # No result or closed transcript can establish this child ended.
             if native_bound:
                 self._sync_native(capture)
             if command_id and (task or {}).get('_queue_context'):
@@ -438,18 +511,27 @@ class ContinuationCapture:
             capture.finish(result.exit_code, resumable=self.supervisor.continuation_ready(session_id))
         except Exception:
             logging.getLogger(__name__).exception('Continuation failed: %s', session_id)
-            self.supervisor.terminate_session(session_id, grace_s=1)
-            capture.finish(-1, resumable=False)
+            try:
+                self.supervisor.terminate_session(session_id, grace_s=1)
+            except Exception:
+                logging.getLogger(__name__).warning('Continuation child cleanup pending')
+            end_verified = not queued or self._queue_child_stopped(session_id)
+            if end_verified:
+                try:
+                    capture.finish(-1, resumable=False)
+                except Exception:
+                    logging.getLogger(__name__).warning('Continuation close evidence pending')
         finally:
             try:
-                self._store_result(session_id, task, command_id, baseline,
-                                   started or time.monotonic(), result)
-                if command_id:
-                    self.results.finish_draft(command_id)
+                if end_verified:
+                    self._store_result(session_id, task, command_id, baseline,
+                                       started or time.monotonic(), result)
+                    if command_id:
+                        self.results.finish_draft(command_id)
             except Exception:
                 logging.getLogger(__name__).warning('Continuation result not retained')
-            capture.stop_upload()
-            capture.bridge.close()
+            capture_closed = self._close_capture(capture)
             with self._lock:
                 self._active_commands.discard(command_id)
-                self._release_queue_writer(session_id, after_spawn=True)
+                if capture_closed and end_verified:
+                    self._release_queue_writer(session_id, after_spawn=True)
