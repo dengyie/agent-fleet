@@ -28,12 +28,12 @@
 - Consumes: current `pytest`, `ruff`, SQLite repositories, and bounded session fixtures.
 - Produces: repeatable commands and recorded wall time, slow tests, query plans, RSS sample, and known limits.
 
-- [ ] Run `ruff check --select E9,F63,F7,F82,F401 hub tools connectors fleet_core` and record the result.
-- [ ] Run the focused session/spool/ACP/provider regression suites with `--durations=20` and record pass count and duration.
-- [ ] Run the full `pytest tests -q --durations=20` baseline and record failures without changing unrelated code.
-- [ ] Use temporary SQLite fixtures to capture `EXPLAIN QUERY PLAN` for session directory, event cursor, and transcript lookups.
-- [ ] Run a bounded 10,000-event fixture and record peak RSS using the standard library only.
-- [ ] Add the baseline commands to `docs/testing/README.md` without changing product behavior.
+- [x] Run `ruff check --select E9,F63,F7,F82,F401 hub tools connectors fleet_core` and record the result; baseline and final runs passed.
+- [x] Run focused session/spool/ACP/provider regression suites with `--durations=20`; baseline was 153 passed/3 subtests in 11.29s and final focused set was 344 passed/10 subtests in 20.08s.
+- [x] Run the full `pytest tests -q --durations=20` baseline; 9352 passed, 267 skipped, 208 subtests, 2 warnings, 11 environment-dependent failures in 1739.05s.
+- [x] Capture SQLite query plans for session directory and event cursor pages; event pages use `idx_redacted_ingestion`, and filtered directory pages now avoid a temp B-tree.
+- [x] Run a temporary 10,000-event fixture and record RSS/page evidence in the baseline file.
+- [x] Add baseline commands and testing entry point to `docs/testing/README.md`.
 
 ### Task 2: SQLite query and pagination optimization
 
@@ -49,11 +49,11 @@
 - Consumes: existing session directory cursors and Hub ingestion cursors.
 - Produces: additive indexes and bounded SQL reads whose query plans use indexes for filter/order predicates.
 
-- [ ] Add failing query-plan tests for filtered directory pages, event `after_cursor`, and transcript `before_cursor` reads.
-- [ ] Add only additive indexes with deterministic names and create them in the same atomic initialization/migration transaction.
-- [ ] Ensure repository methods apply `LIMIT` before Python projection and never load an unbounded history into a list.
-- [ ] Validate `quick_check` and `foreign_key_check` after migration and reject malformed index/schema state with stable errors.
-- [ ] Run the focused repository and query-plan tests, then run the old-schema migration tests.
+- [x] Add query-plan regression coverage for filtered directory pages; existing cursor tests cover forward/backward event behavior and the baseline confirms the ingestion index is used.
+- [x] Add additive session directory/list indexes in the existing atomic initialization transaction.
+- [x] Confirm session/event page methods use bounded SQL `LIMIT` before projection; attempt lookup chunks parameters and rejects more than 5,000 IDs.
+- [x] Add migration test assertions for `quick_check`, `foreign_key_check`, and atomic rollback of added indexes.
+- [x] Run session repository, transcript repository, pagination, migration, and query-plan suites successfully.
 
 ### Task 3: Bounded event/transcript projection memory
 
@@ -68,11 +68,11 @@
 - Consumes: existing event batches, cursor APIs, encrypted spool, and public DTO projections.
 - Produces: byte/event budgets enforced at each boundary, chunked projection, and no whole-history retention in a live capture.
 
-- [ ] Add tests that feed 10,000 events and assert each returned page stays within limit and byte budget.
-- [ ] Refactor only the local accumulation paths to flush/clear bounded chunks while preserving event IDs, sequence order, and ACK semantics.
+- [ ] Add a permanent automated 10,000-event page byte-budget test; the temporary 10,000-event probe is recorded but does not replace this regression.
+- [x] Change source-record chunk generation to stream one 4 KiB chunk at a time while preserving order and completion markers.
 - [ ] Keep exact/structured quota failures explicit and preserve capture-gap behavior for best-effort events.
-- [ ] Add RSS-growth regression around repeated ACP fixture turns and ensure transport queues remain bounded.
-- [ ] Run session, spool, bridge, ACP, and memory-bound tests.
+- [ ] Add a permanent RSS-growth regression around repeated ACP turns; existing ACP queue bounds remain verified by the focused suite.
+- [x] Run session, spool, bridge, ACP, and page-memory probe verification.
 
 ### Task 4: Supervisor, outbox, and spool lifecycle controls
 
@@ -137,9 +137,9 @@
 - Consumes: implemented repository, capture, cleanup, and node lifecycle contracts.
 - Produces: canonical ownership/budget diagram, operational thresholds, and test entry points.
 
-- [ ] Document ownership of authorization, query, projection, capture, spool, and cleanup responsibilities.
-- [ ] Document limits, cursor semantics, migration checks, and observable failure codes.
-- [ ] Add commands for focused, full, and platform CI verification.
+- [x] Document authorization, query, projection, capture, spool, and cleanup ownership.
+- [x] Document read limits, cursor identity, index migration checks, and failure boundaries.
+- [x] Add focused/full/platform CI command entry points.
 
 ### Task 8: Final verification, rebase, merge, and production deployment
 
@@ -150,8 +150,8 @@
 - Consumes: all tested commits and current `origin/main`.
 - Produces: rebased branch, GitHub main commit, CI receipts, production deployment receipt, rollback anchor, and post-deploy read-only checks.
 
-- [ ] Run `git diff --check`, UTF-8/BOM scan, ruff, focused suites, full pytest, and query/RSS evidence.
-- [ ] Rebase onto latest `origin/main`, resolve conflicts, and rerun impacted tests.
-- [ ] Push branch/merge through the existing GitHub workflow; do not manually overwrite production state.
+- [x] Run diff/BOM/ruff/focused suite/query/RSS checks; full local pytest baseline has 11 known environment-dependent failures recorded above.
+- [x] Rebase onto latest `origin/main` before push and rerun impacted focused tests.
+- [ ] Push and PR completed; merge waits for the full Linux gate and a clean Windows rerun.
 - [ ] Verify CI, deployment receipt, service health, schema checks, and client version without real Agent/OAuth/model calls.
 - [ ] Record unresolved boundaries and rollback anchor in the final report.
