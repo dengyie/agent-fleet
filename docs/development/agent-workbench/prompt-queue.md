@@ -291,6 +291,7 @@ receipt `succeeded/appended`、文本中“完成了”、另一个 session 的�
 - 刷新先调用只读 lookup 找回、再读队列；业务写 POST 不自动重放。浏览器离线只保存本地草稿，必须在线确认入队。
 - 响应未知保留原操作；在找到 item 前不提供新 token 自动重试。取消与派发冲突必须显示实际 command。
 - 切账号、退出、撤销读取权限时清除对应缓存正文。非账户模式 `/api/operator/session` 返回 `auth_context`，由 12 小时 host-only、HttpOnly、SameSite=Lax nonce cookie 与当前真实 operator 计算 opaque HMAC；TLS 使用 Secure 与 `__Host-` cookie。nonce 可由客户端控制，context 只是同 document 的内存隔离提示，不是认证凭据、授权、actor 或持久 journal key。context 变化／失效时，现有 `identityLifetime` 中止异步工作、销毁所有 route cache 并重载；账户模式仍按 `user.id/role` 比较且身份读取不写登录 cookie。存储失败明确提示草稿仅在内存。
+- 清理由 shell 的账号生命周期统一发起，不依赖某个 route 是否仍在 LRU。IndexedDB 记录绑定 localStorage 中的账号 lifetime token；每次异步读取、写入、清理和完成都重新核对。退出先持久写入新 pending token，清理成功仅写该 token 的独立回执；失败/超时后刷新仍保持 memory-only，旧 tab writer 或旧清理均不能影响新 lifetime。升级前没有 token 的本地正文不回读。双存储同时不可写且新文档恢复后无法仅凭客户端证明撤销，详见[验收边界](../../testing/prompt-queue-acceptance.md)。
 - 队列 snapshot polling 和显式“刷新队列”均遵守服务端 `Retry-After`；其他连续读取失败使用 1、2、4、8、15 秒封顶退避，成功读取后恢复普通间隔。读取退避不冒充写入结果，也不触发业务 POST。
 - 1440px 显示队列侧栏；390px 使用独立 sheet，键盘可完成编辑／移动／取消。不能只依赖拖拽或颜色。
 - 视图 suspend/dispose 停读与释放订阅；迟到结果不得写入其他会话。queue cursor 与 transcript cursor 分开保存。

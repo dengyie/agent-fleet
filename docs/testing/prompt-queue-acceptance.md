@@ -6,16 +6,17 @@
 
 ## 已验证结果
 
-最终工作树的专项及受影响回归在 macOS 本地完成：
+当前工作树的专项及受影响回归在 macOS 本地完成（2026-12-02 更新）：
 
 ```text
-python3 -m pytest tests/test_prompt_queue_*.py -q: 176 passed, 4 skipped
-authority/account/session/frontend/node/continuation regression: 140 passed
-fresh browser smoke (Muse workspace, native reload recovery, token queue): 3 passed
+prompt_queue_*.py + operator_session + workbench_frontend + frontend_xss: 223 passed in 64.64s
+prompt_queue_node + continuation_results + native_continuation + review_runner_control + round7_client_release: 160 passed in 13.32s
 git diff --check, Python compileall, Node syntax checks: passed
 ```
 
 前端真实浏览器验证使用本机 Chrome，覆盖 1440px 和 390px；此前截图保留在 `/tmp/fleet-prompt-queue/queue-1440.png` 与 `/tmp/fleet-prompt-queue/queue-390.png`。真实 Hub+SQLite 恢复场景中，刷新恢复只执行原 submission/mutation 的只读 lookup，业务 POST 为零。浏览器 smoke 使用显式 `FLEET_BROWSER_EXECUTABLE=/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`；缺少该可执行文件时不能把测试结果当作通过。
+
+上述 223 项使用 `FLEET_PLAYWRIGHT_MODULE` 指向本机已安装 Playwright，并设置 `FLEET_BROWSER_CHANNEL=chrome` 与上述 Chrome 路径；没有下载浏览器。命令为 `PYTHONDONTWRITEBYTECODE=1 python3 -m pytest tests/test_prompt_queue_*.py tests/test_operator_session.py tests/test_workbench_frontend.py tests/test_frontend_xss.py -q -p no:cacheprovider`。其中 W1 前端回归用于确认共用 shell 的兼容性，不表示 W1 或后续工作包已经整体完成。
 
 ## Q-A 映射
 
@@ -44,7 +45,7 @@ git diff --check, Python compileall, Node syntax checks: passed
 | Q-A21 | unknown/partial/nullable PK/schema/index 探针 | 通过 |
 | Q-A22 | 旧节点、desktop/adoption、未绑定会话 unsupported；legacy direct 兼容 | 通过 |
 | Q-A23 | 503/刷新/断网只读恢复与离线草稿 | 通过 |
-| Q-A24 | 账号切换、401 清理、迟到 IndexedDB 写入 | 通过 |
+| Q-A24 | 账号切换、401/退出/LRU/settings 清理、跨 tab 旧 writer、失败清理后 reload、双 tab 旧 clear 迟到 | 通过真实 Chrome/IndexedDB；三风险先红后绿 |
 | Q-A25 | 1440/390、Unicode 2000 字符、键盘操作 | 通过 |
 | Q-A26 | gate off、dispatch off、生命周期启动/停止 | 通过 |
 | Q-A27 | AGY ACP writer 锁、账号 generation、结束/reap 边界 | 通过本地协议 fixture |
@@ -61,6 +62,8 @@ git diff --check, Python compileall, Node syntax checks: passed
 当前可证明的 queue family 仅是带显式账号绑定、精确 workspace/native binding、writer 互斥和逐轮结束证据的受管 AGY ACP 任务。Codex、Claude、Pi、desktop/adoption 以及没有原账号冻结证明的节点继续显示 unsupported。节点证据使用本地 AGY ACP 子进程和协议 fixture；没有真实供应商网络试点、Windows 运行时、Linux/生产节点或线上部署证据，因此不能标记 L3/L4 支持。
 
 前端目前以 4 秒有界 snapshot polling 为主，历史视图最多加载 100 条。带稳定 `account.id` 时，IndexedDB 按 API origin/account/session 隔离；只有 edge/token operator 身份时不猜测 actor，使用页面内存恢复，刷新后不能保证本地正文持久恢复，但原操作仍可由服务端 token/request lookup 找回。
+
+账号正文清理由 shell 身份生命周期负责，覆盖已从路由 LRU 移除和从未挂载的 session。持久 lifetime token 与独立清理回执使旧标签页失效；清理未证实时，刷新后保持 memory-only；旧 clear 不能删除新 lifetime 正文。没有 lifetime token 的升级前本地记录不再回读。localStorage 与 IndexedDB 不构成单一原子存储；两者同时拒写且随后在新文档完全恢复时，纯客户端无法保证持久撤销证据，因此该极端情况不作为已证明支持。清理回执当前保留，不自动回收。
 
 ## Gate 与回滚
 

@@ -1,5 +1,54 @@
 // Native use cases consume the public HTTP client. No platform Run/conversation
 // copies, machine localhost access, CLI arguments or capability inference.
+const recoveryEpochs = new Map();
+const recoveryEpoch = scope => recoveryEpochs.get(scope) || 0;
+export function nativeJournalOrigin(apiOrigin) {
+  try {
+    const url = new URL(apiOrigin, globalThis.location?.href || 'http://localhost');
+    return url.origin + url.pathname.replace(/\/+$/, '');
+  } catch (_) {
+    return String(apiOrigin || '');
+  }
+}
+
+// Message/task recovery is sessionStorage-backed, but its keys are account
+// scoped. Keep the cleanup at the shell boundary so an evicted route cannot
+// leave the old account's plaintext behind until the next reload.
+export function clearNativeRecoveryJournals({apiOrigin, accountId, storage} = {}) {
+  if (!accountId) return 0;
+  const origin = nativeJournalOrigin(apiOrigin);
+  const scope = JSON.stringify([origin, accountId]);
+  recoveryEpochs.set(scope, recoveryEpoch(scope) + 1);
+  const keys = [];
+  try {
+    storage ??= globalThis.sessionStorage;
+    if (!storage) return 0;
+    for (let index = 0; index < storage.length; index++) {
+      const key = storage.key(index);
+      if (!key) continue;
+      let value;
+      try { value = JSON.parse(key); } catch (_) { continue; }
+      if (!Array.isArray(value) || nativeJournalOrigin(value[1]) !== origin || value[2] !== accountId ||
+          !['fleet-native-message', 'fleet-native-task'].includes(value[0])) continue;
+      keys.push(key);
+    }
+    for (const key of keys) storage.removeItem(key);
+  } catch (_) {
+    // sessionStorage may be disabled or throw on a cross-document teardown;
+    // mounted views still retain their in-memory recovery state until dispose.
+  }
+  return keys.length;
+}
+
+function recoveryCurrent(key) {
+  let value;
+  try { value = JSON.parse(key); } catch (_) { return () => true; }
+  if (!Array.isArray(value) || !value[2]) return () => true;
+  const scope = JSON.stringify([nativeJournalOrigin(value[1]), value[2]]);
+  const epoch = recoveryEpoch(scope);
+  return () => epoch === recoveryEpoch(scope);
+}
+
 export function createNativeChatService(api) {
   async function readBoundTask(id, sessionId, signal) {
     const {task} = await api.getTask(id, {signal});
@@ -76,8 +125,10 @@ export function createNativeChatService(api) {
 // Per-tab recovery journal. It is scoped to the API and authenticated account;
 // restoration only renders a card. A user action is required to replay a POST.
 export function createMessageJournal(storage, key) {
+  const current = recoveryCurrent(key);
   return {
     read() {
+      if (!current()) return null;
       try {
         const value = JSON.parse(storage?.getItem(key) || 'null');
         if (typeof value?.text !== 'string' || !value.text.trim() || [...value.text].length > 2000 ||
@@ -87,16 +138,19 @@ export function createMessageJournal(storage, key) {
       } catch (_) { return null; }
     },
     write(operation) {
+      if (!current()) return;
       try { storage?.setItem(key, JSON.stringify({text: operation.text, client_token: operation.client_token, command_id: operation.command_id})); }
       catch (_) { /* The in-memory operation remains recoverable in this view. */ }
     },
-    clear() { try { storage?.removeItem(key); } catch (_) {} },
+    clear() { if (!current()) return; try { storage?.removeItem(key); } catch (_) {} },
   };
 }
 
 export function createTaskJournal(storage, key) {
+  const current = recoveryCurrent(key);
   return {
     read() {
+      if (!current()) return null;
       try {
         const value = JSON.parse(storage?.getItem(key) || 'null');
         if (!value || !['machine', 'project', 'agent_type', 'instruction', 'client_token'].every(field => typeof value[field] === 'string' && value[field].trim()) ||
@@ -107,8 +161,8 @@ export function createTaskJournal(storage, key) {
           ...(value.provider_account_id ? {provider_account_id:value.provider_account_id} : {})});
       } catch (_) { return null; }
     },
-    write(operation) { try { storage?.setItem(key, JSON.stringify(operation)); } catch (_) {} },
-    clear() { try { storage?.removeItem(key); } catch (_) {} },
+    write(operation) { if (!current()) return; try { storage?.setItem(key, JSON.stringify(operation)); } catch (_) {} },
+    clear() { if (!current()) return; try { storage?.removeItem(key); } catch (_) {} },
   };
 }
 

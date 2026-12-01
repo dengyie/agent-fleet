@@ -13,6 +13,8 @@ import { mountTask } from './views/task.js';
 import { mountSession } from './views/session.js';
 import { mountSessionSearch } from './views/session-search.js';
 import {mountAgentChat} from './views/agent-chat.js';
+import {clearNativeRecoveryJournals} from './views/agent-chat/service.js';
+import {clearQueueJournalAccount} from './views/agent-chat/queue-journal.js';
 import {mountSessions} from './views/sessions.js';
 import {nativeChatPath, nativeDirectoryPath} from './views/agent-chat/paths.js';
 import { mountUsage } from './views/usage.js';
@@ -103,7 +105,18 @@ function protectConsole() {
     // teardown removes each view's identity listener first, preserving its
     // session-scoped recovery journal for a subsequent reload.
     const lifetime = identityLifetime;
-    if (revokeIdentity) lifetime?.abort();
+    let journalCleanup = Promise.resolve();
+    if (revokeIdentity) {
+      // Route teardown is an LRU concern. Account cleanup belongs to the
+      // identity lifetime, otherwise an evicted native route can leave its
+      // IndexedDB/sessionStorage recovery body behind until the next reload.
+      lifetime?.abort();
+      if (account?.id) {
+        const apiOrigin = window.FleetConfig?.apiBaseUrl || '/api';
+        clearNativeRecoveryJournals({apiOrigin, accountId: account.id});
+        journalCleanup = clearQueueJournalAccount({apiOrigin, accountId: account.id});
+      }
+    }
     shell.hidden = true; sse.stop();
     if (disposeNavigation) disposeNavigation();
     disposeNavigation = undefined;
@@ -120,11 +133,12 @@ function protectConsole() {
       document.getElementById(id).replaceChildren();
     }
     if (!revokeIdentity) lifetime?.abort();
+    return journalCleanup;
   }
-  function requireLogin() {
+  async function requireLogin() {
     if (redirecting) return;
     showAccessState('正在前往登录页…');
-    redirecting = true; disposeView({revokeIdentity: true});
+    redirecting = true; await disposeView({revokeIdentity: true});
     redirectToLogin();
   }
   function adoptConversation(view, conversationId) {
@@ -322,7 +336,7 @@ function protectConsole() {
         // navigation and store belong to that identity; recreate the document.
         redirecting = true;
         showAccessState('账号已切换，正在更新工作空间…');
-        disposeView({revokeIdentity: true});
+        await disposeView({revokeIdentity: true});
         window.location.reload();
         return;
       }
@@ -382,7 +396,7 @@ function protectConsole() {
     logout.setAttribute('aria-label', '正在退出…');
     const status = document.getElementById('account-menu-status');
     status.hidden = false; status.textContent = '正在安全退出登录…';
-    try { if (account) await accountRequest('logout', {}); requireLogin(); }
+    try { if (account) await accountRequest('logout', {}); await requireLogin(); }
     catch (error) {
       if (error.status === 401) requireLogin();
       else status.textContent = '退出登录失败，请重试';
