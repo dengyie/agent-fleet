@@ -26,6 +26,7 @@ Coverage (from the Task 5 brief):
 """
 
 import json  # noqa: F401 (kept for parity with sibling test files)
+import os
 import sqlite3
 import tempfile
 import threading
@@ -466,32 +467,6 @@ class PolicySignalAndAuditTests(unittest.TestCase):
         signals = repo.read_policy_signals("sess_pol")
         self.assertEqual(len(signals), 1)
         self.assertEqual(signals[0]["severity"], "warn")
-
-    def test_policy_signal_reads_are_bounded_and_keep_oldest_order(self):
-        repo = TranscriptRepository(Path(tempfile.mkdtemp()) / "p-limit.db",
-                                    key=_key())
-        repo.init()
-        for index in range(5):
-            repo.append_policy_signal("sess_pol", "warn", f"reason-{index}")
-        self.assertEqual(len(repo.read_policy_signals("sess_pol")), 5)
-        signals = repo.read_policy_signals("sess_pol", limit=2)
-        self.assertEqual([row["reason"] for row in signals], ["reason-3", "reason-4"])
-        with self.assertRaises(TranscriptError) as ctx:
-            repo.read_policy_signals("sess_pol", limit=1001)
-        self.assertEqual(ctx.exception.code, "invalid_query_limit")
-
-    def test_audit_reads_are_bounded_from_newest_without_unbounded_fetch(self):
-        repo = TranscriptRepository(Path(tempfile.mkdtemp()) / "a-limit.db",
-                                    key=_key())
-        repo.init()
-        for index in range(5):
-            repo.append_audit("supervisor", f"action-{index}", target="sess_pol")
-        self.assertEqual(len(repo.read_audit()), 5)
-        audit = repo.read_audit(limit=2)
-        self.assertEqual([row["action"] for row in audit], ["action-3", "action-4"])
-        with self.assertRaises(TranscriptError) as ctx:
-            repo.read_audit(limit=1001)
-        self.assertEqual(ctx.exception.code, "invalid_query_limit")
 
 
 class LegacyStoreIsolationTests(unittest.TestCase):

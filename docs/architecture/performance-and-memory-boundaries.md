@@ -27,16 +27,17 @@ ACP framing, capture, spool quota, and upload retry.
   seek directly without scanning unrelated machines. A historical page uses
   one effective upper bound (`before`, already validated against snapshot),
   preventing SQLite from filtering from the snapshot down to a deep page.
+  The high-water lookup and page query share one SQLite read transaction, so
+  concurrent directory changes cannot mix two database views within a page.
 - Session list queries are bounded to 1,000 rows and use
   `idx_sessions_started` or `idx_sessions_machine_started`.
 - Event tail/before/after reads are bounded to 1,000 public rows plus one
   lookahead and use the Hub ingestion cursor. Source sequence is used only for
   deep-link translation.
-- Policy-signal reads default to and accept at most 1,000 rows. Audit reads
-  default to the newest 1,000 and accept at most 1,000 rows. Both preserve
-  chronological order inside the returned newest window.
-- The policy HTTP DTO explicitly declares `scope=latest` and `limit=1000`.
-  This diagnostic endpoint does not claim to be a complete audit export.
+- Policy-signal and audit read bounds are prepared separately and are **not
+  part of this release**. Their storage implementation is protected by the
+  production receiver's full-transcript-snapshot requirement. This release
+  preserves the current diagnostic response and transcript storage bytes.
 - `LocalSpool.read_after` is bounded by event count and encoded byte budget and
   skips acknowledged encrypted frames by frame header.
 
@@ -89,6 +90,15 @@ run `PRAGMA quick_check` and `PRAGMA foreign_key_check` and test an old writer.
 The bounded read limits are application-level contracts. A caller that needs a
 larger history must use the existing cursor pagination rather than requesting
 an unbounded list.
+
+## Production scope and pending capacity
+
+On 2026-12-02 the production root filesystem had about 5.6 GiB available;
+the transcript database requires substantially more space for its full
+deployment snapshot. The audit/policy change is retained in a separate PR
+until a full snapshot and recovery plan can be exercised with enough capacity.
+No production data, rollback snapshots, receiver policy, or storage dependency
+checks are removed to release the independent directory/capture optimizations.
 
 ## Verification entry points
 

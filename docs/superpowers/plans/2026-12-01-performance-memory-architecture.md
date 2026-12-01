@@ -108,7 +108,7 @@
 
 - [x] Add list/page capability-call-count tests: one bounded batch query and no per-row query. Review TaskService targets: it already composes bounded existing repositories; no duplicate implementation.
 - [x] Review existing `_live_session`/`project_session_access` abstraction and retain it; isolate SQL read-projection schema work in `session_query_schema.py`, owned by the repository transaction.
-- [x] Preserve route authorization before service reads and DTO allowlists; reproduce and fix capability-store exceptions escaping detail as raw errors. Policy response explicitly declares the latest window.
+- [x] Preserve route authorization before service reads and DTO allowlists; reproduce and fix capability-store exceptions escaping detail as raw errors. The policy latest-window implementation is retained separately pending production full-snapshot capacity; this release preserves the existing response.
 - [x] Run application/API regression suites, including the new `test_application_boundaries.py`.
 
 ### Task 6: Cross-platform node process and provider memory review
@@ -138,7 +138,7 @@
 - Produces: canonical ownership/budget diagram, operational thresholds, and test entry points.
 
 - [x] Document authorization, query, projection, capture, spool, and cleanup ownership.
-- [x] Document read limits, cursor identity, index migration checks, and failure boundaries.
+- [x] Document released read limits, cursor identity, index migration checks, failure boundaries, and the deferred audit/policy scope.
 - [x] Add focused/full/platform CI command entry points.
 
 ### Task 8: Final verification, rebase, merge, and production deployment
@@ -155,3 +155,12 @@
 - [ ] Push final changes to PR #170 after rebasing current main; wait for exact-SHA Linux, Windows and macOS gates before merge.
 - [ ] Verify CI, deployment receipt, service health, schema checks, and client version without real Agent/OAuth/model calls.
 - [ ] Record unresolved boundaries and rollback anchor in the final report.
+
+## Final scope adjustment
+
+Production preflight on 2026-12-02 confirms about 5.6 GiB free, insufficient
+for the required full transcript deployment snapshot. Audit/policy repository
+read bounds, their protocol/DTO documentation and tests are retained in a
+separate PR. The independent directory/capture changes preserve every file
+in `TRANSCRIPT_STORAGE_FILES`; release checks must verify this byte identity.
+The snapshot requirement and deployment implementation remain unchanged.

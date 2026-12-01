@@ -44,17 +44,3 @@ def test_detail_capability_store_failure_is_bounded(tmp_path, monkeypatch):
     assert raised.value.code == 'session_unavailable'
     assert raised.value.status == 503
     assert 'private' not in str(raised.value)
-
-
-def test_policy_signal_response_declares_latest_window(tmp_path):
-    service = _service(tmp_path)
-    with sqlite3.connect(service.transcript_repo.db_path) as conn:
-        conn.executemany('INSERT INTO policy_signals(session_id,emitted_at,severity,reason) '
-                         "VALUES('s1','2026-01-01','warning',?)",
-                         ((str(i),) for i in range(1010)))
-    response = service.policy_signals('s1')
-    assert response['scope'] == 'latest'
-    assert response['limit'] == 1000
-    assert len(response['signals']) == 1000
-    assert response['signals'][0]['reason'] == '10'
-    assert response['signals'][-1]['reason'] == '1009'

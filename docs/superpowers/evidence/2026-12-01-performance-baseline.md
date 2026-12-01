@@ -71,7 +71,7 @@ quota locks; 40 ACKed/compacted segments left 39 cache entries. These now pass
 zero diagnostic scans, reclaimed lock and bounded segment-cache checks.
 AGY/Hermes archive and uncertain-append recovery also avoid diagnostic scans.
 
-Final broad local command covers 29 suites (repository, HTTP, ingest,
+Before the final deployment-scope split, the broad local command covered 29 suites (repository, HTTP, ingest,
 application boundaries, spool/upload recovery, native history, ACP and
 retention): **605 passed, 10 subtests passed in 30.08 s**. Ruff and diff checks
 pass. Exact release SHA, three-platform CI and production results are recorded
@@ -83,8 +83,10 @@ in the delivery evidence after the final rebase.
 plus one lookahead. `LocalSpool.read_after` skips acknowledged encrypted frames
 by header and enforces both event and byte limits. `SessionService` batches
 session-side writes per ingest request. Two unbounded read surfaces remain:
-policy-signal and audit projections. They will receive explicit bounded read
-limits while keeping the existing default call shape.
+policy-signal and audit projections. Their bounded implementations and tests are retained separately: production
+requires a full transcript snapshot before changing the storage implementation,
+and current disk capacity cannot accommodate that snapshot. They are not
+claimed as deployed by the independent directory/capture release.
 
 ## Bounded-memory probe after optimization
 
@@ -101,3 +103,23 @@ This is a single-process macOS fixture measurement, not a production capacity
 claim. It demonstrates that page reads do not retain the full transcript in a
 Python list; SQLite/WAL and interpreter allocator overhead remain included in
 RSS.
+
+## Final deployment scope (2026-12-02)
+
+The high-water and directory page now share one WAL read transaction. A real
+second SQLite writer deletes a directory row between these reads; without the
+transaction the regression loses the row, and with it the page retains one
+consistent read view. The final focused recheck passed 138 tests / 10 subtests
+in 7.05 s before staging the transcript-only read changes separately.
+
+Production read-only preflight found main `c3c31943ca6cdf4e804333d4716fb11f185f1fc8`
+on run 46701758353, no pending deployment, and 6,036,164,608 bytes free.
+Transcript storage remains under the existing compatible-database policy,
+which rejects changed storage implementation bytes. Audit/policy bounds are
+therefore held separately pending full snapshot capacity; no receiver policy
+or production configuration has been changed.
+
+After the scope split, the same 29-suite regression command passed **603 tests
+and 10 subtests in 31.63 s**. This is the final local release scope; the two
+repository read-limit tests and policy-window DTO test belong to the deferred
+transcript change.

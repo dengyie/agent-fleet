@@ -68,10 +68,6 @@ DEFAULT_MAX_RAW_BYTES = 256 * 1024 * 1024  # 256 MiB default Hub raw budget
 DEFAULT_RAW_RETENTION_DAYS = 14
 DEFAULT_RAW_PURGE_BATCH_SIZE = 500
 MAX_RAW_PURGE_BATCH_SIZE = 1000
-DEFAULT_POLICY_SIGNAL_LIMIT = 1000
-MAX_POLICY_SIGNAL_LIMIT = 1000
-DEFAULT_AUDIT_LIMIT = 1000
-MAX_AUDIT_LIMIT = 1000
 
 # AEAD key contract (aligned with fleet_core.session.crypto.KEY_LENGTH).
 _AEAD_KEY_LENGTH = 32
@@ -889,15 +885,12 @@ class TranscriptRepository:
         finally:
             conn.close()
 
-    def read_audit(self, *, limit: int = DEFAULT_AUDIT_LIMIT) -> list[dict]:
-        if type(limit) is not int or not 1 <= limit <= MAX_AUDIT_LIMIT:
-            raise TranscriptError("invalid_query_limit")
+    def read_audit(self) -> list[dict]:
         conn = self._connect()
         try:
             rows = conn.execute(
                 "SELECT id, ts, actor, action, target, detail"
-                " FROM (SELECT id, ts, actor, action, target, detail"
-                " FROM audit ORDER BY id DESC LIMIT ?) ORDER BY id ASC", (limit,)).fetchall()
+                " FROM audit ORDER BY id ASC").fetchall()
         finally:
             conn.close()
         out: list[dict[str, Any]] = []
@@ -934,20 +927,17 @@ class TranscriptRepository:
         finally:
             conn.close()
 
-    def read_policy_signals(self, session_id: str, *,
-                            limit: int = DEFAULT_POLICY_SIGNAL_LIMIT) -> list[dict]:
+    def read_policy_signals(self, session_id: str) -> list[dict]:
         self._validate_session_id(session_id)
-        if type(limit) is not int or not 1 <= limit <= MAX_POLICY_SIGNAL_LIMIT:
-            raise TranscriptError("invalid_query_limit")
         conn = self._connect()
         try:
             rows = conn.execute(
                 "SELECT session_id, emitted_at, severity, reason"
                 " FROM policy_signals WHERE session_id=?"
-                " ORDER BY emitted_at DESC, rowid DESC LIMIT ?", (session_id, limit)).fetchall()
+                " ORDER BY emitted_at ASC", (session_id,)).fetchall()
         finally:
             conn.close()
-        return [dict(r) for r in reversed(rows)]
+        return [dict(r) for r in rows]
 
     # -- retention / purge --------------------------------------------------------
 

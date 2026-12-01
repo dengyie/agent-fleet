@@ -972,7 +972,7 @@ class SessionService:
                 "severity": str(r.get("severity") or "")[:64],
                 "reason": str(r.get("reason") or "")[:200],
             })
-        return {"signals": bounded, "scope": "latest", "limit": 1000}
+        return {"signals": bounded}
 
 
 __all__ = [
