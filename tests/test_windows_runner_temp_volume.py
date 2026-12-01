@@ -48,4 +48,3 @@ def test_windows_ci_uses_private_verified_ntfs_temp_before_pytest():
     # and non-pytest tempfile children inherit the same restricted ACL.
     assert basetemp.endswith('/pytest"')
     assert "TEMP=" in setup and "TMP=" in setup
-
