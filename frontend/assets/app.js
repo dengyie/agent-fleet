@@ -22,6 +22,7 @@ import { mountAssistant } from './views/assistant.js';
 import { mountMuse } from './views/muse.js';
 import { mountMonitoring } from './views/monitoring.js';
 import { mountPlugins } from './views/plugins.js';
+import { mountWorkbench } from './views/workbench.js';
 import { mountLogin, redirectToLogin, showAccessState } from './shell/operator.js';
 import './ui/ChatPromptInput.js';
 import './ui/StreamMarkdown.js';
@@ -51,11 +52,13 @@ function protectConsole() {
   let identityLifetime = null;
   let authContext = null;
   function routeKey(value) {
+    if (value.page === 'workbench') return value.page + ':' + value.kind + ':' + (value.ref || '');
     if (value.page === 'agent-chat') return value.page + ':' + value.nativeKind + ':' + (value.id || value.machine || '');
     if (value.page === 'sessions') return value.page + ':' + JSON.stringify([value.machine || '', value.capability || '']);
     return value.page + ':' + (value.id || '');
   }
   function routeUrl(value) {
+    if (value.page === 'workbench') return '/workbench' + (value.kind !== 'platform' || value.ref ? '?kind=' + encodeURIComponent(value.kind) + (value.ref ? '&ref=' + encodeURIComponent(value.ref) : '') : '');
     if (value.page === 'agent-chat') return nativeChatPath(value.nativeKind === 'session' ? {sessionId: value.id} : value.nativeKind === 'task' ? {taskId: value.id} : {machine: value.machine});
     if (value.page === 'sessions') return nativeDirectoryPath(value.machine, value.capability);
     if (value.page === 'assistant') return value.id ? pagePath('conversation', value.id) : pagePath('assistant');
@@ -194,6 +197,10 @@ function protectConsole() {
     else if (route.page === 'muse') view.teardown = mountMuse(target);
     else if (route.page === 'monitoring') view.teardown = mountMonitoring(target, client);
     else if (route.page === 'plugins') view.teardown = mountPlugins(target);
+    else if (route.page === 'workbench') view.teardown = mountWorkbench(target, {
+      api: client, identitySignal: identityLifetime.signal, kind: route.kind, ref: route.ref,
+      onFilterChange: filters => adoptRoute(view, {page: 'workbench', ...filters}),
+    });
     else if (route.page === 'session-search') view.teardown = mountSessionSearch(target, client);
     else if (route.page === 'usage') view.teardown = mountUsage(target, client);
     else if (route.page === 'session' && route.id) {

@@ -1,6 +1,6 @@
 import { uiIcon, pagePath, navigatePage } from '../routes.js';
 import {mountMenu} from './menus.js';
-import {listSessions} from '../api/client.js';
+import {getWorkbenchCapabilities, listSessions} from '../api/client.js';
 import {nativeChatPath} from '../views/agent-chat/paths.js';
 import {
   getConversations, renameConversation, archiveConversation,
@@ -18,12 +18,13 @@ const labels = {
   session: ['会话', '会话详情', '连接你的执行会话，保留完整工作上下文。', 'SESSION'],
   'session-search': ['会话搜索', '会话搜索', '搜索脱敏会话记录，定位消息与工具结果。', 'SESSION SEARCH'],
   usage: ['用量看板', '用量看板', '按日期、项目、机器、Agent 和模型查看用量与费用来源。', 'USAGE'],
+  workbench: ['Agent 工作台', 'Agent 工作台', '按来源查看会话摘要，打开时重新核对访问权限。', 'AGENT WORKBENCH'],
   'agent-chat': ['电脑 Agent', '电脑 Agent', '连接电脑上的原生会话。', 'COMPUTER AGENT'],
   sessions: ['电脑会话', '电脑会话', '阅读已同步记录，继续原生会话。', 'COMPUTER SESSIONS'],
 };
 // The single allow-list of pages a non-admin account may open. Click/history
 // navigation and the post-login guard both consult it, so they cannot drift.
-export const ACCOUNT_PAGES = Object.freeze(['assistant', 'settings', 'usage', 'muse']);
+export const ACCOUNT_PAGES = Object.freeze(['assistant', 'settings', 'usage', 'muse', 'workbench']);
 export function isPageAllowedForAccount(page, account) {
   return !account || account.role === 'admin' || ACCOUNT_PAGES.includes(page);
 }
@@ -41,6 +42,13 @@ export function resolveRoute(location = window.location) {
     try { id = decodeURIComponent(id); } catch (_) { return {page: 'invalid', id: null}; }
   }
   if (page === 'account') return {page: 'settings', id: 'account'};
+  if (page === 'workbench') {
+    if (parts.length > 1) return {page: 'invalid', id: null};
+    const kinds = query.getAll('kind'), refs = query.getAll('ref');
+    if (kinds.length > 1 || refs.length > 1 || (kinds.length && !['platform', 'native'].includes(kinds[0])) ||
+        (refs.length && !/^wb1_[A-Za-z0-9_-]{36,2044}$/.test(refs[0]))) return {page: 'invalid', id: null};
+    return {page: 'workbench', kind: kinds[0] || 'platform', ref: refs[0] || null};
+  }
   if (page === 'conversation') return {page: 'assistant', id};
   if (page === 'assistant' && query.get('view') === 'sessions') return {page: 'sessions', machine: query.get('machine') || '',
     capability: ['message', 'control', 'read'].includes(query.get('capability')) ? query.get('capability') : ''};
@@ -195,6 +203,14 @@ export function mountNavigation(route, store, account) {
   }
   document.addEventListener('keydown', onKeydown);
   let disposed = false;
+  const workbenchEntry = document.querySelector('[data-workbench-entry]');
+  const workbenchProbe = new AbortController();
+  if (workbenchEntry) {
+    workbenchEntry.hidden = true;
+    getWorkbenchCapabilities({signal: workbenchProbe.signal}).then(capabilities => {
+      if (!disposed) workbenchEntry.hidden = !capabilities.enabled || !capabilities.allowed_source_kinds.length;
+    }).catch(() => {if (!disposed) workbenchEntry.hidden = true;});
+  }
   let historyRequest = 0;
   function showHistoryError(error) {
     searchStatus.hidden = false;
@@ -377,6 +393,8 @@ export function mountNavigation(route, store, account) {
   });
   const dispose = () => {
     disposed = true;
+    workbenchProbe.abort();
+    if (workbenchEntry) workbenchEntry.hidden = true;
     disposeAccountMenu();
     search.removeEventListener('input', filterHistory);
     archiveToggle.removeEventListener('click', onArchiveToggle);

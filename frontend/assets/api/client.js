@@ -40,6 +40,7 @@ import {
 import {parseContinuationResults} from './continuation-results.js';
 import {parseProviderAccounts} from './provider-account-contracts.js';
 import {parsePromptQueueSnapshot, parsePromptQueueSubmission, parsePromptQueueMutation, parsePromptQueueLookup, parsePromptQueueHistory} from './prompt-queue-contracts.js';
+import {parseWorkbenchCapabilities, parseWorkbenchPage, parseWorkbenchOpen, parseWorkbenchRef} from './workbench-contracts.js';
 
 /* 公开 API 路径的唯一来源；动态段由 encodeURIComponent 编码。
  * 保持字面量 "/status" "/machines/" "/tasks" "/events" 便于 source 契约校验。 */
@@ -262,6 +263,23 @@ export async function platformRequest(path, options) {
     path = path.slice(base.length) || '/';
   }
   return request(path, options);
+}
+
+export async function getWorkbenchCapabilities(options) {
+  return parseWorkbenchCapabilities(await request('/workbench/capabilities', options));
+}
+
+export async function listWorkbenchSessions({kind, limit = 50, cursor = null, signal} = {}) {
+  if (!['platform', 'native'].includes(kind) || !Number.isInteger(limit) || limit < 1 || limit > 100) {
+    throw new ApiError('contract', 0, 'invalid_workbench_query', '目录来源或读取上限无效', null);
+  }
+  return parseWorkbenchPage(await request('/workbench/sessions' + queryString({kind, limit, cursor}), {signal}), kind);
+}
+
+export async function openWorkbenchSession(value, options) {
+  const ref = parseWorkbenchRef(value);
+  return parseWorkbenchOpen(await request('/workbench/sessions/' + encodeURIComponent(ref.id) + '/open' +
+    queryString({kind: ref.kind}), options), ref.kind);
 }
 
 // Finite authenticated SSE. Views receive DTO snapshots and own only the abort

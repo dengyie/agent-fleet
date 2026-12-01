@@ -52,6 +52,16 @@ def index(entity=None):
     return _file('index.html')
 
 
+@bp.route('/workbench')
+def workbench():
+    # Keep the page surface behind the same gate as the typed workbench API.
+    # A disabled build must not advertise a route that can never load its
+    # capability contract.
+    if not current_app.config.get('WORKBENCH_ENABLED', False):
+        abort(404)
+    return _file('index.html')
+
+
 @bp.route('/config.js')
 def configuration():
     return _file('config.js')

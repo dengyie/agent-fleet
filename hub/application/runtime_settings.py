@@ -47,6 +47,8 @@ FIELDS = [
     ('session_repositories_enabled', '会话管理', 'bool'),
     ('session_search_enabled', '会话搜索', 'bool'),
     ('supervisor_enabled', '节点 Supervisor', 'bool'),
+    ('workbench_enabled', 'Agent 工作台只读目录', 'bool'),
+    ('workbench_migrations_enabled', '工作台显式迁移（需维护窗口与备份）', 'bool'),
     ('prompt_queue_enabled', '持久待发队列', 'bool'),
     ('prompt_queue_dispatch_enabled', '待发队列自动派发', 'bool'),
     ('prompt_queue_interval_s', '待发队列轮询间隔（秒）', 'number', 1, 60),

@@ -57,13 +57,15 @@ The migration runner must execute only under an explicit migration command/confi
 
 | store | current state | migration name/version | objects | backup/rollback |
 |---|---|---|---|---|
-| `platform.db` | `PlatformRepository.SCHEMA_VERSION=3`, `MAX_READER_VERSION=5` | `platform_workbench_directory_v1` → schema version 4; keep `MAX_READER_VERSION >= 4` | `platform_conversation_directory` and owner/kind cursor indexes | existing `platform_backup.py` unit already covers `platform.db` + artifacts; restore that unit before schema downgrade |
-| `platform.db` | after v4 | `platform_workbench_inbox_v1` → schema version 5; keep `MAX_READER_VERSION >= 5` | `workbench_inbox_items`, occurrence/read indexes | same platform backup unit; projection can be disabled without deleting rows |
+| `platform.db` | `PlatformRepository.SCHEMA_VERSION=3`, `MAX_READER_VERSION=5`; global 4/5 already have other meanings | `platform_workbench_directory_v1`; independent `workbench_schema_meta(singleton,schema_version,minimum_reader_version)=(1,1,1)`; retain existing global version | `platform_conversation_directory` and owner/cursor + activity indexes | existing `platform_backup.py` unit covers `platform.db` + artifacts; restore that unit before domain schema downgrade |
+| `platform.db` | existing global version retained | `platform_workbench_inbox_v1`; separate inbox domain reader metadata, never allocate a global version | `workbench_inbox_items`, occurrence/read indexes | same platform backup unit; projection can be disabled without deleting rows |
 | `task_db` (`root/state/fleet.db`) | `task_repository_meta` currently tracks provider account schema | `taskdb_workbench_profiles_v1` and `taskdb_workbench_snapshots_v1`; keys `agent_profile_schema=1`, `task_profile_snapshot_schema=1` | `agent_profiles`, `agent_profile_mutations`, `task_profile_snapshots` and owner/revision indexes | add these tables to fleet DB backup inventory; restore fleet DB before schema downgrade; leave inert rows when route is disabled |
-| `platform.db` | after v5 | `platform_workbench_muse_catalog_v1` → schema version 6, applied only with W5 migration gate; raise `MAX_READER_VERSION` to at least 6 in the same release | bounded `workbench_muse_catalog`, `workbench_muse_refresh_state`, invalidation index | same platform backup unit; disabling W5 leaves catalog inert and does not alter original Muse tables |
+| `platform.db` | existing global version retained | `platform_workbench_muse_catalog_v1`; independent catalog reader metadata, applied only with W5 migration gate | bounded `workbench_muse_catalog`, `workbench_muse_refresh_state`, invalidation index | same platform backup unit; disabling W5 leaves catalog inert and does not alter original Muse tables |
 | browser local storage | none | IndexedDB `fleet-workbench-v1` | `drafts`, `pending_operations`, `pane_layouts`, `read_positions` | browser-local cache, not server backup or cross-device sync; logout clears active memory and sensitive view, stable account scopes remain isolated |
 
 The plan must not add a second global DB, change old schema meanings, or claim cross-database atomicity. W1 platform directory creation is inserted in the same platform DB transaction as new conversation creation; deterministic backfill for old conversations uses `(rowid, conversation_id)` only once. W2 profile row and task snapshot are inserted in the same `BEGIN IMMEDIATE` task DB transaction as the task. W3/W5 projections are eventually consistent and record source revision/status explicitly.
+
+Existing optional domain metadata and required tables/indexes are validated at ordinary startup even with the corresponding feature gate off. Missing, partial or future-reader metadata fails before baseline DDL; disabling a route cannot make an incompatible database readable. Deployment fingerprints include domain metadata rows so a reader-only version bump still requires restoring the pre-change backup on rollback.
 
 ---
 
@@ -177,7 +179,7 @@ class WorkbenchSourceAdapter(Protocol):
 
   Expected result: all focused tests pass and no old API assertion changes. The execution agent may checkpoint this gate as `feat(workbench): add typed bounded session directory`; this plan-writing turn does not create a commit.
 
-**W1 rollback:** Set `workbench_enabled=false`, stop constructing adapters, and leave old session/platform routes active. Retain additive directory rows for audit; if a schema downgrade is required, restore the pre-v4 platform backup using the existing platform backup/restore unit after freezing writes. Never delete directory rows as an ad-hoc rollback.
+**W1 rollback:** Set `workbench_enabled=false`, stop constructing adapters, and leave old session/platform routes active. Retain additive directory rows for audit; if a domain schema downgrade is required, restore the pre-directory platform backup using the existing platform backup/restore unit after freezing writes. Never delete directory rows as an ad-hoc rollback.
 
 ## Task W2: Native-only AgentProfile and frozen task snapshot
 
@@ -299,7 +301,7 @@ Routes are `GET /api/workbench/inbox?limit=1..100&cursor=<opaque>` and `POST /ap
 
 - [ ] **Step 1: Write occurrence and state-machine tests.** Use the unique occurrence key `(owner_id, source_kind, source_id, source_revision, notice_class)`. Assert repeated observation is one item, a new source revision creates a new occurrence, read does not resolve, source unavailable/partial never resolves, and a removed/unauthorized source is hidden without leaking its summary.
 - [ ] **Step 2: Run the inbox tests and capture missing-symbol failures.** Run `PYTHONDONTWRITEBYTECODE=1 python3 -m pytest tests/test_workbench_inbox.py -q -p no:cacheprovider`; expected result is missing domain/repository/service symbols.
-- [ ] **Step 3: Add `platform_workbench_inbox_v1` migration.** Increase `PlatformRepository.SCHEMA_VERSION` to 5 only in the migration implementation after v4 is present. Create `workbench_inbox_items` with opaque `item_id`, owner/source fields, source revision, notice class check, bounded summary/deep link, `read_at`, `resolved_at`, status and timestamps; enforce the occurrence unique index and owner/state/cursor indexes. Store no native body, token, path, cookie or command payload.
+- [ ] **Step 3: Add `platform_workbench_inbox_v1` migration.** Keep the global platform version unchanged and add independent inbox schema/reader metadata, validated even when its gate is off. Create `workbench_inbox_items` with opaque `item_id`, owner/source fields, source revision, notice class check, bounded summary/deep link, `read_at`, `resolved_at`, status and timestamps; enforce the occurrence unique index and owner/state/cursor indexes. Include its metadata rows in deployment fingerprints. Store no native body, token, path, cookie or command payload.
 - [ ] **Step 4: Build bounded source observers.** Add adapters that query only indexed failure/unknown/waiting rows from native sessions, platform runs, prompt queue, and Workflow. Reuse Workflow `delivery_digest` and acceptance invalidation. Every observation carries a true source sequence/attempt/result digest and `source_status`; a failed source query yields a projection warning and never bulk-resolves prior items.
 - [ ] **Step 5: Implement idempotent projection reconciliation.** Reconcile each source page in a bounded transaction, upsert by occurrence key, update summary/status only for the same revision, and mark an item resolved only when the source authority explicitly reports terminal resolution. Do not claim a transaction spans session DB, task DB, platform DB and Workflow DB.
 - [ ] **Step 6: Implement read marker CAS.** Verify actor ownership and item revision, insert one request receipt or enforce a unique request key, set `read_at` once, and return the current item on duplicate request. A click/deep link must invoke the original service’s fresh authorization before displaying or mutating anything.
@@ -316,7 +318,7 @@ Routes are `GET /api/workbench/inbox?limit=1..100&cursor=<opaque>` and `POST /ap
 
   Expected result: inbox behavior passes and existing Workflow/platform/queue behavior is unchanged. Checkpoint as `feat(workbench): persist bounded inbox projection` in the execution branch.
 
-**W3 rollback:** Disable inbox projection and read routes while leaving source state machines active. Retain rows for audit/replay. If schema restore is needed, restore the pre-v5 platform backup; do not delete read markers or resolve source items as part of rollback.
+**W3 rollback:** Disable inbox projection and read routes while leaving source state machines active. Retain rows for audit/replay. If schema restore is needed, restore the pre-inbox platform backup; do not delete read markers or resolve source items as part of rollback.
 
 ## Task W4: Typed refs, drafts, panes, read positions and recovery UI
 
@@ -438,7 +440,7 @@ The typed ref must bind `owner + Muse account_id + connection_revision + upstrea
 
   Run the existing Muse browser fixture if configured. Expected result: W5 tests pass, original Muse routes retain their account/revision/approval behavior, and W5 remains unavailable when its gate is off. Checkpoint as `feat(workbench): add revision-bound Muse catalog` in the execution branch.
 
-**W5 rollback:** Disable only the Muse adapter/catalog gate; original Muse routes and panes remain active. Existing opaque bindings become unavailable after revision validation and are not silently mapped to a new account. Restore the pre-v6 platform backup only when a schema downgrade is required.
+**W5 rollback:** Disable only the Muse adapter/catalog gate; original Muse routes and panes remain active. Existing opaque bindings become unavailable after revision validation and are not silently mapped to a new account. Restore the pre-catalog platform backup only when a domain schema downgrade is required.
 
 ## Cross-gate verification and release order
 

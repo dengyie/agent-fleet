@@ -149,6 +149,9 @@ class FleetConfig:
     prompt_queue_dispatch_enabled: bool = False
     prompt_queue_interval_s: float = 1.0
     prompt_queue_batch_size: int = 32
+    # Workbench directory and explicit migrations are independent rollout gates.
+    workbench_enabled: bool = False
+    workbench_migrations_enabled: bool = False
     extra: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @classmethod
@@ -241,6 +244,8 @@ class FleetConfig:
         prompt_queue_dispatch_enabled: bool = False,
         prompt_queue_interval_s: float = 1.0,
         prompt_queue_batch_size: int = 32,
+        workbench_enabled: bool = False,
+        workbench_migrations_enabled: bool = False,
         **extra: Any,
     ) -> "FleetConfig":
         root = Path(root).expanduser()
@@ -364,7 +369,11 @@ class FleetConfig:
         queue_interval = float(prompt_queue_interval_s)
         if not math.isfinite(queue_interval) or not 1.0 <= queue_interval <= 60.0:
             raise ValueError("invalid prompt queue scheduler bounds")
+        if workbench_migrations_enabled and not platform_enabled:
+            raise ValueError("workbench migration requires platform source")
         return cls(
+            workbench_enabled=bool(workbench_enabled),
+            workbench_migrations_enabled=bool(workbench_migrations_enabled),
             prompt_queue_enabled=bool(prompt_queue_enabled),
             prompt_queue_dispatch_enabled=bool(prompt_queue_dispatch_enabled),
             prompt_queue_interval_s=queue_interval,

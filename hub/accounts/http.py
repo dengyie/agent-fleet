@@ -11,6 +11,7 @@ from hub.accounts.captcha import verify_hcaptcha, verify_turnstile
 from hub.http.errors import ApplicationError, error_response
 from hub.http._common import request_json
 from hub.auth import is_machine_auth_view
+from hub.domain.workbench import WorkbenchError
 
 bp = Blueprint('accounts', __name__, url_prefix='/api/accounts')
 def cookie_name():
@@ -148,10 +149,21 @@ def init_accounts(app, config):
             g.operator = user['id']
             user_catalog = request.blueprint == 'platform' and request.method == 'GET' and request.path in (
                 '/api/platform/v1/defaults', '/api/platform/v1/models', '/api/platform/v1/workspaces')
-            if user['role'] != 'admin' and request.blueprint not in USER_BLUEPRINTS and not user_catalog:
+            # Workbench is deliberately NOT a blanket USER_BLUEPRINT. Only
+            # audited GET platform surfaces are owner-scoped for ordinary
+            # users; native/workflow permissions remain the existing boundary.
+            workbench_surface = False
+            if request.blueprint == 'workbench' and request.method == 'GET':
+                workbench = current_app.extensions.get('fleet', {}).get('services', {}).get('workbench')
+                if workbench is not None:
+                    allowed = workbench.allowed_source_kinds(user['id'])
+                    workbench_surface = (request.endpoint == 'workbench.capabilities' or
+                        (request.endpoint in {'workbench.list_sessions', 'workbench.open_session'}
+                         and request.args.get('kind', 'platform') == 'platform' and 'platform' in allowed))
+            if user['role'] != 'admin' and request.blueprint not in USER_BLUEPRINTS and not user_catalog and not workbench_surface:
                 fail('forbidden', '此功能需要管理员权限', 403)
-        except ApplicationError as exc:
-            return error_response(exc)
+        except (ApplicationError, WorkbenchError) as exc:
+            return error_response(ApplicationError(exc.code, exc.detail, exc.status))
 
     @app.after_request
     def private_response(response):

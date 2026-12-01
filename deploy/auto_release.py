@@ -222,7 +222,8 @@ def database_schema_fingerprint(path):
                     base = ('meta', str(row[0]))
             domains = []
             for table in ('workflow_schema_meta', 'workflow_summary_schema_meta', 'workflow_external_schema_meta',
-                          'workflow_integration_schema_meta', 'capability_schema_meta', 'mcp_catalog_meta'):
+                          'workflow_integration_schema_meta', 'capability_schema_meta', 'mcp_catalog_meta',
+                          'workbench_schema_meta'):
                 if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
                     rows = db.execute(f'SELECT singleton,schema_version,minimum_reader_version FROM {table} ORDER BY singleton LIMIT 2').fetchall()
                     domains.append((table, tuple(rows)))
