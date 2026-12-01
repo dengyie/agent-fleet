@@ -4,7 +4,7 @@ from flask import Blueprint, current_app, g, jsonify, request
 from fleet_core.prompt_queue import QueueError
 from hub.auth import require_operator
 from hub.http._common import request_json
-from hub.http.errors import ApplicationError, error_response, get_request_id
+from hub.http.errors import ApplicationError, error_payload, error_response, get_request_id
 
 bp=Blueprint('prompt_queue',__name__)
 
@@ -32,14 +32,14 @@ def _respond(call, status=200):
         response.headers['Cache-Control']='no-store'
         return response,status
     except QueueError as exc:
-        response,_=error_response(ApplicationError(exc.code,'',exc.status))
-        value=response.get_json()
+        value=error_payload(ApplicationError(exc.code,'',exc.status))
         if exc.receipt is not None:
             value['receipt']=exc.receipt
         if exc.retry_after is not None:
             value['retry_after']=exc.retry_after
+        response=jsonify(value)
+        if exc.retry_after is not None:
             response.headers['Retry-After']=str(exc.retry_after)
-        response.set_data(current_app.json.dumps(value))
         response.headers['Cache-Control']='no-store'
         return response,exc.status
     except ApplicationError as exc:
