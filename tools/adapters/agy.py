@@ -13,8 +13,9 @@ from tools.spawn_policy import UnsafeInstruction
 class AgyAdapter(BaseAdapter):
     name = 'agy'
     default_command = list(default_command('agy'))
-    env_keys = ('GEMINI_HOME', 'GEMINI_API_KEY', 'GOOGLE_API_KEY',
-                'GOOGLE_APPLICATION_CREDENTIALS', 'GOOGLE_CLOUD_PROJECT', 'GOOGLE_CLOUD_LOCATION')
+    # Personal ACP authenticates natively. A terminal's API/GCP credentials
+    # must not override that choice, including on the original default profile.
+    env_keys = ('GEMINI_HOME',)
 
     def bind_account(self, root, identifier, owner_digest):
         from fleet_core.provider_accounts import account_id

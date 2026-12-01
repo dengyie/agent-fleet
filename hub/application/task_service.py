@@ -18,6 +18,7 @@ returns an HTTP response.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import threading
 import time
@@ -218,6 +219,29 @@ class TaskService:
         task = self._task_op(self.task_repo.get_task, task_id)
         if task is not None:
             self._assert_provider_account(task, actor)
+
+    def assert_session_account(self, session, actor):
+        """Admit personal AGY use from the exact original Runner task only.
+
+        Session metadata is observational, so it cannot grant access to a
+        Google profile. Retained attempts resolve through the existing lease
+        and result indexes; task owner/account bindings are immutable.
+        """
+        machine = session.get('machine_id')
+        attempt = session.get('attempt_id')
+        if not isinstance(machine, str) or not machine or not isinstance(attempt, str) or not attempt:
+            raise ApplicationError('native_session_unbound', '', 409)
+        expected = 'runner_' + hashlib.sha256(machine.encode('utf-8')).hexdigest()[:16] + '_' + attempt
+        if session.get('session_id') != expected:
+            raise ApplicationError('native_session_unbound', '', 409)
+        binding = self._task_op(self.task_repo.get_task_for_attempt, attempt)
+        task = self._task_op(self.task_repo.get_task, binding['task_id']) if binding else None
+        if (not task or task.get('machine') != machine or task.get('agent_type') != 'agy'
+                or session.get('agent_family') != 'agy'):
+            raise ApplicationError('native_session_unbound', '', 409)
+        if not actor or task.get('requested_by') != actor:
+            raise ApplicationError('provider_account_forbidden', '', 403)
+        self._assert_provider_account(task, actor)
 
     # -- read use cases ------------------------------------------------------
 

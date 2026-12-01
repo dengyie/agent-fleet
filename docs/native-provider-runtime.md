@@ -16,6 +16,11 @@ Machine-local Google personal accounts, signed remote login/logout, credential
 isolation and immutable task binding are defined in the
 [provider-account contract](native-provider-accounts.md). This is an additive
 account dimension over the existing ACP runtime, with no automatic rotation.
+AGY is for the owning person's explicit interactive use through official ACP
+and native login. The account contract's
+[personal-use admission](native-provider-accounts.md#personal-interactive-use-boundary)
+also protects continuation and native questions; Fleet
+administration alone does not authorize using someone else's Google profile.
 
 The public workspace must expose an accurate native conversation, observable
 provider capabilities, native questions/permissions and the results of each
@@ -62,6 +67,10 @@ broker, provider database writer or general RPC compatibility layer is added.
    print/session selectors and shell launchers; instructions are JSON text blocks,
    never part of the vendor command. Preserve allowed provider environment keys
    without forwarding runner, node or Hub credentials.
+   Personal ACP also discards ambient Google/Gemini API and GCP configuration
+   at the adapter and worker boundary, including retained default-account
+   recipes. Normal execution disables browser launch and self-update while
+   preserving the original default home/keyring. It never implicitly logs in.
    For an explicitly selected Google account, pass the account-private
    `--gemini-dir <profile> --app-data-dir antigravity-acp` on every vendor launch,
    including exact continuation and authentication/cleanup probes. Place them

@@ -282,7 +282,9 @@ def test_owned_worker_recipe_drops_ambient_google_credentials(tmp_path, monkeypa
     monkeypatch.setenv('GEMINI_API_KEY', 'terminal-google-secret')
     monkeypatch.setenv('GOOGLE_APPLICATION_CREDENTIALS', '/terminal/google.json')
     adapter = AgyAdapter(environment={'GEMINI_HOME': '/terminal/profile'})
-    assert adapter.child_env()['GEMINI_API_KEY'] == 'terminal-google-secret'
+    assert 'GEMINI_API_KEY' not in adapter.child_env()
+    assert 'GOOGLE_APPLICATION_CREDENTIALS' not in adapter.child_env()
+    assert adapter.child_env()['GEMINI_HOME'] == '/terminal/profile'
     adapter.bind_account(tmp_path / 'accounts', ACCOUNT, OWNER_DIGEST)
     assert all(key not in adapter.execution_env(tmp_path) for key in
                ('GEMINI_HOME', 'GEMINI_API_KEY', 'GOOGLE_APPLICATION_CREDENTIALS'))

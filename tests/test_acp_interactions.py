@@ -1,5 +1,6 @@
 """Native permission answers retain question idempotency and use a typed command."""
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 import sqlite3
@@ -12,7 +13,8 @@ from hub.config import FleetConfig
 from session_schema import validate_event
 from tests.test_session_interactions import event
 
-SID = 'runner_acp_permission'
+ATTEMPT = 'acp_permission'
+SID = 'runner_' + hashlib.sha256(b'm1').hexdigest()[:16] + '_' + ATTEMPT
 
 
 def native_question():
@@ -25,7 +27,7 @@ def native_question():
 
 def native_event(sequence, kind, payload):
     row = event(sequence, kind, payload)
-    row.update(session_id=SID, source='structured_stream')
+    row.update(session_id=SID, attempt_id=ATTEMPT, source='structured_stream')
     return row
 
 
@@ -38,6 +40,13 @@ def native_permissions(tmp_path):
         session_repositories_enabled=True, adoption_repositories_enabled=True,
         append_user_turn_enabled=True))
     services = app.extensions['fleet']['services']
+    # Real immutable task ownership is required for personal AGY use, including
+    # the original default CLI account. Fix only the generated fixture attempt.
+    repository = services['tasks'].task_repo
+    task, _ = repository.create_task(machine='m1', agent_type='agy', project='fleet',
+        instruction='Explicit personal request', requested_by='owner@example.test')
+    with sqlite3.connect(repository.db_path) as conn:
+        conn.execute('UPDATE tasks SET attempt_id=? WHERE task_id=?', (ATTEMPT, task['task_id']))
     services['sessions'].ingest_events([
         native_event(1, 'session_start', {'agent_family': 'agy', 'adapter': 'structured_stream',
             'runtime_protocol': 'acp', 'interactive_questions': True}),
@@ -176,8 +185,8 @@ def test_native_answer_operator_bound_and_feature_gate(native_permissions):
             'request_id': 'request_1', 'client_token': 'native-answer-once',
             'selected': 'option_1'}, headers={
                 'Cf-Access-Authenticated-User-Email': 'other@example.test'})
-    assert response.status_code == 409
-    assert response.get_json()['error'] == 'interaction_answered'
+    assert response.status_code == 403
+    assert response.get_json()['error'] == 'provider_account_forbidden'
     assert len(commands(services)) == 1
 
 
@@ -419,12 +428,14 @@ def test_real_acp_permission_http_capture_signed_answer_and_ack(tmp_path):
         return response.status_code, response.get_json()
 
     argv, trace = worker(tmp_path, 'permission')
-    session = session_prefix(cfg.machine) + 'permission-attempt'
+    task, _ = app.extensions['fleet']['services']['tasks'].task_repo.create_task(
+        machine=cfg.machine, agent_type='agy', project='fleet',
+        instruction='Run fixture tests', requested_by='owner@example.test')
+    session = session_prefix(cfg.machine) + task['attempt_id']
     supervisor = Supervisor(cfg.supervisor_manifest_dir, cfg.machine)
     manifest = supervisor.launch(agent='agy', command=argv, cwd=str(tmp_path), env_allowlist={},
-        session_id=session, attempt_id='permission-attempt')
-    capture = RunnerCapture(cfg, {'attempt_id': 'permission-attempt', 'agent_type': 'agy',
-        'task_id': 't-permission', 'instruction': 'Run fixture tests'}, send,
+        session_id=session, attempt_id=task['attempt_id'])
+    capture = RunnerCapture(cfg, task, send,
         process_group_id=manifest.process_group_id)
     request_ready, answered = threading.Event(), threading.Event()
     failures, results, rows = [], [], []

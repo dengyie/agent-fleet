@@ -54,6 +54,44 @@ def test_acp_worker_handshake_stream_tools_and_retained_identity(tmp_path):
     assert SESSION not in (tmp_path / 'manifests/runner_acp_fixture.json').read_text()
 
 
+def test_default_acp_worker_removes_ambient_api_auth_before_native_peer(tmp_path):
+    import os
+    import subprocess
+    from tools.adapters.agy import AgyAdapter
+    guard = tmp_path / 'personal_peer.py'
+    trace = tmp_path / 'personal-wire.jsonl'
+    guard.write_text('''import os,runpy,sys
+for key in os.environ:
+    assert key.upper() not in {'GEMINI_API_KEY','GOOGLE_API_KEY','GOOGLE_APPLICATION_CREDENTIALS',
+        'GOOGLE_CLOUD_PROJECT','GOOGLE_CLOUD_LOCATION','GOOGLE_CLOUD_QUOTA_PROJECT',
+        'GOOGLE_GENAI_USE_VERTEXAI','GCLOUD_PROJECT','CLOUDSDK_CORE_PROJECT',
+        'AGY_ACP_CCPA_PROJECT','AGY_ACP_ENABLE_OAUTH','AGENT_FLEET_TOKEN'}
+assert os.environ['GEMINI_HOME'] == sys.argv.pop(1)
+assert os.environ['AGY_CLI_DISABLE_AUTO_UPDATE'] == 'true'
+assert 'raise SystemExit(0)' in os.environ['BROWSER']
+peer = sys.argv.pop(1)
+runpy.run_path(peer,run_name='__main__')
+''', encoding='utf-8')
+    profile = tmp_path / 'original-personal-home'
+    argv = AgyAdapter(command=[sys.executable, str(guard), str(profile), str(PEER),
+        'success', str(trace)]).build_argv('Explicit fixture prompt')
+    # Launch the worker directly too: cleanup must hold for restored/legacy
+    # recipes even when its own parent environment is contaminated.
+    environment = {**os.environ, 'GEMINI_HOME': str(profile),
+        **{key: 'fixture-only' for key in ['GEMINI_API_KEY','GOOGLE_API_KEY',
+            'GOOGLE_APPLICATION_CREDENTIALS','google_api_key','GOOGLE_CLOUD_PROJECT',
+            'GOOGLE_CLOUD_LOCATION','GOOGLE_CLOUD_QUOTA_PROJECT','GOOGLE_GENAI_USE_VERTEXAI',
+            'GCLOUD_PROJECT','CLOUDSDK_CORE_PROJECT','AGY_ACP_CCPA_PROJECT',
+            'AGY_ACP_ENABLE_OAUTH','AGENT_FLEET_TOKEN']}}
+    response = subprocess.run(argv, env=environment, cwd=tmp_path,
+        capture_output=True, timeout=5)
+    assert response.returncode == 0, response.stdout.decode('utf-8')
+    requests = [json.loads(line) for line in trace.read_text(encoding='utf-8').splitlines()]
+    assert [r['method'] for r in requests] == ['initialize','authenticate','session/new','session/prompt']
+    assert requests[1]['params'] == {'methodId': 'oauth-personal'}
+    assert not profile.exists(), 'Default native credentials must not be created, moved or migrated'
+
+
 def test_acp_exact_resume_failure_does_not_create_sibling(tmp_path):
     result, rows, requests, _ = run(tmp_path, 'resume_fail', resume=SESSION)
     assert result.exit_code != 0

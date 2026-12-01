@@ -132,6 +132,20 @@ python3 -m pytest tests/test_agy_accounts.py tests/test_provider_accounts.py \
   tests/test_provider_account_e2e.py -q
 ```
 
+AGY 本人交互授权专项使用真实 Flask/SQLite/签名 outbox，覆盖其他管理员的续聊、
+原生审批与助手入口拒绝、默认账号原任务所有权、停用后的原普通消息回执恢复、
+未知绑定 fail-closed、存储错误脱敏和管理员停止。原生审批 fixture 绑定真实任务；
+不运行真实 AGY、OAuth 或模型。无新增数据库字段/迁移。
+`test_agy.py` / `test_agy_acp.py` 另用真实独立子进程验证默认账号的ambient API/GCP
+清理、固定`oauth-personal`握手、执行不弹浏览器/不自更新及默认目录不被创建或迁移。
+
+```sh
+python3 -m pytest tests/test_agy_session_admission.py tests/test_acp_interactions.py \
+  tests/test_agy.py tests/test_agy_acp.py \
+  tests/test_native_session_api.py tests/test_session_interactions.py \
+  tests/test_assistant_session_capabilities.py tests/test_session_model_takeover.py -q
+```
+
 用户主动登录的[网页 / CLI SOP](../native-provider-accounts.md#用户主动登录-sop网页--fleet-cli)
 使用同一组公开 HTTP API。CLI 专项在真实本地 HTTP/SQLite 上使用 Fleet 管理员登录，
 仅脚本化节点回报，验证 create/list/show 不触发登录、显式 login 的原流程绑定、

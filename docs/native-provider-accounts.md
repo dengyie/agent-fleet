@@ -6,6 +6,43 @@ The browser calls Hub HTTP; the node owns the CLI and long-lived credentials.
 The [web frontend](native-web-frontend.md) consumes this contract for account
 management and an AGY task account picker.
 
+## Personal interactive use boundary
+
+Google Antigravity execution uses the official `agy acp` stdio channel and
+native `agy acp --login`, following the pinned
+[T3 implementation audit](research/t3code-architecture-reference.md#2026-12-01-personal-acp-boundary-review).
+Each profile is an explicit personal account choice. Multiple profiles do not
+form a shared account pool, quota rotation or a downstream model API. Login,
+prompt and native permission answers require explicit operator interaction;
+discovery, status, release and acceptance never start OAuth or model prompts.
+The default native-account adapter and the actual ACP worker both discard
+ambient Gemini/Google API keys, GCP authentication/project variables and Fleet
+credentials. Normal execution suppresses browser launch and CLI self-update;
+Google login remains the separate explicit operation. The default native home
+and OS keyring selection are preserved; default execution does not create,
+move or migrate credentials into a managed profile.
+
+An AGY session's new messages and question answers must
+resolve to its exact original Runner task: machine, attempt and derived session
+ID, immutable task owner, agent family and original account. This applies to
+the HTTP and assistant entrypoints, including tasks using the original default
+CLI login. Another Fleet administrator receives bounded 403
+`provider_account_forbidden`; administrative reads and stop controls do not
+grant Google account use. Unverifiable/legacy task binding fails closed with
+409 `native_session_unbound`; session metadata cannot supply authority.
+AGY does not gain Fleet's external model/API-key configuration capability.
+
+For an explicit profile, every new dispatch rechecks current owner/readiness:
+disabled or non-ready profiles receive 409 `provider_account_not_ready`, an
+unavailable task/account store receives bounded 503, and no command is queued.
+Question admission occurs before its durable answer reservation. Native answer
+replays retain the existing request/token protocol and require current account
+admission. Already accepted ordinary messages can still recover the original
+read-only receipt with the same actor/session/body/token after profile disable;
+this never queues another command. Hub checks do not recall a previously
+accepted/in-flight command: the node's existing profile generation and lease
+checks remain the final execution fence. No schema migration is needed.
+
 ## 用户主动登录 SOP（网页 / Fleet CLI）
 
 此流程由用户主动执行。安装、升级、启动客户端、发现本机已有 AGY 会话、打开账号页、
