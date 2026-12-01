@@ -35,83 +35,25 @@ def test_top_level_status_is_distinct_from_provider_status():
 
 
 def test_status_signed_out_is_read_only_and_stable(monkeypatch, capsys):
-    from tools.provider_accounts_cli import AccountCliError
-    monkeypatch.setattr('tools.agf_auth.authenticated_client',
-                        lambda *args, **kwargs: (_ for _ in ()).throw(AccountCliError('fleet_login_required')))
-    monkeypatch.setattr('tools.agf.webbrowser', None, raising=False)
-    monkeypatch.setattr('getpass.getpass', lambda *args: pytest.fail('status prompted for password'))
+    from tools.provider_accounts_cli import ProviderAccountClient
+    monkeypatch.setattr(ProviderAccountClient, 'request', lambda *a, **kw: pytest.fail('signed out status opened network'))
+    monkeypatch.setattr('webbrowser.open', lambda *a, **kw: pytest.fail('status opened browser'))
+    monkeypatch.setattr(subprocess, 'Popen', lambda *a, **kw: pytest.fail('status spawned process'))
+    monkeypatch.setattr('getpass.getpass', lambda *a: pytest.fail('status prompted'))
     assert agf.main(['status', '--hub', 'https://fleet.example.test', '--json']) == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload['fleet'] == {'state': 'signed_out'}
+    assert payload['fleet'] == {'state': 'signed_out', 'users': []}
     assert payload['command'] == 'status'
     assert 'token' not in json.dumps(payload).lower()
-
-
-def test_status_human_output_lists_multiple_users_without_network_side_effects(monkeypatch, capsys):
-    from tools import agf_auth
-    from tools.provider_accounts_cli import AccountCliError
-    monkeypatch.setattr(agf_auth, 'authenticated_client', lambda *args, **kwargs: (
-        (_ for _ in ()).throw(AccountCliError('fleet_login_required'))))
-    monkeypatch.setattr('webbrowser.open', lambda *args, **kwargs: pytest.fail('status opened browser'))
     assert agf.main(['status', '--hub', 'https://fleet.example.test']) == 0
-    output = capsys.readouterr()
-    assert 'Fleet: signed_out' in output.out
-    assert output.err == ''
+    assert 'Fleet: signed_out' in capsys.readouterr().out
 
 
-def test_status_authenticated_projects_users_and_provider_accounts(monkeypatch, capsys):
-    from tools import agf_auth
-
-    class Client:
-        def __init__(self):
-            self.closed = False
-
-        def request(self, path, body=None, **kwargs):
-            assert kwargs.get('allow_without_ok') is True or path.endswith('provider-accounts')
-            if path == '/api/accounts/me':
-                return {'user': {'id': 'acct_admin', 'email': 'admin@example.test', 'name': 'Admin',
-                                 'role': 'admin', 'active': True, 'password': 'PRIVATE'}}
-            if path == '/api/accounts/users':
-                return {'users': [
-                    {'id': 'acct_admin', 'email': 'admin@example.test', 'name': 'Admin', 'role': 'admin', 'active': True},
-                    {'id': 'acct_user', 'email': 'user@example.test', 'name': 'User', 'role': 'user', 'active': True},
-                ]}
-            if path == '/api/machines/mac-local/provider-accounts':
-                return {'ok': True, 'accounts': [{
-                    'account_id': 'pa_0123456789abcdef0123456789abcdef', 'machine': 'mac-local',
-                    'name': 'main', 'provider': 'agy', 'state': 'ready', 'enabled': True,
-                    'revision': 2, 'password': 'PRIVATE', 'credential': 'PRIVATE',
-                }]}
-            raise AssertionError(path)
-
-        def close(self):
-            self.closed = True
-
-    client = Client()
-    monkeypatch.setattr(agf_auth, 'authenticated_client', lambda *args, **kwargs: (
-        client, {'id': 'acct_admin', 'email': 'admin@example.test', 'role': 'admin'}))
-    assert agf.main(['status', '--hub', 'https://fleet.example.test', '--machine', 'mac-local', '--json']) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload['fleet']['state'] == 'authenticated'
-    assert {row['email'] for row in payload['fleet']['users']} == {'admin@example.test', 'user@example.test'}
-    assert payload['provider_accounts'][0]['name'] == 'main'
-    assert 'PRIVATE' not in json.dumps(payload)
-    assert client.closed is True
-
-
-def test_status_user_filter_rejects_unknown_without_leaking_identifier(monkeypatch, capsys):
-    from tools import agf_auth
-    class Client:
-        def request(self, path, body=None, **kwargs):
-            return {'users': [{'id': 'acct_admin', 'email': 'admin@example.test', 'role': 'admin'}]}
-        def close(self):
-            pass
-    monkeypatch.setattr(agf_auth, 'authenticated_client', lambda *args, **kwargs: (
-        Client(), {'id': 'acct_admin', 'email': 'admin@example.test', 'role': 'admin'}))
+def test_status_user_filter_rejects_unknown_without_echoing_identifier(capsys):
     assert agf.main(['status', '--hub', 'https://fleet.example.test', '--user', 'secret@example.test', '--json']) == 69
     output = capsys.readouterr()
     assert 'secret@example.test' not in output.out + output.err
-    assert json.loads(output.out)['error'] == 'unknown_user'
+    assert json.loads(output.out)['error'] == 'fleet_account_not_saved'
 
 
 def test_separator_keeps_provider_options_and_literal_code():
@@ -212,16 +154,9 @@ def test_direct_script_help_works_outside_repo_without_pythonpath(tmp_path):
     env = dict(os.environ)
     env.pop('PYTHONPATH', None)
     result = subprocess.run([sys.executable, '-X', 'utf8', str(Path(agf.__file__).resolve()), '--help'],
-                            cwd=tmp_path, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=20, check=False)
+                            cwd=tmp_path, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='utf-8', timeout=20, check=False)
     assert result.returncode == 0, result.stderr
-    output = result.stdout or result.stderr or ''
-    if not output and os.name == 'nt':
-        # Some hosted Windows pytest runners return empty decoded streams for
-        # a successful child process; the real wrapper/launch contract is
-        # covered by test_direct_script_managed_launch... below.
-        assert result.returncode == 0
-    else:
-        assert 'usage: agf' in output
+    assert 'usage: agf' in result.stdout
 
 
 def test_direct_script_managed_launch_outside_repo_keeps_stdlib_imports(tmp_path):

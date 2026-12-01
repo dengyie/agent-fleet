@@ -1,81 +1,52 @@
-# AGF Login Simplification and Multi User Status Implementation Plan
+# AGF 多用户登录与状态实施记录
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task with verification checkpoints.
+权威接口：[本机 CLI](../../native-cli-api.md)。测试入口：[测试索引](../../testing/README.md)。
 
-**Goal:** Reuse an already valid Fleet CLI session without reopening authorization, replace manual confirmation-code entry with a one-click browser grant, and add a detailed top-level `agf status` command that reports the local runtime and all visible Fleet/provider accounts without exposing credentials.
+## 目标与边界
 
-**Architecture:** Keep Fleet account sessions authoritative in the existing SQLite `AccountStore`. A browser grant remains short-lived and revocable, but its opaque grant handle is carried in the CLI-opened URL; the page fetches the visible account choices and approves the selected account by click. The local CLI first validates its cached token, discards stale pending state, and only creates a grant when no valid token exists. `agf status` is a read-only composition of cached Fleet identity, client runtime receipts, provider status/account data and machine metadata; it never starts an Agent, login flow, model call or provider mutation.
+同一 Hub 保存多个独立 Fleet 用户的可撤销 CLI 会话；默认 login 复用当前有效会话，显式
+`login --add` 添加用户，`login --user 邮箱或ID` 切换。浏览器授权只需点击已认证用户的头像，
+不输入确认码。`agf status` 只读展示账号、节点上报状态、客户端版本与运行时启动记录。
 
-**Tech Stack:** Python argparse/Flask, SQLite account repository, existing `AuthStore` and `ProviderAccountClient`, vanilla CSP-protected authorization page, pytest and Playwright fixture tests.
+不修改 frontend/ 产品代码，不触发真实提供商 OAuth、Agent CLI 或模型任务。各用户必须自行
+认证；管理员的用户目录不构成其他用户的登录授权。Fleet 多用户与 Agy 的独立 provider
+profile 分属不同身份层；本次不承诺 Claude/Codex 原生多账号隔离。
 
-## Global Constraints
+## 分层和最终实现
 
-- Do not modify `frontend/` product code.
-- Do not run real OAuth, Agent CLI, model calls, or provider login during tests.
-- Do not print or return passwords, bearer tokens, device secrets, runner credentials, node credentials, or raw command lines.
-- Preserve existing account/session and provider-account APIs; add only the smallest account-selection route needed by the browser grant.
-- Keep all documents and code UTF-8 without BOM.
-- Existing valid CLI sessions must be reused; `agf login` must not create a second session or open a browser.
+- `tools/agf.py` 负责参数与装配；`agf_auth.py` 管理登录、选择、撤销与中断恢复。
+- `agf_auth_store.py` 沿用原子替换及 POSIX/Windows 私有权限，v2 保存最多 16 个账号、
+  32 KiB。v1 只在显式认证变更时迁移；只读命令不升级或创建凭据目录。损坏、未来版本、
+  重复账号/token 与未知当前 token 拒绝且不覆盖。
+- `agf_status.py` 只用公开 HTTP DTO 与有界本地元数据。所有远程查询共享 15 秒截止时间；
+  用户目录来自本机已保存登录，每个会话独立向 Hub 验证。`--user` 只选择详情视图。
+- 节点在线来自 machine detail 的 current.reachable；provider 目录可用性另行报告。
+  runtime.recorded 只说明存在启动回执，不证明进程当前存活。输出不包含凭据、PID、路径或命令行。
+- 浏览器 options/approve 只允许当前已认证用户；单击头像审批。焦点刷新会丢弃迟到响应，
+  登录后隐藏重复登录入口，审批后禁止旧请求重绘。
+- 添加不同账号保留其他会话；同一用户重登仅替换该用户。退出当前账号不会自动切换用户；
+  logout --all 逐条持久化撤销进度，未知响应保留供重试。
 
-### Task 1: Reproduce and fix valid-session relogin
+## 复现、修复与验证
 
-**Files:**
-- Modify: `tools/agf_auth.py`
-- Test: `tests/test_agf_auth.py`
+已先复现后修复：第二用户登录撤销第一用户；目录请求成功被误报为节点在线；管理员可代替
+其他用户批准 CLI；无凭据 status 创建目录；身份 DTO 缺字段使整份状态报告失败。
 
-**Interfaces:** `authenticated_client(origin)` remains the read-only token validator. `_browser` must accept a record containing both `token` and stale `pending`, validate `token` first, and return it without network grant creation or browser launch.
+已覆盖真实临时 Flask HTTP、SQLite、私有凭据文件及浏览器：多用户登录/切换/退出、授权
+回执丢失恢复、退出回执丢失恢复、撤销后的选择失败、v1 原子迁移失败保全、v2 损坏拒绝、
+status 只读与脱敏、节点离线、头像单击且无确认码。Windows/macOS CI 显式包含多用户测试。
 
-- [ ] Write a regression that seeds a valid token plus an expired pending secret, patches `webbrowser.open` and `/api/accounts/cli/start` to fail if called, runs `agf login --json`, and asserts the same user/token is retained and `pending` is removed.
-- [ ] Run the focused test and observe the pre-fix failure.
-- [ ] In `_browser`, try `record.get('token')` before `record.get('pending')`; on success return the cached token and user. When the token is invalid, remove only the stale token and continue with the existing pending recovery path.
-- [ ] Make the final cache write omit `pending` on every successful login.
-- [ ] Run the focused regression plus the existing auth suite.
+2026-12-01 最终相关回归（启用真实浏览器）：215 passed、1 Windows 原生平台 skip，
+耗时 69.78 秒。Ruff 全源码检查、相关 compileall、diff check 与 16 个改动文件的 UTF-8
+无 BOM 检查通过。真实浏览器单项此前也已通过，移动端截图已检查。
 
-### Task 2: Replace confirmation-code UI with one-click account selection
+## 发布检查
 
-**Files:**
-- Modify: `hub/accounts/cli_http.py`, `hub/accounts/cli_grants.py`, `hub/accounts/cli_authorize.html`, `tools/agf_auth.py`
-- Test: `tests/test_account_cli_login.py`, `tests/test_agf_auth.py`, `tests/fixtures/frontend/cli_login_browser.cjs`
-- Docs: `docs/native-cli-api.md`
+- [x] 实现与契约文档同步，修复上述已复现行为。
+- [x] 不运行真实 OAuth、提供商 Agent 或模型任务。
+- [x] 最终专项、静态检查、UTF-8 无 BOM 与改动范围检查。
+- [ ] rebase 最新 main，提交 follow-up PR；等待该 head 的三端 CI 全部通过后再合并。
+- [ ] 等待 main package/deploy，核对实际部署版本；按既有签名更新器更新客户端并只读验收。
 
-**Interfaces:**
-- `POST /api/accounts/cli/start` returns `verification_uri` containing an opaque `grant` query value and no user-facing code.
-- `GET /api/accounts/cli/options?grant=<handle>` returns `{ok:true,user:{...},accounts:[...]}` for the logged-in browser; account entries are public DTOs only.
-- `POST /api/accounts/cli/approve` accepts `{grant:<handle>,user_id:<id>}`; the server validates the browser session, grant, and selected account in one SQLite transaction. A normal user may select only itself; an admin may select one visible active account.
-- Existing device-secret polling and cancellation remain unchanged for CLI recovery; the grant handle is never the bearer session token and expires with the grant.
-
-- [ ] Add failing API tests for `start` returning a URL handle, options rejecting signed-out browsers, options returning a single account for a normal user, and admin options returning visible active users without passwords/tokens.
-- [ ] Add failing approval tests for one-click `{grant,user_id}` and reject cross-account selection by non-admins.
-- [ ] Change `CliGrants.start` to return a bounded opaque handle derived from the persisted code, and add `options(handle,browser_token)` plus selected-account validation in `approve`.
-- [ ] Add the route and ensure public-boundary/rate-limit/error behavior remains consistent and all responses are bounded.
-- [ ] Replace the page input/form with a row of accessible account buttons showing initials and display name/email. Fetch options automatically, render the current account as the first choice, and approve on one click. Keep a login link only when the browser is signed out; never ask for a code.
-- [ ] Update `_browser` to open the handle URL, remove confirmation-code validation/output, and poll until authorized.
-- [ ] Update the Playwright fixture to log in the disposable browser, click the account icon, and assert no code input exists.
-- [ ] Run account HTTP, browser fixture, and auth regression tests.
-
-### Task 3: Add read-only top-level `agf status`
-
-**Files:**
-- Modify: `tools/agf.py`, `tools/agf_auth.py`, `tools/agf_provider.py` (only if a shared status helper is required)
-- Test: `tests/test_agf_auth.py`, `tests/test_agf_cli_contract.py`, `tests/test_agf_provider_actions.py`
-- Docs: `docs/native-cli-api.md`, `docs/testing/README.md`
-
-**Interfaces:**
-- `agf status [--hub HUB] [--config PATH] [--json]` is read-only and exits 0 when the local config is readable, even if Fleet is signed out; its JSON includes `command`, `hub`, `fleet` (`state`, public user when authenticated), `machine`, `client` (`version`, `sequence`, `managed`), `runtime` role receipts, and `providers` with bounded provider/account states.
-- `--user USER_ID_OR_EMAIL` filters visible Fleet/provider account detail where supported; it never changes login state.
-- Human output is concise but detailed enough for diagnosis; JSON is stable and redacted.
-
-- [ ] Add failing parser/help and JSON tests for signed-out and signed-in status, asserting no browser, password prompt, subprocess Agent launch, or network mutation.
-- [ ] Implement `_status` using `authenticated_client` opportunistically; map `fleet_login_required` to `fleet.state="signed_out"` rather than an error. Read client runtime receipts and provider `status`/`accounts` through existing read-only clients only.
-- [ ] Add `status` to the top-level parser and dispatch before provider actions. Keep `agf agy status` unchanged.
-- [ ] Add human formatting with one line per visible user/account and an icon/initial marker, while keeping JSON authoritative.
-- [ ] Run the focused CLI suites and full relevant regression.
-
-### Task 4: Documentation and release verification
-
-**Files:**
-- Modify: `docs/native-cli-api.md`, `docs/testing/README.md`
-
-- [ ] Document one-click browser authorization, valid-session reuse, account-selection semantics, error/status states, and `agf status` examples.
-- [ ] Run `git diff --check`, UTF-8/BOM scan, compileall, Ruff, focused tests, and the required CI test entry.
-- [ ] Rebase onto latest `main`, push a feature branch, wait for Linux/Windows/macOS CI, merge to `main`, wait for package/deploy, and perform read-only production checks before reporting completion.
+初版 PR #164 已合并；本记录对应后续纠正多用户会话、浏览器身份边界及状态可信度的增量。
+不能用初版 main 或尚在运行的 CI 证明本增量已发布。

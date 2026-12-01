@@ -47,10 +47,10 @@ def _secret(value):
 
 def _code(value):
     if not isinstance(value, str) or len(value) > 9:
-        fail('invalid_user_code', '请输入终端显示的确认码')
+        fail('invalid_user_code', '授权链接无效，请从 agf login 打开')
     value = value.upper().replace('-', '')
     if not _CODE.fullmatch(value):
-        fail('invalid_user_code', '请输入终端显示的确认码')
+        fail('invalid_user_code', '授权链接无效，请从 agf login 打开')
     return value
 
 
@@ -102,11 +102,11 @@ class CliGrants:
             if not row or row['expires'] <= now:
                 fail('device_authorization_expired', '登录请求已过期，请重新执行 agf login', 410)
             browser = self._browser(db, browser_token, now)
-            if browser['role'] == 'admin':
-                rows = db.execute('SELECT * FROM users WHERE active=1 ORDER BY name COLLATE NOCASE, id LIMIT 100').fetchall()
-            else:
-                rows = [browser]
-            return {'ok': True, 'accounts': [self._choice(item) for item in rows]}
+            if row['state'] != 'pending':
+                fail('device_authorization_finished', '本次登录已结束', 409)
+            # An admin catalog is not proof of another user's authentication.
+            # Only the browser's authenticated identity may authorize a token.
+            return {'ok': True, 'accounts': [self._choice(browser)]}
 
     def poll(self, secret):
         key, now = _secret(secret), self.store.clock()
@@ -132,14 +132,14 @@ class CliGrants:
         with self.store.connect() as db:
             # Revalidate inside the same write transaction as activation.
             browser = self._browser(db, browser_token, now)
-            if browser['role'] != 'admin' and browser['id'] != expected_user:
+            if browser['id'] != expected_user:
                 fail('account_changed', '网页账号已改变，请刷新身份并重新确认', 409)
             user = db.execute('SELECT * FROM users WHERE id=? AND active=1', (expected_user,)).fetchone()
             if not user:
                 fail('account_changed', '所选 Fleet 账号已不可用，请刷新页面', 409)
             row = db.execute('SELECT * FROM cli_auth_grants WHERE code=?', (code,)).fetchone()
             if not row or row['expires'] <= now:
-                fail('device_authorization_expired', '确认码无效或已过期', 410)
+                fail('device_authorization_expired', '授权链接无效或已过期', 410)
             if row['state'] != 'pending':
                 # Idempotent approval never resurrects a revoked credential.
                 if (row['state'] == 'approved' and row['user_id'] == user['id']

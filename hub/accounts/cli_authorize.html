@@ -32,8 +32,10 @@ button:disabled { opacity:.5; cursor:default; } a { color:light-dark(#2159b7,#9b
 const identity = document.getElementById('identity');
 const accounts = document.getElementById('accounts');
 const message = document.getElementById('message');
+const login = document.getElementById('login');
+const refreshButton = document.getElementById('refresh');
 const grant = new URLSearchParams(location.search).get('grant') || '';
-let busy = false, finished = false;
+let busy = false, finished = false, generation = 0;
 function initials(user) {
   const value = (user.name || user.email || '?').trim();
   return value.split(/\s+/).map(part => part[0]).join('').slice(0,2).toUpperCase();
@@ -47,6 +49,7 @@ async function currentUser() {
 }
 async function refresh() {
   if (busy || finished) return;
+  const requested = ++generation;
   accounts.replaceChildren(); message.textContent = '';
   if (!grant) { identity.textContent = '授权链接无效，请回到终端重新执行 agf login。'; return; }
   try {
@@ -54,6 +57,8 @@ async function refresh() {
     if (!response.ok) throw new Error(response.status === 401 ? 'signed_out' : 'options_failed');
     const result = await response.json();
     const user = await currentUser();
+    if (requested !== generation || busy || finished) return;
+    login.hidden = true; refreshButton.hidden = true;
     identity.textContent = '当前 Fleet 账号：' + user.email;
     for (const account of result.accounts || []) {
       const button = document.createElement('button'); button.type = 'button'; button.className = 'account';
@@ -65,11 +70,13 @@ async function refresh() {
     }
     if (!accounts.children.length) message.textContent = '当前没有可授权的 Fleet 账号。';
   } catch (error) {
+    if (requested !== generation || busy || finished) return;
+    login.hidden = false; refreshButton.hidden = false;
     identity.textContent = error.message === 'signed_out' ? '请先在 Fleet 网页登录，再返回此页。' : '暂时无法读取账号列表，请刷新重试。';
   }
 }
 async function approve(userId, email) {
-  if (busy || finished) return; busy = true;
+  if (busy || finished) return; busy = true; ++generation;
   for (const button of accounts.querySelectorAll('button')) button.disabled = true;
   try {
     const response = await fetch('/api/accounts/cli/approve', {method:'POST', redirect:'error', headers:{'Content-Type':'application/json'}, body:JSON.stringify({grant, user_id:userId})});
@@ -79,6 +86,8 @@ async function approve(userId, email) {
     if (error.message === 'signed_out') message.textContent = '请先登录 Fleet，再刷新账号列表。';
     else if (error.message === 'account_changed') message.textContent = '网页账号已改变，请刷新账号列表后重试。';
     else message.textContent = '授权失败，请刷新账号列表后重试。';
+    refreshButton.hidden = false;
+    login.hidden = error.message !== 'signed_out';
     for (const button of accounts.querySelectorAll('button')) button.disabled = false;
   } finally { busy = false; }
 }

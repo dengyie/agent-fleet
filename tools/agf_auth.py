@@ -5,7 +5,7 @@ import sys
 import time
 import webbrowser
 
-from tools.agf_auth_store import AuthStore
+from tools.agf_auth_store import AuthStore, MAX_ACCOUNTS, public_user
 from tools.provider_accounts_cli import AccountCliError, ProviderAccountClient, private_input
 
 
@@ -33,18 +33,17 @@ def _client(origin, token=None):
     return client
 
 
-def _user(client):
+def _user(client, *, deadline=None):
     try:
-        value = client.request('/api/operator/session')['user']
+        value = client.request('/api/operator/session', deadline=deadline).get('user')
     except AccountCliError as exc:
         if str(exc) == 'http_401':
             raise AccountCliError('fleet_login_required') from None
         raise
-    if (not isinstance(value.get('id'), str) or not 1 <= len(value['id']) <= 128
-            or not isinstance(value.get('email'), str) or not 1 <= len(value['email']) <= 254
-            or value.get('role') not in {'admin', 'user'}):
-        raise AccountCliError('invalid_response')
-    return {key: value[key] for key in ('id', 'email', 'role')}
+    try:
+        return public_user(value)
+    except ValueError:
+        raise AccountCliError('invalid_response') from None
 
 
 def authenticated_client(origin, *, expected_operator=None):
@@ -87,7 +86,7 @@ def _browser(client, cache, record, ns):
     # A valid cached Fleet session is authoritative.  A stale pending grant
     # can remain after a lost response or an interrupted older client; it must
     # never force a second browser flow or replace the working session.
-    cached = record.get('token')
+    cached = record.get('token') if not getattr(ns, 'add', False) else None
     if cached:
         try:
             return cached, _user(_client(client.origin, cached))
@@ -150,6 +149,62 @@ def _browser(client, cache, record, ns):
     raise AccountCliError('fleet_login_wait_timeout')
 
 
+def _upgrade(record, origin):
+    """Only explicit auth mutations migrate legacy data, atomically on save."""
+    if record['schema'] == 2:
+        return record
+    result = {'schema': 2, 'origin': origin, 'accounts': []}
+    if record.get('pending'):
+        result['pending'] = record['pending']
+    token = record.get('token')
+    if token:
+        try:
+            user = _user(_client(origin, token))
+        except AccountCliError as exc:
+            if str(exc) != 'fleet_login_required':
+                raise
+        else:
+            result['token'] = token
+            result['accounts'].append({'token': token, 'user': user})
+    return result
+
+
+def _select(record, selector, origin):
+    matches = [entry for entry in record['accounts'] if selector.casefold() in
+               (entry['user']['id'].casefold(), entry['user']['email'].casefold())]
+    if len(matches) != 1:
+        raise AccountCliError('fleet_account_not_saved')
+    token = matches[0]['token']
+    user = _user(_client(origin, token))
+    if user['id'] != matches[0]['user']['id']:
+        raise AccountCliError('fleet_identity_mismatch')
+    matches[0]['user'] = user
+    record['token'] = token
+    return token, user
+
+
+def _logout(cache, record, origin, all_accounts):
+    if record.get('pending'):
+        _client(origin).request('/api/accounts/cli/cancel', {'device_secret': record['pending']})
+        record.pop('pending', None)
+        cache.write(record)
+    entries = record.get('accounts', [])
+    tokens = [entry['token'] for entry in entries] if all_accounts else [record.get('token')]
+    if record.get('token') and record['token'] not in tokens:
+        tokens.append(record['token'])
+    for token in tokens:
+        if not token:
+            continue
+        _revoke(origin, token)
+        if record.get('token') == token:
+            record.pop('token', None)
+        if 'accounts' in record:
+            record['accounts'] = [entry for entry in record['accounts'] if entry['token'] != token]
+        # Each acknowledged revocation is durable. On uncertain HTTP outcome
+        # retain the unresolved token so repeating logout finishes the work.
+        cache.write(record)
+
+
 def run(ns):
     try:
         origin = _origin(ns)
@@ -160,27 +215,34 @@ def run(ns):
             with AuthStore(origin).locked() as cache:
                 record = cache.read()
                 if ns.command == 'logout':
-                    if record.get('pending'):
-                        _client(origin).request('/api/accounts/cli/cancel', {'device_secret': record['pending']})
-                    _revoke(origin, record.get('token'))
-                    cache.write({'schema': 1, 'origin': origin})
+                    _logout(cache, record, origin, getattr(ns, 'all', False))
                     result = {'ok': True, 'hub': origin, 'state': 'signed_out'}
                 else:
+                    if ns.user and (ns.add or ns.method != 'browser' or ns.operator or ns.no_browser):
+                        raise AccountCliError('invalid_arguments')
+                    record = _upgrade(record, origin)
                     client = _client(origin)
-                    if ns.method == 'password':
+                    pending = record.get('pending')
+                    if ns.user:
+                        token, user = _select(record, ns.user, origin)
+                    elif ns.method == 'password':
                         if ns.no_browser:
                             raise AccountCliError('invalid_arguments')
                         token, user = _password(client, ns)
                     else:
+                        if ns.add and len(record['accounts']) >= MAX_ACCOUNTS:
+                            raise AccountCliError('fleet_account_limit')
                         token, user = _browser(client, cache, record, ns)
-                    previous = record.get('token')
-                    pending = record.get('pending')
+                    entries = record['accounts']
+                    replaced = [entry['token'] for entry in entries
+                                if entry['user']['id'] == user['id'] and entry['token'] != token]
+                    entries = [entry for entry in entries if entry['user']['id'] != user['id']]
+                    entries.append({'token': token, 'user': user})
                     try:
-                        cache.write({'schema': 1, 'origin': origin, 'token': token})
+                        if len(entries) > MAX_ACCOUNTS:
+                            raise AccountCliError('fleet_account_limit')
+                        cache.write({'schema': 2, 'origin': origin, 'token': token, 'accounts': entries})
                     except (AccountCliError, OSError, ValueError):
-                        # Browser pending state can recover the exact token.
-                        # Password login has no pending grant, so revoke an
-                        # unsaved credential instead of leaving it live.
                         if ns.method == 'password':
                             try:
                                 _revoke(origin, token)
@@ -190,10 +252,10 @@ def run(ns):
                     try:
                         if pending and pending != token:
                             client.request('/api/accounts/cli/cancel', {'device_secret': pending})
-                        if previous and previous != token:
-                            _revoke(origin, previous)
+                        for old in replaced:
+                            _revoke(origin, old)
                     except AccountCliError:
-                        print('agf: 新登录已保存；旧 CLI 会话撤销结果未知，可在网页账号设置中撤销。', file=sys.stderr)
+                        print('agf: 登录已保存；旧 CLI 会话撤销结果未知，可在网页账号设置中撤销。', file=sys.stderr)
                     result = {'ok': True, 'hub': origin, 'user': user}
         if ns.json:
             print(json.dumps(result, ensure_ascii=False), flush=True)
@@ -203,7 +265,7 @@ def run(ns):
             print('agf: 已登录 Fleet ' + json.dumps(result['user']['email'], ensure_ascii=False) + ' @ ' + origin, flush=True)
         return 0
     except (KeyboardInterrupt, EOFError):
-        print('agf: 登录等待已中断；重新执行 agf login 可恢复，agf logout 可撤销。', file=sys.stderr)
+        print('agf: 登录等待已中断；用原命令恢复，agf logout 可撤销。', file=sys.stderr)
         return 130
     except (AccountCliError, OSError, ValueError) as exc:
         code = str(exc) if isinstance(exc, AccountCliError) else 'fleet_login_failed'
