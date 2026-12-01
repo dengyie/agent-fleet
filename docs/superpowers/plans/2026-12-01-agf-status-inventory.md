@@ -36,3 +36,7 @@ A read of the real account `2` showed account `ready` while its original `login`
 - Guarded installed `agf agy login --profile 2` used only two GETs, returned ready, and left default native auth and both node state hashes unchanged.
 
 - Final combined status/provider flow suite: 244 passed (36.18s), including exact old-result recovery, distinct flow history and full transaction rollback. Full source Ruff, targeted compileall, diff check and UTF-8 without BOM passed.
+
+## Actual Windows client findings
+
+Before merge, the actual Windows CLI probes found Codex 0.167 returning `API key configured` rather than the old `Logged in using` message, and ZCode installed through its registered bundled node launcher outside PATH. Added a distinct configured state without claiming endpoint authentication, and a narrowly validated fallback for the exact registered `node .../resources/glm/zcode.cjs --version` recipe. Arbitrary wrappers remain ineligible. Added native inert-process and recipe rejection regressions before repeating the real Windows acceptance.

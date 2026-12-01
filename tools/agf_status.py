@@ -97,9 +97,9 @@ def _account(row, machine):
     return result
 
 
-def _decorate(result, origin, machine):
+def _decorate(result, origin, machine, config_path=None):
     """Add the five public status sections while retaining legacy DTO aliases."""
-    clients = _client_statuses()
+    clients = _client_statuses(config_path)
     result['login'] = result['fleet']
     result['agf'] = {
         'version': result['client'].get('version', 'unknown'),
@@ -136,7 +136,7 @@ def collect(ns):
               'provider_accounts': [], 'provider_accounts_state': 'unavailable'}
     if origin is None:
         result['fleet']['state'] = 'unconfigured'
-        return _decorate(result, origin, machine)
+        return _decorate(result, origin, machine, ns.config)
     with AuthStore(origin).reading() as cache:
         record = cache.read()
     entries = list(record.get('accounts', []))
@@ -197,7 +197,7 @@ def collect(ns):
             result['provider_accounts_state'] = 'available'
         except (AccountCliError, ValueError, TypeError):
             result['provider_accounts_state'] = 'unavailable'
-    return _decorate(result, origin, machine)
+    return _decorate(result, origin, machine, ns.config)
 
 
 def _quoted(value):
@@ -205,6 +205,7 @@ def _quoted(value):
 
 
 _LABELS = {'authenticated': '已登录（CLI 确认）', 'signed_out': '未登录',
+           'configured': 'API Key 已配置（未验证服务）',
            'revoked': '已撤销', 'unavailable': '暂不可用', 'unconfigured': '未配置',
            'unknown': '未能确认', 'unsupported': '暂不支持登录态检测',
            'not_installed': '未发现 CLI', 'available': '已读取节点账号',

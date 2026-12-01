@@ -20,7 +20,7 @@ from tools.interactive.provider_args import (
 @pytest.fixture(autouse=True)
 def isolated_cli_inventory(monkeypatch):
     from tools import agf_status
-    monkeypatch.setattr(agf_status, '_client_statuses', lambda: {
+    monkeypatch.setattr(agf_status, '_client_statuses', lambda *a: {
         family: {'name': agf_status._DISPLAY_NAMES[family], 'installed': None,
                  'login_state': 'unknown', 'scope': 'local_native'}
         for family in agf_status._STATUS_FAMILIES
@@ -47,7 +47,7 @@ def test_top_level_status_is_distinct_from_provider_status():
 def test_status_signed_out_is_read_only_and_stable(monkeypatch, capsys):
     from tools import agf_status
     from tools.provider_accounts_cli import ProviderAccountClient
-    monkeypatch.setattr(agf_status, '_client_statuses', lambda: {
+    monkeypatch.setattr(agf_status, '_client_statuses', lambda *a: {
         family: {'name': family, 'installed': False, 'login_state': 'unknown'}
         for family in agf_status._STATUS_FAMILIES
     })
@@ -74,7 +74,7 @@ def test_status_has_five_bounded_sections_and_separate_cli_login_states(monkeypa
                                  'codex': 'signed_out'}.get(family, 'unsupported')}
         for family in agf_status._STATUS_FAMILIES
     }
-    monkeypatch.setattr(agf_status, '_client_statuses', lambda: fake)
+    monkeypatch.setattr(agf_status, '_client_statuses', lambda *a: fake)
     assert agf.main(['status', '--hub', 'https://fleet.example.test', '--json']) == 0
     payload = json.loads(capsys.readouterr().out)
     assert set(('login', 'agf', 'agent_clients', 'agent_accounts')) <= payload.keys()

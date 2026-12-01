@@ -26,7 +26,7 @@ def _native_agy():
             'reason': 'native_auth_not_exposed'}
 
 
-def _probe(family):
+def _probe(family, zcode_command=None):
     result = {'name': DISPLAY_NAMES[family], 'scope': 'local_native',
               'installed': None, 'installation_state': 'unavailable',
               'version': None, 'login_state': 'unknown'}
@@ -35,6 +35,12 @@ def _probe(family):
         result['native_default'] = _native_agy()
     try:
         info = agf_provider.info(family, timeout_s=max(.01, deadline - time.monotonic()))
+        if family == 'zcode' and info['installed'] is False and zcode_command is not None:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                info = agf_provider.info(family, timeout_s=remaining, zcode_command=zcode_command)
+                if info['installed'] is True:
+                    result['launcher_source'] = 'registered_zcode_bundle'
         result['installed'] = info['installed'] or info.get('error') == 'windows_batch_unsupported'
         result['installation_state'] = ('installed' if info['installed'] else
                                         'unsupported_launcher' if info.get('error') == 'windows_batch_unsupported' else 'missing')
@@ -58,8 +64,23 @@ def _probe(family):
     return result
 
 
-def collect():
+def collect(config_path=None):
     """Each provider has one shared six-second version/authentication budget."""
+    # Read only the registered native recipe, never credential/env files or
+    # provider configuration contents. Custom task wrappers are not candidates.
+    from tools.agf import DEFAULT_CONFIG_PATH
+    import yaml
+    command = None
+    try:
+        with (config_path or DEFAULT_CONFIG_PATH).expanduser().open('rb') as stream:
+            raw = stream.read(65537)
+        if len(raw) <= 65536:
+            config = yaml.safe_load(raw.decode('utf-8'))
+            entry = config.get('agents', {}).get('zcode', {}) if isinstance(config, dict) else {}
+            if isinstance(entry, dict):
+                command = entry.get('interactive_command')
+    except (OSError, ValueError, AttributeError, yaml.YAMLError):
+        pass
     with ThreadPoolExecutor(max_workers=len(FAMILIES), thread_name_prefix='agf-status') as pool:
-        rows = list(pool.map(_probe, FAMILIES))
+        rows = list(pool.map(lambda family: _probe(family, command if family == 'zcode' else None), FAMILIES))
     return dict(zip(FAMILIES, rows))

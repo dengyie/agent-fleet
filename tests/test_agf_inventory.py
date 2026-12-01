@@ -25,6 +25,8 @@ elif family=='claude_code' and argv==['auth','status','--json']:
  'apiKey':'DO_NOT_PRINT','accessToken':'DO_NOT_PRINT'}))
  sys.exit(1 if mode=='signed_out' else 0)
 elif family=='codex' and argv==['login','status']:
+ if mode=='configured':
+  print('API key configured - DO_NOT_PRINT\\nAuthentication uses the configured provider.',file=sys.stderr);sys.exit(0)
  print('Not logged in' if mode=='signed_out' else 'Logged in using an API key - DO_NOT_PRINT',file=sys.stderr)
  sys.exit(1 if mode=='signed_out' else 0)
 else:
@@ -35,6 +37,7 @@ else:
     monkeypatch.setenv('HOME', str(tmp_path))
     monkeypatch.setenv('USERPROFILE', str(tmp_path))
     monkeypatch.setenv('GEMINI_HOME', str(tmp_path / '.gemini'))
+    monkeypatch.setattr('tools.agf.DEFAULT_CONFIG_PATH', tmp_path / 'runner.yaml')
     return modes
 
 
@@ -144,6 +147,48 @@ def test_local_cli_status_default_still_omits_identity(native):
     row = provider.status('claude_code')
     assert row['auth_state'] == 'authenticated'
     assert 'account' not in row
+
+
+def test_new_codex_key_configuration_is_not_claimed_as_authenticated(native, capsys):
+    from tools import agf
+    native['codex'] = 'configured'
+    row = inventory._probe('codex')
+    assert row['login_state'] == 'configured'
+    assert row['account']['authMethod'] == 'api_key'
+    assert agf.main(['codex', 'status', '--json']) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result['auth_state'] == 'configured'
+    assert 'DO_NOT_PRINT' not in json.dumps(result) + json.dumps(row)
+
+
+def test_registered_zcode_bundle_is_detected_when_path_has_no_shim(native, tmp_path, monkeypatch):
+    script = tmp_path / 'ZCode with spaces/resources/glm/zcode.cjs'
+    script.parent.mkdir(parents=True)
+    script.write_text("import sys; assert sys.argv[1:]==['--version']; print('0.18.0')", encoding='utf-8')
+    config = tmp_path / 'runner.yaml'
+    config.write_text(json.dumps({'agents': {'zcode': {'interactive_command': ['node', str(script)]}}}), encoding='utf-8')
+    original = provider.command_for
+    def resolve(family, env):
+        if family == 'zcode':
+            raise provider.ProviderActionError('provider_executable_missing')
+        return original(family, env)
+    monkeypatch.setattr(provider, 'command_for', resolve)
+    monkeypatch.setattr(provider.shutil, 'which', lambda value, **kw: sys.executable if value == 'node' else None)
+    rows = inventory.collect(config)
+    assert rows['zcode']['installed'] is True
+    assert rows['zcode']['version'] == '0.18.0'
+    assert rows['zcode']['launcher_source'] == 'registered_zcode_bundle'
+    assert rows['zcode']['login_state'] == 'unsupported'
+
+
+@pytest.mark.parametrize('recipe', [
+    ['node', '/tmp/unknown.cjs'], ['sh', '/tmp/resources/glm/zcode.cjs'],
+    ['node', 'relative/resources/glm/zcode.cjs'], ['node', '/tmp/resources/glm/zcode.cjs', '--print'],
+])
+def test_status_never_executes_unreviewed_runner_recipe(monkeypatch, recipe):
+    monkeypatch.setattr(provider, 'run_bounded', lambda *a, **kw: pytest.fail('unreviewed command executed'))
+    value = provider.info('zcode', zcode_command=recipe)
+    assert value['installed'] is False
 
 
 def test_agy_public_account_error_is_allowlisted():

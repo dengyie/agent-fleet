@@ -43,11 +43,29 @@ def command_for(family, env):
     return [found, *command[1:]]
 
 
-def info(family, *, timeout_s=8):
+def info(family, *, timeout_s=8, zcode_command=None):
     # No config or credential file reads, and --version is the only probe.
     env = build_child_env()
     try:
-        command = command_for(family, env)
+        if family == 'zcode' and zcode_command is not None:
+            # The inventory may use the registered bundled ZCode launcher.
+            # Only this native two-argument recipe is eligible for --version;
+            # no arbitrary runner command or task argv is executed here.
+            if (not isinstance(zcode_command, (list, tuple)) or len(zcode_command) != 2
+                    or not all(isinstance(arg, str) for arg in zcode_command)):
+                raise ProviderActionError('provider_executable_missing')
+            executable, script = zcode_command
+            path = Path(script).expanduser()
+            if (Path(executable).name.lower() not in {'node', 'node.exe'} or not path.is_absolute()
+                    or path.name != 'zcode.cjs' or path.parent.name != 'glm'
+                    or path.parent.parent.name.lower() != 'resources' or not path.is_file()):
+                raise ProviderActionError('provider_executable_missing')
+            found = shutil.which(executable, path=env.get('PATH'))
+            if not found:
+                raise ProviderActionError('provider_executable_missing')
+            command = [found, str(path)]
+        else:
+            command = command_for(family, env)
     except ProviderActionError as exc:
         return {'ok': False, 'agent_family': family, 'installed': False, 'error': exc.code}
     result = {'ok': True, 'agent_family': family, 'installed': True,
@@ -105,7 +123,13 @@ def status(family, *, timeout_s=10, details=False):
                         account['authMethod'] = 'api_key'
             elif completed.returncode == 1 and text == 'Not logged in':
                 state = 'signed_out'
-    return {'ok': state == 'authenticated', 'command': 'status', 'agent_family': family,
+            elif completed.returncode == 0 and text.startswith('API key configured'):
+                # Codex 0.167 reports local key configuration separately from
+                # an authenticated session. This does not verify the endpoint.
+                state = 'configured'
+                if details:
+                    account['authMethod'] = 'api_key'
+    return {'ok': state in {'authenticated', 'configured'}, 'command': 'status', 'agent_family': family,
             'auth_state': state, 'provider_exit_code': completed.returncode,
             **({'account': account} if details and account else {})}
 

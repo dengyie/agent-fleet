@@ -99,7 +99,7 @@ CLI 每 2 秒轮询，截止时间有界，临时网络错误可在期限内重�
 |---|---|
 | `agf claude login` | 在当前终端运行官方 `claude auth login` |
 | `agf codex login` | 在当前终端运行官方 `codex login`；可加 `--device-auth` |
-| `agf claude status` / `agf codex status` | 有界调用原生认证状态，输出 authenticated / signed_out / unknown，退出码分别为 0 / 1 / 69；不输出凭据或邮箱 |
+| `agf claude status` / `agf codex status` | 有界调用原生认证状态，输出 authenticated / configured / signed_out / unknown；configured 表示新版 Codex 仅确认 API Key 已配置，前两种退出 0，后两种分别退出 1 / 69；不输出凭据或邮箱 |
 | `agf claude info` / `agf codex info` / `agf agy info` | 检查本机可执行文件和版本，不发起授权 |
 | `agf claude` / `agf codex` | 原有本机受管交互；`use` 是显式别名，仍要求已注册项目 |
 | `agf agy login --profile second` | 创建或选择网页同名独立账号，再由节点执行原生 ACP Google 登录 |
@@ -341,9 +341,11 @@ checkpoint 写入失败后重读仍由原事件 ID 与 Hub receipt 去重。超�
 本地 runtime `state=recorded` 仅证明启动回执存在；不会伪装成进程存活探测。
 
 `agent_clients` 的 `installed`/`version` 来自本机各注册 CLI 的有界 `--version` 探测；各家族
-版本与认证共享六秒预算，并发采集。Claude
+版本与认证共享六秒预算，并发采集。PATH 没有 ZCode shim 时，仅允许使用 runner.yaml 已登记的
+`node <绝对路径>/resources/glm/zcode.cjs` 原生版本命令，不执行任意任务包装器。Claude
 Code 与 Codex 的 `login_state` 分别来自官方只读认证状态命令，可能为 `authenticated`、
-`signed_out` 或 `unknown`；未找到可执行文件显示 `not_installed`。Claude Code 返回的邮箱、
+`signed_out` 或 `unknown`；新版 Codex 的 `API key configured` 显示 `configured`，不声称服务已验证。
+未找到可执行文件显示 `not_installed`。Claude Code 返回的邮箱、
 认证方式、订阅类型只作为本机账号信息白名单；Codex 通常只返回 ChatGPT/API key 认证方式，
 不会猜测邮箱。独立的 `agf claude status` / `agf codex status` 仍维持原脱敏回执。
 Pi、ZCode、Hermes 没有统一的官方登录状态接口，显示
