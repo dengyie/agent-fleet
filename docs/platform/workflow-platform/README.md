@@ -1,5 +1,7 @@
 # Agent Fleet 深度优化开发入口
 
+2026-12-01 后续设计入口：[Agent 工作台开发文档](../../development/agent-workbench/README.md)，包含现有线性 Workflow 的协作界面与 schema 2 并行流程规格。两者均为待实现增量，当前 schema 1 的最多 8 步线性合同及既有验收边界保持有效。
+
 本轮[生产发布审查](../../reviews/2026-11-13-production-release.md)已修复七项实际问题；完整同版CI、宿主receiver同步及main部署/真实验收分别留证。用户已授权发布。
 
 模型摘要生成功能正在按[独立规格](../../superpowers/specs/2026-11-13-model-summary-generation.md)和[实施计划](../../superpowers/plans/2026-11-13-model-summary-generation.md)推进，复用原Run队列及摘要权威；未完成或发布的部分不由既有operator摘要/视频CI代填。

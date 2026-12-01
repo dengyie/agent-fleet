@@ -185,6 +185,7 @@ The **Muse** workspace (`/muse`) connects native Muse sessions directly without 
 
 ## Advanced Documentation
 
+- [Agent Workbench Development Specification](docs/development/agent-workbench/README.md) — tarobird-informed architecture, prompt queue contracts, subsystem roadmap and acceptance plan; proposed capabilities are marked as pending implementation.
 - [ZCode desktop conversation bridge](integrations/zcode/README.md) — send to an existing desktop session and observe its original command receipt.
 
 - [Agent Capability Layers & Extension Guide](docs/agent-capability-architecture.md)

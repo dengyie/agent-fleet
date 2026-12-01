@@ -1,5 +1,7 @@
 # 电脑 Agent 网页前端接入
 
+后续队列、草稿、通用多会话工作台及审查回送的**待实现设计**见 [Agent 工作台开发文档](development/agent-workbench/README.md)；本页继续记录当前已消费的接口，不能把设计中的 API 当成已发布能力。
+
 本轮仅实现静态前端与前端测试。总体设计见[网页工作区计划](superpowers/plans/2026-11-21-native-agent-web-workspace.md)，原生记录与控制协议见[会话文档](session-conversations.md)。后端与节点由独立工作流维护；本文件区分已消费的公开 API 与等待后端提供的能力。
 
 断线恢复与最新 AGF 指引迭代见[2026-12-01 实施记录](superpowers/plans/2026-12-01-native-chat-recovery.md)。
