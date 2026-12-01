@@ -123,3 +123,28 @@ After the scope split, the same 29-suite regression command passed **603 tests
 and 10 subtests in 31.63 s**. This is the final local release scope; the two
 repository read-limit tests and policy-window DTO test belong to the deferred
 transcript change.
+
+
+## Rebase and production drift reconciliation (2026-12-02)
+
+PR #174 moved main to `8b46db1` during final verification. After rebasing,
+23 related suites passed **526 tests / 12 subtests in 25.40 s**; Ruff, diff
+and UTF-8 without BOM checks passed. The first command named a nonexistent
+`test_native_history.py` and collected no tests; the corrected command uses
+`test_native_history_discovery.py` and the actual AGY/Hermes suites.
+
+Main run 46724553705 passed its three platform gates and package job, but
+deployment was refused before maintenance with
+`unsnapshotted_database_code_changed`. Read-only comparison identified exactly
+one protected-file difference: production had an out-of-band 320 MiB default
+raw ceiling while GitHub still had 256 MiB. The release adopts that exact live
+line rather than modifying production or disabling the snapshot gate.
+The new quota boundary test first failed at the old 256 MiB rejection, then
+was rerun against the adopted live ceiling. Existing encryption, per-session
+accounting, retention and rejection/ACK contracts remain unchanged.
+
+The reconciled final regression command covered 24 suites: **533 passed /
+12 subtests in 25.41 s**. The quota-specific repository/ingest/performance
+subset passed **70 tests / 4 subtests in 1.68 s**. These overlap and must not
+be added together. All nine protected file hashes matched the captured live
+production source before publishing the candidate.

@@ -161,6 +161,9 @@
 Production preflight on 2026-12-02 confirms about 5.6 GiB free, insufficient
 for the required full transcript deployment snapshot. Audit/policy repository
 read bounds, their protocol/DTO documentation and tests are retained in a
-separate PR. The independent directory/capture changes preserve every file
-in `TRANSCRIPT_STORAGE_FILES`; release checks must verify this byte identity.
+separate PR. The independent directory/capture changes preserve the running production
+bytes for every file in `TRANSCRIPT_STORAGE_FILES`; this includes adopting
+the already-deployed 320 MiB raw quota line found during the read-only drift
+check. The new boundary regression rejects over-budget events without writes.
+Release checks must verify this byte identity.
 The snapshot requirement and deployment implementation remain unchanged.

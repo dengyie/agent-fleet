@@ -438,3 +438,27 @@ def test_repeated_acp_peers_release_pending_requests_threads_and_processes():
             for stream in (peer.stdin, peer.stdout, peer.stderr):
                 stream.close()
         assert peer.returncode is not None
+
+
+def test_default_raw_quota_adopts_live_headroom_without_becoming_unbounded(tmp_path, monkeypatch):
+    # Model an already-accounted long history through the counter accessor;
+    # encryption, transaction, event persistence and quota rejection remain real.
+    repo = TranscriptRepository(tmp_path / 'raw-budget.db', key=b'x' * 32)
+    repo.init()
+    used = [256 * 1024 * 1024 + 1]
+    monkeypatch.setattr(repo, '_raw_store_bytes', lambda conn, session_id: used[0])
+    first = repo.ingest(_event(1))
+    assert first.status == 'accepted' and first.raw_written
+    with sqlite3.connect(repo.db_path) as conn:
+        size = conn.execute('SELECT length(nonce_ciphertext) FROM raw_events').fetchone()[0]
+    used[0] = 320 * 1024 * 1024 - size
+    edge = repo.ingest(_event(2))
+    assert edge.status == 'accepted' and edge.raw_written
+    used[0] = 320 * 1024 * 1024
+    rejected = repo.ingest(_event(3))
+    assert rejected.status == 'rejected' and rejected.reason == 'raw_quota_exceeded'
+    assert not rejected.raw_written
+    assert [row['sequence'] for row in repo.read_redacted('sess_perf_1')] == [1, 2]
+    with sqlite3.connect(repo.db_path) as conn:
+        assert conn.execute('SELECT count(*) FROM raw_events').fetchone()[0] == 2
+        assert conn.execute('PRAGMA quick_check').fetchall() == [('ok',)]

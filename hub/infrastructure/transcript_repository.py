@@ -64,7 +64,7 @@ from fleet_core.session.redact import Redactor, redact_event_secrets
 
 SCHEMA_VERSION = 2
 
-DEFAULT_MAX_RAW_BYTES = 256 * 1024 * 1024  # 256 MiB default Hub raw budget
+DEFAULT_MAX_RAW_BYTES = 320 * 1024 * 1024  # 320 MiB default Hub raw budget (raised 2026-12-02: 4 giant sessions hit 256MiB and their new events were rejected, wedging the ack cursor; raw retention is 14d so the cap only needs headroom, not unbounded growth)
 DEFAULT_RAW_RETENTION_DAYS = 14
 DEFAULT_RAW_PURGE_BATCH_SIZE = 500
 MAX_RAW_PURGE_BATCH_SIZE = 1000
