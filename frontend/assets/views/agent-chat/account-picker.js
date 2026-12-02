@@ -6,7 +6,7 @@ import {createNativeReader} from './live.js';
 // Selection never changes a running session. A stale/missing selection stays
 // blocked until explicitly changed; directory failure cannot select default auth.
 export function mountProviderAccountPicker(host, {api, onChange}) {
-  let machine = '', active = false, locked = false, rows = null, failed = false, selected = '';
+  let machine = '', active = false, locked = false, suspended = false, rows = null, failed = false, selected = '';
   const label = el('label', 'native-target-field'), select = el('select');
   select.setAttribute('aria-label', 'Google 账号'); label.append(el('span', null, 'Google 账号'), select);
   const status = el('p', 'meta'); status.setAttribute('role', 'status');
@@ -15,7 +15,8 @@ export function mountProviderAccountPicker(host, {api, onChange}) {
   host.append(label, status, retry, manage); host.hidden = true;
   function publish() {
     const row = rows?.find(row => row.account_id === selected);
-    onChange({ready: !active || !!rows && !failed && (!selected || row?.state === 'ready' && row.enabled),
+    onChange({ready: !active || !suspended && !!rows && !failed && (!selected || row?.state === 'ready' && row.enabled),
+      account_label: selected ? row?.name || '所选账号当前不可用' : '节点默认登录',
       ...(active && selected ? {provider_account_id: selected} : {})});
   }
   function paint() {
@@ -46,10 +47,11 @@ export function mountProviderAccountPicker(host, {api, onChange}) {
       // explicit account choice through that loading state and family switches.
       reader.stop(); if (nextMachine !== machine) selected = '';
       machine = nextMachine; active = nextActive; rows = null; failed = false;
-      host.hidden = !active; paint(); if (active && !document.hidden) reader.start();
+      host.hidden = !active; paint(); if (active && !suspended && !document.hidden) reader.start();
     },
     setLocked(value) { locked = value; select.disabled = locked || !rows || failed; retry.disabled = locked; },
-    suspend() { reader.stop(); }, resume() { if (active) reader.start(); },
+    suspend() { suspended = true; reader.stop(); rows = null; paint(); },
+    resume() { suspended = false; if (active) reader.start(); },
     dispose() { reader.dispose(); },
   };
 }

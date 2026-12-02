@@ -307,7 +307,7 @@ const [origin, scenario, sid, taskId] = process.argv.slice(2);
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),true);
         await page.screenshot({path:'/tmp/fleet-native-web/launch-guide-' + width + '.png',fullPage:true});
         assert.equal(writes,0); assert.deepEqual(errors,[]); await page.close(); continue;
-      } else if (['create', 'task-recovery', 'missing-targets', 'refresh-targets', 'target-links', 'offline-target'].includes(scenario)) {
+      } else if (['create', 'task-recovery', 'missing-targets', 'refresh-targets', 'target-resume', 'target-cache-resume', 'target-links', 'offline-target'].includes(scenario)) {
         let offline = true;
         if (scenario === 'missing-targets') await page.route('**/api/machines/*/task-targets', route =>
           route.fulfill({status:404,contentType:'application/json',body:JSON.stringify({error:'not_found'})}));
@@ -326,6 +326,30 @@ const [origin, scenario, sid, taskId] = process.argv.slice(2);
           await page.getByRole('button',{name:'刷新节点与目录',exact:true}).click();
           await page.waitForFunction(() => !document.querySelector('[aria-label="发送给电脑 Agent"]').disabled);
           assert.equal(await page.getByLabel('电脑节点',{exact:true}).inputValue(),'m1');
+          assert.equal(writes,0); assert.deepEqual(errors,[]); await page.close(); continue;
+        } else if (['target-resume','target-cache-resume'].includes(scenario)) {
+          await page.getByLabel('项目',{exact:true}).selectOption('agent-fleet');
+          await page.getByLabel('给电脑 Agent 的消息').fill('Retain my draft');
+          const settings = scenario === 'target-resume';
+          await page.evaluate(path => window.dispatchEvent(new CustomEvent('fleet:navigate',{detail:{path}})),settings ? '/settings/general' : '/assistant?view=sessions');
+          if (!settings) await page.locator('.native-directory').waitFor();
+          let releaseStatus;
+          const statusHeld = new Promise(resolve => {releaseStatus=resolve;});
+          await page.route('**/api/status', async route => {
+            await statusHeld;
+            const response = await route.fetch(), body = await response.json();
+            for (const machine of body.machines) machine.online = false;
+            await route.fulfill({response,json:body});
+          });
+          if (settings) await page.getByRole('button',{name:'关闭设置',exact:true}).click();
+          else await page.evaluate(() => window.dispatchEvent(new CustomEvent('fleet:navigate',{detail:{path:'/assistant?view=computer'}})));
+          await page.waitForURL('**/assistant?view=computer');
+          assert.equal(await page.getByRole('button',{name:'发送给电脑 Agent'}).isDisabled(),true,
+            'returning to a cached draft must verify node readiness before enabling send');
+          releaseStatus();
+          await page.getByText('所选节点当前离线。仍可阅读已同步会话；恢复连接后刷新，或手动选择其它节点。',{exact:true}).waitFor();
+          assert.equal(await page.getByLabel('电脑节点',{exact:true}).inputValue(),'m1');
+          assert.equal(await page.getByLabel('给电脑 Agent 的消息').inputValue(),'Retain my draft');
           assert.equal(writes,0); assert.deepEqual(errors,[]); await page.close(); continue;
         } else if (scenario === 'target-links') {
           await page.getByLabel('项目',{exact:true}).selectOption('agent-fleet');
@@ -349,6 +373,12 @@ const [origin, scenario, sid, taskId] = process.argv.slice(2);
           assert.equal(await page.getByLabel('电脑节点',{exact:true}).locator('option').count(),1, 'refresh must not duplicate nodes');
           assert.equal(writes,0, 'refresh only reads status and targets');
         } else {
+          let releaseCreate;
+          const createHeld = new Promise(resolve => {releaseCreate=resolve;});
+          if (scenario === 'create') await page.route('**/api/tasks', async route => {
+            if (route.request().method() !== 'POST') return route.continue();
+            await createHeld; await route.continue();
+          });
           let rejectedTask = false;
           const taskRequests = [];
           if (scenario === 'task-recovery') {
@@ -361,8 +391,15 @@ const [origin, scenario, sid, taskId] = process.argv.slice(2);
           }
           await page.getByLabel('项目',{exact:true}).selectOption('agent-fleet');
           await page.getByLabel('给电脑 Agent 的消息').fill('Start a real native task');
-          const sent = scenario === 'task-recovery' ? null : page.waitForResponse(response => response.request().method() === 'POST' && response.url().endsWith('/api/tasks'));
           await page.getByRole('button',{name:'发送给电脑 Agent'}).click();
+          if (scenario === 'create') {
+            await page.locator('.native-delivery-text').getByText('Start a real native task',{exact:true}).waitFor();
+            assert.match(await page.locator('.native-delivery-card').innerText(),/正在发送/);
+            assert.equal(await page.getByRole('button',{name:'发送给电脑 Agent'}).isDisabled(),true);
+            assert.equal(await page.getByLabel('电脑节点',{exact:true}).isDisabled(),true);
+            assert.match(await page.locator('.native-composer-target').innerText(),/m1/);
+            releaseCreate();
+          }
           if (scenario === 'task-recovery') {
             await page.getByRole('button',{name:'查询或重试同一启动'}).waitFor();
             assert.equal(writes,1);
@@ -376,10 +413,11 @@ const [origin, scenario, sid, taskId] = process.argv.slice(2);
             assert.equal(taskRequests[0].machine,taskRequests[1].machine);
             await page.close(); continue;
           }
-          await sent;
           await page.waitForURL(/\/task\/[^?]+\?view=chat/);
           assert.match(await page.locator('.native-delivery-card').innerText(), /启动请求已入队/);
           assert.doesNotMatch(await page.locator('.native-delivery-card').innerText(), /已交付到原会话/);
+          assert.equal(await page.locator('.native-delivery-text').isVisible(),true,
+            'accepted startup must keep the user prompt visible while native history is unavailable');
           const binding = await page.request.post(origin + '/_fixture/bind-task');
           assert.equal(binding.status(),200);
           await page.waitForURL(/\/session\/runner_fixture_[^?]+\?view=chat/,{timeout:16000});

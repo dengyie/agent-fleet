@@ -102,7 +102,9 @@ export function mountAgentChat(target, {sessionId, taskId, machine, store, api, 
       if (previous?.signature === signature) continue;
       const done = TERMINAL_RECEIPTS.has(op.status) || op.status === 'reviewed' || op.status === 'task_queued';
       const card = el(done ? 'details' : 'article', 'native-delivery-card');
-      if (done && previous?.card.open) card.open = true;
+      // Admission is not a transcript echo. Keep the submitted text visible
+      // while waiting for native history, and preserve explicit user folding.
+      if (done) card.open = previous?.card.tagName === 'DETAILS' ? previous.card.open : !!op.text;
       card.append(el(done ? 'summary' : 'strong', null, (op.text ? '本次发送' : '会话控制') + ' · ' + operationStatus(op)), el('p', 'native-delivery-text', op.text || op.description || op.action));
       card.append(el('p', 'meta', operationStatus(op)));
       if (op.error) card.append(el('p', 'meta', op.error));
@@ -128,7 +130,8 @@ export function mountAgentChat(target, {sessionId, taskId, machine, store, api, 
     input.disabled = !!sessionId && !controls.appendUserTurn && !busy;
     send.disabled = busy || !canSend;
     picker?.setLocked(busy);
-    destination.textContent = session ? [agentName(session.agent_family), session.machine_id].filter(Boolean).join(' · ') : [agentName(targetChoice?.agent_type), targetChoice?.project].filter(Boolean).join(' · ');
+    destination.textContent = session ? [agentName(session.agent_family), session.machine_id].filter(Boolean).join(' · ') :
+      [targetChoice?.machine, agentName(targetChoice?.agent_type), targetChoice?.project, targetChoice?.account_label].filter(Boolean).join(' · ');
     notice.replaceChildren();
     if (readError) notice.append(el('p', 'err', '读取暂时失败：' + readError), button('重新连接', () => reader.wake({immediate:true})));
     const last = operations.at(-1);
@@ -316,6 +319,7 @@ export function mountAgentChat(target, {sessionId, taskId, machine, store, api, 
   };
   dispose.suspend = () => { suspended = true; authorityVerified = false; questionState.suspended = true; reader.stop(); picker?.suspend(); suspendQuestions(questionState); inspector.suspend(); paint({preserveScroll: true}); };
   dispose.resume = () => { suspended = false; questionState.suspended = false; inspector.resume(); visibility(); };
+  dispose.onSettingsReturn = () => { if (!sessionId && !taskId && !submitting && !frozenTask) picker?.refresh(); };
   identitySignal?.addEventListener('abort', dispose, {once: true});
   if (!sessionId && !taskId) picker = mountTargetPicker(pickerHost, {api, store, machine, onChange(choice) { targetChoice = choice; paint(); }});
   paint(); visibility(); return dispose;
