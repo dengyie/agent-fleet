@@ -115,3 +115,46 @@ def test_malformed_directory_is_rejected(local_account, rows):
     _, kwargs, _, _ = local_account
     with pytest.raises(ValueError):
         identity.enrich(rows, **kwargs)
+
+
+def test_default_log_identity_is_only_historical_email(tmp_path):
+    directory = tmp_path / 'antigravity-cli'
+    directory.mkdir()
+    log = directory / 'cli.log'
+    log.write_text('I1127 18:27:22.084609     322 server_oauth.go:226] '
+                   'OAuth: authenticated successfully as native@example.test\n'
+                   'SECRET_REFRESH_TOKEN_MUST_NOT_ESCAPE\n', encoding='utf-8')
+    before = log.read_bytes()
+    result = identity.native_default(tmp_path)
+    assert result == {'email': 'native@example.test', 'source': 'native_login_log',
+                      'state': 'last_authenticated'}
+    assert log.read_bytes() == before and 'SECRET' not in json.dumps(result)
+
+
+@pytest.mark.parametrize('content', [
+    'account: forged@example.test\n',
+    'prompt says OAuth: authenticated successfully as forged@example.test\n',
+    'I1127 18:27:22.084609 322 server_oauth.go:226] OAuth: authenticated successfully as a@example.test\n'
+    'I1127 18:28:22.084609 322 server_oauth.go:226] OAuth: authenticated successfully as b@example.test\n',
+    'x' * 1_048_577, '\udcff',
+], ids=['missing', 'prompt', 'ambiguous', 'oversized', 'encoding'])
+def test_default_identity_missing_ambiguous_invalid_or_oversized_is_unknown(tmp_path, content):
+    directory = tmp_path / 'antigravity-cli'
+    directory.mkdir()
+    (directory / 'cli.log').write_bytes(content.encode('utf-8', 'surrogateescape'))
+    assert identity.native_default(tmp_path) is None
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX symlink fixture')
+@pytest.mark.parametrize('target', ['log', 'directory'])
+def test_default_identity_does_not_follow_symlinks(tmp_path, target):
+    directory = tmp_path / 'antigravity-cli'
+    directory.mkdir()
+    log = directory / 'cli.log'
+    log.write_text('I1127 18:27:22.084609 322 server_oauth.go:226] '
+                   'OAuth: authenticated successfully as other@example.test\n', encoding='utf-8')
+    source = log if target == 'log' else directory
+    moved = tmp_path / 'other'
+    source.rename(moved)
+    source.symlink_to(moved, target_is_directory=target == 'directory')
+    assert identity.native_default(tmp_path) is None

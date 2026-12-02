@@ -80,6 +80,9 @@ class _Parser(argparse.ArgumentParser):
         if family not in PROFILES or not PROFILES[family].executable:
             raise CliError('unknown_agent_family')
         parsed.family = family
+        if parsed.native_default and (family != 'agy' or parsed.action not in (None, 'use')
+                                      or parsed.profile is not None or parsed.account is not None):
+            raise CliError('invalid_arguments')
         local_action = parsed.action in {'login', 'status', 'info', 'accounts', 'cancel-login'}
         agy_use = family == 'agy' and parsed.action in {None, 'use'}
         if local_action or agy_use:
@@ -117,6 +120,8 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument('action', nargs='?', choices=('use', 'login', 'status', 'info', 'accounts', 'cancel-login'))
         command.add_argument('--profile', help='Agy 独立账号名称；省略时交互选择')
         command.add_argument('--account', help='已有 Agy account_id；与 --profile 互斥')
+        command.add_argument('--native-default', action='store_true',
+                             help='显式使用目标节点 AGY 原生默认登录；与 --profile / --account 互斥')
         command.add_argument('--hub', help='Fleet HTTPS 地址；默认读取本机 runner.yaml 的 hub')
         command.add_argument('--machine', help='目标节点；默认读取本机 runner.yaml 的 machine')
         command.add_argument('--operator', help='校验已登录 Fleet 邮箱；请先执行 agf login')

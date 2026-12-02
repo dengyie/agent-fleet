@@ -15,15 +15,21 @@ PROBE_BUDGET_S = 6.0
 
 
 def _native_agy():
-    # A directory is only discovery evidence. Never parse tokens or infer a
-    # Google identity from a default native directory or a user-chosen label.
+    # Directory presence is not login evidence. Only the known authentication
+    # success log may supply a historical display identity; never parse tokens.
     root = Path(os.environ.get('GEMINI_HOME') or str(Path.home() / '.gemini')).expanduser()
     try:
         present = any((root / name).is_dir() for name in ('antigravity-cli', 'antigravity'))
     except OSError:
         present = None
-    return {'state': 'unknown', 'discovered': present, 'source': 'native_directory',
-            'reason': 'native_auth_not_exposed'}
+    result = {'state': 'unknown', 'discovered': present, 'source': 'native_directory',
+              'reason': 'native_auth_not_exposed'}
+    if present:
+        from tools.agf_agy_identity import native_default
+        identity = native_default(root)
+        if identity:
+            result['google_identity'] = identity
+    return result
 
 
 def _probe(family, zcode_command=None):

@@ -87,6 +87,9 @@ checks remain the final execution fence. No schema migration is needed.
 `agf agy status --profile second`、`agf agy accounts`。这些命令复用本页同一套管理员身份、
 独立账号、签名节点登录和幂等回执。profile 是账号标签；第二个账号应使用不同标签。
 命令默认从本机 runner.yaml 仅读取 Hub/节点/项目路由，管理员身份独立提示，不使用节点凭据。
+本机原生默认目录可在 `agf agy accounts` 中单独显示为 `[0]`，选择它或使用
+`agf agy use --native-default -- "任务"` 复用节点默认登录，不导入令牌、不创建独立账号。
+其邮箱只取固定原生日志中的历史认证记录，登录态仍未核验；其他节点不会借用本机身份。
 用法、重试和 `agf agy use` 的任务边界见 [统一 CLI](native-cli-api.md#登录账号和使用)。
 旧 `fleet-client.py provider-accounts` 入口继续兼容。
 

@@ -142,12 +142,33 @@ Hub 地址和目标节点默认从本机 `~/.config/agent-fleet/runner.yaml` 的
 
 `--profile` 是网页账号标签，不是本地目录。它在当前管理员、Hub 和节点范围内匹配；重名时返回
 `profile_ambiguous_use_account_id`，改用 `--account pa_...` 精确选择。未指定 profile 的登录会提示
-输入名称；`use` 在仅有一个显式账号时选它，否则提示输入列表编号。编号直接绑定该次列表中的
+输入名称；`use` 在仅有一个独立账号且未发现本机原生默认目录时选它，否则提示输入列表编号。编号直接绑定该次列表中的
 account ID，可选择重名账号；名称为数字也不会与编号混淆，`--profile 2` 始终按名称匹配。
 未登录、已过期或停用的账号显示原因，不能提交任务；输入错误编号可重试。账号目录为空时
-提示先登录。取消选择返回 130，不提交任务、不修改默认账号。非交互调用须用 `--profile` 或
-`--account` 明确选择账号，并在 `--` 后传入任务。任何情况下都不回退到原生默认账号。
+且未发现原生目录时提示先登录。取消选择返回 130，不提交任务、不修改默认账号。非交互调用用 `--profile`、
+`--account` 或 `--native-default` 明确选择账号，并在 `--` 后传入任务。不会隐式回退到原生默认账号。
 已有 ready 账号的普通 `login` 只显示状态；需要重试/重新授权时显式指定新 `--client-token`。
+
+### 使用本机已经登录的 AGY 账号
+
+`agf agy accounts` 在本机配置的 Hub/节点与目标相符、发现原生目录时，显示
+`[0] 本机原生默认账号`；独立账号仍从 `[1]` 编号。执行 `agf agy` 可选择 `0` 使用它。
+也可显式执行：
+
+```sh
+agf agy use --native-default -- "检查当前项目的测试"
+```
+
+它复用目标节点 AGY 自己的默认 home/keyring，不复制令牌、不创建 Fleet 独立账号。
+请求省略 `provider_account_id`，回执与重试也必须保持默认绑定。`--native-default` 与
+`--profile` / `--account` 互斥，只用于任务；指定远程 `--machine` 时使用的是远程节点的默认登录。
+本机发现信息不会显示在其他 Hub/节点的账号菜单中；本机 shell 与节点进程的环境可能不同。
+
+JSON `accounts` 仍仅包含 Hub 独立账号，本机发现信息单独放在 `native_default`。
+目录存在只说明发现配置，`state` 保持 `unknown`；不启动 AGY/OAuth 来探测。若已知的
+`antigravity-cli/cli.log` 中有唯一邮箱的严格原生认证成功记录，则附加 `google_identity` 并标注
+“上次 Google 认证”；缺失、歧义、过大、非法编码或符号链接均不展示邮箱。只读取有界、当前用户
+所有的固定日志，不读取 keyring/令牌、会话正文或任意日志，也不缓存身份。
 
 ### Google 身份与原生 agy 终端的边界
 
@@ -158,7 +179,7 @@ account ID，可选择重名账号；名称为数字也不会与编号混淆，`
 不读取凭据正文、不重新登录、不建立另一份身份缓存。JSON 仅在有证据时附加
 `google_identity={email, source: native_login_log, state: last_authenticated}`。
 
-`agf agy` 的编号选择或 `--profile` / `--account` 只绑定本次 Fleet ACP 任务；它没有修改
+`agf agy` 的编号选择、`--native-default` 或 `--profile` / `--account` 只绑定本次 Fleet ACP 任务；它没有修改
 原生 `agy` 的默认账号。比如 `agf agy use --profile 2 -- "检查当前项目的测试"` 使用备注
 为 `2` 的 Fleet 独立账号。直接运行 `agy` 则仍走原生终端自己的默认登录。本机核验的
 `agy` 1.5.18 只在 `acp` 子命令公开 `--gemini-dir` / `--app-data-dir`，普通终端入口没有

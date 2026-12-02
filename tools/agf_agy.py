@@ -1,7 +1,8 @@
 """Human-facing AGY commands over the existing operator HTTP API.
 
-Names select the same node-private accounts as the website. This module never
-launches AGY, reads native credentials, or maintains a parallel profile store.
+Names select the same node-private accounts as the website. An explicit native
+default choice omits the profile binding. This module never launches AGY, reads
+native credentials, or maintains a parallel profile store.
 """
 from __future__ import annotations
 
@@ -69,8 +70,12 @@ def _account_state(row):
     return _ACCOUNT_STATES.get(row.get('state'), '状态未知')
 
 
-def _print_accounts(rows, machine, *, stream):
+def _print_accounts(rows, machine, *, stream, native=None):
     print(f'AGY 账号（{_label(machine)}）', file=stream)
+    if native and native.get('discovered') is True:
+        print('  [0] 本机原生默认账号 · ' + ui.google_identity_label(native.get('google_identity'))
+              + ' · 登录态未核验', file=stream)
+    print('  Fleet 独立账号：', file=stream)
     if not rows:
         print('  尚未添加独立账号。请运行 agf agy login --profile second 登录。', file=stream)
     for index, row in enumerate(rows, 1):
@@ -86,24 +91,46 @@ def _ready(row):
     return row.get('state') == 'ready' and row.get('enabled') is True
 
 
-def _pick_account(rows, machine):
-    _print_accounts(rows, machine, stream=sys.stderr)
-    if not rows:
+def _native_default(ns, origin, machine):
+    """Discovery is local evidence, never a remote identity or login check."""
+    from tools.agf import DEFAULT_CONFIG_PATH
+    from tools.agf_agy_identity import _read
+    import yaml
+    try:
+        raw, _ = _read((ns.config or DEFAULT_CONFIG_PATH).expanduser(), 65536)
+        cfg = yaml.safe_load(raw.decode('utf-8'))
+        if (not isinstance(cfg, dict) or cfg.get('machine') != machine
+                or accounts.ProviderAccountClient(cfg.get('hub')).origin != origin):
+            return None
+    except (OSError, ValueError, TypeError, RecursionError, yaml.YAMLError, accounts.AccountCliError):
+        return None
+    from tools.agf_inventory import _native_agy
+    return _native_agy()
+
+
+def _pick_account(rows, machine, native=None):
+    has_native = bool(native and native.get('discovered') is True)
+    _print_accounts(rows, machine, stream=sys.stderr, native=native)
+    if not rows and not has_native:
         raise accounts.AccountCliError('profile_not_found_run_login')
-    if not any(_ready(row) for row in rows):
+    if not has_native and not any(_ready(row) for row in rows):
         print('没有可用账号，请先登录：agf agy login --profile <账号名称>', file=sys.stderr)
         raise accounts.AccountCliError('provider_account_not_ready')
     while True:
         try:
-            choice = _input(f'请选择账号编号（1-{len(rows)}，q 或回车取消）: ').strip()
+            numbers = ('0' if not rows else f'0-{len(rows)}') if has_native else f'1-{len(rows)}'
+            choice = _input(f'请选择账号编号（{numbers}，q 或回车取消）: ').strip()
         except (KeyboardInterrupt, EOFError):
             raise _SelectionCancelled() from None
         if choice.lower() == 'q' or not choice:
             raise _SelectionCancelled()
         if (len(choice) > 3 or not choice.isascii() or not choice.isdecimal()
-                or not 1 <= int(choice) <= len(rows)):
+                or not (0 if has_native else 1) <= int(choice) <= len(rows)):
             print('请输入列表中的编号，或输入 q 取消。', file=sys.stderr)
             continue
+        if int(choice) == 0:
+            print('已选择：本机原生默认账号（由节点使用默认登录，未核验登录态）。', file=sys.stderr)
+            return None
         row = rows[int(choice) - 1]
         if not _ready(row):
             print('该账号不可用，请先登录；也可选择其他可用账号。', file=sys.stderr)
@@ -155,6 +182,9 @@ def _configuration(ns):
 
 
 def _validate(ns):
+    if getattr(ns, 'native_default', False) and (ns.action not in (None, 'use')
+                                               or ns.profile is not None or ns.account is not None):
+        raise ValueError()
     if any(getattr(ns, key) == '' for key in ('hub', 'machine', 'operator', 'project')):
         raise ValueError()
     if (ns.device_auth or ns.session_id or ns.account and ns.profile
@@ -197,6 +227,8 @@ def _list(client, machine):
 
 
 def _select(client, ns, machine, operator):
+    if getattr(ns, 'native_default', False):
+        return None
     if ns.account:
         row = client.request('/api/provider-accounts/' + ns.account).get('account')
         if not isinstance(row, dict) or row.get('account_id') != ns.account or row.get('machine') != machine:
@@ -206,9 +238,10 @@ def _select(client, ns, machine, operator):
     name = ns.profile
     if name is None:
         if ns.action in (None, 'use'):
-            if len(rows) == 1:
+            native = _native_default(ns, client.origin, machine)
+            if len(rows) == 1 and not (native and native.get('discovered') is True):
                 return rows[0]
-            return _pick_account(rows, machine)
+            return _pick_account(rows, machine, native)
         if rows:
             labels = [ui.google_account_label(row) + ' · ' + _account_state(row) for row in rows]
             if ns.action == 'login':
@@ -311,9 +344,12 @@ def _use(client, ns, machine, project, row, token):
         return 130
     if not 1 <= len(instruction) <= 2000 or '\x00' in instruction:
         raise ValueError()
+    identifier = row['account_id'] if row is not None else None
     body = {'machine': machine, 'agent_type': 'agy', 'project': project,
-            'instruction': instruction, 'client_token': token, 'provider_account_id': row['account_id']}
-    task = _check_task(client.request('/api/tasks', body), machine, row['account_id'])
+            'instruction': instruction, 'client_token': token}
+    if identifier is not None:
+        body['provider_account_id'] = identifier
+    task = _check_task(client.request('/api/tasks', body), machine, identifier)
     print('task_id=' + task['task_id'], file=sys.stderr, flush=True)
     print('任务与审批可在 Fleet 网页查看；Ctrl-C 仅停止本地等待。', file=sys.stderr)
     if ns.detach:
@@ -339,7 +375,7 @@ def _use(client, ns, machine, project, row, token):
             return 0 if ok else 1
         time.sleep(.5)
         task = _check_task(client.request('/api/tasks/' + task['task_id'], deadline=deadline),
-                           machine, row['account_id'])
+                           machine, identifier)
     raise accounts.AccountCliError('task_wait_timeout')
 
 
@@ -355,10 +391,12 @@ def run(ns):
         operator = user['id']
         if ns.action == 'accounts' or ns.action == 'status' and not (ns.profile or ns.account):
             rows = _identities(client, ns, machine, operator, _list(client, machine))
+            native = _native_default(ns, client.origin, machine)
             if ns.json:
-                _emit({'ok': True, 'accounts': [_public(row) for row in rows]})
+                _emit({'ok': True, 'accounts': [_public(row) for row in rows],
+                       **({'native_default': native} if native is not None else {})})
             else:
-                _print_accounts(rows, machine, stream=sys.stdout)
+                _print_accounts(rows, machine, stream=sys.stdout, native=native)
                 print('\n运行 agf agy 按编号选择账号并输入任务；加 --json 可输出 JSON。')
                 print('账号选择仅作用于本次 Fleet ACP 任务；直接运行 agy 仍使用原生默认登录。')
             return 0
@@ -393,7 +431,7 @@ def run(ns):
                 print('AGY：已提交取消登录请求。')
                 print('  运行 agf agy status 查看账号状态。')
             return 0
-        if not _ready(row):
+        if row is not None and not _ready(row):
             print('该账号不可用，请先登录：agf agy login --account ' + row['account_id'], file=sys.stderr)
             raise accounts.AccountCliError('provider_account_not_ready')
         print('client_token=' + token, file=sys.stderr, flush=True)
@@ -414,7 +452,7 @@ def run(ns):
         if code == 'fleet_login_required':
             print('agf: 请先执行 agf login；账号密码登录可用 agf login --method password。', file=sys.stderr)
         elif code == 'interactive_input_required':
-            print('agf: 请在终端选择账号，或使用 --profile <名称> / --account <ID> 并在 -- 后传入任务。', file=sys.stderr)
+            print('agf: 请在终端选择账号，或使用 --profile <名称> / --account <ID> / --native-default 并在 -- 后传入任务。', file=sys.stderr)
         elif code == 'profile_not_found_run_login':
             print('agf: 请先执行 agf agy login --profile <账号名称>。', file=sys.stderr)
         elif code == 'provider_account_not_ready':
