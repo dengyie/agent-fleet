@@ -271,10 +271,20 @@ for a separate backup. The receiver's full-snapshot list has seven databases;
 transcript remains its sole compatibility database. There is no pending
 deployment and last success remains `b532003` / run `46867327579`.
 
-A concrete capacity option is increasing the existing volume from 60 GiB to
-120 GiB. The extra 60 GiB would accommodate two full 19.3-GB copies (snapshot
-and isolated recovery copy) and leave roughly 40 GB before other growth and
-snapshot overhead. This is a proposal requiring explicit cost authorization,
-not a performed cloud-resource change. No transcript has been exported to
-external storage, no current data has been deleted, and receiver protection
-has not been relaxed.
+The verified host is a Lightsail `small_3_0` instance, not an independently
+resizable EC2 root disk. The concrete capacity option is an additional 80-GB
+Lightsail block-storage disk in the instance's existing availability zone for
+deployment snapshots and the isolated recovery copy. Official block-storage
+pricing is US$0.10/GB/month, approximately US$8/month for this proposal. This
+avoids replacing the instance to enlarge its system disk. Mount/state migration
+must preserve the receiver's original paths, root ownership, locks, receipts,
+current rollback set and fail-closed behavior; no receiver implementation change
+is proposed. Before creation, confirm the disk's actual usable capacity covers
+the complete transcript and seven other database snapshots, a full isolated
+recovery copy, retained rollbacks and growth. This remains subject to explicit
+cost authorization. No cloud resources have been created, transcript exported,
+current data deleted, or receiver protection relaxed.
+
+Official references: [Lightsail storage](https://docs.aws.amazon.com/lightsail/latest/userguide/elastic-block-storage-and-ssd-disks-in-amazon-lightsail.md),
+[larger instances from snapshots](https://docs.aws.amazon.com/lightsail/latest/userguide/how-to-create-larger-instance-from-snapshot-using-console.html),
+and [block-storage billing](https://docs.aws.amazon.com/lightsail/latest/userguide/amazon-lightsail-frequently-asked-questions-faq-billing-and-account-management.html).
