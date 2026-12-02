@@ -110,7 +110,7 @@ CLI 每 2 秒轮询，截止时间有界，临时网络错误可在期限内重�
 | `agf claude` / `agf codex` | 原有本机受管交互；`use` 是显式别名，仍要求已注册项目 |
 | `agf agy login` | 按编号选择已有独立账号，或选“添加新的独立账号”后输入新名称 |
 | `agf agy login --profile second` | 创建或选择网页同名独立账号，再由节点执行原生 ACP Google 登录 |
-| `agf agy accounts` / `agf agy status` | 编号列表展示目标节点的账号名称和中文状态；`--json` 保留结构化目录 |
+| `agf agy accounts` / `agf agy status` | 编号列表优先展示有本机认证证据的 Google 邮箱，名称作为备注，并显示中文状态；`--json` 保留结构化目录 |
 | `agf agy status --profile second` | 查看指定独立账号真实状态；目录存在不等于 ready |
 | `agf agy use --profile second -- "检查测试"` | 提交绑定该账号的原生任务；默认等待并向 stderr 显示可读消息/工具进度；`--json` 保留有游标的事件 JSON |
 | `agf agy use --profile second --detach -- "检查测试"` | 任务受理后返回 task_id，后续在网页跟进 |
@@ -148,6 +148,22 @@ account ID，可选择重名账号；名称为数字也不会与编号混淆，`
 提示先登录。取消选择返回 130，不提交任务、不修改默认账号。非交互调用须用 `--profile` 或
 `--account` 明确选择账号，并在 `--` 后传入任务。任何情况下都不回退到原生默认账号。
 已有 ready 账号的普通 `login` 只显示状态；需要重试/重新授权时显式指定新 `--client-token`。
+
+### Google 身份与原生 agy 终端的边界
+
+`name` / `--profile` 是自定义备注；`pa_...` 是 Fleet 账号 ID，均不是 Google 身份。
+本机目录只在 Hub、节点、Fleet 所有者、账号 revision 与当前成功登录流程完全匹配时，
+从该流程的原生成功日志提取 Google 邮箱，并标注“上次 Google 认证”。这不是实时 Google
+身份验证。缺失、已过期、远程节点或证据不匹配时显示“Google 身份未确认”，不猜测邮箱，
+不读取凭据正文、不重新登录、不建立另一份身份缓存。JSON 仅在有证据时附加
+`google_identity={email, source: native_login_log, state: last_authenticated}`。
+
+`agf agy` 的编号选择或 `--profile` / `--account` 只绑定本次 Fleet ACP 任务；它没有修改
+原生 `agy` 的默认账号。比如 `agf agy use --profile 2 -- "检查当前项目的测试"` 使用备注
+为 `2` 的 Fleet 独立账号。直接运行 `agy` 则仍走原生终端自己的默认登录。本机核验的
+`agy` 1.5.18 只在 `acp` 子命令公开 `--gemini-dir` / `--app-data-dir`，普通终端入口没有
+公开的多账号选择参数；不能把 ACP 账号目录参数当作普通 TUI 的切换方法。当前没有
+`agf agy switch` 或更改全局 Google 默认账号的承诺。
 
 并发创建同名 profile 使用稳定的创建 token，复用现有 SQLite 幂等记录，只创建一个账号。命令在
 写操作前打印 `client_token`，结果未知时用相同管理员、参数和 token 重试。登录和任务不会隐式

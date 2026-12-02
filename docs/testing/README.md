@@ -201,6 +201,17 @@ ControlClient、两个受管 worker，验证登录无 prompt、重试找回、�
 不影响 B、凭据清除而历史保留；不运行真实 AGY、Google 或模型。专项列入
 Windows/macOS CI；真实供应商登录仍需单独验收。
 
+AGF 人工操作与 Google 身份显示回归：
+
+```sh
+python3 -m pytest tests/test_agf_agy_identity.py tests/test_agf_human_ui.py tests/test_agf_agy.py -q
+```
+
+使用有界本地日志夹具重放当前成功认证的准确标记，并经真实 HTTP/SQLite 目录验证邮箱进入
+JSON 和编号菜单。跨所有者、Hub、节点、revision、流程、PID、时间窗、链接、歧义及超限
+证据均不能产生邮箱；没有凭据正文、OAuth 或模型调用。原生 `agy` 的普通终端登录与 Fleet
+ACP 任务选择保持独立；账号列表明确说明该边界。
+
 网页账号管理与任务选择使用真实 Hub/SQLite 和 Chrome，脚本化节点状态回报，
 不调用真实 Google 或模型。桌面与手机均覆盖写响应丢失后刷新恢复、原 token、
 授权码不落浏览器存储、账号间取消隔离、停用后禁止新任务，以及已接收任务恢复

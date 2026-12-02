@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.test_provider_accounts_cli import live, PASSWORD, EMAIL, CODE  # noqa: F401
+from tests.test_agf_agy_identity import local_account  # noqa: F401
 from tools import agf, agf_agy
 from tools import provider_accounts_cli as accounts
 
@@ -340,11 +341,52 @@ def test_human_account_directory_and_status_preserve_json_opt_in(live, monkeypat
         assert '[1]' in output and '[2]' in output
         assert '工作账号' in output and '2' in output and '可用' in output
         assert 'agf agy' in output and '--json' in output
+        assert '本次 Fleet ACP 任务' in output and '原生默认登录' in output
         assert 'account_id' not in output and '{' not in output
     assert invoke(live, monkeypatch, 'accounts') == 0
     assert len(last_output(capsys)['accounts']) == 2
     assert len(live[4]) == before[1]
     assert all(method == 'GET' for method, _, _ in live[3][before[0]:])
+
+
+def test_actual_email_survives_http_directory_json_and_task_menu(live, local_account, monkeypatch, capsys):
+    import hashlib
+    from tools.agf_auth import authenticated_client
+
+    ready_profiles(live, monkeypatch, capsys, 'first', '2')
+    client, user = authenticated_client(live[0])
+    try:
+        selected = next(row for row in agf_agy._list(client, 'fixture-mac') if row['name'] == '2')
+    finally:
+        client.close()
+    _, kwargs, directory, _ = local_account
+    target = directory.with_name(hashlib.sha256(selected['account_id'].encode()).hexdigest())
+    directory.rename(target)
+    for name in ('state.json', 'operation.json'):
+        path = target / name
+        value = json.loads(path.read_text(encoding='utf-8'))
+        value.update(account_id=selected['account_id'], revision=selected['revision'],
+                     owner_digest=hashlib.sha256(user['id'].encode()).hexdigest())
+        if name == 'state.json':
+            value['last_revision'] = selected['revision']
+        else:
+            value['login_command_id'] = selected['login_command_id']
+        path.write_text(json.dumps(value), encoding='utf-8')
+    config = kwargs['config_path']
+    config.write_text(f'hub: {live[0]}\nmachine: fixture-mac\nsupervisor:\n  enabled: true\n'
+                      f'  manifest_dir: {target.parent.parent}\n', encoding='utf-8')
+    before = len(live[3])
+    assert invoke(live, monkeypatch, 'accounts', '--config', str(config)) == 0
+    rows = last_output(capsys)['accounts']
+    row = next(row for row in rows if row['name'] == '2')
+    assert row['google_identity']['email'] == 'actual@example.test'
+    assert 'google_identity' not in next(row for row in rows if row['name'] == 'first')
+    monkeypatch.setattr(agf_agy.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr('builtins.input', lambda: 'q')
+    assert task_picker(live, monkeypatch, '--config', str(config)) == 130
+    output = capsys.readouterr()
+    assert 'actual@example.test（上次 Google 认证）' in output.err and '名称：2' in output.err
+    assert all(method == 'GET' for method, _, _ in live[3][before:])
 
 
 def test_human_account_status_is_readable(live, monkeypatch, capsys):

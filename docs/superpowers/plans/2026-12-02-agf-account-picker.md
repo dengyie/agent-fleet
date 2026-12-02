@@ -22,3 +22,12 @@
 - [x] Retain explicit selectors, JSON receipts/event cursors and recovery tokens before any request; escape terminal controls; cancel before mutation.
 - [x] Add human/JSON, exact identity, cancellation, source filtering and packaging checks; include human CLI coverage in Windows/macOS CI. Final combined run: 266 passed, 2 conditional skips, 2 subtests (93.11s); full-source Ruff, scoped compilation, UTF-8/no-BOM and diff checks passed. Real PTY bare-menu cancellation also verified.
 - [ ] Complete final combined verification, rebase the final diff onto the public snapshot and publish through the existing release workflow.
+
+## Google identity and native terminal clarification
+
+- [x] Confirm Hub account names and `pa_...` IDs are labels/Fleet IDs, not Google identities. Use the same owned native profile; no second credential store.
+- [x] Require matching local Hub/machine/owner/account/revision/current login flow, bounded private metadata and the exact successful native login log. Missing, expired or remote evidence remains unknown; successful proof is explicitly labeled last authenticated.
+- [x] Reproduce a real-log format mismatch with a failing regression, then recognize the exact `consumerOAuth:` success marker. Add cross-scope, malformed, ambiguous, oversized and symlink evidence tests and human email-priority checks. No real email is committed to the public repository.
+- [x] Clarify that numbered selection binds one Fleet ACP task. Direct `agy` retains its native default login; AGY 1.5.18 only documents directory flags on `acp`, so no unverified ordinary-TUI account-switch contract is introduced.
+- [x] Fresh combined AGF/auth/HTTP/account/identity/inventory/packaging/terminal/launcher regression: 372 passed, 12 platform skips (91.73s). Real directory JSON and login/task cancellation verified with HTTP writes blocked; Fleet auth-cache hashes unchanged. Full-source Ruff, scoped compile, diff and UTF-8/no-BOM checks passed.
+- [ ] Complete exact-head platform CI, merge/deploy validation and the local signed-client update.

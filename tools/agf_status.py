@@ -94,6 +94,8 @@ def _account(row, machine):
     if row.get('error') in {'login_expired', 'login_failed', 'login_interrupted',
                             'provider_authentication_failed', 'provider_account_failed'}:
         result['error'] = row['error']
+    if isinstance(row.get('google_identity'), dict):
+        result['google_identity'] = row['google_identity']
     return result
 
 
@@ -193,6 +195,8 @@ def collect(ns):
             rows = value.get('accounts')
             if not isinstance(rows, list) or len(rows) > 64:
                 raise ValueError()
+            from tools.agf_agy_identity import enrich
+            rows = enrich(rows, config_path=ns.config, origin=origin, machine=machine, owner_id=selected_id)
             result['provider_accounts'] = [_account(row, machine) for row in rows]
             result['provider_accounts_state'] = 'available'
         except (AccountCliError, ValueError, TypeError):
@@ -255,7 +259,7 @@ def display(value):
                   + _LABELS.get(account['state'], '未能确认'))
             for index, row in enumerate(account['accounts'], 1):
                 suffix = ' · ' + ('登录超时' if row['error'] == 'login_expired' else '认证失败') if row.get('error') else ''
-                print(f'      [{index}] ' + _quoted(row['name']) + ' · ' + _LABELS.get(row['state'], '未能确认')
+                print(f'      [{index}] ' + ui.google_account_label(row) + ' · ' + _LABELS.get(row['state'], '未能确认')
                       + ' · ' + ('启用' if row['enabled'] else '停用') + suffix)
             if account['state'] == 'available' and not account['accounts']:
                 print('      尚未创建受管账号')

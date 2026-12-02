@@ -1,0 +1,117 @@
+"""Read only the Google email of the exact current, owned native login flow."""
+import hashlib
+import json
+import os
+
+import pytest
+
+from tools import agf_agy_identity as identity
+
+
+@pytest.fixture
+def local_account(tmp_path):
+    owner = 'fixture-owner'
+    identifier = 'pa_' + 'a' * 32
+    command = 'cmd_' + 'b' * 32
+    root = tmp_path / 'manifests' / 'provider-accounts'
+    directory = root / hashlib.sha256(identifier.encode()).hexdigest()
+    logs = directory / 'profile' / 'antigravity-acp' / 'log'
+    logs.mkdir(parents=True)
+    root.chmod(0o700)
+    directory.chmod(0o700)
+    digest = hashlib.sha256(owner.encode()).hexdigest()
+    state = {'schema': 1, 'account_id': identifier, 'owner_digest': digest,
+             'revision': 5, 'last_revision': 5, 'generation': 3, 'state': 'ready',
+             'logged_in': True, 'last_operation': 'submit_login'}
+    operation = {'account_id': identifier, 'owner_digest': digest, 'revision': 5,
+                 'operation': 'submit_login', 'command_id': 'cmd_' + 'c' * 32,
+                 'login_command_id': command, 'pid': 123, 'expires_at': 1000.0}
+    for name, value in [('state.json', state), ('operation.json', operation)]:
+        path = directory / name
+        path.write_text(json.dumps(value), encoding='utf-8')
+        path.chmod(0o600)
+    log = logs / 'acp-login-20261201_170909-123.log'
+    log.write_text('[2026-12-01T17:09:09Z] consumerOAuth: authenticated successfully as actual@example.test\n'
+                   'SECRET_REFRESH_TOKEN_MUST_NOT_ESCAPE\n', encoding='utf-8')
+    os.utime(log, (900, 900))
+    config = tmp_path / 'runner.yaml'
+    config.write_text('hub: https://fleet.example.test\nmachine: local\n'
+                      f'supervisor:\n  enabled: true\n  manifest_dir: {root.parent}\n', encoding='utf-8')
+    row = {'account_id': identifier, 'machine': 'local', 'name': '2', 'revision': 5,
+           'state': 'ready', 'enabled': True, 'login_command_id': command}
+    kwargs = dict(config_path=config, origin='https://fleet.example.test', machine='local', owner_id=owner)
+    return row, kwargs, directory, log
+
+
+def test_owned_current_login_shows_actual_email_and_never_tokens(local_account):
+    row, kwargs, directory, _ = local_account
+    before = {p: p.read_bytes() for p in directory.rglob('*') if p.is_file()}
+    result = identity.enrich([row], **kwargs)
+    assert result[0]['google_identity'] == {'email': 'actual@example.test',
+        'source': 'native_login_log', 'state': 'last_authenticated'}
+    assert 'google_identity' not in row
+    assert 'SECRET' not in json.dumps(result)
+    assert {p: p.read_bytes() for p in directory.rglob('*') if p.is_file()} == before
+
+
+@pytest.mark.parametrize('mismatch', ['owner', 'hub', 'machine', 'revision', 'login', 'state', 'mtime', 'pid'])
+def test_identity_never_crosses_account_node_owner_or_login_generation(local_account, mismatch):
+    row, kwargs, directory, log = local_account
+    if mismatch in {'owner', 'hub', 'machine'}:
+        key = {'owner': 'owner_id', 'hub': 'origin', 'machine': 'machine'}[mismatch]
+        kwargs[key] = 'other'
+    elif mismatch == 'revision':
+        row['revision'] += 1
+    elif mismatch == 'login':
+        row['login_command_id'] = 'cmd_' + 'd' * 32
+    elif mismatch == 'state':
+        row['state'] = 'failed'
+    elif mismatch == 'mtime':
+        os.utime(log, (1100, 1100))
+    else:
+        operation = json.loads((directory / 'operation.json').read_text())
+        operation['pid'] = 456
+        (directory / 'operation.json').write_text(json.dumps(operation), encoding='utf-8')
+    assert 'google_identity' not in identity.enrich([row], **kwargs)[0]
+
+
+@pytest.mark.parametrize('content', ['unrelated@example.test\n',
+    'consumerOAuth: authenticated successfully as first@example.test\n'
+    'consumerOAuth: authenticated successfully as second@example.test\n', 'x' * 1_048_577])
+def test_missing_ambiguous_or_oversized_proof_remains_unknown(local_account, content):
+    row, kwargs, _, log = local_account
+    log.write_text(content, encoding='utf-8')
+    os.utime(log, (900, 900))
+    assert 'google_identity' not in identity.enrich([row], **kwargs)[0]
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX symlink fixture; Windows read guards are covered by CI')
+def test_symlinked_login_log_is_not_followed(local_account, tmp_path):
+    row, kwargs, _, log = local_account
+    actual = tmp_path / 'other-owner.log'
+    log.rename(actual)
+    log.symlink_to(actual)
+    assert 'google_identity' not in identity.enrich([row], **kwargs)[0]
+
+
+def test_upstream_label_or_forged_identity_cannot_become_google_email(local_account):
+    row, kwargs, _, _ = local_account
+    row.update(name='fake@example.test', google_identity={'email': 'fake@example.test'})
+    result = identity.enrich([row], **kwargs)[0]
+    assert result['google_identity']['email'] == 'actual@example.test'
+    kwargs['machine'] = 'remote'
+    assert 'google_identity' not in identity.enrich([row], **kwargs)[0]
+
+
+def test_excessive_matching_logs_do_not_use_partial_evidence(local_account):
+    row, kwargs, _, log = local_account
+    for number in range(17):
+        (log.parent / f'acp-login-20261201_1709{number:02d}-123.log').write_text('', encoding='utf-8')
+    assert 'google_identity' not in identity.enrich([row], **kwargs)[0]
+
+
+@pytest.mark.parametrize('rows', [[None], ['bad'], {'accounts': []}])
+def test_malformed_directory_is_rejected(local_account, rows):
+    _, kwargs, _, _ = local_account
+    with pytest.raises(ValueError):
+        identity.enrich(rows, **kwargs)

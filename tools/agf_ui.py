@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 import unicodedata
 
@@ -63,6 +64,17 @@ def text(value, *, limit=500, multiline=False):
 
 def state(value):
     return STATES.get(str(value), text(value or '未能确认'))
+
+
+def google_account_label(row):
+    identity = row.get('google_identity')
+    email = identity.get('email') if isinstance(identity, dict) else None
+    if (isinstance(email, str) and re.fullmatch(r'[A-Za-z0-9_.+-]{1,64}@[A-Za-z0-9.-]{1,189}\.[A-Za-z]{2,24}', email)
+            and identity.get('source') == 'native_login_log' and identity.get('state') == 'last_authenticated'):
+        primary = email + '（上次 Google 认证）'
+    else:
+        primary = 'Google 身份未确认'
+    return text(primary) + ' · 名称：' + text(row.get('name', ''), limit=80)
 
 
 class SelectionCancelled(Exception):

@@ -134,3 +134,19 @@ def test_human_errors_and_fleet_identity_escape_terminal_text(capsys):
     output = capsys.readouterr()
     assert '\x1b' not in output.out and '\u202e' not in output.out
     assert '--client-token' in output.err and '{' not in output.out + output.err
+
+
+def test_google_account_label_prioritizes_proven_email_and_keeps_name_as_remark(capsys):
+    row = {'name': '2', 'state': 'ready', 'enabled': True,
+           'google_identity': {'email': 'actual@example.test', 'source': 'native_login_log',
+                               'state': 'last_authenticated'}}
+    agf_agy._print_accounts([row], 'local', stream=agf.sys.stdout)
+    output = capsys.readouterr().out
+    assert '[1] actual@example.test（上次 Google 认证）' in output
+    assert '名称：2' in output and '可用' in output
+    for identity in [None, {'email': 'forged@example.test'},
+                     {'email': 'secret\x1b[2J@example.test', 'source': 'native_login_log',
+                      'state': 'last_authenticated'}]:
+        row['google_identity'] = identity
+        label = agf_ui.google_account_label(row)
+        assert label.startswith('Google 身份未确认') and '\x1b' not in label

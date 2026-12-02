@@ -22,7 +22,7 @@ from tools import agf_ui as ui
 _ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z')
 _COMMAND = re.compile(r'cmd_[a-f0-9]{32}\Z')
 _TASK = re.compile(r't-[a-f0-9]{12,32}\Z')
-_ACCOUNT_FIELDS = ('account_id', 'machine', 'name', 'state', 'enabled', 'login_command_id', 'error')
+_ACCOUNT_FIELDS = ('account_id', 'machine', 'name', 'state', 'enabled', 'login_command_id', 'error', 'google_identity')
 _TERMINAL = {'succeeded', 'failed', 'cancelled', 'expired'}
 _ACCOUNT_STATES = {'ready': '可用', 'signed_out': '未登录', 'disabled': '已停用',
                    'starting': '正在启动登录', 'waiting': '等待授权',
@@ -74,7 +74,12 @@ def _print_accounts(rows, machine, *, stream):
     if not rows:
         print('  尚未添加独立账号。请运行 agf agy login --profile second 登录。', file=stream)
     for index, row in enumerate(rows, 1):
-        print(f'  [{index}] {_label(row.get("name", ""))}  ·  {_account_state(row)}', file=stream)
+        print(f'  [{index}] {ui.google_account_label(row)}  ·  {_account_state(row)}', file=stream)
+
+
+def _identities(client, ns, machine, operator, rows):
+    from tools.agf_agy_identity import enrich
+    return enrich(rows, config_path=ns.config, origin=client.origin, machine=machine, owner_id=operator)
 
 
 def _ready(row):
@@ -103,7 +108,7 @@ def _pick_account(rows, machine):
         if not _ready(row):
             print('该账号不可用，请先登录；也可选择其他可用账号。', file=sys.stderr)
             continue
-        print(f'已选择：{_label(row.get("name", ""))}', file=sys.stderr)
+        print(f'已选择：{ui.google_account_label(row)}', file=sys.stderr)
         return row
 
 
@@ -196,8 +201,8 @@ def _select(client, ns, machine, operator):
         row = client.request('/api/provider-accounts/' + ns.account).get('account')
         if not isinstance(row, dict) or row.get('account_id') != ns.account or row.get('machine') != machine:
             raise accounts.AccountCliError('account_machine_mismatch')
-        return row
-    rows = _list(client, machine)
+        return _identities(client, ns, machine, operator, [row])[0]
+    rows = _identities(client, ns, machine, operator, _list(client, machine))
     name = ns.profile
     if name is None:
         if ns.action in (None, 'use'):
@@ -205,7 +210,7 @@ def _select(client, ns, machine, operator):
                 return rows[0]
             return _pick_account(rows, machine)
         if rows:
-            labels = [_label(row.get('name', '')) + ' · ' + _account_state(row) for row in rows]
+            labels = [ui.google_account_label(row) + ' · ' + _account_state(row) for row in rows]
             if ns.action == 'login':
                 labels.append('添加新的独立账号')
             try:
@@ -349,12 +354,13 @@ def run(ns):
             raise accounts.AccountCliError('administrator_required')
         operator = user['id']
         if ns.action == 'accounts' or ns.action == 'status' and not (ns.profile or ns.account):
-            rows = _list(client, machine)
+            rows = _identities(client, ns, machine, operator, _list(client, machine))
             if ns.json:
                 _emit({'ok': True, 'accounts': [_public(row) for row in rows]})
             else:
                 _print_accounts(rows, machine, stream=sys.stdout)
                 print('\n运行 agf agy 按编号选择账号并输入任务；加 --json 可输出 JSON。')
+                print('账号选择仅作用于本次 Fleet ACP 任务；直接运行 agy 仍使用原生默认登录。')
             return 0
         token = ns.client_token or 'agf-' + secrets.token_hex(16)
         if ns.action == 'login':
@@ -375,6 +381,7 @@ def run(ns):
                 row = accounts.login_account(client, SimpleNamespace(account=row['account_id']), token,
                                       emit=False, interactive_stream=sys.stderr)
             ready = row.get('state') == 'ready' and row.get('enabled') is True
+            row = _identities(client, ns, machine, operator, [row])[0]
             _emit({'ok': ready, 'account': _public(row)}, as_json=ns.json)
             return 0 if ready else 1
         if ns.action == 'cancel-login':
