@@ -152,18 +152,69 @@
 
 - [x] Run diff/BOM/ruff/focused suite/query/RSS checks; full local pytest baseline has 11 known environment-dependent failures recorded above.
 - [x] Rebase onto latest `origin/main` before push and rerun impacted focused tests.
-- [ ] Push final changes to PR #170 after rebasing current main; wait for exact-SHA Linux, Windows and macOS gates before merge.
-- [ ] Verify CI, deployment receipt, service health, schema checks, and client version without real Agent/OAuth/model calls.
-- [ ] Record unresolved boundaries and rollback anchor in the final report.
+- [x] Merge performance PR #170 (`6e061aa`) and release-gate reconciliation
+  PR #177 (`51bbda5`). PR #177's exact-head Linux, Windows and macOS checks
+  passed.
+- [x] Verify main CI `46790144658`: Linux, Windows, macOS, package and deploy
+  jobs all succeeded. The production receipt is `deployed/succeeded` for
+  `51bbda55d930e5f8e37be4ea2d076f197d081519`; 1,460 backend files and 117
+  public frontend resources matched same-run artifacts. All six production
+  SQLite databases passed `quick_check` and `foreign_key_check`; health was 200,
+  anonymous operator access 401, and unsigned supervisor poll 403. The rollback
+  anchor is `/var/lib/agent-fleet-deploy/46790144658-nkfu160g`.
+- [x] Verify both personal nodes on signed client `51bbda55d930-s51`, sequence
+  51: 228 files matched the signed closure, runner and control-client remained
+  alive, s50 was retained as previous release, settings and credential hashes
+  matched the immediate pre-update baseline, and installed ACP fixture checks
+  passed without real Agent, OAuth, or model calls.
+- [x] Record the remaining full-transcript-snapshot capacity boundary and
+  rollback anchor in the release evidence. Audit/policy read optimization stays
+  deferred; the deployed retention changes leave redacted events and cursors
+  unchanged.
 
 ## Final scope adjustment
 
-Production preflight on 2026-12-02 confirms about 5.6 GiB free, insufficient
+The initial production preflight on 2026-12-02 found about 5.6 GiB free, insufficient
 for the required full transcript deployment snapshot. Audit/policy repository
 read bounds, their protocol/DTO documentation and tests are retained in a
 separate PR. The independent directory/capture changes preserve the running production
-bytes for every file in `TRANSCRIPT_STORAGE_FILES`; this includes adopting
-the already-deployed 320 MiB raw quota line found during the read-only drift
-check. The new boundary regression rejects over-budget events without writes.
+bytes for every file in `TRANSCRIPT_STORAGE_FILES`; PR #177 reconciles the
+already-deployed 320 MiB raw quota, raw-only overflow ACK and pressure retention
+found during the read-only drift check. A raw-budget overflow still commits the
+validated redacted event and preserves contiguous acknowledgement; it omits only
+the optional encrypted raw copy.
 Release checks must verify this byte identity.
 The snapshot requirement and deployment implementation remain unchanged.
+
+## Transcript retention acceptance follow-up (2026-12-02)
+
+This follow-up changes tests and documentation only. The merged release-gate
+change in PR #177 reconciles the complete running transcript storage bytes, including
+raw-only overflow ACK and pressure retention. It does not provision a full
+transcript snapshot or release the deferred audit/policy read changes.
+
+**Files:** `tests/test_transcript_retention_job.py`, `docs/native-session-api.md`,
+`docs/testing/README.md`, and this plan.
+
+**Interfaces:** Exercise `start_background_jobs` through its existing injected
+transcript repository, `TranscriptRepository.ingest`, `purge_expired_raw`, and
+the SQLite raw-byte counters. Keep the actual purge transaction, encrypted and
+redacted records, audit rows, and integrity checks real; inject storage telemetry
+to select the already-running retention policy.
+
+- [x] Seed encrypted SQLite events with raw ages of 1, 3, and 20 days; verify
+  normal telemetry deletes only the 20-day raw row, and pressure telemetry
+  deletes the 3-day and 20-day raw rows without changing redacted identities.
+- [x] Verify filesystem pressure and reusable-page pressure separately, raw-byte
+  accounting after deletion, one content-free aggregate audit, and a configured
+  retention shorter than two days without extending its expiry.
+- [x] Verify unavailable telemetry retains the normal expiry horizon.
+- [x] Document durable redacted ACK versus optional raw storage, existing pressure
+  thresholds and retention, and the focused test command in the authoritative
+  session API and test index.
+- [x] Run `python3 -m pytest tests/test_transcript_retention_job.py
+  tests/test_transcript_repository.py tests/test_session_ingest_api.py
+  tests/test_performance_bounds.py -q`; result: 104 passed, 4 subtests in 12.13s.
+  Diff, UTF-8 without BOM, and focused test lint checks passed.
+- [x] Apply only this follow-up onto the latest main (`51bbda5`) before
+  publishing; no release-gate implementation commits are replayed.

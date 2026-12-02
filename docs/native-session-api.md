@@ -415,6 +415,24 @@ criteria are specified by [Agent observation contract](agent-observability.md).
 
 ## Event history
 
+`POST /api/session-events` and `POST /api/runner-session-events` retain the
+validated redacted event independently of the optional encrypted raw copy.
+When the per-session raw-byte budget is full, a valid redacted event is still
+durable and participates in the contiguous `accepted_through` acknowledgement;
+the raw copy is omitted with the bounded ingest reason `raw_quota_exceeded`.
+The public batch response does not expose that internal raw-storage detail.
+Retries use the existing session/stream/sequence receipts and do not create a
+second redacted event. A genuine missing sequence still prevents acknowledgement
+from advancing past that gap.
+
+Encrypted raw rows normally retain for 14 days. If transcript-volume free space
+falls below 4 GiB or reusable SQLite pages fall below 512 MiB, the existing
+retention worker uses the two-day raw window. It processes no more than 200
+batches of at most 1,000 rows in one cycle, deletes only eligible encrypted raw
+rows, and leaves redacted events and their Hub cursors unchanged. Raw removal
+is recorded as content-free aggregate audit counts; it never rolls back the
+redacted event acknowledgement.
+
 `GET /api/sessions/<session_id>/events` supports three mutually exclusive
 positions. All event cursors are decimal Hub ingestion cursors, returned as
 strings. They are independent of vendor sequence, event text, emitted time,

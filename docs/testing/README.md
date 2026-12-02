@@ -9,6 +9,8 @@
 ```sh
 python3 -m pytest tests/test_performance_bounds.py tests/test_application_boundaries.py \
   tests/test_session_repository.py tests/test_transcript_cursors.py \
+  tests/test_transcript_retention_job.py tests/test_transcript_repository.py \
+  tests/test_session_ingest_api.py \
   tests/test_session_spool.py tests/test_session_uploader.py tests/test_session_upload_recovery.py \
   tests/test_agy_native_history.py tests/test_hermes_native_history.py tests/test_acp_transport_bounds.py \
   tests/test_agy_acp.py tests/test_native_tail_drain.py -q --durations=20
