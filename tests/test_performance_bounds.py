@@ -143,6 +143,22 @@ def test_latest_diagnostic_windows_have_bounded_sqlite_work(tmp_path, monkeypatc
         assert conn.execute('PRAGMA foreign_key_check').fetchall() == []
 
 
+@pytest.mark.parametrize('session_id,expected', [('sparse', ['one']), ('absent', [])])
+def test_policy_window_does_not_scan_other_sessions(tmp_path, monkeypatch, session_id, expected):
+    repo = TranscriptRepository(tmp_path / 'policy-sessions.db')
+    repo.init()
+    with sqlite3.connect(repo.db_path) as conn:
+        conn.executemany(
+            'INSERT INTO policy_signals(session_id,emitted_at,severity,reason) '
+            "VALUES('dense','2026-01-03','warning',?)",
+            ((str(i),) for i in range(30000)))
+        conn.execute(
+            'INSERT INTO policy_signals(session_id,emitted_at,severity,reason) '
+            "VALUES('sparse','2026-01-01','warning','one')")
+    _work_budget(monkeypatch, repo)
+    assert [row['reason'] for row in repo.read_policy_signals(session_id)] == expected
+
+
 @pytest.mark.parametrize('limit', [None, True, False, 0, -1, 1001, '10', 1.0, 1 << 64])
 def test_diagnostic_limits_are_validated_before_opening_database(tmp_path, monkeypatch, limit):
     from hub.domain.session_ports import TranscriptError

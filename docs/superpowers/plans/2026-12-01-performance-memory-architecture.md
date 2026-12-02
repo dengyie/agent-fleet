@@ -251,9 +251,10 @@ AGY login, or deployment implementation changes.
   any connection; lock the public response metadata through Flask.
 - [ ] Pass exact-head Linux, Windows, and macOS CI after updating draft #175
   to current main and confirming its diff excludes the already-merged work.
-- [ ] Obtain capacity authorization and provision enough local space for the
-  complete transcript snapshot, isolated restore drill, WAL growth, and the
-  existing rollback set. Do not delete business data or retained rollbacks.
+- [ ] Prove that existing storage can hold the complete transcript snapshot,
+  isolated restore drill, WAL growth, and the existing rollback set. The user
+  rejected additional disks and cloud cost; cold archives use existing
+  MangoDrive. Do not delete business data or retained rollbacks.
 - [ ] Create a complete consistent SQLite backup, verify integrity/FKs/hash,
   restore into an isolated location, and confirm old/current readers can read
   that copy without changing online data. Record timing against receiver's
@@ -271,20 +272,29 @@ for a separate backup. The receiver's full-snapshot list has seven databases;
 transcript remains its sole compatibility database. There is no pending
 deployment and last success remains `b532003` / run `46867327579`.
 
-The verified host is a Lightsail `small_3_0` instance, not an independently
-resizable EC2 root disk. The concrete capacity option is an additional 80-GB
-Lightsail block-storage disk in the instance's existing availability zone for
-deployment snapshots and the isolated recovery copy. Official block-storage
-pricing is US$0.10/GB/month, approximately US$8/month for this proposal. This
-avoids replacing the instance to enlarge its system disk. Mount/state migration
-must preserve the receiver's original paths, root ownership, locks, receipts,
-current rollback set and fail-closed behavior; no receiver implementation change
-is proposed. Before creation, confirm the disk's actual usable capacity covers
-the complete transcript and seven other database snapshots, a full isolated
-recovery copy, retained rollbacks and growth. This remains subject to explicit
-cost authorization. No cloud resources have been created, transcript exported,
-current data deleted, or receiver protection relaxed.
+The earlier paid 80-GB Lightsail disk proposal is superseded by the user's
+existing-storage constraint. No new resource or cloud cost is authorized.
+Maintenance archived 32 immutable items to existing MangoDrive with complete
+remote readback and retained the current and two prior rollback anchors locally.
+At its acceptance point, available space was 21,127,561,216 bytes. A subsequent
+normal release consumed part of that headroom; the fresh 2026-12-03 preflight
+found 20,001,746,944 available bytes and the same 19,314,077,696-byte transcript.
+These measurements do not establish room for the transcript snapshot, the
+seven other snapshots, an isolated restore, and growth. Cloud archives are cold
+recovery objects, not live SQLite destinations. Keep the unchanged receiver's
+600-second transaction budget and full-snapshot requirement for this candidate.
 
-Official references: [Lightsail storage](https://docs.aws.amazon.com/lightsail/latest/userguide/elastic-block-storage-and-ssd-disks-in-amazon-lightsail.md),
-[larger instances from snapshots](https://docs.aws.amazon.com/lightsail/latest/userguide/how-to-create-larger-instance-from-snapshot-using-console.html),
-and [block-storage billing](https://docs.aws.amazon.com/lightsail/latest/userguide/amazon-lightsail-frequently-asked-questions-faq-billing-and-account-management.html).
+## Diagnostic candidate verification refresh (2026-12-03)
+
+- Rebase the candidate onto main `83e2c02`; preserve the existing three-file
+  application/domain/repository implementation and all newer main changes.
+- The previous automatic PR run `46887376205` had one browser history-recovery
+  failure; separate exact-head dispatch `46887419988` passed. Keep both outcomes
+  in the evidence. The recovery fixture must observe the actual failed and
+  recovered `before_cursor` responses before comparing their cursors; an error
+  notice from a concurrent live read is not that historical response boundary.
+- Re-run diagnostic SQL budgets, strict limits, public DTOs, authentication,
+  database failures, and adjacent session/control/retention tests. No frontend
+  product, schema, deletion, Agent/OAuth/model, or receiver change is included.
+- Keep PR175 draft until fresh CI and the full production capacity/recovery
+  prerequisites pass. Rebase again if main advances before any eventual merge.
