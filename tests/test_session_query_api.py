@@ -333,6 +333,8 @@ class SessionQueryDtoTests(SessionQueryTestBase):
         self.assertEqual(resp.status_code, 200)
         body = resp.get_json()
         self.assertIn("signals", body)
+        self.assertEqual(body["scope"], "latest")
+        self.assertEqual(body["limit"], 1000)
         reasons = [s.get("reason") for s in body["signals"]]
         self.assertIn("llm_uncertain", reasons)
         self.assertNotIn("password", str(body))

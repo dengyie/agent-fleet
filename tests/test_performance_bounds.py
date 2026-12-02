@@ -115,6 +115,46 @@ def test_ack_gap_does_not_sort_entire_future_history(tmp_path, monkeypatch):
     assert repo.contiguous_sequence('s', 0) == 0
 
 
+@pytest.mark.parametrize('kind', ['policy', 'audit'])
+def test_latest_diagnostic_windows_have_bounded_sqlite_work(tmp_path, monkeypatch, kind):
+    repo = TranscriptRepository(tmp_path / 'diagnostics.db')
+    repo.init()
+    with sqlite3.connect(repo.db_path) as conn:
+        if kind == 'policy':
+            conn.executemany(
+                'INSERT INTO policy_signals(session_id,emitted_at,severity,reason) '
+                "VALUES('s','2026-01-01','warning',?)",
+                ((str(i),) for i in range(30000)))
+        else:
+            conn.executemany(
+                'INSERT INTO audit(ts,actor,action,target,detail) '
+                "VALUES('2026-01-01','operator',?,'s',NULL)",
+                ((str(i),) for i in range(30000)))
+    _work_budget(monkeypatch, repo)
+    rows = repo.read_policy_signals('s') if kind == 'policy' else repo.read_audit()
+    field = 'reason' if kind == 'policy' else 'action'
+    assert len(rows) == 1000
+    assert rows[0][field] == '29000'
+    assert rows[-1][field] == '29999'
+    with sqlite3.connect(repo.db_path) as conn:
+        table = 'policy_signals' if kind == 'policy' else 'audit'
+        assert conn.execute(f'SELECT count(*) FROM {table}').fetchone()[0] == 30000
+        assert conn.execute('PRAGMA quick_check').fetchone()[0] == 'ok'
+        assert conn.execute('PRAGMA foreign_key_check').fetchall() == []
+
+
+@pytest.mark.parametrize('limit', [None, True, False, 0, -1, 1001, '10', 1.0, 1 << 64])
+def test_diagnostic_limits_are_validated_before_opening_database(tmp_path, monkeypatch, limit):
+    from hub.domain.session_ports import TranscriptError
+    repo = TranscriptRepository(tmp_path / 'absent.db')
+    monkeypatch.setattr(repo, '_connect', lambda: pytest.fail('invalid limit opened database'))
+    for read in (lambda: repo.read_policy_signals('s', limit=limit),
+                 lambda: repo.read_audit(limit=limit)):
+        with pytest.raises(TranscriptError) as raised:
+            read()
+        assert raised.value.code == 'invalid_query_limit'
+
+
 def test_upload_cursor_reads_do_not_scan_machine_quota(tmp_path, monkeypatch):
     spool = LocalSpool(tmp_path / 'spool', 'm', 'sess_perf_1', key=b'x' * 32)
     try:

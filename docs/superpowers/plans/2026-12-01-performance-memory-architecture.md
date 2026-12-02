@@ -218,3 +218,63 @@ to select the already-running retention policy.
   Diff, UTF-8 without BOM, and focused test lint checks passed.
 - [x] Apply only this follow-up onto the latest main (`51bbda5`) before
   publishing; no release-gate implementation commits are replayed.
+
+## Deferred diagnostic window completion (PR #175, 2026-12-02)
+
+**Goal:** Finish the previously staged read bounds as a minimal candidate based
+on current main, retaining the full-snapshot release prerequisite.
+
+**Files:** `hub/infrastructure/transcript_repository.py` owns bounded SQL reads;
+`hub/domain/session_ports.py` declares the optional repository limit;
+`hub/application/session_service.py` publishes the window metadata.
+`tests/test_transcript_repository.py`, `tests/test_application_boundaries.py`,
+`tests/test_session_query_api.py`, and `tests/test_performance_bounds.py` cover
+the implementation and public contract. `docs/native-session-api.md` and
+`docs/testing/README.md` document the behavior and test entry points.
+
+**Interfaces:** `read_audit(*, limit=1000)` and
+`read_policy_signals(session_id, *, limit=1000)` accept strict integers 1–1000.
+They select the newest limited rows in SQL and return the selected window in
+ascending audit ID or `(emitted_at, insertion order)` respectively. Public
+policy responses preserve `signals` and add `scope="latest", limit=1000`.
+There are no schema, retention, ordinary-message, native-control, frontend,
+AGY login, or deployment implementation changes.
+
+- [x] Reconcile PR ancestry against main `b532003`: the sole unique change was
+  `f721bc4`; replay only that commit, preserving all later main fixes.
+- [x] Prove three regressions against main's reader: no keyword limit, 1,005
+  audit rows rather than 1,000, and 1,010 policy rows rather than 1,000. Restore
+  the candidate and rerun successfully.
+- [x] Assert latest windows using real 30,000-row SQLite histories under a
+  50,000 VM-instruction budget; confirm reads preserve all stored rows,
+  `quick_check=ok`, and no foreign-key failures. Reject invalid limits before
+  any connection; lock the public response metadata through Flask.
+- [ ] Pass exact-head Linux, Windows, and macOS CI after updating draft #175
+  to current main and confirming its diff excludes the already-merged work.
+- [ ] Obtain capacity authorization and provision enough local space for the
+  complete transcript snapshot, isolated restore drill, WAL growth, and the
+  existing rollback set. Do not delete business data or retained rollbacks.
+- [ ] Create a complete consistent SQLite backup, verify integrity/FKs/hash,
+  restore into an isolated location, and confirm old/current readers can read
+  that copy without changing online data. Record timing against receiver's
+  existing 600-second transaction budget before permitting deployment.
+- [ ] Move transcript from the host receiver's compatibility list to its full
+  snapshot list using the existing SOP; preserve and verify the installed
+  receiver source. Merge only after snapshot and recovery gates are satisfied,
+  then follow the existing main CI/package/deploy path and read-only acceptance.
+
+The production read-only preflight at `2026-12-02T12:11:52Z` found one 60-GiB
+root volume, filesystem available bytes `14564528128`, and transcript file bytes
+`19314077696`. SQLite reports 4,715,351 pages of 4,096 bytes, including 312,191
+reusable pages; free pages are already part of the database and are not space
+for a separate backup. The receiver's full-snapshot list has seven databases;
+transcript remains its sole compatibility database. There is no pending
+deployment and last success remains `b532003` / run `46867327579`.
+
+A concrete capacity option is increasing the existing volume from 60 GiB to
+120 GiB. The extra 60 GiB would accommodate two full 19.3-GB copies (snapshot
+and isolated recovery copy) and leave roughly 40 GB before other growth and
+snapshot overhead. This is a proposal requiring explicit cost authorization,
+not a performed cloud-resource change. No transcript has been exported to
+external storage, no current data has been deleted, and receiver protection
+has not been relaxed.
