@@ -135,6 +135,47 @@ def test_status_keeps_local_native_identity_separate_from_target_node(native, mo
     assert result['machine']['reachable'] is False
 
 
+@pytest.mark.parametrize('target', ['local', 'other-machine', 'other-hub'])
+def test_status_native_zero_matches_only_the_local_account_menu(tmp_path, monkeypatch, capsys, target):
+    origin = 'https://fleet.example.test'
+    config = tmp_path / 'runner.yaml'
+    config.write_text(json.dumps({'hub': origin, 'machine': 'local'}), encoding='utf-8')
+    clients = {family: {'name': inventory.DISPLAY_NAMES[family], 'installed': False,
+                       'login_state': 'unknown'} for family in inventory.FAMILIES}
+    clients['agy']['native_default'] = {'state': 'unknown', 'discovered': True}
+    monkeypatch.setattr(agf_status, '_client_statuses', lambda *a: clients)
+    machine = 'other-machine' if target == 'other-machine' else 'local'
+    hub = 'https://other.example.test' if target == 'other-hub' else origin
+    value = {'fleet': {'state': 'signed_out', 'users': []}, 'client': {}, 'runtime': {},
+             'machine': {'name': machine, 'reachable': None, 'state': 'unknown'},
+             'provider_accounts': [], 'provider_accounts_state': 'available'}
+    result = agf_status._decorate(value, hub, machine, config)
+    assert result['agent_accounts']['agy']['native_default']['matches_target'] is (target == 'local')
+    agf_status.display(result)
+    output = capsys.readouterr().out
+    assert ('[0] 本机原生默认账号' in output) is (target == 'local')
+    assert '登录态未核验' in output
+    assert 'matches_target' not in clients['agy']['native_default']  # Do not mutate inventory evidence.
+
+
+def test_status_uses_the_same_agy_expiry_and_disabled_labels(monkeypatch, capsys):
+    clients = {family: {'name': inventory.DISPLAY_NAMES[family], 'installed': False,
+                       'login_state': 'unknown'} for family in inventory.FAMILIES}
+    monkeypatch.setattr(agf_status, '_client_statuses', lambda *a: clients)
+    rows = [{'name': 'expired', 'state': 'failed', 'enabled': True, 'error': 'login_expired'},
+            {'name': 'disabled', 'state': 'ready', 'enabled': False},
+            {'name': 'waiting', 'state': 'waiting', 'enabled': True}]
+    value = {'fleet': {'state': 'signed_out', 'users': []}, 'client': {}, 'runtime': {},
+             'machine': {'name': 'local', 'reachable': None, 'state': 'unknown'},
+             'provider_accounts': rows, 'provider_accounts_state': 'available'}
+    result = agf_status._decorate(value, 'https://fleet.example.test', 'local')
+    agf_status.display(result)
+    output = capsys.readouterr().out
+    assert '登录已过期，请重新登录' in output and '已停用' in output and '等待授权' in output
+    assert '已登录并通过验证' not in output
+    assert 'agf agy' in output and 'agf agy cancel-login' in output
+
+
 def test_status_unconfigured_still_returns_five_sections(native, tmp_path, monkeypatch):
     monkeypatch.setattr('tools.agf.DEFAULT_CONFIG_PATH', tmp_path / 'missing.yaml')
     value = agf_status.collect(SimpleNamespace(hub=None, machine=None, config=None, user=None))

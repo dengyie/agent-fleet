@@ -673,3 +673,170 @@ def test_native_default_task_receipt_rejects_profile_substitution():
                       'provider_account_id': 'pa_' + 'b' * 32}}
     with pytest.raises(accounts.AccountCliError, match='invalid_response'):
         agf_agy._check_task(value, 'mac', None)
+
+
+def pending_profiles(live, monkeypatch, capsys, *names):
+    """Leave fixture logins waiting; never call a vendor or real OAuth."""
+    ready_profiles(live, monkeypatch, capsys, *names)
+    def interrupt(_):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(getpass, 'getpass', interrupt)
+    for index, name in enumerate(names):
+        assert agf.main(['agy', 'login', '--hub', live[0], '--machine', 'fixture-mac',
+                         '--profile', name, '--client-token', f'pending-{index}', '--json']) == 130
+        output = capsys.readouterr()
+        assert '本地等待已中断' in output.err
+        assert 'agf agy cancel-login' in output.err
+    assert invoke(live, monkeypatch, 'accounts') == 0
+    return last_output(capsys)['accounts']
+
+
+def test_pending_login_directory_explains_menu_cancellation(live, monkeypatch, capsys):
+    pending_profiles(live, monkeypatch, capsys, 'first')
+    assert agf.main(['agy', 'accounts', '--hub', live[0], '--machine', 'fixture-mac']) == 0
+    assert 'agf agy cancel-login' in capsys.readouterr().out
+
+
+def test_cancel_login_menu_binds_exact_pending_account_and_flow(live, monkeypatch, capsys):
+    pending = pending_profiles(live, monkeypatch, capsys, 'first', '2')
+    ready_profiles(live, monkeypatch, capsys, 'not-a-pending-login')
+    monkeypatch.setattr(agf_agy.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr('builtins.input', lambda: '2')
+    original = accounts.ProviderAccountClient.request
+    writes = []
+    def record(self, path, body=None, **kwargs):
+        if body is not None:
+            writes.append((path, dict(body)))
+        return original(self, path, body, **kwargs)
+    monkeypatch.setattr(accounts.ProviderAccountClient, 'request', record)
+    before = len(live[3]), len(live[4])
+    assert invoke(live, monkeypatch, 'cancel-login') == 0
+    output = capsys.readouterr()
+    assert '取消 AGY 登录' in output.err and '[1]' in output.err and '[2]' in output.err
+    assert 'not-a-pending-login' not in output.err and '[0]' not in output.err
+    assert '恢复取消请求：agf agy cancel-login' in output.err
+    receipt = json.loads(output.out)
+    assert receipt['operation']['operation'] == 'cancel_login'
+    assert receipt['operation']['account_id'] == pending[1]['account_id']
+    assert len(writes) == 1 and len(live[4]) == before[1] + 1
+    assert writes[0][0] == '/api/provider-accounts/' + pending[1]['account_id'] + '/operations'
+    assert writes[0][1]['login_command_id'] == pending[1]['login_command_id']
+
+
+@pytest.mark.parametrize('choice', ['q', '', KeyboardInterrupt, EOFError])
+def test_cancel_login_menu_exit_never_mutates(live, monkeypatch, capsys, choice):
+    pending_profiles(live, monkeypatch, capsys, 'first')
+    monkeypatch.setattr(agf_agy.sys.stdin, 'isatty', lambda: True)
+    def choose():
+        if isinstance(choice, str):
+            return choice
+        raise choice()
+    monkeypatch.setattr('builtins.input', choose)
+    before = len(live[3]), len(live[4])
+    assert invoke(live, monkeypatch, 'cancel-login') == 130
+    output = capsys.readouterr()
+    assert json.loads(output.out)['error'] == 'account_selection_cancelled'
+    assert '未发起新操作' in output.err
+    assert len(live[4]) == before[1]
+    assert all(method == 'GET' for method, _, _ in live[3][before[0]:])
+
+
+@pytest.mark.parametrize('profiles', [(), ('ready',)])
+def test_cancel_login_without_active_flows_is_read_only_noop(live, monkeypatch, capsys, profiles):
+    ready_profiles(live, monkeypatch, capsys, *profiles)
+    monkeypatch.setattr('builtins.input', lambda: pytest.fail('empty cancellation prompted'))
+    before = len(live[3]), len(live[4])
+    assert invoke(live, monkeypatch, 'cancel-login') == 0
+    assert last_output(capsys) == {'ok': True, 'cancelled': False, 'reason': 'no_active_login'}
+    assert agf.main(['agy', 'cancel-login', '--hub', live[0], '--machine', 'fixture-mac']) == 0
+    output = capsys.readouterr()
+    assert '没有正在进行的 Fleet 独立账号登录' in output.out
+    assert 'agf agy login' in output.out and '{' not in output.out
+    assert len(live[4]) == before[1]
+    assert all(method == 'GET' for method, _, _ in live[3][before[0]:])
+
+
+def test_cancel_login_noninteractive_requires_explicit_original_flow(live, monkeypatch, capsys):
+    pending_profiles(live, monkeypatch, capsys, 'first')
+    monkeypatch.setattr(agf_agy.sys.stdin, 'isatty', lambda: False)
+    monkeypatch.setattr('builtins.input', lambda: pytest.fail('noninteractive cancellation prompted'))
+    before = len(live[3]), len(live[4])
+    assert invoke(live, monkeypatch, 'cancel-login', '--profile', 'first') == 1
+    output = capsys.readouterr()
+    assert json.loads(output.out)['error'] == 'login_command_id_required'
+    assert '--login-command-id' in output.err and '--account' in output.err
+    assert len(live[4]) == before[1]
+    assert all(method == 'GET' for method, _, _ in live[3][before[0]:])
+
+
+def test_cancel_login_recovery_token_never_infers_a_different_flow(monkeypatch, capsys):
+    monkeypatch.setattr(accounts.ProviderAccountClient, 'request', lambda *a, **kw: pytest.fail('invalid recovery reached HTTP'))
+    assert agf.main(['agy', 'cancel-login', '--profile', 'work', '--client-token', 'retry', '--json']) == 1
+    assert json.loads(capsys.readouterr().out)['error'] == 'login_command_id_required'
+
+
+@pytest.mark.parametrize('changed', ['replaced', 'ready'])
+def test_cancel_login_menu_revalidates_selected_flow_before_write(live, monkeypatch, capsys, changed):
+    pending = pending_profiles(live, monkeypatch, capsys, 'first')[0]
+    monkeypatch.setattr(agf_agy.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr('builtins.input', lambda: '1')
+    original = accounts.ProviderAccountClient.request
+    def change(self, path, body=None, **kwargs):
+        result = original(self, path, body, **kwargs)
+        if path == '/api/provider-accounts/' + pending['account_id'] and body is None:
+            row = dict(result['account'])
+            row.update({'login_command_id': 'cmd_' + 'f' * 32} if changed == 'replaced' else {'state': 'ready'})
+            return {**result, 'account': row}
+        return result
+    monkeypatch.setattr(accounts.ProviderAccountClient, 'request', change)
+    before = len(live[3]), len(live[4])
+    assert invoke(live, monkeypatch, 'cancel-login') == 1
+    assert last_output(capsys)['error'] == 'provider_login_changed'
+    assert len(live[4]) == before[1]
+    assert all(method == 'GET' for method, _, _ in live[3][before[0]:])
+
+
+def test_cancel_login_lost_menu_receipt_replays_exact_printed_command(live, monkeypatch, capsys):
+    import shlex
+    pending = pending_profiles(live, monkeypatch, capsys, 'first')[0]
+    monkeypatch.setattr(agf_agy.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr('builtins.input', lambda: '1')
+    original = accounts.ProviderAccountClient.request
+    dropped = []
+    def lose(self, path, body=None, **kwargs):
+        result = original(self, path, body, **kwargs)
+        if body and body.get('operation') == 'cancel_login' and not dropped:
+            dropped.append(result['operation']['command_id'])
+            raise accounts.AccountCliError('transport_unknown')
+        return result
+    monkeypatch.setattr(accounts.ProviderAccountClient, 'request', lose)
+    before = len(live[4])
+    assert invoke(live, monkeypatch, 'cancel-login') == 1
+    output = capsys.readouterr()
+    assert json.loads(output.out)['error'] == 'transport_unknown'
+    command = next(line.removeprefix('恢复取消请求：') for line in output.err.splitlines()
+                   if line.startswith('恢复取消请求：'))
+    argv = shlex.split(command)[1:]
+    assert pending['account_id'] in argv and pending['login_command_id'] in argv
+    monkeypatch.setattr(agf_agy.sys.stdin, 'isatty', lambda: False)
+    monkeypatch.setattr('builtins.input', lambda: pytest.fail('explicit recovery prompted'))
+    assert agf.main([*argv, '--json']) == 0
+    assert json.loads(capsys.readouterr().out)['operation']['command_id'] == dropped[0]
+    assert len(live[4]) == before + 1
+
+
+@pytest.mark.parametrize('flow', [None, 'cmd_invalid', 'cmd_' + 'a' * 32 + '\x1b[2J'])
+def test_cancel_login_menu_ignores_missing_or_invalid_flow(monkeypatch, capsys, flow):
+    from tools import agf_auth
+    class Client:
+        origin = 'https://fleet.example.test'
+        def request(self, path, body=None, **kwargs):
+            assert body is None
+            return {'accounts': [{'account_id': 'pa_' + 'a' * 32, 'machine': 'mac',
+                'name': 'incomplete', 'state': 'waiting', 'enabled': True, 'login_command_id': flow}]}
+        def close(self):
+            pass
+    monkeypatch.setattr(agf_auth, 'authenticated_client', lambda *a, **kw: (Client(), {'id': 'owner', 'role': 'admin'}))
+    monkeypatch.setattr('builtins.input', lambda: pytest.fail('invalid flow prompted'))
+    assert agf.main(['agy', 'cancel-login', '--hub', Client.origin, '--machine', 'mac', '--json']) == 0
+    assert last_output(capsys)['reason'] == 'no_active_login'

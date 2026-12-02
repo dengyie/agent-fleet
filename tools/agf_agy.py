@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 import secrets
+import shlex
 import sys
 import time
 from pathlib import Path
@@ -25,9 +26,6 @@ _COMMAND = re.compile(r'cmd_[a-f0-9]{32}\Z')
 _TASK = re.compile(r't-[a-f0-9]{12,32}\Z')
 _ACCOUNT_FIELDS = ('account_id', 'machine', 'name', 'state', 'enabled', 'login_command_id', 'error', 'google_identity')
 _TERMINAL = {'succeeded', 'failed', 'cancelled', 'expired'}
-_ACCOUNT_STATES = {'ready': '可用', 'signed_out': '未登录', 'disabled': '已停用',
-                   'starting': '正在启动登录', 'waiting': '等待授权',
-                   'verifying': '正在验证', 'failed': '登录失败'}
 
 
 class _SelectionCancelled(Exception):
@@ -63,11 +61,7 @@ def _label(value):
 
 
 def _account_state(row):
-    if row.get('enabled') is not True or row.get('state') == 'disabled':
-        return '已停用'
-    if row.get('state') == 'failed' and row.get('error') == 'login_expired':
-        return '登录已过期，请重新登录'
-    return _ACCOUNT_STATES.get(row.get('state'), '状态未知')
+    return ui.agy_account_state(row)
 
 
 def _print_accounts(rows, machine, *, stream, native=None):
@@ -80,6 +74,8 @@ def _print_accounts(rows, machine, *, stream, native=None):
         print('  尚未添加独立账号。请运行 agf agy login --profile second 登录。', file=stream)
     for index, row in enumerate(rows, 1):
         print(f'  [{index}] {ui.google_account_label(row)}  ·  {_account_state(row)}', file=stream)
+    if any(_cancellable(row) for row in rows):
+        print('  取消等待中的登录：agf agy cancel-login（按编号选择）', file=stream)
 
 
 def _identities(client, ns, machine, operator, rows):
@@ -91,18 +87,27 @@ def _ready(row):
     return row.get('state') == 'ready' and row.get('enabled') is True
 
 
-def _native_default(ns, origin, machine):
-    """Discovery is local evidence, never a remote identity or login check."""
+def _local_target(config_path, origin, machine):
+    """Whether local discovery belongs in the target's numbered menu."""
+    if not isinstance(machine, str) or not _ID.fullmatch(machine):
+        return False
     from tools.agf import DEFAULT_CONFIG_PATH
     from tools.agf_agy_identity import _read
     import yaml
     try:
-        raw, _ = _read((ns.config or DEFAULT_CONFIG_PATH).expanduser(), 65536)
+        raw, _ = _read((config_path or DEFAULT_CONFIG_PATH).expanduser(), 65536)
         cfg = yaml.safe_load(raw.decode('utf-8'))
         if (not isinstance(cfg, dict) or cfg.get('machine') != machine
                 or accounts.ProviderAccountClient(cfg.get('hub')).origin != origin):
-            return None
+            return False
     except (OSError, ValueError, TypeError, RecursionError, yaml.YAMLError, accounts.AccountCliError):
+        return False
+    return True
+
+
+def _native_default(ns, origin, machine):
+    """Discovery is local evidence, never a remote identity or login check."""
+    if not _local_target(ns.config, origin, machine):
         return None
     from tools.agf_inventory import _native_agy
     return _native_agy()
@@ -198,8 +203,10 @@ def _validate(ns):
         raise ValueError()
     if ns.account is not None:
         account_id(ns.account)
-    if ns.action == 'cancel-login' and (not ns.login_command_id or not _COMMAND.fullmatch(ns.login_command_id)):
+    if ns.login_command_id is not None and not _COMMAND.fullmatch(ns.login_command_id):
         raise ValueError()
+    if ns.action == 'cancel-login' and ns.client_token and not ns.login_command_id:
+        raise accounts.AccountCliError('login_command_id_required')
     if ns.client_token is not None:
         client_token(ns.client_token)
     if ns.action not in (None, 'use') and ns.provider_args or len(ns.provider_args) > 1:
@@ -289,6 +296,67 @@ def _wait_created(client, row):
         time.sleep(.5)
         row = accounts.get_account(client, row['account_id'], deadline=deadline)
     return row
+
+
+def _cancellable(row):
+    flow = row.get('login_command_id')
+    return (row.get('state') in ui.AGY_LOGIN_STATES and isinstance(flow, str)
+            and bool(_COMMAND.fullmatch(flow)))
+
+
+def _cancel_login(client, ns, machine, operator, token):
+    if ns.login_command_id:
+        # Explicit original parameters also recover a settled/lost receipt.
+        if not (ns.profile or ns.account) and not sys.stdin.isatty():
+            raise accounts.AccountCliError('login_command_id_required')
+        row = _select(client, ns, machine, operator)
+        flow = ns.login_command_id
+    else:
+        if ns.profile is not None or ns.account is not None:
+            rows = [_select(client, ns, machine, operator)]
+        else:
+            rows = _identities(client, ns, machine, operator, _list(client, machine))
+        rows = [row for row in rows if _cancellable(row)]
+        if not rows:
+            if ns.json:
+                _emit({'ok': True, 'cancelled': False, 'reason': 'no_active_login'})
+            else:
+                print('AGY：没有正在进行的 Fleet 独立账号登录，无需取消。')
+                print('  运行 agf agy login 选择账号并登录。')
+            return 0
+        if not sys.stdin.isatty():
+            raise accounts.AccountCliError('login_command_id_required')
+        try:
+            index = ui.choose([ui.google_account_label(row) + ' · ' + _account_state(row) for row in rows],
+                              title=f'取消 AGY 登录（{_label(machine)}，仅列出进行中的 Fleet 独立账号登录）',
+                              prompt='请选择要取消登录的账号编号')
+        except ui.SelectionCancelled:
+            raise _SelectionCancelled() from None
+        row = rows[index]
+        flow = row['login_command_id']
+        current = accounts.get_account(client, row['account_id'], deadline=time.monotonic() + 15)
+        if current.get('machine') != machine:
+            raise accounts.AccountCliError('account_machine_mismatch')
+        if not _cancellable(current) or current.get('login_command_id') != flow:
+            raise accounts.AccountCliError('provider_login_changed')
+    print('client_token=' + token, file=sys.stderr, flush=True)
+    recovery = ['agf', 'agy', 'cancel-login', '--hub', client.origin, '--machine', machine,
+                '--operator', operator, '--account', row['account_id'], '--login-command-id', flow,
+                '--client-token', token]
+    print('恢复取消请求：' + shlex.join(recovery), file=sys.stderr, flush=True)
+    value = client.request('/api/provider-accounts/' + row['account_id'] + '/operations',
+        {'operation': 'cancel_login', 'client_token': token, 'login_command_id': flow})
+    operation = value.get('operation', {})
+    if (not isinstance(operation, dict) or operation.get('account_id') != row['account_id']
+            or operation.get('operation') != 'cancel_login'
+            or not isinstance(operation.get('command_id'), str) or not _COMMAND.fullmatch(operation['command_id'])):
+        raise accounts.AccountCliError('invalid_response')
+    if ns.json:
+        accounts.emit_accounts(value)
+    else:
+        print('AGY：已提交取消登录请求。')
+        print('  运行 agf agy status 查看账号状态。')
+    return 0
 
 
 def _task_view(task):
@@ -403,6 +471,10 @@ def run(ns):
         token = ns.client_token or 'agf-' + secrets.token_hex(16)
         if ns.action == 'login':
             print('client_token=' + token, file=sys.stderr, flush=True)
+            if not ns.json:
+                print('此命令管理 Fleet 独立账号；原生默认账号请在原生 agy 中登录。', file=sys.stderr)
+        if ns.action == 'cancel-login':
+            return _cancel_login(client, ns, machine, operator, token)
         row = _select(client, ns, machine, operator)
         if ns.action == 'status':
             if ns.json:
@@ -411,8 +483,6 @@ def run(ns):
                 _print_accounts([row], machine, stream=sys.stdout)
                 print('  账号 ID：' + row['account_id'])
             return 0
-        if ns.action == 'cancel-login':
-            print('client_token=' + token, file=sys.stderr, flush=True)
         if ns.action == 'login':
             row = _wait_created(client, row)
             if row.get('state') != 'ready' or ns.client_token:
@@ -422,15 +492,6 @@ def run(ns):
             row = _identities(client, ns, machine, operator, [row])[0]
             _emit({'ok': ready, 'account': _public(row)}, as_json=ns.json)
             return 0 if ready else 1
-        if ns.action == 'cancel-login':
-            value = client.request('/api/provider-accounts/' + row['account_id'] + '/operations',
-                {'operation': 'cancel_login', 'client_token': token, 'login_command_id': ns.login_command_id})
-            if ns.json:
-                accounts.emit_accounts(value)
-            else:
-                print('AGY：已提交取消登录请求。')
-                print('  运行 agf agy status 查看账号状态。')
-            return 0
         if row is not None and not _ready(row):
             print('该账号不可用，请先登录：agf agy login --account ' + row['account_id'], file=sys.stderr)
             raise accounts.AccountCliError('provider_account_not_ready')
@@ -445,6 +506,8 @@ def run(ns):
         return 130
     except (KeyboardInterrupt, EOFError):
         print('agf: 本地等待已中断，远端操作不会自动取消；用原参数和 client_token 恢复。', file=sys.stderr)
+        if ns.action == 'login':
+            print('  也可运行 agf agy cancel-login 按编号取消等待中的登录。', file=sys.stderr)
         return 130
     except (accounts.AccountCliError, ValueError, OSError) as exc:
         code = str(exc) if isinstance(exc, accounts.AccountCliError) else 'invalid_arguments'
@@ -457,6 +520,9 @@ def run(ns):
             print('agf: 请先执行 agf agy login --profile <账号名称>。', file=sys.stderr)
         elif code == 'provider_account_not_ready':
             print('agf: 账号未就绪，未提交任务。', file=sys.stderr)
+        elif code in {'login_command_id_required', 'provider_login_changed'}:
+            if ns.json:
+                ui.error(code)
         else:
             print('agf: 用原参数和 client_token 恢复结果；不要因回执未知而重复发起。', file=sys.stderr)
         return 1
