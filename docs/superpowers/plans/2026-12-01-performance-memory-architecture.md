@@ -154,10 +154,23 @@
 - [x] Rebase onto latest `origin/main` before push and rerun impacted focused tests.
 - [x] Merge performance PR #170 (`6e061aa`) and release-gate reconciliation
   PR #177 (`51bbda5`). PR #177's exact-head Linux, Windows and macOS checks
-  passed; the resulting main release still requires independent deployment
-  verification below.
-- [ ] Verify CI, deployment receipt, service health, schema checks, and client version without real Agent/OAuth/model calls.
-- [ ] Record unresolved boundaries and rollback anchor in the final report.
+  passed.
+- [x] Verify main CI `46790144658`: Linux, Windows, macOS, package and deploy
+  jobs all succeeded. The production receipt is `deployed/succeeded` for
+  `51bbda55d930e5f8e37be4ea2d076f197d081519`; 1,460 backend files and 117
+  public frontend resources matched same-run artifacts. All six production
+  SQLite databases passed `quick_check` and `foreign_key_check`; health was 200,
+  anonymous operator access 401, and unsigned supervisor poll 403. The rollback
+  anchor is `/var/lib/agent-fleet-deploy/46790144658-nkfu160g`.
+- [x] Verify both personal nodes on signed client `51bbda55d930-s51`, sequence
+  51: 228 files matched the signed closure, runner and control-client remained
+  alive, s50 was retained as previous release, settings and credential hashes
+  matched the immediate pre-update baseline, and installed ACP fixture checks
+  passed without real Agent, OAuth, or model calls.
+- [x] Record the remaining full-transcript-snapshot capacity boundary and
+  rollback anchor in the release evidence. Audit/policy read optimization stays
+  deferred; the deployed retention changes leave redacted events and cursors
+  unchanged.
 
 ## Final scope adjustment
 
