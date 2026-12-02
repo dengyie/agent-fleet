@@ -466,7 +466,11 @@ const [origin, scenario, sid, taskId] = process.argv.slice(2);
             await retained.waitFor();
           } else if (scenario === 'agf-history-recovery') {
             const older = page.getByRole('button',{name:'加载更早记录',exact:true});
-            await older.waitFor(); metadataFailing = true;
+            await older.waitFor();
+            // Let initial directory/focus wakeups finish before injecting the
+            // history outage; their onError handler cancels queued history work.
+            await page.waitForLoadState('networkidle');
+            metadataFailing = true;
             const isHistoryResponse = response => {
               const url = new URL(response.url());
               return url.pathname.endsWith('/sessions/' + sid + '/events') && url.searchParams.has('before_cursor');
