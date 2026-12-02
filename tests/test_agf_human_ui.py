@@ -27,6 +27,46 @@ def test_bare_noninteractive_help_never_prompts(monkeypatch, capsys):
     assert 'usage: agf' in capsys.readouterr().out
 
 
+def test_bare_menu_exposes_login_cancellation(monkeypatch, capsys):
+    monkeypatch.setattr(agf.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr('builtins.input', lambda: '10')
+    actions = []
+    def run(ns):
+        actions.append(ns.action)
+        return 0
+    monkeypatch.setattr(agf_agy, 'run', run)
+    assert agf.main([]) == 0
+    assert actions == ['cancel-login']
+    assert '[10] 取消等待中的 AGY 登录' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('state', ['starting', 'waiting', 'verifying'])
+def test_cancel_login_works_at_the_command_boundary_on_every_platform(monkeypatch, capsys, state):
+    from tools.provider_accounts_cli import ProviderAccountClient
+    row = {'account_id': 'pa_' + 'a' * 32, 'machine': 'local', 'name': '2', 'state': state,
+           'enabled': True, 'login_command_id': 'cmd_' + 'b' * 32}
+    calls = []
+    def request(self, path, body=None, **kwargs):
+        calls.append((path, body))
+        if body is not None:
+            assert body['operation'] == 'cancel_login' and body['login_command_id'] == row['login_command_id']
+            return {'ok': True, 'operation': {'command_id': 'cmd_' + 'c' * 32,
+                'account_id': row['account_id'], 'operation': 'cancel_login', 'state': 'starting'}}
+        return {'account': dict(row)} if path.startswith('/api/provider-accounts/') else {'accounts': [dict(row)]}
+    monkeypatch.setattr(ProviderAccountClient, 'request', request)
+    monkeypatch.setattr(agf_auth, 'authenticated_client', lambda *a, **kw:
+                        (ProviderAccountClient('https://fleet.example.test', persistent=True), {'id': 'fixture-owner', 'role': 'admin'}))
+    monkeypatch.setattr(agf.sys.stdin, 'isatty', lambda: True)
+    choices = iter(['0', '1'])
+    monkeypatch.setattr('builtins.input', lambda: next(choices))
+    assert agf.main(['agy', 'cancel-login', '--hub', 'https://fleet.example.test', '--machine', 'local']) == 0
+    output = capsys.readouterr()
+    assert '请输入列表中的编号' in output.err and '恢复取消请求：' in output.err
+    assert '已提交取消登录请求' in output.out and '{' not in output.out
+    assert sum(body is not None for _, body in calls) == 1
+    assert any(path == '/api/provider-accounts/' + row['account_id'] and body is None for path, body in calls)
+
+
 def test_native_status_and_info_have_human_output_and_stable_json(monkeypatch, capsys):
     from tools import agf_provider
     monkeypatch.setattr(agf_provider, 'info', lambda _: {'ok': True, 'agent_family': 'codex',

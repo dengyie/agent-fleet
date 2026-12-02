@@ -102,6 +102,9 @@ def _account(row, machine):
 def _decorate(result, origin, machine, config_path=None):
     """Add the five public status sections while retaining legacy DTO aliases."""
     clients = _client_statuses(config_path)
+    from tools.agf_agy import _local_target
+    native = dict(clients['agy'].get('native_default', {'state': 'unknown'}))
+    native['matches_target'] = _local_target(config_path, origin, machine)
     result['login'] = result['fleet']
     result['agf'] = {
         'version': result['client'].get('version', 'unknown'),
@@ -119,7 +122,7 @@ def _decorate(result, origin, machine, config_path=None):
     result['agent_accounts'] = {
         'agy': {'state': result['provider_accounts_state'], 'accounts': result['provider_accounts'],
                 'scope': 'target_node', 'machine': machine,
-                'native_default': clients['agy'].get('native_default', {'state': 'unknown'})},
+                'native_default': native},
         **{family: {'state': clients[family]['login_state'], 'login_state': clients[family]['login_state'],
                     'scope': 'local_native', **clients[family].get('account', {})}
            for family in _STATUS_FAMILIES if family != 'agy'},
@@ -255,18 +258,25 @@ def display(value):
     for family, account in value['agent_accounts'].items():
         name = value['agent_clients'].get(family, {}).get('name', _DISPLAY_NAMES.get(family, family))
         if family == 'agy':
-            print('   ' + name + ' 受管账号（' + (account.get('machine') or '节点未配置') + '）: '
+            print('   ' + name + ' 账号（' + (account.get('machine') or '节点未配置') + '）: '
                   + _LABELS.get(account['state'], '未能确认'))
+            native = account.get('native_default', {})
+            if native.get('discovered') is True and native.get('matches_target') is True:
+                print('      [0] 本机原生默认账号 · ' + ui.google_identity_label(native.get('google_identity'))
+                      + ' · 登录态未核验')
+            print('      Fleet 独立账号：')
             for index, row in enumerate(account['accounts'], 1):
-                suffix = ' · ' + ('登录超时' if row['error'] == 'login_expired' else '认证失败') if row.get('error') else ''
-                print(f'      [{index}] ' + ui.google_account_label(row) + ' · ' + _LABELS.get(row['state'], '未能确认')
-                      + ' · ' + ('启用' if row['enabled'] else '停用') + suffix)
+                print(f'      [{index}] ' + ui.google_account_label(row) + ' · ' + ui.agy_account_state(row))
             if account['state'] == 'available' and not account['accounts']:
                 print('      尚未创建受管账号')
-            if account.get('native_default', {}).get('discovered') is True:
+            if native.get('discovered') is True and native.get('matches_target') is not True:
                 print('   AGY 本机默认账号: '
-                      + ui.google_identity_label(account['native_default'].get('google_identity'))
+                      + ui.google_identity_label(native.get('google_identity'))
                       + ' · 登录态未核验（与受管账号独立）')
+            if account['state'] == 'available':
+                print('      运行 agf agy 按编号选择账号；agf agy login 管理独立账号登录。')
+            if any(row.get('state') in ui.AGY_LOGIN_STATES for row in account['accounts']):
+                print('      取消等待中的登录：agf agy cancel-login（按编号选择）')
         else:
             label = _LABELS.get(account['login_state'], '未能确认')
             identity = account.get('email') or account.get('authMethod')

@@ -112,6 +112,7 @@ CLI 每 2 秒轮询，截止时间有界，临时网络错误可在期限内重�
 | `agf agy login --profile second` | 创建或选择网页同名独立账号，再由节点执行原生 ACP Google 登录 |
 | `agf agy accounts` / `agf agy status` | 编号列表优先展示有本机认证证据的 Google 邮箱，名称作为备注，并显示中文状态；`--json` 保留结构化目录 |
 | `agf agy status --profile second` | 查看指定独立账号真实状态；目录存在不等于 ready |
+| `agf agy cancel-login` | 在终端按编号选择进行中的 Fleet 独立账号登录，并取消该原流程；没有进行中的登录时只读返回 |
 | `agf agy use --profile second -- "检查测试"` | 提交绑定该账号的原生任务；默认等待并向 stderr 显示可读消息/工具进度；`--json` 保留有游标的事件 JSON |
 | `agf agy use --profile second --detach -- "检查测试"` | 任务受理后返回 task_id，后续在网页跟进 |
 | `agf agy` / `agf agy use` | 多账号时显示编号菜单，输入编号选择可用账号，再输入任务；`q`、回车、Ctrl-C 取消 |
@@ -192,8 +193,21 @@ JSON `accounts` 仍仅包含 Hub 独立账号，本机发现信息单独放在 `
 重排队；Google 回执仍绑定原 `login_command_id`，终态失败不会自动新开登录。主动取消示例：
 
 ```sh
+agf agy cancel-login                 # 按编号选择正在登录的独立账号
+# 脚本或回执丢失后的恢复使用原账号、原流程 ID 和原 token：
 agf agy cancel-login --profile second --login-command-id cmd_<原流程ID> --client-token cancel-second-001
 ```
+
+菜单只列出带合法流程 ID 的 `starting` / `waiting` / `verifying` 独立账号，不提供原生默认账号。
+即使只有一个待取消流程，也须选择编号；`q`、回车、Ctrl-C 或 EOF 在提交前返回 130，不发出写请求。
+没有待取消流程时不询问输入，人类输出说明无需取消；JSON 返回
+`{"ok":true,"cancelled":false,"reason":"no_active_login"}`。
+选中后重新读取同一账号并核对原流程和进行中状态；若已结束或替换，返回
+`provider_login_changed`，不取消新的流程。Hub 原有的账号归属、流程匹配和事务幂等守卫保持有效。
+请求前输出 `client_token` 及包含 Hub、节点、Fleet 身份、账号 ID、流程 ID 和 token 的恢复命令。
+显式恢复允许读取已受理的原取消回执，不要求当前账号仍处于登录中，也不会重复派发。
+非交互输入或显式提供恢复 `--client-token` 时，必须同时明确原 `--login-command-id`，不能重新推断当前流程。
+取消受理仍与节点最终状态分开显示；运行 `agf agy status` 查看结果。中断登录等待和进行中账号列表均提示此菜单入口。
 
 `use` 每次创建一个原生任务，提示最多 2000 字。当前目录匹配唯一注册项目，或使用 `--project`。
 默认等待上限 30 分钟；Ctrl-C 退出 130，仅结束本机等待，已接受的任务仍在节点运行。需要审批时
@@ -414,6 +428,10 @@ Pi、ZCode、Hermes 没有统一的官方登录状态接口，显示
 只选择 Fleet 账号目录，不切换本机 Claude/Codex 原生身份。检测到本机 AGY 默认目录时，
 `native_default` 显示 `discovered=true,state=unknown`；它与 Fleet 受管 profile 独立，目录
 与标签都不能证明 Google 身份。未提供标准认证状态接口时，不为默认账号编造已登录结论。
+总览的 `agent_accounts.agy.native_default.matches_target` 表示本机配置的 Hub/节点是否与观察目标匹配。
+只有匹配且发现原生目录时才显示 `[0] 本机原生默认账号`，与 `agf agy accounts` 的编号一致；
+观察其他 Hub/节点时，本机默认账号单独展示，不标成目标菜单的选项 0。独立账号继续按 `[1..n]` 编号。
+过期、停用、等待授权等中文状态复用账号菜单的文案，提供登录和取消登录的操作入口。
 人类输出隐藏 runtime 启动回执；诊断证据仍留在 JSON，不再挤占默认详情。
 
 ```text
@@ -426,8 +444,10 @@ Pi、ZCode、Hermes 没有统一的官方登录状态接口，显示
 4. AGF 管控的 Agent 客户端 / CLI（本机）
    Claude Code: 已安装 · 2.1.318 (Claude Code)
 5. CLI 账号登录态
-   AGY 受管账号（mac-local）: 已读取节点账号
-      "work" · 已登录并通过验证 · 启用
+   AGY 账号（mac-local）: 已读取节点账号
+      [0] 本机原生默认账号 · Google 身份未确认 · 登录态未核验
+      Fleet 独立账号：
+      [1] user@example.test（上次 Google 认证） · 名称：work · 可用
    Claude Code（本机原生环境）: 已登录（CLI 确认） · "user@example.com"
    Codex（本机原生环境）: 已登录（CLI 确认） · "chatgpt"
 ```

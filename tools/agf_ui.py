@@ -8,6 +8,7 @@ import unicodedata
 
 NAMES = {'agy': 'AGY', 'claude_code': 'Claude Code', 'claude': 'Claude Code',
          'codex': 'Codex', 'pi': 'Pi', 'zcode': 'ZCode', 'hermes': 'Hermes'}
+AGY_LOGIN_STATES = frozenset({'starting', 'waiting', 'verifying'})
 STATES = {
     'ready': '可用', 'signed_out': '未登录', 'disabled': '已停用',
     'starting': '启动中', 'waiting': '等待授权', 'verifying': '正在验证',
@@ -51,6 +52,8 @@ ERRORS = {
     'fleet_login_failed': ('Fleet 登录未完成。', '运行 agf login 重试，或用 agf status 检查连接。'),
     'administrator_required': ('当前操作需要 Fleet 管理员账号。', '运行 agf login --select 选择有权限的账号。'),
     'task_wait_timeout': ('本地等待已超时，远端任务仍可能运行。', '到 Fleet 网页查看，或使用原参数和 --client-token 恢复。'),
+    'login_command_id_required': ('取消登录需要明确原登录流程。', '在终端运行 agf agy cancel-login 按编号选择；脚本或恢复请求须指定 --account / --profile 和原 --login-command-id。'),
+    'provider_login_changed': ('所选登录流程已变化或结束，未提交取消请求。', '运行 agf agy status 查看最新状态，或重新运行 agf agy cancel-login 选择。'),
 }
 
 
@@ -78,6 +81,15 @@ def google_identity_label(identity):
 
 def google_account_label(row):
     return google_identity_label(row.get('google_identity')) + ' · 名称：' + text(row.get('name', ''), limit=80)
+
+
+def agy_account_state(row):
+    if row.get('enabled') is not True or row.get('state') == 'disabled':
+        return '已停用'
+    if row.get('state') == 'failed' and row.get('error') == 'login_expired':
+        return '登录已过期，请重新登录'
+    return {'ready': '可用', 'signed_out': '未登录', 'starting': '正在启动登录',
+            'waiting': '等待授权', 'verifying': '正在验证', 'failed': '登录失败'}.get(row.get('state'), '状态未知')
 
 
 class SelectionCancelled(Exception):

@@ -126,7 +126,7 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument('--machine', help='目标节点；默认读取本机 runner.yaml 的 machine')
         command.add_argument('--operator', help='校验已登录 Fleet 邮箱；请先执行 agf login')
         command.add_argument('--client-token', help='响应丢失时用原 token 和原参数恢复')
-        command.add_argument('--login-command-id', help='取消 Agy 授权时的原 command_id')
+        command.add_argument('--login-command-id', help='取消/恢复 Agy 原登录流程；省略时在终端按编号选择')
         command.add_argument('--device-auth', action='store_true', help='Codex 设备码登录')
         command.add_argument('--detach', action='store_true', help='Agy 任务受理后返回；默认等待任务结果')
     for action in ('login', 'logout', 'whoami'):
@@ -469,7 +469,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                        ('查看登录、客户端和节点状态', ['status']),
                        ('Fleet 登录', ['login']), ('切换 Fleet 账号', ['login', '--select']),
                        ('查看 AGY 账号', ['agy', 'accounts']), ('查看本机会话', ['session', 'list']),
-                       ('检查本机配置', ['doctor'])]
+                       ('检查本机配置', ['doctor']),
+                       ('取消等待中的 AGY 登录', ['agy', 'cancel-login'])]
             selected = ui.choose([label for label, _ in choices], title='AGF 操作菜单')
             raw = choices[selected][1]
         ns = build_parser().parse_args(raw)
