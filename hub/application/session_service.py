@@ -267,8 +267,7 @@ class SessionService:
                     raise SessionServiceError(
                         "session_unavailable", "会话存储不可用，观测链路不受影响") from exc
 
-                stored = result.status in ("accepted", "duplicate") or (
-                    result.status == "gap" and result.reason != "raw_quota_exceeded")
+                stored = result.status in ("accepted", "duplicate", "gap")
                 if stored:
                     stored_count += 1
                     accepted_sequences.setdefault(session_id, set()).add(sequence)

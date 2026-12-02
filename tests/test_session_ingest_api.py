@@ -317,16 +317,16 @@ class SessionIngestIsolationTests(SessionHttpTestBase):
                 self.assertEqual(text, "token=sk-0123456789abcdef")
                 self.assertNotIn("[REDACTED:", text)
 
-    def test_quota_gap_not_acked_via_http(self):
+    def test_raw_quota_preserves_durable_event_ack_via_http(self):
         # Build an app whose transcript repo has a tiny raw budget so a
         # best-effort event overflows the quota while staying under the event
-        # byte bound.  The quota gap must be a bounded per-event rejection,
-        # never ``accepted_through``.
+        # byte bound. Raw storage is optional; the durable redacted event
+        # must still advance the contiguous ACK.
         import hub.application.session_service as svc_mod
         from hub.infrastructure.transcript_repository import TranscriptRepository
 
         # The bootstrap-built service already wired the real TranscriptRepository
-        # with the default 256MiB quota; replace it in the app services with a
+        # with the default raw quota; replace it in the app services with a
         # capped one for this test only.
         svc = self.app.extensions["fleet"]["services"]["sessions"]
         capped_tr = TranscriptRepository(
@@ -343,21 +343,17 @@ class SessionIngestIsolationTests(SessionHttpTestBase):
             headers={"X-Agent-Fleet-Token": "ingest-secret"})
         self.assertEqual(resp.status_code, 200)
         body = resp.get_json()
-        self.assertEqual(body["accepted_through"], 0)
-        self.assertEqual(body["status"], "rejected")
-        self.assertEqual(len(body["rejected"]), 1)
-        self.assertEqual(body["rejected"][0]["code"], "raw_quota_exceeded")
+        self.assertEqual(body["accepted_through"], 1)
+        self.assertEqual(body["status"], "accepted")
+        self.assertEqual(body["rejected"], [])
+        self.assertEqual(len(capped_tr.read_redacted("sess_api_1")), 1)
         text = " ".join(str(v) for v in body.values())
         self.assertNotIn("y" * 16, text)
         self.assertNotIn("Traceback", text)
 
 
 class SessionServiceQuotaGapTests(unittest.TestCase):
-    """A best-effort quota overflow returns ``gap`` WITHOUT storing any row.
-
-    ``SessionService`` must surface it as a bounded per-event rejection and
-    must NOT acknowledge it or count it toward ``accepted_through``.
-    """
+    """Raw budget exhaustion preserves the redacted transcript and ACK."""
 
     def setUp(self):
         self._tmp = Path(tempfile.mkdtemp())
@@ -374,29 +370,22 @@ class SessionServiceQuotaGapTests(unittest.TestCase):
         tr.init()
         return repo, tr, SessionService(repo, tr)
 
-    def test_quota_gap_never_acked_and_reported_as_rejected(self):
+    def test_quota_overflow_is_durable_and_acknowledged(self):
         session_repo, tr_repo, service = self._quota_service()
         # A best-effort single event larger than the 200-byte raw cap.
         evt = _event(1, quality="best_effort", text="y" * 4096)
         result = service.ingest_events([evt])
-        self.assertEqual(result["accepted_through"], 0)
-        self.assertEqual(result["status"], "rejected")
-        self.assertEqual(len(result["rejected"]), 1)
-        self.assertEqual(result["rejected"][0]["code"],
-                         "raw_quota_exceeded")
-        # No redacted row was stored by the transcript store.
-        self.assertEqual(tr_repo.read_redacted("sess_api_1"), [])
-        # The durable ack cursor must be 0 (never acknowledged as stored).
-        # stream_cursor/last_sequence is the *observation* cursor advanced by
-        # note_event before persistence is confirmed; the load-bearing
-        # non-ack is ack_sequence.
+        self.assertEqual(result["accepted_through"], 1)
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(result["rejected"], [])
+        self.assertEqual(len(tr_repo.read_redacted("sess_api_1")), 1)
         conn = session_repo._connect()
         try:
             row = conn.execute(
                 "SELECT ack_sequence FROM stream_state"
                 " WHERE session_id=?", ("sess_api_1",)).fetchone()
             if row is not None:
-                self.assertEqual(int(row["ack_sequence"]), 0)
+                self.assertEqual(int(row["ack_sequence"]), 1)
         finally:
             conn.close()
 
@@ -409,17 +398,15 @@ class SessionServiceQuotaGapTests(unittest.TestCase):
         ok = _event(1, session_id="sess_quota_2", text="ok")
         first = service.ingest_events([ok])
         self.assertEqual(first["accepted_through"], 1)
-        # A huge best-effort follow-on over the quota is rejected per-event,
-        # leaving the accepted sibling acked and the gap not stored.
+        # A huge best-effort follow-on skips only its raw ciphertext.
         big = _event(2, session_id="sess_quota_2", quality="best_effort",
                      text="z" * 4096)
         second = service.ingest_events([big])
-        self.assertEqual(second["accepted_through"], 0)
-        self.assertEqual(second["status"], "rejected")
-        self.assertEqual(second["rejected"][0]["code"], "raw_quota_exceeded")
-        # Only event 1 is stored; event 2 was never written.
+        self.assertEqual(second["accepted_through"], 2)
+        self.assertEqual(second["status"], "accepted")
+        self.assertEqual(second["rejected"], [])
         rows = tr_repo.read_redacted("sess_quota_2")
-        self.assertEqual([r["sequence"] for r in rows], [1])
+        self.assertEqual([r["sequence"] for r in rows], [1, 2])
 
     def test_quota_gap_rejection_code_bounded(self):
         _, _, service = self._quota_service()
@@ -429,6 +416,18 @@ class SessionServiceQuotaGapTests(unittest.TestCase):
         self.assertNotIn("Traceback", text)
         self.assertNotIn("/", text)
         self.assertNotIn("y" * 16, text)
+
+    def test_raw_overflow_out_of_order_event_waits_for_missing_sequence(self):
+        _, transcript, service = self._quota_service()
+        later = service.ingest_events([_event(2, text="x" * 4096)])
+        self.assertEqual(later["status"], "accepted")
+        self.assertEqual(later["accepted_through"], 0)
+        self.assertEqual(later["rejected"], [])
+        first = service.ingest_events([_event(1, text="x" * 4096)])
+        self.assertEqual(first["accepted_through"], 2)
+        replay = service.ingest_events([_event(1, text="x" * 4096)])
+        self.assertEqual(replay["accepted_through"], 2)
+        self.assertEqual(len(transcript.read_redacted("sess_api_1")), 2)
 
     def test_sequence_gap_is_still_acked_when_stored(self):
         # The fix must NOT regress a genuine sequence gap: a missing seq 2
@@ -462,12 +461,8 @@ class SessionServiceQuotaGapTests(unittest.TestCase):
         rows = tr_repo.read_redacted("sess_quota_5")
         self.assertEqual(len(rows), 1)
 
-    def test_mid_batch_reject_stops_prefix_not_max(self):
-        """accepted_through is the contiguous prefix, not the global max.
-
-        Batch [ok(seq1), rejected(seq2 quota), ok(seq3)] must report
-        accepted_through=1 (the prefix before the first reject), never 3.
-        """
+    def test_mid_batch_raw_overflow_keeps_contiguous_prefix(self):
+        """A raw-only overflow never wedges an otherwise complete prefix."""
         session_repo, tr_repo, service = self._quota_service(max_raw_bytes=1000)
         evt1 = _event(1, session_id="sess_prefix", quality="structured",
                       text="ok1")
@@ -476,25 +471,19 @@ class SessionServiceQuotaGapTests(unittest.TestCase):
         evt3 = _event(3, session_id="sess_prefix", quality="structured",
                       text="ok3")
         result = service.ingest_events([evt1, evt2, evt3])
-        self.assertEqual(result["accepted_through"], 1)
-        self.assertEqual(result["status"], "partial")
-        self.assertEqual(len(result["rejected"]), 1)
-        self.assertEqual(result["rejected"][0]["code"], "raw_quota_exceeded")
-        self.assertEqual(result["rejected"][0]["index"], 1)
-        # Only seq 1 stored; seq 3 was stored (redacted always written) but
-        # not acked because accepted_through stops at the prefix.
+        self.assertEqual(result["accepted_through"], 3)
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(result["rejected"], [])
         rows = tr_repo.read_redacted("sess_prefix")
         stored = {r["sequence"] for r in rows}
-        self.assertIn(1, stored)
-        self.assertIn(3, stored)
-        # ack is only the prefix.
+        self.assertEqual(stored, {1, 2, 3})
         conn = session_repo._connect()
         try:
             row = conn.execute(
                 "SELECT ack_sequence FROM stream_state"
                 " WHERE session_id=?", ("sess_prefix",)).fetchone()
             if row is not None:
-                self.assertEqual(int(row["ack_sequence"]), 1)
+                self.assertEqual(int(row["ack_sequence"]), 3)
         finally:
             conn.close()
 
@@ -582,7 +571,7 @@ class SessionOrderingAndLifecycleTests(SessionHttpTestBase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json()["accepted_through"], 2)
 
-    def test_rejected_lower_sequence_cannot_ack_higher_sibling(self):
+    def test_raw_overflow_lower_sequence_closes_durable_gap(self):
         from hub.infrastructure.transcript_repository import TranscriptRepository
         service = self.app.extensions["fleet"]["services"]["sessions"]
         capped = TranscriptRepository(
@@ -596,8 +585,8 @@ class SessionOrderingAndLifecycleTests(SessionHttpTestBase):
         response = self._ingest([accepted, rejected])
         self.assertEqual(response.status_code, 200)
         body = response.get_json()
-        self.assertEqual(body["accepted_through"], 0)
-        self.assertEqual(body["rejected"][0]["code"], "raw_quota_exceeded")
+        self.assertEqual(body["accepted_through"], 2)
+        self.assertEqual(body["rejected"], [])
 
     @staticmethod
     def _close_event(seq=2, status="completed", exit_code=0):

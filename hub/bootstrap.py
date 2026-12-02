@@ -1,10 +1,21 @@
 """Application assembly for the hub Flask process."""
 
+import time
 from typing import Any
 
 from flask import Flask
 
 from hub.config import FleetConfig
+
+#: Raw rows are a bounded, expiring extra (the redacted stream is the durable
+#: transcript).  Under disk pressure the transcript retention worker expires
+#: the stale raw backlog early instead of letting the SQLite file grow until
+#: the volume fills.  Redacted rows are never touched by this valve.
+DISK_PRESSURE_FREE_BYTES = 4 * 1024 ** 3
+DISK_PRESSURE_REUSABLE_BYTES = 512 * 1024 ** 2
+DISK_PRESSURE_WARN_FREE_BYTES = 6 * 1024 ** 3
+DISK_PRESSURE_KEEP_DAYS = 2
+PURGE_BATCHES_PER_CYCLE = 200
 
 
 def _platform_retention(config, platform_repository, session_search=None):
@@ -144,11 +155,71 @@ def start_background_jobs(
         if transcript_enabled else None
     )
     if transcript_repo is not None:
-        from datetime import datetime, timezone
+        from datetime import datetime, timedelta, timezone
+
+        #: Throttle the standing-low-disk warning to once per hour.
+        _last_pressure_log = [0.0]
 
         def purge_expired_transcript_batch():
-            now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-            return transcript_repo.purge_expired_raw(now=now)
+            from hub.infrastructure.transcript_repository import (
+                MAX_RAW_PURGE_BATCH_SIZE)
+
+            now_dt = datetime.now(timezone.utc)
+            now = now_dt.isoformat().replace("+00:00", "Z")
+            try:
+                metrics = transcript_repo.storage_metrics()
+            except Exception:
+                metrics = {}
+            free = metrics.get("free_bytes")
+            reusable = metrics.get("reusable_bytes")
+            pressured = (
+                (free is not None and free < DISK_PRESSURE_FREE_BYTES)
+                or (reusable is not None
+                    and reusable < DISK_PRESSURE_REUSABLE_BYTES)
+            )
+            horizon_dt = now_dt
+            if pressured:
+                horizon_dt = now_dt + timedelta(
+                    days=max(0, transcript_repo.raw_retention_days
+                             - DISK_PRESSURE_KEEP_DAYS))
+            horizon = horizon_dt.isoformat().replace("+00:00", "Z")
+            removed = 0
+            try:
+                for _ in range(PURGE_BATCHES_PER_CYCLE):
+                    batch = transcript_repo.purge_expired_raw(
+                        now=horizon, limit=MAX_RAW_PURGE_BATCH_SIZE)
+                    removed += len(batch)
+                    if len(batch) < MAX_RAW_PURGE_BATCH_SIZE:
+                        break
+            except Exception as exc:
+                logger = getattr(app, "logger", None)
+                if logger is not None:
+                    logger.warning(
+                        "transcript_retention_probe cause=%r",
+                        getattr(exc, "__cause__", None))
+                raise
+            logger = getattr(app, "logger", None)
+            if logger is None:
+                return removed
+            free_mib = None if free is None else free // (1024 * 1024)
+            reusable_mib = (None if reusable is None
+                            else reusable // (1024 * 1024))
+            if removed:
+                logger.info(
+                    "transcript_retention_raw_purged removed=%d pressure=%s"
+                    " free_mib=%s reusable_mib=%s",
+                    removed, pressured, free_mib, reusable_mib)
+            elif (free is not None
+                  and free < DISK_PRESSURE_WARN_FREE_BYTES):
+                now_mono = time.monotonic()
+                if now_mono - _last_pressure_log[0] >= 3600:
+                    _last_pressure_log[0] = now_mono
+                    logger.warning(
+                        "transcript_disk_low free_mib=%s reusable_mib=%s"
+                        " db_bytes=%s raw_retention_days=%s",
+                        free_mib, reusable_mib, metrics.get("db_bytes"),
+                        transcript_repo.raw_retention_days)
+            return removed
 
         stops["transcript_retention"] = start_transcript_retention(
             purge_expired_transcript_batch,

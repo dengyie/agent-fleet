@@ -19,15 +19,14 @@ Design rules enforced here (from the Task 5 brief and tests):
   treated as unavailable, so ``AeadBox``/ingest can never raise
   ``TypeError``/``ValueError``/``OverflowError`` from key material and raw
   reads never downgrade to plaintext;
-- the default Hub raw budget is 256 MiB and raw retention defaults to 14
+- the default Hub raw budget is 320 MiB and raw retention defaults to 14
   days; the raw quota is accounted PER SESSION when multiple sessions share
-  one repository (constructor overrides are honoured, and best-effort /
-  exact overflow still signal ``gap`` / ``rejected`` respectively);
+  one repository (constructor overrides are honoured);
 - a sequence gap for a session still stores redacted (+raw) rows but
   returns ``gap``;
-- raw-quota overflow signals an explicit capture-gap (best-effort) or a
-  bounded rejection (exact/structured) - never a silent drop, and nothing
-  is stored when the cap would be exceeded;
+- raw-quota overflow keeps the redacted row durable (it is the transcript
+  the runner acks) and only skips the raw cipher, reporting
+  ``raw_quota_exceeded`` so a full raw budget can never wedge the ack cursor;
 - a raw-storage write failure is isolated: the redacted stream stays
   durably available and legacy stores keep working;
 - a payload-less ``user_message`` / ``assistant_message`` collector stub is
@@ -47,6 +46,7 @@ from __future__ import annotations
 from hub.domain.session_ports import TranscriptError, IngestResult  # compatibility exports
 
 import json
+import os
 import sqlite3
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
@@ -545,9 +545,10 @@ class TranscriptRepository:
 
             # Raw quota: the cap is on total raw bytes stored PER SESSION when
             # many sessions share this repository.  Compute what adding this
-            # raw row would cost against that session's budget; if it would
-            # exceed the cap the event is NOT written at all (never silently
-            # dropped).
+            # raw row would cost against that session's budget.  Over budget
+            # only the raw extra is skipped: the redacted row is the durable
+            # transcript the runner acks, so refusing it would stall the
+            # session's contiguous sequence forever.
             cipher = None
             if self._key is not None:
                 try:
@@ -578,14 +579,18 @@ class TranscriptRepository:
                                         reason="raw_write_failed",
                                         raw_written=False)
                 if projected > self._max_raw_bytes:
-                    conn.rollback()
-                    if quality == "best_effort":
-                        return IngestResult(
-                            "gap", event_id=event_id,
-                            reason="raw_quota_exceeded", raw_written=False)
-                    return IngestResult(
-                        "rejected", event_id=event_id,
-                        reason="raw_quota_exceeded", raw_written=False)
+                    # Skip only the raw cipher; keep the redacted stream
+                    # durable and acknowledged with an explicit reason.
+                    status = "gap" if is_gap else "accepted"
+                    try:
+                        self._persist_redacted(conn, clean, redacted)
+                    except sqlite3.IntegrityError:
+                        return IngestResult("rejected", event_id=event_id,
+                                            reason="sequence_conflict", raw_written=False)
+                    conn.commit()
+                    return IngestResult(status, event_id=event_id,
+                                        reason="raw_quota_exceeded",
+                                        raw_written=False)
 
             # Persist the redacted row first (durable even if raw fails).
             try:
@@ -940,6 +945,46 @@ class TranscriptRepository:
         return [dict(r) for r in rows]
 
     # -- retention / purge --------------------------------------------------------
+
+    @property
+    def raw_retention_days(self) -> int:
+        return self._raw_retention_days
+
+    def storage_metrics(self) -> dict:
+        """Bounded storage telemetry for the retention worker.
+
+        ``free_bytes`` is the filesystem headroom of the volume holding the
+        database; ``reusable_bytes`` is the SQLite freelist that future
+        inserts consume before the file itself has to grow.
+        """
+        free_bytes = None
+        try:
+            stat = os.statvfs(Path(self.db_path).parent)
+            free_bytes = stat.f_bavail * stat.f_frsize
+        except OSError:
+            pass
+        reusable_bytes = None
+        try:
+            conn = self._connect()
+            try:
+                page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
+                freelist = int(conn.execute(
+                    "PRAGMA freelist_count").fetchone()[0])
+            finally:
+                conn.close()
+            reusable_bytes = page_size * freelist
+        except Exception:
+            pass
+        try:
+            db_bytes = os.path.getsize(self.db_path)
+        except OSError:
+            db_bytes = None
+        return {
+            "free_bytes": free_bytes,
+            "reusable_bytes": reusable_bytes,
+            "db_bytes": db_bytes,
+            "raw_retention_days": self._raw_retention_days,
+        }
 
     def purge_expired_raw(
         self,
