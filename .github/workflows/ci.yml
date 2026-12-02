@@ -117,7 +117,27 @@ jobs:
           pip install -r requirements-lock.txt
       - name: Check existing Node runtime
         run: node --version
-      # Use runner temp to avoid inheriting the broad write ACL of C:\.
+      # Use the current user's local temp to avoid C:\ root's broad write ACL.
+      - name: Inspect Windows test volume capabilities
+        shell: pwsh
+        run: |
+          $code = @'
+          import ctypes as C
+          for root in ("C:\\", "D:\\"):
+              serial, maximum, flags = C.c_uint32(), C.c_uint32(), C.c_uint32()
+              filesystem = C.create_unicode_buffer(32)
+              kernel = C.WinDLL("kernel32", use_last_error=True)
+              query = kernel.GetVolumeInformationW
+              query.argtypes = [C.c_wchar_p, C.c_wchar_p, C.c_uint32,
+                                C.POINTER(C.c_uint32), C.POINTER(C.c_uint32),
+                                C.POINTER(C.c_uint32), C.c_wchar_p, C.c_uint32]
+              query.restype = C.c_int
+              if not query(root, None, 0, C.byref(serial), C.byref(maximum),
+                           C.byref(flags), filesystem, len(filesystem)):
+                  raise C.WinError(C.get_last_error())
+              print(f"volume={root} filesystem={filesystem.value} flags=0x{flags.value:08x}")
+          '@
+          python -c $code
       - name: Run Windows process and workspace tests
         env:
           PYTHONPATH: .
@@ -180,7 +200,7 @@ jobs:
           tests/test_provider_account_binding.py tests/test_provider_account_control.py
           tests/test_provider_account_e2e.py
           tests/test_continuation_results.py
-          --basetemp="$env:RUNNER_TEMP/fleet-tests"
+          --basetemp="$env:LOCALAPPDATA/Temp/fleet-tests"
           --junitxml=windows-results.xml
       - name: Verify AGY credential DACL inheritance
         env:
