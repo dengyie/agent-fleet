@@ -31,3 +31,9 @@
 - [x] Clarify that numbered selection binds one Fleet ACP task. Direct `agy` retains its native default login; AGY 1.5.18 only documents directory flags on `acp`, so no unverified ordinary-TUI account-switch contract is introduced.
 - [x] Fresh combined AGF/auth/HTTP/account/identity/inventory/packaging/terminal/launcher regression: 372 passed, 12 platform skips (91.73s). Real directory JSON and login/task cancellation verified with HTTP writes blocked; Fleet auth-cache hashes unchanged. Full-source Ruff, scoped compile, diff and UTF-8/no-BOM checks passed.
 - [ ] Complete exact-head platform CI, merge/deploy validation and the local signed-client update.
+
+## Windows CI environment recovery
+
+- [x] Exact PR-head Windows run reproduced the existing main failure: 119 failures/57 setup errors, including private account/auth stores, converge on the required NTFS-volume check under runner-managed temporary storage. Retain the product safety gate.
+- [x] Add a failing CI contract check, then move TEMP/TMP and pytest basetemp to a unique LOCALAPPDATA directory after explicitly validating its volume is NTFS. Keep evidence artifacts under the normal runner directory.
+- [ ] Verify the final candidate on all three CI platforms after the temporary-directory correction.

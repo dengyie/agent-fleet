@@ -117,11 +117,15 @@ jobs:
           pip install -r requirements-lock.txt
       - name: Check existing Node runtime
         run: node --version
+      # Hosted runner temp may live on ReFS. Keep the product volume gate.
       - name: Prepare and validate Windows test temp directory
         shell: pwsh
         run: |
-          $testRoot = Join-Path $env:LOCALAPPDATA "Temp\fleet-tests"
-          New-Item -ItemType Directory -Path $testRoot -Force | Out-Null
+          $ErrorActionPreference = 'Stop'
+          $volume = [System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot($env:LOCALAPPDATA))
+          if ($volume.DriveFormat -ne 'NTFS') { throw 'Private-store tests require an NTFS user volume' }
+          $testRoot = Join-Path $env:LOCALAPPDATA "agent-fleet-ci-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          New-Item -ItemType Directory -Path $testRoot -ErrorAction Stop | Out-Null
           "FLEET_TEST_BASETEMP=$testRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "TEMP=$testRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "TMP=$testRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
