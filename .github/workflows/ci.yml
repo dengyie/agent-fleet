@@ -22,7 +22,10 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Full-suite runtime varies with hosted-runner contention. Two full CI runs
+    # reached 97–98% without test failures before the 45-minute job timeout;
+    # a successful exact-tree PR run completed in 36 minutes.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
