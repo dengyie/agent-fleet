@@ -167,7 +167,8 @@ agf agy use --native-default -- "检查当前项目的测试"
 JSON `accounts` 仍仅包含 Hub 独立账号，本机发现信息单独放在 `native_default`。
 目录存在只说明发现配置，`state` 保持 `unknown`；不启动 AGY/OAuth 来探测。若已知的
 `antigravity-cli/cli.log` 中有唯一邮箱的严格原生认证成功记录，则附加 `google_identity` 并标注
-“上次 Google 认证”；缺失、歧义、过大、非法编码或符号链接均不展示邮箱。只读取有界、当前用户
+“上次 Google 认证”；仅接受普通固定日志，或指向本目录 `log/cli-YYYYMMDD_HHMMSS.log` 的单层原生轮转链接。
+缺失、歧义、过大、非法编码或越界/多层符号链接均不展示邮箱。只读取有界、当前用户
 所有的固定日志，不读取 keyring/令牌、会话正文或任意日志，也不缓存身份。
 
 ### Google 身份与原生 agy 终端的边界

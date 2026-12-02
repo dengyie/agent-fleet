@@ -57,18 +57,36 @@ def native_default(root):
     """
     try:
         directory = root / 'antigravity-cli'
+        log_directory = directory / 'log'
         for path in (root, directory):
             if path.is_symlink() or not path.is_dir():
                 return None
             if os.name != 'nt' and path.stat().st_uid != os.getuid():
                 return None
-        raw, info = _read(directory / 'cli.log', 1 << 20)
+        link = directory / 'cli.log'
+        link_before = link.lstat()
+        target_name, target = None, link
+        if stat.S_ISLNK(link_before.st_mode):
+            if (log_directory.is_symlink() or not log_directory.is_dir()
+                    or os.name != 'nt' and log_directory.stat().st_uid != os.getuid()):
+                return None
+            target_name = os.readlink(link)
+            target_parts = Path(target_name).parts
+            if (len(target_parts) != 2 or target_parts[0] != 'log'
+                    or re.fullmatch(r'cli-\d{8}_\d{6}\.log', target_parts[1]) is None):
+                return None
+            target = log_directory / target_parts[1]
+        raw, info = _read(target, 1 << 20)
         emails = set(_DEFAULT_SUCCESS.findall(raw.decode('utf-8', 'strict')))
         if len(emails) != 1:
             return None
         # Refuse a replaced/rewritten log during the read, without caching it.
-        current = (directory / 'cli.log').stat()
-        if (info.st_ino, info.st_size, info.st_mtime_ns) != (current.st_ino, current.st_size, current.st_mtime_ns):
+        link_after = link.lstat()
+        current_target_name = os.readlink(link) if stat.S_ISLNK(link_after.st_mode) else None
+        current = target.stat()
+        if (target_name != current_target_name or link_before.st_ino != link_after.st_ino
+                or (info.st_ino, info.st_size, info.st_mtime_ns)
+                != (current.st_ino, current.st_size, current.st_mtime_ns)):
             return None
         return {'email': emails.pop(), 'source': 'native_login_log', 'state': 'last_authenticated'}
     except (OSError, ValueError, TypeError):
