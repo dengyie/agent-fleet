@@ -726,7 +726,9 @@ def test_ci_deploy_is_main_only_after_tests_and_same_run_packaging():
 
 def test_windows_ci_uses_verified_ntfs_user_temp_for_private_stores():
     workflow = yaml.safe_load((Path(__file__).resolve().parents[1] / '.github/workflows/ci.yml').read_text())
-    steps = workflow['jobs']['launch-policy-windows']['steps']
+    job = workflow['jobs']['launch-policy-windows']
+    assert job['timeout-minutes'] >= 45
+    steps = job['steps']
     setup = next(step for step in steps if step.get('name') == 'Prepare and validate Windows test temp directory')
     command = setup['run']
     assert '$env:LOCALAPPDATA' in command and 'DriveFormat' in command and "'NTFS'" in command

@@ -36,4 +36,5 @@
 
 - [x] Exact PR-head Windows run reproduced the existing main failure: 119 failures/57 setup errors, including private account/auth stores, converge on the required NTFS-volume check under runner-managed temporary storage. Retain the product safety gate.
 - [x] Add a failing CI contract check, then move TEMP/TMP and pytest basetemp to a unique LOCALAPPDATA directory after explicitly validating its volume is NTFS. Keep evidence artifacts under the normal runner directory.
-- [ ] Verify the final candidate on all three CI platforms after the temporary-directory correction.
+- [x] Retest exposed that the now-valid NTFS run exceeds the former 15-minute Windows job limit (cancelled at 14m after the test step started); extend the job to 45 minutes and add a contract guard against shortening it below that limit.
+- [ ] Verify the final candidate on all three CI platforms after both Windows CI corrections.
