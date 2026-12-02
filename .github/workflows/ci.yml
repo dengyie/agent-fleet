@@ -117,11 +117,15 @@ jobs:
           pip install -r requirements-lock.txt
       - name: Check existing Node runtime
         run: node --version
+      # Hosted runner temp may live on ReFS. Keep the product volume gate.
       - name: Prepare and validate Windows test temp directory
         shell: pwsh
         run: |
-          $testRoot = Join-Path $env:LOCALAPPDATA "Temp\fleet-tests"
-          New-Item -ItemType Directory -Path $testRoot -Force | Out-Null
+          $ErrorActionPreference = 'Stop'
+          $volume = [System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot($env:LOCALAPPDATA))
+          if ($volume.DriveFormat -ne 'NTFS') { throw 'Private-store tests require an NTFS user volume' }
+          $testRoot = Join-Path $env:LOCALAPPDATA "agent-fleet-ci-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          New-Item -ItemType Directory -Path $testRoot -ErrorAction Stop | Out-Null
           "FLEET_TEST_BASETEMP=$testRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "TEMP=$testRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "TMP=$testRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
@@ -185,7 +189,7 @@ jobs:
           tests/test_session_bridge.py tests/test_session_upload_recovery.py tests/test_agy_native_history.py
           tests/test_performance_bounds.py tests/test_application_boundaries.py
           tests/test_native_history_discovery.py tests/test_hermes_native_history.py tests/test_native_delivery_receipts.py tests/test_native_initialization_recovery.py tests/test_control_client_cli.py
-          tests/test_agf_provider_actions.py tests/test_agf_inventory.py tests/test_agf_agy.py tests/test_agf_auth.py tests/test_agf_multiuser.py
+          tests/test_agf_provider_actions.py tests/test_agf_inventory.py tests/test_agf_agy.py tests/test_agf_auth.py tests/test_agf_multiuser.py tests/test_agf_human_ui.py tests/test_agf_agy_identity.py
           tests/test_agf_cli_contract.py tests/test_agf_packaging.py tests/test_session_capture_sources.py
           tests/test_agf_supervisor.py tests/test_agf_posix_terminal.py tests/test_agf_launcher.py
           tests/test_agf_windows_terminal.py tests/test_agf_windows_launcher.py
@@ -239,7 +243,7 @@ jobs:
           tests/test_session_bridge.py tests/test_session_upload_recovery.py tests/test_agy_native_history.py tests/test_session_probe.py
           tests/test_performance_bounds.py tests/test_application_boundaries.py
           tests/test_native_history_discovery.py tests/test_hermes_native_history.py tests/test_native_delivery_receipts.py tests/test_native_initialization_recovery.py tests/test_control_client_cli.py
-          tests/test_agf_provider_actions.py tests/test_agf_inventory.py tests/test_agf_agy.py tests/test_agf_auth.py tests/test_agf_multiuser.py
+          tests/test_agf_provider_actions.py tests/test_agf_inventory.py tests/test_agf_agy.py tests/test_agf_auth.py tests/test_agf_multiuser.py tests/test_agf_human_ui.py tests/test_agf_agy_identity.py
           tests/test_agf_cli_contract.py tests/test_agf_packaging.py tests/test_session_capture_sources.py
           tests/test_agf_control_recovery.py
           tests/test_agf_supervisor.py tests/test_agf_posix_terminal.py tests/test_agf_launcher.py

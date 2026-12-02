@@ -7,6 +7,7 @@ import webbrowser
 
 from tools.agf_auth_store import AuthStore, MAX_ACCOUNTS, public_user
 from tools.provider_accounts_cli import AccountCliError, ProviderAccountClient, private_input
+from tools import agf_ui as ui
 
 
 def _origin(ns):
@@ -218,12 +219,22 @@ def run(ns):
                     _logout(cache, record, origin, getattr(ns, 'all', False))
                     result = {'ok': True, 'hub': origin, 'state': 'signed_out'}
                 else:
-                    if ns.user and (ns.add or ns.method != 'browser' or ns.operator or ns.no_browser):
+                    select_menu = getattr(ns, 'select', False)
+                    if ((ns.user or select_menu) and (ns.add or ns.method != 'browser' or ns.operator or ns.no_browser)
+                            or ns.user and select_menu):
                         raise AccountCliError('invalid_arguments')
                     record = _upgrade(record, origin)
                     client = _client(origin)
                     pending = record.get('pending')
-                    if ns.user:
+                    if select_menu:
+                        entries = record['accounts']
+                        if not entries:
+                            raise AccountCliError('fleet_account_not_saved')
+                        labels = [entry['user']['name'] + ' · ' + entry['user']['email'] +
+                                  (' · 当前账号' if entry['token'] == record.get('token') else '') for entry in entries]
+                        index = ui.choose(labels, title='已保存的 Fleet 账号', prompt='请选择账号编号')
+                        token, user = _select(record, entries[index]['user']['id'], origin)
+                    elif ns.user:
                         token, user = _select(record, ns.user, origin)
                     elif ns.method == 'password':
                         if ns.no_browser:
@@ -259,17 +270,21 @@ def run(ns):
                     result = {'ok': True, 'hub': origin, 'user': user}
         if ns.json:
             print(json.dumps(result, ensure_ascii=False), flush=True)
-        elif ns.command == 'logout':
-            print('agf: 已退出 Fleet CLI 登录。', flush=True)
         else:
-            print('agf: 已登录 Fleet ' + json.dumps(result['user']['email'], ensure_ascii=False) + ' @ ' + origin, flush=True)
+            ui.display(result)
         return 0
+    except ui.SelectionCancelled:
+        ui.error('selection_cancelled')
+        return 130
     except (KeyboardInterrupt, EOFError):
         print('agf: 登录等待已中断；用原命令恢复，agf logout 可撤销。', file=sys.stderr)
         return 130
     except (AccountCliError, OSError, ValueError) as exc:
         code = str(exc) if isinstance(exc, AccountCliError) else 'fleet_login_failed'
-        print(json.dumps({'ok': False, 'error': code}), file=sys.stderr)
+        if ns.json:
+            print(json.dumps({'ok': False, 'error': code}), file=sys.stderr)
+        else:
+            ui.error(code)
         if code == 'fleet_login_required':
             print('agf: 请先执行 agf login，或 agf login --method password。', file=sys.stderr)
         return 1

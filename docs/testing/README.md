@@ -32,6 +32,7 @@ macOS 上可执行的 Win32 故障替身测试不能替代真实 Windows ConPTY 
 PYTHONPATH=. python3 -m pytest \
   tests/test_agf_cli_contract.py tests/test_agf_posix_terminal.py \
   tests/test_agf_auth.py tests/test_agf_multiuser.py tests/test_agf_inventory.py tests/test_account_cli_login.py \
+  tests/test_agf_human_ui.py tests/test_agf_agy.py \
   tests/test_agf_windows_terminal.py tests/test_agf_windows_launcher.py tests/test_agf_launcher.py \
   tests/test_agf_supervisor.py tests/test_agf_control_recovery.py \
   tests/test_agf_packaging.py -q
@@ -42,6 +43,11 @@ PYTHONPATH=. python3 -m pytest \
 控制终端与信号、进程树清理、ConPTY 资源失败回收、精确原生绑定、终端 source 与消息分离、
 脱敏及溢出、离线/丢响应重放、原 checkpoint 事件去重、只读 doctor、跨实例停止所有权、
 签名消息/问题回答拒绝回执恢复、Hub operator 鉴权、v6→v7 原子迁移/损坏回滚和发布闭包。
+
+`test_agf_human_ui.py` 验证裸 `agf` 菜单、Fleet 保存账号编号切换与取消保全、可读检查/原生
+状态/任务事件、非终端行为、会话菜单的本机来源筛选及终端转义。`test_agf_agy.py` 同时覆盖
+登录菜单选择已有账号/添加新账号、数字名称和编号分离、不可用账号拒绝及取消零写入。
+`--json` 保留原有机器字段；发布闭包显式包含共用 `agf_ui.py`，不引入终端 UI 依赖。
 
 `test_agf_inventory.py` 使用实际 Python 替身进程验证五区块状态、本机 CLI 版本/认证、
 缺失/超时/未知区分、Windows batch 检出与拒绝执行、原生 AGY 目录仅作为发现证据、
@@ -194,6 +200,17 @@ profile 内遗留的 `antigravity-cli` / `antigravity` 账号数据；空目录�
 ControlClient、两个受管 worker，验证登录无 prompt、重试找回、账号 A 停用/退出
 不影响 B、凭据清除而历史保留；不运行真实 AGY、Google 或模型。专项列入
 Windows/macOS CI；真实供应商登录仍需单独验收。
+
+AGF 人工操作与 Google 身份显示回归：
+
+```sh
+python3 -m pytest tests/test_agf_agy_identity.py tests/test_agf_human_ui.py tests/test_agf_agy.py -q
+```
+
+使用有界本地日志夹具重放当前成功认证的准确标记，并经真实 HTTP/SQLite 目录验证邮箱进入
+JSON 和编号菜单。跨所有者、Hub、节点、revision、流程、PID、时间窗、链接、歧义及超限
+证据均不能产生邮箱；没有凭据正文、OAuth 或模型调用。原生 `agy` 的普通终端登录与 Fleet
+ACP 任务选择保持独立；账号列表明确说明该边界。
 
 网页账号管理与任务选择使用真实 Hub/SQLite 和 Chrome，脚本化节点状态回报，
 不调用真实 Google 或模型。桌面与手机均覆盖写响应丢失后刷新恢复、原 token、
@@ -598,6 +615,9 @@ python3 -m pytest tests/test_agf_provider_actions.py tests/test_agf_agy.py tests
 
 原生认证测试只启动独立 Python fixture；Agy 使用真实临时 HTTP/SQLite 和脚本化节点回执，
 覆盖并发同名账号、丢创建/登录/提交回执恢复、原账号保留、绑定账号执行任务与游标事件展示。
+账号菜单另覆盖中文状态列表/`--json`、数字名称与重名账号按编号绑定、错误编号重试、不可用
+账号阻止提交、空目录、非交互调用、取消不写入及终端控制字符转义。实现与交付记录见
+[账号菜单计划](../superpowers/plans/2026-12-02-agf-account-picker.md)。
 不触发真实 Google/OAuth/模型。Mac/Windows 专项 CI 均包含新入口测试。
 
 

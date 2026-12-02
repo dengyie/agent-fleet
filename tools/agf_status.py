@@ -2,7 +2,6 @@
 import json
 import platform
 import re
-import sys
 import time
 
 from tools import agf_auth as auth
@@ -13,6 +12,7 @@ from tools.agf_auth_store import AuthStore, public_user
 from tools.client_update import runtime
 from tools.provider_accounts_cli import AccountCliError
 from fleet_core.provider_accounts import ACCOUNT_STATES, account_id
+from tools import agf_ui as ui
 
 
 def _json_file(path, limit=65536):
@@ -94,6 +94,8 @@ def _account(row, machine):
     if row.get('error') in {'login_expired', 'login_failed', 'login_interrupted',
                             'provider_authentication_failed', 'provider_account_failed'}:
         result['error'] = row['error']
+    if isinstance(row.get('google_identity'), dict):
+        result['google_identity'] = row['google_identity']
     return result
 
 
@@ -193,6 +195,8 @@ def collect(ns):
             rows = value.get('accounts')
             if not isinstance(rows, list) or len(rows) > 64:
                 raise ValueError()
+            from tools.agf_agy_identity import enrich
+            rows = enrich(rows, config_path=ns.config, origin=origin, machine=machine, owner_id=selected_id)
             result['provider_accounts'] = [_account(row, machine) for row in rows]
             result['provider_accounts_state'] = 'available'
         except (AccountCliError, ValueError, TypeError):
@@ -201,7 +205,7 @@ def collect(ns):
 
 
 def _quoted(value):
-    return json.dumps(value, ensure_ascii=False)
+    return ui.text(value)
 
 
 _LABELS = {'authenticated': '已登录（CLI 确认）', 'signed_out': '未登录',
@@ -219,14 +223,16 @@ def display(value):
     print('1. 登录态')
     print('   Fleet: ' + {'authenticated': '已登录', 'signed_out': '未登录'}.get(
         login['state'], _LABELS.get(login['state'], '未能确认')))
-    for user in login['users']:
-        marker = '* ' if user.get('current') else '  '
+    for index, user in enumerate(login['users'], 1):
+        marker = f'[{index}] ' + ('当前 · ' if user.get('current') else '')
         label = user.get('name') or user.get('email') or user.get('id') or '未知账号'
         state = '已登录' if user['state'] == 'authenticated' else _LABELS.get(user['state'], '未能确认')
         print('   ' + marker + _quoted(label) + ' · ' + _quoted(user.get('email', ''))
               + ' · ' + state)
     if login['state'] == 'signed_out':
         print('   使用 agf login 登录；agf login --user 邮箱 切换已保存账号。')
+    if login['users']:
+        print('   运行 agf login --select 按编号切换账号。')
 
     print('2. AGF 版本')
     print('   ' + agf['version'])
@@ -251,9 +257,9 @@ def display(value):
         if family == 'agy':
             print('   ' + name + ' 受管账号（' + (account.get('machine') or '节点未配置') + '）: '
                   + _LABELS.get(account['state'], '未能确认'))
-            for row in account['accounts']:
+            for index, row in enumerate(account['accounts'], 1):
                 suffix = ' · ' + ('登录超时' if row['error'] == 'login_expired' else '认证失败') if row.get('error') else ''
-                print('      ' + _quoted(row['name']) + ' · ' + _LABELS.get(row['state'], '未能确认')
+                print(f'      [{index}] ' + ui.google_account_label(row) + ' · ' + _LABELS.get(row['state'], '未能确认')
                       + ' · ' + ('启用' if row['enabled'] else '停用') + suffix)
             if account['state'] == 'available' and not account['accounts']:
                 print('      尚未创建受管账号')
@@ -276,5 +282,5 @@ def run(ns):
     elif value['ok']:
         display(value)
     else:
-        print('agf status: ' + value['error'], file=sys.stderr, flush=True)
+        ui.error(value['error'])
     return 0 if value['ok'] else 69

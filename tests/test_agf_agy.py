@@ -2,12 +2,12 @@
 from concurrent.futures import ThreadPoolExecutor
 import getpass
 import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from tests.test_provider_accounts_cli import live, PASSWORD, EMAIL, CODE  # noqa: F401
+from tests.test_agf_agy_identity import local_account  # noqa: F401
 from tools import agf, agf_agy
 from tools import provider_accounts_cli as accounts
 
@@ -61,6 +61,40 @@ def test_login_ready_without_token_is_read_only(live, monkeypatch, capsys):
     assert invoke(live, monkeypatch, 'login','--profile','second') == 0
     assert last_output(capsys)['account'] == row
     assert len(live[4]) == count
+
+
+def test_login_menu_selects_existing_account_without_new_oauth(live, monkeypatch, capsys):
+    ready_profiles(live, monkeypatch, capsys, 'first', '2')
+    assert invoke(live, monkeypatch, 'accounts') == 0
+    directory = last_output(capsys)['accounts']
+    before = len(live[4])
+    monkeypatch.setattr(agf_agy.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr('builtins.input', lambda: '2')
+    assert invoke(live, monkeypatch, 'login') == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out)['account']['account_id'] == directory[1]['account_id']
+    assert '添加新的独立账号' in output.err and len(live[4]) == before
+
+
+def test_login_menu_adds_numeric_name_as_literal_new_account(live, monkeypatch, capsys):
+    ready_profiles(live, monkeypatch, capsys, 'first')
+    monkeypatch.setattr(agf_agy.sys.stdin, 'isatty', lambda: True)
+    values = iter(['2', '2'])  # Second menu option adds an account literally named "2".
+    monkeypatch.setattr('builtins.input', lambda: next(values))
+    assert invoke(live, monkeypatch, 'login') == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out)['account']['name'] == '2'
+    assert len(live[4]) == 6
+
+
+def test_cancel_login_menu_sends_no_operations(live, monkeypatch, capsys):
+    ready_profiles(live, monkeypatch, capsys, 'first')
+    before = len(live[4])
+    monkeypatch.setattr(agf_agy.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr('builtins.input', lambda: 'q')
+    assert invoke(live, monkeypatch, 'login') == 130
+    output = capsys.readouterr()
+    assert '未发起新操作' in output.err and len(live[4]) == before
 
 
 @pytest.mark.parametrize('operation', ['create','login','submit_login'])
@@ -198,7 +232,7 @@ def test_cli_auth_revocation_and_sqlite_failures_are_redacted(live, monkeypatch,
 def test_unsafe_origin_rejected_before_password(monkeypatch, capsys):
     monkeypatch.setattr(getpass,'getpass',lambda _: pytest.fail('password requested'))
     assert agf.main(['agy','login','--profile','second','--hub','http://evil.example',
-                     '--machine','mac','--operator',EMAIL]) == 1
+                     '--machine','mac','--operator',EMAIL, '--json']) == 1
     assert last_output(capsys)['error'] == 'invalid_hub_origin'
 
 
@@ -280,3 +314,235 @@ def test_multiple_accounts_commands_reuse_one_fleet_login(live, monkeypatch, cap
     assert agf.main(args) == 0
     assert sum(path == '/api/accounts/login' for _,path,_ in live[3]) == 1
     assert not any(path == '/api/accounts/logout' for _,path,_ in live[3])
+
+
+def ready_profiles(live, monkeypatch, capsys, *names):
+    rows = []
+    for name in names:
+        assert invoke(live, monkeypatch, 'login', '--profile', name) == 0
+        rows.append(last_output(capsys)['account'])
+    return rows
+
+
+def task_picker(live, monkeypatch, *extra):
+    live[2]['tasks'].hosts._whitelist = {'fixture-mac': ['fixture-project']}
+    return agf.main(['agy', 'use', '--hub', live[0], '--machine', 'fixture-mac',
+                     '--project', 'fixture-project', '--detach', '--json', *extra,
+                     '--', 'numbered selection'])
+
+
+def test_human_account_directory_and_status_preserve_json_opt_in(live, monkeypatch, capsys):
+    ready_profiles(live, monkeypatch, capsys, '工作账号', '2')
+    before = len(live[3]), len(live[4])
+    for action in ('accounts', 'status'):
+        assert agf.main(['agy', action, '--hub', live[0], '--machine', 'fixture-mac']) == 0
+        output = capsys.readouterr().out
+        assert 'AGY 账号（fixture-mac）' in output
+        assert '[1]' in output and '[2]' in output
+        assert '工作账号' in output and '2' in output and '可用' in output
+        assert 'agf agy' in output and '--json' in output
+        assert '本次 Fleet ACP 任务' in output and '原生默认登录' in output
+        assert 'account_id' not in output and '{' not in output
+    assert invoke(live, monkeypatch, 'accounts') == 0
+    assert len(last_output(capsys)['accounts']) == 2
+    assert len(live[4]) == before[1]
+    assert all(method == 'GET' for method, _, _ in live[3][before[0]:])
+
+
+def test_actual_email_survives_http_directory_json_and_task_menu(live, local_account, monkeypatch, capsys):
+    import hashlib
+    from tools.agf_auth import authenticated_client
+
+    ready_profiles(live, monkeypatch, capsys, 'first', '2')
+    client, user = authenticated_client(live[0])
+    try:
+        selected = next(row for row in agf_agy._list(client, 'fixture-mac') if row['name'] == '2')
+    finally:
+        client.close()
+    _, kwargs, directory, _ = local_account
+    target = directory.with_name(hashlib.sha256(selected['account_id'].encode()).hexdigest())
+    directory.rename(target)
+    for name in ('state.json', 'operation.json'):
+        path = target / name
+        value = json.loads(path.read_text(encoding='utf-8'))
+        value.update(account_id=selected['account_id'], revision=selected['revision'],
+                     owner_digest=hashlib.sha256(user['id'].encode()).hexdigest())
+        if name == 'state.json':
+            value['last_revision'] = selected['revision']
+        else:
+            value['login_command_id'] = selected['login_command_id']
+        path.write_text(json.dumps(value), encoding='utf-8')
+    config = kwargs['config_path']
+    config.write_text(f'hub: {live[0]}\nmachine: fixture-mac\nsupervisor:\n  enabled: true\n'
+                      f'  manifest_dir: {target.parent.parent}\n', encoding='utf-8')
+    before = len(live[3])
+    assert invoke(live, monkeypatch, 'accounts', '--config', str(config)) == 0
+    rows = last_output(capsys)['accounts']
+    row = next(row for row in rows if row['name'] == '2')
+    assert row['google_identity']['email'] == 'actual@example.test'
+    assert 'google_identity' not in next(row for row in rows if row['name'] == 'first')
+    monkeypatch.setattr(agf_agy.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr('builtins.input', lambda: 'q')
+    assert task_picker(live, monkeypatch, '--config', str(config)) == 130
+    output = capsys.readouterr()
+    assert 'actual@example.test（上次 Google 认证）' in output.err and '名称：2' in output.err
+    assert all(method == 'GET' for method, _, _ in live[3][before:])
+
+
+def test_human_account_status_is_readable(live, monkeypatch, capsys):
+    row, = ready_profiles(live, monkeypatch, capsys, '工作账号')
+    assert agf.main(['agy', 'status', '--hub', live[0], '--machine', 'fixture-mac',
+                     '--profile', '工作账号']) == 0
+    output = capsys.readouterr().out
+    assert '工作账号' in output and '可用' in output and row['account_id'] in output
+    assert '{' not in output
+
+
+def test_picker_number_binds_exact_id_even_with_numeric_profile_name(live, monkeypatch, capsys):
+    ready_profiles(live, monkeypatch, capsys, '2', '工作账号')
+    assert invoke(live, monkeypatch, 'accounts') == 0
+    directory = last_output(capsys)['accounts']
+    # Choose the row whose position differs from the numeric profile name.
+    selected = next(row for row in directory if row['name'] != '2')
+    index = directory.index(selected) + 1
+    monkeypatch.setattr(agf_agy.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr('builtins.input', lambda: str(index))
+    assert task_picker(live, monkeypatch) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out)['task']['provider_account_id'] == selected['account_id']
+    assert '[1]' in output.err and '[2]' in output.err and '请选择账号编号' in output.err
+    assert 'account_id' not in output.err
+    assert task_picker(live, monkeypatch, '--profile', '2') == 0
+    assert last_output(capsys)['task']['provider_account_id'] != selected['account_id']
+
+
+def test_picker_retries_invalid_number_and_unready_account_before_one_task(live, monkeypatch, capsys):
+    ready_profiles(live, monkeypatch, capsys, '可用账号')
+    # Creating a profile leaves it signed out until an explicit login.
+    client = accounts.ProviderAccountClient(live[0], persistent=True)
+    client.request('/api/accounts/login', {'email': EMAIL, 'password': PASSWORD})
+    client.request('/api/machines/fixture-mac/provider-accounts',
+                   {'name': '未登录账号', 'client_token': 'picker-signed-out'})
+    assert invoke(live, monkeypatch, 'accounts') == 0
+    directory = last_output(capsys)['accounts']
+    unavailable = next(row for row in directory if row['name'] == '未登录账号')
+    available = next(row for row in directory if row['name'] == '可用账号')
+    choices = iter(['0', '999', 'bad', str(directory.index(unavailable) + 1),
+                    str(directory.index(available) + 1)])
+    monkeypatch.setattr(agf_agy.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr('builtins.input', lambda: next(choices))
+    before = len(live[3])
+    assert task_picker(live, monkeypatch) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out)['task']['provider_account_id'] == available['account_id']
+    assert '请输入列表中的编号' in output.err and '请先登录' in output.err
+    assert sum(method == 'POST' and path == '/api/tasks' for method, path, _ in live[3][before:]) == 1
+
+
+@pytest.mark.parametrize('choice', ['q', 'Q', ''])
+def test_picker_cancellation_never_writes(live, monkeypatch, capsys, choice):
+    ready_profiles(live, monkeypatch, capsys, 'first', 'second')
+    monkeypatch.setattr(agf_agy.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr('builtins.input', lambda: choice)
+    before = len(live[3])
+    assert task_picker(live, monkeypatch) == 130
+    output = capsys.readouterr()
+    assert '已取消账号选择' in output.err
+    assert all(method == 'GET' for method, _, _ in live[3][before:])
+
+
+def test_empty_directory_is_helpful_and_never_prompts_or_creates(live, monkeypatch, capsys):
+    monkeypatch.setattr('builtins.input', lambda: pytest.fail('empty directory prompted'))
+    assert agf.main(['agy', 'accounts', '--hub', live[0], '--machine', 'fixture-mac']) == 0
+    assert '尚未添加' in capsys.readouterr().out
+    before = len(live[3])
+    assert task_picker(live, monkeypatch) == 1
+    output = capsys.readouterr()
+    assert json.loads(output.out)['error'] == 'profile_not_found_run_login'
+    assert 'agf agy login' in output.err
+    assert all(method == 'GET' for method, _, _ in live[3][before:])
+
+
+def test_noninteractive_multiple_accounts_require_explicit_selector(live, monkeypatch, capsys):
+    ready_profiles(live, monkeypatch, capsys, 'first', 'second')
+    monkeypatch.setattr(agf_agy.sys.stdin, 'isatty', lambda: False)
+    assert task_picker(live, monkeypatch) == 1
+    output = capsys.readouterr()
+    assert json.loads(output.out)['error'] == 'interactive_input_required'
+    assert '--profile' in output.err and '--account' in output.err
+
+
+def test_picker_disambiguates_duplicate_names_by_number(live, monkeypatch, capsys):
+    from tests.test_provider_accounts_cli import invoke as old_invoke
+    rows = []
+    for token in ('menu-one', 'menu-two'):
+        assert old_invoke(live, monkeypatch, ['create', '--machine', 'fixture-mac', '--name', 'same'], token=token) == 0
+        row = json.loads(capsys.readouterr().out)['account']
+        assert invoke(live, monkeypatch, 'login', '--account', row['account_id']) == 0
+        rows.append(last_output(capsys)['account'])
+    monkeypatch.setattr(agf_agy.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr('builtins.input', lambda: '1')
+    assert invoke(live, monkeypatch, 'accounts') == 0
+    first_id = last_output(capsys)['accounts'][0]['account_id']
+    assert task_picker(live, monkeypatch) == 0
+    assert last_output(capsys)['task']['provider_account_id'] == first_id
+
+
+def test_account_labels_cannot_inject_terminal_controls(capsys):
+    row = {'name': '危险\x1b[2J\n\u202e\u2028\u2029账号', 'state': 'failed', 'enabled': True,
+           'error': 'login_expired', 'account_id': 'pa_' + 'a' * 32}
+    agf_agy._print_accounts([row], 'mac', stream=agf_agy.sys.stdout)
+    output = capsys.readouterr().out
+    assert all(c not in output for c in ('\x1b', '\u202e', '\u2028', '\u2029'))
+    assert '登录已过期' in output
+
+
+@pytest.mark.parametrize('interruption', [KeyboardInterrupt, EOFError])
+def test_picker_terminal_interruption_cancels_before_selection(monkeypatch, capsys, interruption):
+    monkeypatch.setattr(agf_agy.sys.stdin, 'isatty', lambda: True)
+    def interrupted():
+        raise interruption()
+    monkeypatch.setattr('builtins.input', interrupted)
+    rows = [{'name': 'one', 'state': 'ready', 'enabled': True}]
+    with pytest.raises(agf_agy._SelectionCancelled):
+        agf_agy._pick_account(rows, 'mac')
+    assert '请选择账号编号' in capsys.readouterr().err
+
+
+def test_picker_all_unready_never_prompts(monkeypatch, capsys):
+    monkeypatch.setattr('builtins.input', lambda: pytest.fail('unready directory prompted'))
+    rows = [{'name': 'disabled', 'state': 'ready', 'enabled': False},
+            {'name': 'expired', 'state': 'failed', 'enabled': True, 'error': 'login_expired'}]
+    with pytest.raises(accounts.AccountCliError, match='provider_account_not_ready'):
+        agf_agy._pick_account(rows, 'mac')
+    output = capsys.readouterr().err
+    assert '已停用' in output and '登录已过期' in output and 'agf agy login' in output
+
+
+@pytest.mark.parametrize('interruption', [KeyboardInterrupt, EOFError])
+def test_cancel_task_input_before_any_dispatch(monkeypatch, capsys, interruption):
+    monkeypatch.setattr(agf_agy.sys.stdin, 'isatty', lambda: True)
+    def interrupted():
+        raise interruption()
+    monkeypatch.setattr('builtins.input', interrupted)
+    class Client:
+        def request(self, *args, **kwargs):
+            pytest.fail('cancelled task input reached HTTP')
+    ns = SimpleNamespace(provider_args=[], json=True)
+    assert agf_agy._use(Client(), ns, 'mac', 'project', {}, 'unused') == 130
+    output = capsys.readouterr()
+    assert json.loads(output.out)['error'] == 'task_input_cancelled'
+    assert '未提交任务' in output.err
+
+
+def test_explicit_unready_account_does_not_prompt_or_submit_task(live, monkeypatch, capsys):
+    from tests.test_provider_accounts_cli import invoke as old_invoke
+    assert old_invoke(live, monkeypatch, ['create', '--machine', 'fixture-mac', '--name', 'signed-out'],
+                      token='signed-out-create') == 0
+    capsys.readouterr()
+    monkeypatch.setattr('builtins.input', lambda: pytest.fail('unready account prompted'))
+    before = len(live[3])
+    assert task_picker(live, monkeypatch, '--profile', 'signed-out') == 1
+    output = capsys.readouterr()
+    assert json.loads(output.out)['error'] == 'provider_account_not_ready'
+    assert all(method == 'GET' for method, _, _ in live[3][before:])

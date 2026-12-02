@@ -11,11 +11,17 @@ RunnerCapture、SessionBridge 和加密 spool。浏览器通过[原生会话 HTT
 账号、历史、审批与网页共用。它不会将 ACP JSON-RPC 服务直接当作 TTY，也不会触碰本机默认 Agy 账号。
 实现与验证计划见 [统一 CLI 实施记录](superpowers/plans/2026-11-30-agf-auth-use.md)。
 
+直接在终端运行 `agf`，显示中文编号操作菜单：使用 AGY/Claude Code/Codex、查看状态、
+登录或切换 Fleet 账号、查看 AGY 账号、本机会话和配置检查。输入编号执行；`q`、回车或
+Ctrl-C 取消。非交互输入时只显示帮助，不启动任何操作。默认状态、登录、检查、会话及任务
+回执均为可读文本；脚本请显式加 `--json` 保留原结构化回执。
+
 ## Fleet 登录（先登录一次）
 
 ```sh
 agf login                         # 已登录则复用；否则打开 Fleet 网页授权
 agf login --add                   # 添加另一个 Fleet 用户，保留已有登录
+agf login --select                # 按编号切换已保存账号，先向 Hub 复核身份
 agf login --user user@example.com # 切换本机已保存账号，不打开浏览器
 agf login --method password       # 改用 Fleet 用户名/邮箱与隐藏密码
 agf login --method password --operator mango
@@ -102,11 +108,13 @@ CLI 每 2 秒轮询，截止时间有界，临时网络错误可在期限内重�
 | `agf claude status` / `agf codex status` | 有界调用原生认证状态，输出 authenticated / configured / signed_out / unknown；configured 表示新版 Codex 仅确认 API Key 已配置，前两种退出 0，后两种分别退出 1 / 69；不输出凭据或邮箱 |
 | `agf claude info` / `agf codex info` / `agf agy info` | 检查本机可执行文件和版本，不发起授权 |
 | `agf claude` / `agf codex` | 原有本机受管交互；`use` 是显式别名，仍要求已注册项目 |
+| `agf agy login` | 按编号选择已有独立账号，或选“添加新的独立账号”后输入新名称 |
 | `agf agy login --profile second` | 创建或选择网页同名独立账号，再由节点执行原生 ACP Google 登录 |
-| `agf agy accounts` / `agf agy status` | 查看当前管理员在目标节点的账号目录 |
+| `agf agy accounts` / `agf agy status` | 编号列表优先展示有本机认证证据的 Google 邮箱，名称作为备注，并显示中文状态；`--json` 保留结构化目录 |
 | `agf agy status --profile second` | 查看指定独立账号真实状态；目录存在不等于 ready |
-| `agf agy use --profile second -- "检查测试"` | 提交绑定该账号的原生任务；默认等待并向 stderr 输出有游标的事件 JSON |
+| `agf agy use --profile second -- "检查测试"` | 提交绑定该账号的原生任务；默认等待并向 stderr 显示可读消息/工具进度；`--json` 保留有游标的事件 JSON |
 | `agf agy use --profile second --detach -- "检查测试"` | 任务受理后返回 task_id，后续在网页跟进 |
+| `agf agy` / `agf agy use` | 多账号时显示编号菜单，输入编号选择可用账号，再输入任务；`q`、回车、Ctrl-C 取消 |
 
 Mac / Windows 使用相同参数。`info`、`status`、`login` 均可加 `--json`；stdout 只保留最终
 JSON 回执，认证交互和任务事件写 stderr。所有错误都不回显原始 argv、HTTP 错误正文或配置。
@@ -134,8 +142,28 @@ Hub 地址和目标节点默认从本机 `~/.config/agent-fleet/runner.yaml` 的
 
 `--profile` 是网页账号标签，不是本地目录。它在当前管理员、Hub 和节点范围内匹配；重名时返回
 `profile_ambiguous_use_account_id`，改用 `--account pa_...` 精确选择。未指定 profile 的登录会提示
-输入名称；`use` 在仅有一个显式账号时选它，否则提示选择。任何情况下都不回退到原生默认账号。
+输入名称；`use` 在仅有一个显式账号时选它，否则提示输入列表编号。编号直接绑定该次列表中的
+account ID，可选择重名账号；名称为数字也不会与编号混淆，`--profile 2` 始终按名称匹配。
+未登录、已过期或停用的账号显示原因，不能提交任务；输入错误编号可重试。账号目录为空时
+提示先登录。取消选择返回 130，不提交任务、不修改默认账号。非交互调用须用 `--profile` 或
+`--account` 明确选择账号，并在 `--` 后传入任务。任何情况下都不回退到原生默认账号。
 已有 ready 账号的普通 `login` 只显示状态；需要重试/重新授权时显式指定新 `--client-token`。
+
+### Google 身份与原生 agy 终端的边界
+
+`name` / `--profile` 是自定义备注；`pa_...` 是 Fleet 账号 ID，均不是 Google 身份。
+本机目录只在 Hub、节点、Fleet 所有者、账号 revision 与当前成功登录流程完全匹配时，
+从该流程的原生成功日志提取 Google 邮箱，并标注“上次 Google 认证”。这不是实时 Google
+身份验证。缺失、已过期、远程节点或证据不匹配时显示“Google 身份未确认”，不猜测邮箱，
+不读取凭据正文、不重新登录、不建立另一份身份缓存。JSON 仅在有证据时附加
+`google_identity={email, source: native_login_log, state: last_authenticated}`。
+
+`agf agy` 的编号选择或 `--profile` / `--account` 只绑定本次 Fleet ACP 任务；它没有修改
+原生 `agy` 的默认账号。比如 `agf agy use --profile 2 -- "检查当前项目的测试"` 使用备注
+为 `2` 的 Fleet 独立账号。直接运行 `agy` 则仍走原生终端自己的默认登录。本机核验的
+`agy` 1.5.18 只在 `acp` 子命令公开 `--gemini-dir` / `--app-data-dir`，普通终端入口没有
+公开的多账号选择参数；不能把 ACP 账号目录参数当作普通 TUI 的切换方法。当前没有
+`agf agy switch` 或更改全局 Google 默认账号的承诺。
 
 并发创建同名 profile 使用稳定的创建 token，复用现有 SQLite 幂等记录，只创建一个账号。命令在
 写操作前打印 `client_token`，结果未知时用相同管理员、参数和 token 重试。登录和任务不会隐式
@@ -165,11 +193,16 @@ agf agy    [Fleet options] [--] [AGY options]
 agf run <family> [Fleet options] [--] [provider options]
 agf doctor [--config PATH] [--json]
 agf status [--hub URL] [--config PATH] [--machine NAME] [--user ID_OR_EMAIL] [--json]
-agf session show <session-id> [--config PATH] [--json]
-agf session stop <session-id> [--config PATH] [--json]
+agf session list [--config PATH] [--json]
+agf session show [session-id] [--config PATH] [--json]
+agf session stop [session-id] [--config PATH] [--json]
 ```
 
 `claude` 规范化为 `claude_code`。Fleet 参数必须写在第一个 `--` 前：
+
+`session list` 只列出本机、`launch_origin=agf` 的有效 manifest，不代表实时进程存活探测。
+`show`/`stop` 省略 ID 时显示编号菜单；选择后重新读取并核对会话所有权，取消不执行控制操作。
+该菜单不修改当前会话身份，停止操作仍通过原 Supervisor 精确进程所有权检查。
 
 | 参数 | 契约 |
 |---|---|
@@ -286,7 +319,7 @@ agf 的有效退出结果。只有最终无错误且退出码为 0 时 `ok=true`
 | managed 配置/项目准入失败 | 65 |
 | 不支持、无法启动或控制 | 69；如 `provider_executable_missing`、`native_session_unbound` |
 
-启动前错误使用 `{"ok":false,"error":"固定错误码"}`。`--json` 模式 stdout 只有最终
+默认错误显示中文原因和下一步操作；`--json` 的启动前错误使用 `{"ok":false,"error":"固定错误码"}`。该模式 stdout 只有最终
 JSON 结果，不混入 Agent 终端输出。回执不含原始 argv、凭据或原生文件路径。
 
 ## 原生身份、采集和网页续聊

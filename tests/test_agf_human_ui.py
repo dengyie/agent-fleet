@@ -1,0 +1,152 @@
+"""Human CLI behavior through actual command boundaries; no vendor calls."""
+import json
+
+import pytest
+
+from tools import agf, agf_agy, agf_auth, agf_ui
+from tests.test_agf_auth import auth_server, password_login, PASSWORD  # noqa: F401
+from tests.test_agf_multiuser import other_user
+from tests.test_agf_cli_contract import _session_fixture
+
+
+def test_bare_menu_cancel_never_starts_provider_or_auth(monkeypatch, capsys):
+    monkeypatch.setattr(agf.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr('builtins.input', lambda: 'q')
+    monkeypatch.setattr(agf, '_terminal', lambda: pytest.fail('menu cancellation started provider'))
+    monkeypatch.setattr(agf_auth, 'authenticated_client', lambda *a, **kw: pytest.fail('menu cancellation authenticated'))
+    assert agf.main([]) == 130
+    output = capsys.readouterr()
+    assert '[1]' in output.err and 'AGY' in output.err and '检查' in output.err
+    assert '{' not in output.out + output.err
+
+
+def test_bare_noninteractive_help_never_prompts(monkeypatch, capsys):
+    monkeypatch.setattr(agf.sys.stdin, 'isatty', lambda: False)
+    monkeypatch.setattr('builtins.input', lambda: pytest.fail('pipe prompted'))
+    assert agf.main([]) == 0
+    assert 'usage: agf' in capsys.readouterr().out
+
+
+def test_native_status_and_info_have_human_output_and_stable_json(monkeypatch, capsys):
+    from tools import agf_provider
+    monkeypatch.setattr(agf_provider, 'info', lambda _: {'ok': True, 'agent_family': 'codex',
+        'installed': True, 'version': '1.2.3'})
+    monkeypatch.setattr(agf_provider, 'status', lambda _: {'ok': False, 'command': 'status',
+        'agent_family': 'codex', 'auth_state': 'signed_out', 'provider_exit_code': 1})
+    assert agf.main(['codex', 'info']) == 0
+    output = capsys.readouterr().out
+    assert 'Codex' in output and '已安装' in output and '1.2.3' in output and '{' not in output
+    assert agf.main(['codex', 'status']) == 1
+    output = capsys.readouterr()
+    assert '未登录' in output.out + output.err and 'agf codex login' in output.out + output.err
+    assert '{' not in output.out + output.err
+    assert agf.main(['codex', 'status', '--json']) == 1
+    assert json.loads(capsys.readouterr().out)['auth_state'] == 'signed_out'
+
+
+def test_doctor_human_diagnosis_and_error_do_not_dump_config(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(agf, '_load_cfg', lambda _: (_ for _ in ()).throw(ValueError('SECRET')))
+    monkeypatch.setattr(agf, '_terminal', lambda: pytest.fail('doctor started terminal'))
+    assert agf.main(['doctor', '--config', str(tmp_path / 'missing')]) == 65
+    output = capsys.readouterr()
+    assert '本机检查' in output.out + output.err and '配置' in output.out + output.err
+    assert '{' not in output.out + output.err and 'SECRET' not in output.out + output.err
+    assert agf.main(['codex', '--unknown', 'SECRET']) == 64
+    output = capsys.readouterr()
+    assert '参数不正确' in output.err and 'agf --help' in output.err and 'SECRET' not in output.err
+
+
+def test_session_list_show_picker_preserve_foreign_manifest(monkeypatch, tmp_path, capsys):
+    sid, path, cfg = _session_fixture(tmp_path)
+    foreign = json.loads(path.read_text())
+    foreign['session_id'] = 'runner_0123456789abcdef_cli_ffffffffffffffff'
+    foreign['machine_id'] = 'other-machine'
+    (tmp_path / (foreign['session_id'] + '.json')).write_text(json.dumps(foreign), encoding='utf-8')
+    before = {p: p.read_bytes() for p in tmp_path.glob('*.json')}
+    monkeypatch.setattr(agf, '_load_cfg', lambda _: cfg)
+    assert agf.main(['session', 'list']) == 0
+    output = capsys.readouterr().out
+    assert '[1]' in output and 'Codex' in output and 'other-machine' not in output and '{' not in output
+    monkeypatch.setattr(agf.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr('builtins.input', lambda: '1')
+    assert agf.main(['session', 'show']) == 0
+    assert sid in capsys.readouterr().out
+    assert {p: p.read_bytes() for p in tmp_path.glob('*.json')} == before
+
+
+def test_fleet_saved_account_menu_switches_exact_identity_without_login(auth_server, monkeypatch, capsys):
+    import getpass
+    origin, app = auth_server
+    password_login(origin, monkeypatch, capsys)
+    other_user(app)
+    monkeypatch.setattr(getpass, 'getpass', lambda _: PASSWORD)
+    assert agf.main(['login', '--hub', origin, '--method', 'password',
+                     '--operator', 'other@example.test', '--json']) == 0
+    capsys.readouterr()
+    monkeypatch.setattr(agf.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr('builtins.input', lambda: '1')
+    monkeypatch.setattr(agf_auth.webbrowser, 'open', lambda *a, **kw: pytest.fail('switch opened browser'))
+    assert agf.main(['login', '--hub', origin, '--select']) == 0
+    output = capsys.readouterr()
+    assert '[1]' in output.err and 'cli@example.test' in output.out and '{' not in output.out
+    assert agf.main(['whoami', '--hub', origin, '--json']) == 0
+    assert json.loads(capsys.readouterr().out)['user']['email'] == 'cli@example.test'
+
+
+@pytest.mark.parametrize('choice', ['q', ''])
+def test_cancel_saved_account_menu_preserves_cached_identity(auth_server, monkeypatch, capsys, choice):
+    from tools.agf_auth_store import AuthStore
+    origin, _ = auth_server
+    password_login(origin, monkeypatch, capsys)
+    with AuthStore(origin).locked() as cache:
+        before = cache.read()
+    monkeypatch.setattr(agf.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr('builtins.input', lambda: choice)
+    assert agf.main(['login', '--hub', origin, '--select']) == 130
+    with AuthStore(origin).locked() as cache:
+        assert cache.read() == before
+    assert '已取消' in capsys.readouterr().err
+
+
+def test_noninteractive_session_choice_explains_required_input(monkeypatch, tmp_path, capsys):
+    _, _, cfg = _session_fixture(tmp_path)
+    monkeypatch.setattr(agf, '_load_cfg', lambda _: cfg)
+    monkeypatch.setattr(agf.sys.stdin, 'isatty', lambda: False)
+    assert agf.main(['session', 'show', '--json']) == 69
+    assert json.loads(capsys.readouterr().out)['error'] == 'interactive_input_required'
+
+
+def test_agy_human_receipt_and_events_never_dump_wire_json(capsys):
+    agf_agy._emit({'ok': True, 'task': {'task_id': 't-123456789abc', 'state': 'queued',
+        'machine': 'mac', 'project': 'test'}}, as_json=False)
+    agf_ui.event({'kind': 'assistant_message', 'payload': {'text': '完成\n测试通过\x1b[2J'}})
+    agf_ui.event({'kind': 'tool_call', 'payload': {'tool_name': 'Bash', 'arguments': 'SECRET'}})
+    agf_ui.event({'kind': 'unknown', 'payload': {'secret': 'SECRET'}})
+    output = capsys.readouterr()
+    assert '排队中' in output.out and '完成\n测试通过' in output.err and '执行工具：Bash' in output.err
+    assert '{' not in output.out + output.err and '\x1b' not in output.err and 'SECRET' not in output.err
+
+
+def test_human_errors_and_fleet_identity_escape_terminal_text(capsys):
+    agf_ui.display({'ok': True, 'user': {'name': '名字\u202e\x1b[2J', 'email': 'a@test', 'role': 'admin'},
+                    'hub': 'https://fleet.example.test'})
+    agf_ui.error('transport_unknown')
+    output = capsys.readouterr()
+    assert '\x1b' not in output.out and '\u202e' not in output.out
+    assert '--client-token' in output.err and '{' not in output.out + output.err
+
+
+def test_google_account_label_prioritizes_proven_email_and_keeps_name_as_remark(capsys):
+    row = {'name': '2', 'state': 'ready', 'enabled': True,
+           'google_identity': {'email': 'actual@example.test', 'source': 'native_login_log',
+                               'state': 'last_authenticated'}}
+    agf_agy._print_accounts([row], 'local', stream=agf.sys.stdout)
+    output = capsys.readouterr().out
+    assert '[1] actual@example.test（上次 Google 认证）' in output
+    assert '名称：2' in output and '可用' in output
+    for identity in [None, {'email': 'forged@example.test'},
+                     {'email': 'secret\x1b[2J@example.test', 'source': 'native_login_log',
+                      'state': 'last_authenticated'}]:
+        row['google_identity'] = identity
+        label = agf_ui.google_account_label(row)
+        assert label.startswith('Google 身份未确认') and '\x1b' not in label

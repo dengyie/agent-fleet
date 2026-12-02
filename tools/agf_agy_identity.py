@@ -1,0 +1,136 @@
+"""Best-effort local Google email proof, scoped to one successful native flow.
+
+The public Hub directory has labels, not Google identities. Never infer email
+from a label, scrape arbitrary logs, open credential files, or use another
+node/user/profile. Missing proof is unknown, not a reason to start OAuth.
+"""
+from __future__ import annotations
+
+import hashlib
+import itertools
+import json
+import math
+import os
+from pathlib import Path
+import re
+import stat
+
+from fleet_core.provider_accounts import account_id
+
+_EMAIL = r'[A-Za-z0-9_.+-]{1,64}@[A-Za-z0-9.-]{1,189}\.[A-Za-z]{2,24}'
+_SUCCESS = re.compile(r'\bconsumerOAuth: authenticated successfully as\s+(' + _EMAIL + r')(?=\s|$)')
+
+
+def _read(path, limit, *, private=False):
+    """Only bounded, regular, owned files; never follow the final symlink."""
+    if path.is_symlink():
+        raise ValueError()
+    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_size > limit
+                or os.name != 'nt' and (info.st_uid != os.getuid() or private and info.st_mode & 0o077)):
+            raise ValueError()
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError()
+    return raw, info
+
+
+def _json(path):
+    raw, _ = _read(path, 16384, private=True)
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        raise ValueError()
+    return value
+
+
+def _local_root(config_path, origin, machine):
+    from tools.agf import DEFAULT_CONFIG_PATH
+    import yaml
+    raw, _ = _read((config_path or DEFAULT_CONFIG_PATH).expanduser(), 65536)
+    try:
+        cfg = yaml.safe_load(raw)
+    except yaml.YAMLError:
+        raise ValueError() from None
+    if (not isinstance(cfg, dict) or cfg.get('machine') != machine
+            or not isinstance(cfg.get('hub'), str) or cfg['hub'].rstrip('/') != origin):
+        raise ValueError()
+    supervisor = cfg.get('supervisor')
+    if not isinstance(supervisor, dict) or supervisor.get('enabled') is not True:
+        raise ValueError()
+    directory = supervisor.get('manifest_dir')
+    if not isinstance(directory, str) or not directory:
+        raise ValueError()
+    root = Path(directory).expanduser() / 'provider-accounts'
+    if not root.is_absolute() or root.is_symlink():
+        raise ValueError()
+    return root
+
+
+def _identity(root, row, owner_id):
+    identifier = account_id(row.get('account_id'))
+    directory = root / hashlib.sha256(identifier.encode('ascii')).hexdigest()
+    logs = directory / 'profile' / 'antigravity-acp' / 'log'
+    for path in (root, directory, directory / 'profile', logs.parent, logs):
+        if path.is_symlink() or not path.is_dir():
+            raise ValueError()
+        info = path.stat()
+        if os.name != 'nt' and (info.st_uid != os.getuid() or path in (root, directory) and info.st_mode & 0o077):
+            raise ValueError()
+    state, operation = _json(directory / 'state.json'), _json(directory / 'operation.json')
+    owner = hashlib.sha256(owner_id.encode('utf-8')).hexdigest()
+    revision = row.get('revision')
+    if (type(revision) is not int or revision < 1 or state.get('schema') != 1
+            or state.get('account_id') != identifier or operation.get('account_id') != identifier
+            or state.get('owner_digest') != owner or operation.get('owner_digest') != owner
+            or state.get('revision') != revision or state.get('last_revision') != revision
+            or operation.get('revision') != revision or state.get('logged_in') is not True
+            or row.get('state') != 'ready' or state.get('state') != 'ready'
+            or operation.get('operation') not in {'login', 'submit_login'}
+            or state.get('last_operation') != operation['operation']
+            or not row.get('login_command_id')
+            or row['login_command_id'] != operation.get('login_command_id', operation.get('command_id'))):
+        raise ValueError()
+    pid, expires = operation.get('pid'), operation.get('expires_at')
+    if (type(pid) is not int or pid <= 0 or type(expires) not in (int, float)
+            or not math.isfinite(expires) or expires <= 300):
+        raise ValueError()
+    # The persisted signed flow supplies PID/deadline. Match its login log,
+    # never "the latest" file or a process from a different account/generation.
+    emails = set()
+    paths = list(itertools.islice(logs.glob(f'acp-login-*-{pid}.log'), 17))
+    if len(paths) > 16:
+        raise ValueError()
+    for path in paths:
+        if not re.fullmatch(r'acp-login-\d{8}_\d{6}-' + str(pid) + r'\.log', path.name):
+            continue
+        raw, info = _read(path, 1 << 20)
+        if not expires - 300 <= info.st_mtime <= expires:
+            continue
+        emails.update(_SUCCESS.findall(raw.decode('utf-8', 'strict')))
+    if len(emails) != 1:
+        raise ValueError()
+    # Re-read after IO so a concurrent login/logout cannot lend its predecessor's
+    # identity to the new revision. This command never writes a cache or state.
+    if _json(directory / 'state.json') != state or _json(directory / 'operation.json') != operation:
+        raise ValueError()
+    return {'email': emails.pop(), 'source': 'native_login_log', 'state': 'last_authenticated'}
+
+
+def enrich(rows, *, config_path, origin, machine, owner_id):
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError()
+    result = [{key: value for key, value in row.items() if key != 'google_identity'} for row in rows]
+    try:
+        root = _local_root(config_path, origin, machine)
+    except (OSError, ValueError, TypeError, RecursionError):
+        return result
+    for row in result:
+        if row.get('machine') != machine or row.get('state') != 'ready':
+            continue
+        try:
+            row['google_identity'] = _identity(root, row, owner_id)
+        except (OSError, ValueError, TypeError, RecursionError):
+            continue
+    return result

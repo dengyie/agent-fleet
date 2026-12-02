@@ -48,6 +48,7 @@ _ERROR_CODES = frozenset({
     'terminal_foreground_required', 'invalid_terminal_size', 'native_binding_conflict',
     'invalid_provider_profile', 'provider_executable_missing', 'provider_login_failed',
     'provider_auth_unsupported', 'provider_status_timeout',
+    'interactive_input_required',
 })
 
 
@@ -98,11 +99,11 @@ class _Parser(argparse.ArgumentParser):
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = _Parser(prog='agf', description='Agent Fleet local Agent launcher')
+    parser = _Parser(prog='agf', description='Agent Fleet 本机 CLI；直接运行 agf 打开操作菜单')
     sub = parser.add_subparsers(dest='command', required=True)
     for name, family in [('run', None), *_ALIASES.items()]:
-        command = sub.add_parser(name, help='launch a registered local Agent',
-                                 epilog='Put provider arguments after --.')
+        command = sub.add_parser(name, help='启动 Agent；查看信息或管理登录',
+                                 epilog='Agent 参数或 AGY 任务内容放在 -- 后。')
         if family is None:
             command.add_argument('family')
         else:
@@ -111,7 +112,7 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument('--mode', choices=('managed', 'local-only'))
         command.add_argument('--project')
         command.add_argument('--session-id')
-        command.add_argument('--json', action='store_true')
+        command.add_argument('--json', action='store_true', help='输出 JSON，便于脚本处理')
         command.add_argument('--no-capture', action='store_true')
         command.add_argument('action', nargs='?', choices=('use', 'login', 'status', 'info', 'accounts', 'cancel-login'))
         command.add_argument('--profile', help='Agy 独立账号名称；省略时交互选择')
@@ -132,6 +133,7 @@ def build_parser() -> argparse.ArgumentParser:
             auth.add_argument('--all', action='store_true', help='退出本 Hub 所有已保存的 CLI 账号')
         if action == 'login':
             auth.add_argument('--add', action='store_true', help='添加另一个 Fleet 账号，保留已有登录')
+            auth.add_argument('--select', action='store_true', help='按编号切换已保存的 Fleet 账号')
             auth.add_argument('--user', help='切换到本机已保存的账号邮箱或 ID')
             auth.add_argument('--method', choices=('browser', 'password'), default='browser', help='默认使用浏览器授权')
             auth.add_argument('--operator', help='密码登录时的 Fleet 用户名或邮箱')
@@ -142,14 +144,15 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument('--machine', help='目标节点；默认读取 runner.yaml 的 machine')
     status.add_argument('--user', help='查看本机已保存的 Fleet 账号（邮箱或 ID），不切换登录')
     status.add_argument('--json', action='store_true')
-    doctor = sub.add_parser('doctor', help='read-only readiness checks without starting an Agent')
+    doctor = sub.add_parser('doctor', help='检查本机配置和就绪情况')
     doctor.add_argument('--config', type=Path, default=DEFAULT_CONFIG_PATH)
     doctor.add_argument('--json', action='store_true')
-    session = sub.add_parser('session', help='inspect or stop an owned local agf session')
+    session = sub.add_parser('session', help='列出、查看或停止本机 agf 会话')
     session_sub = session.add_subparsers(dest='session_command', required=True)
-    for action in ('show', 'stop'):
+    for action in ('list', 'show', 'stop'):
         command = session_sub.add_parser(action)
-        command.add_argument('session_id')
+        if action != 'list':
+            command.add_argument('session_id', nargs='?', help='省略时按编号选择会话')
         command.add_argument('--config', type=Path, default=DEFAULT_CONFIG_PATH)
         command.add_argument('--json', action='store_true')
     return parser
@@ -169,10 +172,9 @@ def _emit(payload: dict, *, as_json: bool, stream=None) -> None:
     output = stream or (sys.stdout if as_json or payload.get('ok') else sys.stderr)
     if as_json:
         print(json.dumps(payload, ensure_ascii=False, sort_keys=True), file=output, flush=True)
-    elif payload.get('ok') or payload.get('command') in {'doctor', 'status'}:
-        print('agf: ' + json.dumps(payload, ensure_ascii=False, sort_keys=True), file=output, flush=True)
     else:
-        print('agf: ' + payload.get('error', 'launch_failed'), file=output, flush=True)
+        from tools.agf_ui import display
+        display(payload, stream=output)
 
 
 def _terminal():
@@ -247,7 +249,7 @@ def _run_launch(ns: argparse.Namespace) -> int:
             terminal.on_output = cap.emit_terminal
             return cap
     def on_started(receipt):
-        _emit(_receipt_payload(receipt, project), as_json=True, stream=sys.stderr)
+        _emit(_receipt_payload(receipt, project), as_json=ns.json, stream=sys.stderr)
     receipt = launch(request, cfg=cfg, terminal=terminal, supervisor=supervisor,
                      capture=capture_factory, on_started=on_started)
     _emit(_receipt_payload(receipt, project), as_json=ns.json)
@@ -295,7 +297,9 @@ def _validate_session_id(value: str) -> None:
 
 def _session(ns) -> int:
     from tools.supervisor.model import ManagedSessionManifest
-    _validate_session_id(ns.session_id)
+    from tools import agf_ui as ui
+    if ns.session_command != 'list' and ns.session_id is not None:
+        _validate_session_id(ns.session_id)
     try:
         cfg = _load_cfg(ns.config.expanduser())
         if not cfg.managed_enabled:
@@ -303,8 +307,50 @@ def _session(ns) -> int:
     except Exception:  # noqa: BLE001 - Keep configuration failures redacted at the CLI boundary.
         raise CliError('managed_config_unavailable', EXIT_CONFIG) from None
     root = Path(cfg.supervisor_manifest_dir)
+    if ns.session_command == 'list' or ns.session_id is None:
+        rows = []
+        # Only owned AGF manifests may enter a menu. Selected actions re-read
+        # and validate the original file before crossing Supervisor authority.
+        for path in sorted(root.glob('runner_*cli_*.json')):
+            if len(rows) >= 200:
+                break
+            try:
+                if path.is_symlink():
+                    continue
+                with path.open('rb') as source:
+                    raw = source.read(32769)
+                if len(raw) > 32768:
+                    continue
+                item = ManagedSessionManifest.from_json(raw.decode('utf-8'))
+                _validate_session_id(item.session_id)
+                if (path.stem != item.session_id or item.machine_id != cfg.machine
+                        or item.capability_manifest.get('launch_origin') != 'agf'):
+                    continue
+                rows.append({'session_id': item.session_id, 'agent': item.agent, 'state': item.state})
+            except (OSError, ValueError, TypeError):
+                continue
+        labels = [ui.NAMES.get(row['agent'], row['agent']) + ' · ' + ui.state(row['state']) +
+                  ' · ' + row['session_id'] for row in rows]
+        if ns.session_command == 'list':
+            if ns.json:
+                _emit({'ok': True, 'sessions': rows}, as_json=True)
+            else:
+                print('本机 AGF 会话')
+                for index, label in enumerate(labels, 1):
+                    print(f'  [{index}] {ui.text(label)}')
+                print('  运行 agf session show 查看，或 agf session stop 选择要停止的会话。'
+                      if rows else '  尚未发现本机 AGF 会话。')
+            return 0
+        if not rows:
+            raise CliError('unknown_session', EXIT_UNAVAILABLE)
+        if not sys.stdin.isatty():
+            raise CliError('interactive_input_required', EXIT_UNAVAILABLE)
+        selected = ui.choose(labels, title='本机 AGF 会话', prompt='请选择会话编号')
+        ns.session_id = rows[selected]['session_id']
     path = root / (ns.session_id + '.json')
     try:
+        if path.is_symlink():
+            raise ValueError()
         with path.open('rb') as source:
             raw = source.read(32769)
         if len(raw) > 32768:
@@ -408,6 +454,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     as_json = '--json' in (raw[:raw.index('--')] if '--' in raw else raw)
     try:
+        from tools import agf_ui as ui
+        if not raw:
+            if not sys.stdin.isatty():
+                build_parser().print_help()
+                return 0
+            choices = [('使用 AGY（选择账号并输入任务）', ['agy']),
+                       ('使用 Claude Code', ['claude']), ('使用 Codex', ['codex']),
+                       ('查看登录、客户端和节点状态', ['status']),
+                       ('Fleet 登录', ['login']), ('切换 Fleet 账号', ['login', '--select']),
+                       ('查看 AGY 账号', ['agy', 'accounts']), ('查看本机会话', ['session', 'list']),
+                       ('检查本机配置', ['doctor'])]
+            selected = ui.choose([label for label, _ in choices], title='AGF 操作菜单')
+            raw = choices[selected][1]
         ns = build_parser().parse_args(raw)
         if ns.command in {'login', 'logout', 'whoami'}:
             from tools.agf_auth import run
@@ -425,6 +484,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except SystemExit as exc:
         return int(exc.code)
     except KeyboardInterrupt:
+        return 130
+    except ui.SelectionCancelled:
+        ui.error('selection_cancelled')
         return 130
     except Exception as exc:  # noqa: BLE001 - Last CLI boundary always emits a fixed error code.
         raw_code = getattr(exc, 'code', None)
