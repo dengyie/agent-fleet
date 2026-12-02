@@ -38,3 +38,16 @@
 - [x] Add a failing CI contract check, then move TEMP/TMP and pytest basetemp to a unique LOCALAPPDATA directory after explicitly validating its volume is NTFS. Keep evidence artifacts under the normal runner directory.
 - [x] Retest exposed that the now-valid NTFS run exceeds the former 15-minute Windows job limit (cancelled at 14m after the test step started); extend the job to 45 minutes and add a contract guard against shortening it below that limit.
 - [ ] Verify the final candidate on all three CI platforms after both Windows CI corrections.
+
+## Native default account follow-up
+
+**Goal:** Make the existing native AGY login visible and explicitly selectable alongside Fleet profiles, without importing credentials. Read historical email only from the bounded known native authentication log and keep login state unknown. Real inspected JSON configuration contains no email.
+
+**Architecture:** Keep the JSON `accounts` array reserved for Hub-owned profiles. Add separate bounded `native_default` discovery metadata only when the configured local Hub/machine match the target. Human lists and task menus show this as option `0`, preserving profile numbers. Selecting it or passing `--native-default` submits the existing task API without `provider_account_id`; task recovery must verify that field remains absent/null. Preserve the default adapter environment and native home/keyring.
+
+**Files:** `tools/agf.py` owns the explicit flag and provider boundary; `tools/agf_agy.py` owns scoped discovery, list/menu rendering and default-task submission. Extend `tests/test_agf_agy.py` with actual HTTP/SQLite tests and retain existing account/adapter/worker regressions. Update the CLI/provider contracts in place.
+
+- [x] Add failing checks for local native discovery with unchanged profile JSON, explicit/default menu task binding, remote Hub/machine isolation, native-only directories, cancellation before writes and rejection of conflicting selectors.
+- [x] Implement bounded local discovery and option `0`; use `None` internally for the explicitly chosen native default, never a fabricated `pa_...` record. Reject a returned task bound to a Fleet profile when native default was requested.
+- [x] Verify credentials are not read or modified, no OAuth/model calls during acceptance, and existing explicit profile behavior remains stable. Historical native email adds nine failing-then-passing checks. Combined focused regression: 394 passed, 2 platform skips (180 native/menu/identity checks plus 214 unchanged auth/account/worker checks); full-source Ruff, Python 3.10 syntax, diff and UTF-8/no-BOM checks passed. Real local native email/menu/JSON/option-0 then task-input cancellation passed with HTTP writes blocked and unchanged Fleet auth cache. Real AGY cli.log is a relative log/cli-YYYYMMDD_HHMMSS.log symlink; a failing rotation regression justified allowing only that same-namespace one-hop link, with ownership, size, target and concurrent-replacement checks.
+- [ ] Rebase latest public main, publish a PR, complete platform CI and the existing deployment workflow. Update the signed local client and verify installed list/menu/JSON/cancellation with HTTP writes blocked; retain rollback.

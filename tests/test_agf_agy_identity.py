@@ -115,3 +115,70 @@ def test_malformed_directory_is_rejected(local_account, rows):
     _, kwargs, _, _ = local_account
     with pytest.raises(ValueError):
         identity.enrich(rows, **kwargs)
+
+
+@pytest.mark.parametrize('symlink', [False, pytest.param(True,
+    marks=pytest.mark.skipif(os.name == 'nt', reason='POSIX symlink fixture'))])
+def test_default_log_identity_is_only_historical_email(tmp_path, symlink):
+    directory = tmp_path / 'antigravity-cli'
+    logs = directory / 'log'
+    logs.mkdir(parents=True)
+    log = logs / 'cli-20261127_182721.log'
+    log.write_text('I1127 18:27:22.084609     322 server_oauth.go:226] '
+                   'OAuth: authenticated successfully as native@example.test\n'
+                   'SECRET_REFRESH_TOKEN_MUST_NOT_ESCAPE\n', encoding='utf-8')
+    before = log.read_bytes()
+    if symlink:
+        (directory / 'cli.log').symlink_to('log/' + log.name)
+    else:
+        log.rename(directory / 'cli.log')
+        log = directory / 'cli.log'
+    result = identity.native_default(tmp_path)
+    assert result == {'email': 'native@example.test', 'source': 'native_login_log',
+                      'state': 'last_authenticated'}
+    assert log.read_bytes() == before and 'SECRET' not in json.dumps(result)
+
+
+@pytest.mark.parametrize('content', [
+    'account: forged@example.test\n',
+    'prompt says OAuth: authenticated successfully as forged@example.test\n',
+    'I1127 18:27:22.084609 322 server_oauth.go:226] OAuth: authenticated successfully as a@example.test\n'
+    'I1127 18:28:22.084609 322 server_oauth.go:226] OAuth: authenticated successfully as b@example.test\n',
+    'x' * 1_048_577, '\udcff',
+], ids=['missing', 'prompt', 'ambiguous', 'oversized', 'encoding'])
+def test_default_identity_missing_ambiguous_invalid_or_oversized_is_unknown(tmp_path, content):
+    directory = tmp_path / 'antigravity-cli'
+    logs = directory / 'log'
+    logs.mkdir(parents=True)
+    log = logs / 'cli-20261127_182721.log'
+    log.write_bytes(content.encode('utf-8', 'surrogateescape'))
+    log.rename(directory / 'cli.log')
+    assert identity.native_default(tmp_path) is None
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX symlink fixture')
+def test_default_identity_rejects_escaping_symlink(tmp_path):
+    directory = tmp_path / 'antigravity-cli'
+    logs = directory / 'log'
+    logs.mkdir(parents=True)
+    log = logs / 'cli-20261127_182721.log'
+    log.write_text('I1127 18:27:22.084609 322 server_oauth.go:226] '
+                   'OAuth: authenticated successfully as other@example.test\n', encoding='utf-8')
+    outside = tmp_path / 'outside.log'
+    log.rename(outside)
+    (directory / 'cli.log').symlink_to(outside)
+    assert identity.native_default(tmp_path) is None
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX symlink fixture')
+def test_default_identity_rejects_symlink_chain(tmp_path):
+    directory = tmp_path / 'antigravity-cli'
+    logs = directory / 'log'
+    logs.mkdir(parents=True)
+    target = logs / 'cli-20261127_182721.log'
+    target.write_text('I1127 18:27:22.084609 322 server_oauth.go:226] '
+                      'OAuth: authenticated successfully as native@example.test\n', encoding='utf-8')
+    indirect = logs / 'other.log'
+    indirect.symlink_to(target)
+    (directory / 'cli.log').symlink_to('log/other.log')
+    assert identity.native_default(tmp_path) is None

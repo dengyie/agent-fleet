@@ -264,7 +264,9 @@ def display(value):
             if account['state'] == 'available' and not account['accounts']:
                 print('      尚未创建受管账号')
             if account.get('native_default', {}).get('discovered') is True:
-                print('   AGY 本机默认账号: 已发现原生目录，登录态未核验（与受管账号独立）')
+                print('   AGY 本机默认账号: '
+                      + ui.google_identity_label(account['native_default'].get('google_identity'))
+                      + ' · 登录态未核验（与受管账号独立）')
         else:
             label = _LABELS.get(account['login_state'], '未能确认')
             identity = account.get('email') or account.get('authMethod')

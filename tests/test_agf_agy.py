@@ -546,3 +546,130 @@ def test_explicit_unready_account_does_not_prompt_or_submit_task(live, monkeypat
     output = capsys.readouterr()
     assert json.loads(output.out)['error'] == 'provider_account_not_ready'
     assert all(method == 'GET' for method, _, _ in live[3][before:])
+
+
+def native_default_config(live, tmp_path, monkeypatch):
+    config = tmp_path / 'runner.yaml'
+    config.write_text(json.dumps({'hub': live[0], 'machine': 'fixture-mac'}), encoding='utf-8')
+    home = tmp_path / '.gemini'
+    (home / 'antigravity-cli').mkdir(parents=True)
+    monkeypatch.setenv('GEMINI_HOME', str(home))
+    return config
+
+
+def test_native_default_directory_is_visible_separate_from_hub_profiles(live, tmp_path, monkeypatch, capsys):
+    ready_profiles(live, monkeypatch, capsys, 'work')
+    config = native_default_config(live, tmp_path, monkeypatch)
+    marker = tmp_path / '.gemini/antigravity-cli/credentials.json'
+    marker.write_text('DO_NOT_OPEN_OR_IMPORT', encoding='utf-8')
+    before = len(live[3]), len(live[4]), marker.read_bytes()
+    assert invoke(live, monkeypatch, 'accounts', '--config', str(config)) == 0
+    data = last_output(capsys)
+    assert len(data['accounts']) == 1 and data['accounts'][0]['name'] == 'work'
+    assert data['native_default']['discovered'] is True
+    assert data['native_default']['state'] == 'unknown'
+    assert 'email' not in data['native_default'] and 'account_id' not in data['native_default']
+    assert agf.main(['agy', 'accounts', '--hub', live[0], '--machine', 'fixture-mac',
+                     '--config', str(config)]) == 0
+    out = capsys.readouterr().out
+    assert '[0] 本机原生默认账号' in out and '登录态未核验' in out
+    assert 'Fleet 独立账号' in out and '[1]' in out
+    assert 'DO_NOT_OPEN_OR_IMPORT' not in out + json.dumps(data)
+    assert marker.read_bytes() == before[2] and len(live[4]) == before[1]
+    assert all(method == 'GET' for method, _, _ in live[3][before[0]:])
+
+
+@pytest.mark.parametrize('mismatch', ['hub', 'machine'])
+def test_native_default_discovery_never_labels_another_target(live, tmp_path, monkeypatch, capsys, mismatch):
+    config = native_default_config(live, tmp_path, monkeypatch)
+    value = json.loads(config.read_text())
+    value[mismatch] = 'https://elsewhere.example.test' if mismatch == 'hub' else 'other-node'
+    config.write_text(json.dumps(value), encoding='utf-8')
+    assert invoke(live, monkeypatch, 'accounts', '--config', str(config)) == 0
+    assert 'native_default' not in last_output(capsys)
+    assert agf.main(['agy', 'accounts', '--hub', live[0], '--machine', 'fixture-mac',
+                     '--config', str(config)]) == 0
+    assert '[0]' not in capsys.readouterr().out
+
+
+def test_native_default_displays_email_from_native_success_log(live, tmp_path, monkeypatch, capsys):
+    config = native_default_config(live, tmp_path, monkeypatch)
+    log = tmp_path / '.gemini/antigravity-cli/cli.log'
+    log.write_text('I1127 18:27:22.084609 322 server_oauth.go:226] '
+                   'OAuth: authenticated successfully as native@example.test\n', encoding='utf-8')
+    assert invoke(live, monkeypatch, 'accounts', '--config', str(config)) == 0
+    value = last_output(capsys)
+    assert value['native_default']['google_identity']['email'] == 'native@example.test'
+    assert value['native_default']['state'] == 'unknown'
+    assert agf.main(['agy', 'accounts', '--hub', live[0], '--machine', 'fixture-mac',
+                     '--config', str(config)]) == 0
+    output = capsys.readouterr().out
+    assert '[0] 本机原生默认账号' in output and 'native@example.test（上次 Google 认证）' in output
+    assert '登录态未核验' in output
+
+
+@pytest.mark.parametrize('managed', [False, True])
+def test_picker_native_zero_submits_default_without_creating_profile(live, tmp_path, monkeypatch, capsys, managed):
+    if managed:
+        ready_profiles(live, monkeypatch, capsys, 'only-profile')
+    config = native_default_config(live, tmp_path, monkeypatch)
+    before = len(live[3]), len(live[4])
+    monkeypatch.setattr(agf_agy.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr('builtins.input', lambda: '0')
+    assert task_picker(live, monkeypatch, '--config', str(config)) == 0
+    output = capsys.readouterr()
+    assert '[0] 本机原生默认账号' in output.err
+    assert 'provider_account_id' not in json.loads(output.out)['task']
+    posts = [body for method, path, body in live[3][before[0]:] if method == 'POST' and path == '/api/tasks']
+    assert len(posts) == 1 and 'provider_account_id' not in posts[0]
+    assert len(live[4]) == before[1]
+
+
+def test_native_default_explicit_flag_and_lost_receipt_recover_same_task(live, monkeypatch, capsys):
+    original = accounts.ProviderAccountClient.request
+    accepted = []
+    def lose(self, path, body=None, **kwargs):
+        value = original(self, path, body, **kwargs)
+        if path == '/api/tasks' and body and not accepted:
+            accepted.append(value['task']['task_id'])
+            raise accounts.AccountCliError('transport_unknown')
+        return value
+    monkeypatch.setattr(accounts.ProviderAccountClient, 'request', lose)
+    monkeypatch.setattr('builtins.input', lambda: pytest.fail('explicit default prompted'))
+    args = ('--native-default', '--client-token', 'native-recovery')
+    assert task_picker(live, monkeypatch, *args) == 1
+    assert last_output(capsys)['error'] == 'transport_unknown'
+    assert task_picker(live, monkeypatch, *args) == 0
+    task = last_output(capsys)['task']
+    assert task['task_id'] == accepted[0] and 'provider_account_id' not in task
+    assert live[4] == []
+
+
+@pytest.mark.parametrize('choice', ['q', ''])
+def test_native_only_picker_cancellation_does_not_write(live, tmp_path, monkeypatch, capsys, choice):
+    config = native_default_config(live, tmp_path, monkeypatch)
+    monkeypatch.setattr(agf_agy.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr('builtins.input', lambda: choice)
+    before = len(live[3])
+    assert task_picker(live, monkeypatch, '--config', str(config)) == 130
+    assert '[0] 本机原生默认账号' in capsys.readouterr().err
+    assert all(method == 'GET' for method, _, _ in live[3][before:])
+
+
+@pytest.mark.parametrize('argv', [
+    ['agy', '--native-default', '--profile', 'work'],
+    ['agy', '--native-default', '--account', 'pa_' + 'a' * 32],
+    ['agy', 'login', '--native-default'], ['agy', 'accounts', '--native-default'],
+    ['codex', '--native-default'], ['claude', 'status', '--native-default'],
+    ['agy', 'info', '--native-default'],
+])
+def test_native_default_selector_rejects_conflicts_before_io(monkeypatch, argv):
+    monkeypatch.setattr(accounts.ProviderAccountClient, 'request', lambda *a, **kw: pytest.fail('invalid selector reached HTTP'))
+    assert agf.main(argv) in {1, 64}
+
+
+def test_native_default_task_receipt_rejects_profile_substitution():
+    value = {'task': {'task_id': 't-' + 'a' * 12, 'machine': 'mac', 'agent_type': 'agy',
+                      'provider_account_id': 'pa_' + 'b' * 32}}
+    with pytest.raises(accounts.AccountCliError, match='invalid_response'):
+        agf_agy._check_task(value, 'mac', None)
