@@ -45,12 +45,18 @@ ACP framing, capture, spool quota, and upload retry.
 
 Session ingest batches coalesce session metadata and stream cursor writes. Raw
 transcript bytes are maintained by SQLite triggers and a per-session counter,
-so each event does not scan the full raw table. Exact/structured quota failures
-remain explicit; best-effort overflow emits a capture-gap marker. The default
-per-session encrypted raw ceiling is 320 MiB with the existing 14-day raw
-retention. This adopts the already-running production quota hotfix; it is
-finite headroom, not a solution for arbitrarily long sessions. No schema, raw
-accounting, purge or ACK behavior changes with this reconciliation.
+so each event does not scan the full raw table. The encrypted raw ceiling is
+320 MiB per session. When that optional raw budget is exhausted, the repository
+still commits the redacted event and returns `raw_quota_exceeded` with
+`raw_written=false`. Only persisted redacted sequences advance the contiguous
+ACK; genuine missing sequences still wait for their missing event. This
+reconciles the production hotfix without growing raw storage past its cap.
+The raw retention default remains 14 days. The already-running pressure valve
+uses the two-day window when filesystem free space is below 4 GiB or SQLite
+reusable space is below 512 MiB, and purges at most 200 batches of 1,000 raw
+rows per cycle. It never deletes redacted events. This policy is reconciled
+byte-for-byte from production; it is not a substitute for provisioning full
+deployment snapshot capacity.
 
 Supervisor audit rows are capped by the existing repository cap. Terminal
 manifests, closed runner captures, encrypted spool segments, and raw transcript
@@ -104,13 +110,17 @@ until a full snapshot and recovery plan can be exercised with enough capacity.
 No production data, rollback snapshots, receiver policy, or storage dependency
 checks are removed to release the independent directory/capture optimizations.
 
-A production read-only comparison found one out-of-band source difference:
-`DEFAULT_MAX_RAW_BYTES` was already 320 MiB while GitHub still carried 256 MiB.
-The release adopts the exact live source line, including its comment, so all
-protected transcript storage files match the running production bytes. A
-regression models an accounted history above 256 MiB, accepts a small event
-up to the 320 MiB boundary, and rejects an over-budget event without persisting
-raw or redacted rows. This does not release the deferred audit/policy reads.
+A second production read-only comparison found additional out-of-band fixes
+in `transcript_repository.py` and `bootstrap.py`, beyond the original 320 MiB
+quota line. This release adopts their complete live bytes, including the
+redacted-event ACK behavior and bounded raw-pressure retention worker. It also
+removes the application service's old special case that treated a persisted
+sequence gap accompanied by raw overflow as an unstored event. Regressions
+cover raw-byte caps, persisted ordered/late events, duplicate replay, pressure
+retention bounds and purge failure propagation. All nine protected storage
+dependencies must still match live production before the receiver accepts a
+release without a full transcript snapshot. This does not release the deferred
+audit/policy reads or relax receiver policy.
 
 ## Verification entry points
 

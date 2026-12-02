@@ -15,8 +15,7 @@ Coverage (from the Task 5 brief):
   key cannot read raw; a wrong key cannot decrypt);
 - retention purges only eligible RAW rows (never redacted rows, never
   ineligible raw rows) and audits the purge WITHOUT deleted content;
-- raw-quota overflow signals an explicit capture-gap (best-effort) or a
-  bounded rejection (exact/structured) -- never a silent drop;
+- raw-quota overflow preserves the redacted stream and reports omitted raw;
 - a malformed record is rejected per-event and never poisons later records;
 - a raw-storage write failure is isolated: the redacted stream stays
   available and legacy observation repository calls remain successful;
@@ -314,23 +313,27 @@ class TranscriptRetentionAndQuotaTests(unittest.TestCase):
         self.assertNotIn("supersecret_value_42",
                          purge[0].get("detail") or "")
 
-    def test_quota_best_effort_overflow_signals_gap(self):
+    def test_quota_best_effort_overflow_preserves_redacted_event(self):
         repo = TranscriptRepository(
             self.tmp / "quota.db", key=_key(), max_raw_bytes=200)
         repo.init()
         result = repo.ingest(_event(seq=1, quality="best_effort",
                                     text="y" * 4096, event_id="evt_q_b"))
-        self.assertEqual(result.status, "gap")
+        self.assertEqual(result.status, "accepted")
         self.assertEqual(result.reason, "raw_quota_exceeded")
+        self.assertFalse(result.raw_written)
+        self.assertEqual(len(repo.read_redacted("sess_t5_tr1")), 1)
 
-    def test_quota_exact_overflow_is_rejected_not_dropped(self):
+    def test_quota_exact_overflow_preserves_redacted_event(self):
         repo = TranscriptRepository(
             self.tmp / "quota2.db", key=_key(), max_raw_bytes=200)
         repo.init()
         result = repo.ingest(_event(seq=1, quality="exact",
                                     text="y" * 4096, event_id="evt_q_x"))
-        self.assertEqual(result.status, "rejected")
+        self.assertEqual(result.status, "accepted")
         self.assertEqual(result.reason, "raw_quota_exceeded")
+        self.assertFalse(result.raw_written)
+        self.assertEqual(len(repo.read_redacted("sess_t5_tr1")), 1)
 
     def test_concurrent_raw_ingest_cannot_exceed_session_quota(self):
         probe_db = self.tmp / "probe.db"

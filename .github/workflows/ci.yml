@@ -104,7 +104,7 @@ jobs:
   # regression is explicitly skipped here and executed by the Linux job.
   launch-policy-windows:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -123,6 +123,8 @@ jobs:
           $testRoot = Join-Path $env:LOCALAPPDATA "Temp\fleet-tests"
           New-Item -ItemType Directory -Path $testRoot -Force | Out-Null
           "FLEET_TEST_BASETEMP=$testRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TEMP=$testRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TMP=$testRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           $env:FLEET_TEST_BASETEMP = $testRoot
           $drive = [System.IO.Path]::GetPathRoot($testRoot).Substring(0, 1)
           Get-Volume -DriveLetter $drive | Select-Object DriveLetter, FileSystem, FileSystemLabel, HealthStatus | Format-List

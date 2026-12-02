@@ -91,3 +91,20 @@ def test_linux_ci_provisions_workflow_isolation_before_the_full_gate():
     assert "sudo apt-get install --no-install-recommends -y bubblewrap libseccomp2" in setup
     # The preserved Linux full gate already takes ~28 minutes before setup.
     assert 45 <= job["timeout-minutes"] <= 60
+
+
+def test_windows_ci_validates_private_volume_for_all_temporary_files():
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    job = workflow["jobs"]["launch-policy-windows"]
+    steps = job["steps"]
+    suite_index = next(i for i, s in enumerate(steps)
+                       if s.get("name") == "Run Windows process and workspace tests")
+    preflight = next(s for s in steps[:suite_index]
+                     if s.get("name") == "Prepare and validate Windows test temp directory")
+    setup = preflight["run"]
+    assert "$env:LOCALAPPDATA" in setup and "root_handle(path)" in setup
+    assert '"TEMP=$testRoot"' in setup and '"TMP=$testRoot"' in setup
+    assert not preflight.get("continue-on-error")
+    assert '--basetemp="$env:FLEET_TEST_BASETEMP"' in steps[suite_index]["run"]
+    # The now-running native storage tests exceeded the previous 15m job limit.
+    assert 45 <= job["timeout-minutes"] <= 60
