@@ -21,7 +21,7 @@ export function conversationTargets(active = 'assistant') {
 
 // Selection only. Dispatch policy, native paths and CLI syntax stay on the Hub.
 export function mountTargetPicker(host, {api, store, machine: initialMachine, onChange}) {
-  let disposed = false, generation = 0, controller;
+  let disposed = false, suspended = false, generation = 0, controller;
   let targets = null, locked = false, loadingMachines = false, machines = [];
   let selection = null;
   const fields = el('div', 'native-target-fields');
@@ -51,17 +51,18 @@ export function mountTargetPicker(host, {api, store, machine: initialMachine, on
       manage.href = pagePath('machine', machine.value);
     }
     const selected = targets?.agents[agent.value];
-    const ready = !!targets && machines.some(row => row.machine === machine.value && row.online) && targets.machine === machine.value && !!project.value &&
+    const ready = !suspended && !!targets && machines.some(row => row.machine === machine.value && row.online) && targets.machine === machine.value && !!project.value &&
       targets.projects.includes(project.value) && !!selected && selected.installed !== false;
     onChange({ready: ready && accountChoice.ready, machine: machine.value, project: project.value,
       ...(agent.value === 'agy' && accountChoice.provider_account_id ? {provider_account_id: accountChoice.provider_account_id} : {}),
+      ...(agent.value === 'agy' ? {account_label: accountChoice.account_label} : {}),
       agent_type: agent.value, installed: selected?.installed, observed_at: targets?.observed_at});
   }
   function locks(notify = true) {
-    machine.disabled = locked || loadingMachines || !machines.length;
-    project.disabled = locked || !targets?.projects.length;
-    agent.disabled = locked || !targets || !Object.keys(targets.agents).length;
-    retry.disabled = locked || loadingMachines; if (notify) changed();
+    machine.disabled = suspended || locked || loadingMachines || !machines.length;
+    project.disabled = suspended || locked || !targets?.projects.length;
+    agent.disabled = suspended || locked || !targets || !Object.keys(targets.agents).length;
+    retry.disabled = suspended || locked || loadingMachines; if (notify) changed();
   }
   async function loadTargets() {
     const request = ++generation;
@@ -134,6 +135,17 @@ export function mountTargetPicker(host, {api, store, machine: initialMachine, on
   project.addEventListener('change', selectTarget); agent.addEventListener('change', selectTarget);
   loadMachines();
   return {setLocked(value) { locked = value; locks(false); accounts.setLocked(value); },
-    suspend() { accounts.suspend(); }, resume() { accounts.resume(); },
+    refresh() {
+      if (disposed || suspended) return;
+      accounts.suspend(); accounts.resume(); loadMachines(true);
+    },
+    suspend() {
+      suspended = true; generation++; controller?.abort(); targets = null; loadingMachines = false;
+      accounts.suspend(); locks(false); changed(false);
+    },
+    resume() {
+      if (!suspended || disposed) return;
+      suspended = false; accounts.resume(); loadMachines(true);
+    },
     dispose() { disposed = true; generation++; controller?.abort(); accounts.dispose(); }};
 }

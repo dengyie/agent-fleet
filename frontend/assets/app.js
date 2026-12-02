@@ -200,7 +200,10 @@ function protectConsole() {
     } else suspendRouteView(activeRouteView);
     if (nextRoute.page !== 'settings' && settingsBackgroundView) {
       if (settingsBackgroundView.key !== key) suspendRouteView(settingsBackgroundView);
-      else settingsBackgroundView.host.inert = false;
+      else {
+        settingsBackgroundView.host.inert = false;
+        settingsBackgroundView.teardown?.onSettingsReturn?.();
+      }
       settingsBackgroundView = null;
     }
     route = nextRoute;
