@@ -70,7 +70,11 @@ class _Parser(argparse.ArgumentParser):
     def parse_args(self, args=None, namespace=None):
         raw = list(sys.argv[1:] if args is None else args)
         split = raw.index('--') if '--' in raw else len(raw)
-        parsed = super().parse_args(raw[:split], namespace)
+        parse_raw, account_number = _extract_negative_account_number(raw, split)
+        parse_split = parse_raw.index('--') if '--' in parse_raw else len(parse_raw)
+        parsed = super().parse_args(parse_raw[:parse_split], namespace)
+        if account_number is not None:
+            parsed.account_number = account_number
         parsed.provider_args = raw[split + 1:] if split < len(raw) else []
         if parsed.command in {'doctor', 'session', 'login', 'logout', 'whoami', 'status'}:
             if split < len(raw):
@@ -80,6 +84,10 @@ class _Parser(argparse.ArgumentParser):
         if family not in PROFILES or not PROFILES[family].executable:
             raise CliError('unknown_agent_family')
         parsed.family = family
+        if parsed.account_number is not None and (
+                family != 'agy' or parsed.action != 'login' or parsed.profile is not None
+                or parsed.account is not None or parsed.native_default or parsed.client_token is not None):
+            raise CliError('invalid_arguments')
         if parsed.native_default and (family != 'agy' or parsed.action not in (None, 'use')
                                       or parsed.profile is not None or parsed.account is not None):
             raise CliError('invalid_arguments')
@@ -106,7 +114,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest='command', required=True)
     for name, family in [('run', None), *_ALIASES.items()]:
         command = sub.add_parser(name, help='启动 Agent；查看信息或管理登录',
-                                 epilog='Agent 参数或 AGY 任务内容放在 -- 后。')
+                                 epilog='AGY 重登第 1 个独立账号：agf agy login -1；第 2 个用 -2。'
+                                        'Agent 参数或 AGY 任务内容放在 -- 后。')
         if family is None:
             command.add_argument('family')
         else:
@@ -120,6 +129,8 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument('action', nargs='?', choices=('use', 'login', 'status', 'info', 'accounts', 'cancel-login'))
         command.add_argument('--profile', help='Agy 独立账号名称；省略时交互选择')
         command.add_argument('--account', help='已有 Agy account_id；与 --profile 互斥')
+        command.add_argument('account_number', nargs='?', type=_negative_account_number,
+                             help=argparse.SUPPRESS)
         command.add_argument('--native-default', action='store_true',
                              help='显式使用目标节点 AGY 原生默认登录；与 --profile / --account 互斥')
         command.add_argument('--hub', help='Fleet HTTPS 地址；默认读取本机 runner.yaml 的 hub')
@@ -161,6 +172,56 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument('--config', type=Path, default=DEFAULT_CONFIG_PATH)
         command.add_argument('--json', action='store_true')
     return parser
+
+
+def _negative_account_number(value: str) -> int:
+    """Parse the concise ``agf agy login -1`` selector without accepting -0."""
+    if (not 2 <= len(value) <= 4 or value[0] != '-' or value[1] == '0'
+            or not value[1:].isascii() or not value[1:].isdecimal()):
+        raise argparse.ArgumentTypeError('invalid account number')
+    number = int(value[1:])
+    if number < 1 or number > 200:
+        raise argparse.ArgumentTypeError('invalid account number')
+    return -number
+
+
+_ACCOUNT_SELECTOR_VALUE_OPTIONS = frozenset({
+    '--config', '--mode', '--project', '--session-id', '--profile', '--account',
+    '--hub', '--machine', '--operator', '--client-token', '--login-command-id',
+})
+
+
+def _extract_negative_account_number(raw: list[str], split: int) -> tuple[list[str], int | None]:
+    """Remove the selector before argparse sees it on Python versions that reject
+    negative-looking positionals after optional flags. Option values remain literal,
+    so ``--profile -1`` continues to mean a profile named ``-1``.
+    """
+    if not raw or (raw[0] not in _ALIASES and raw[0] != 'run'):
+        return raw, None
+    prefix = raw[:split]
+    kept, selector = [], None
+    expects_value = False
+    for token in prefix:
+        if expects_value:
+            kept.append(token)
+            expects_value = False
+            continue
+        if token in _ACCOUNT_SELECTOR_VALUE_OPTIONS:
+            kept.append(token)
+            expects_value = True
+            continue
+        if token.startswith('-') and not token.startswith('--'):
+            try:
+                value = _negative_account_number(token)
+            except argparse.ArgumentTypeError:
+                kept.append(token)
+                continue
+            if selector is not None:
+                raise CliError('invalid_arguments')
+            selector = value
+            continue
+        kept.append(token)
+    return kept + raw[split:], selector
 
 
 def _project_for(cwd: Path, cfg, requested: str | None) -> tuple[str, Path]:

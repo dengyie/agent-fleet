@@ -187,6 +187,11 @@ def _configuration(ns):
 
 
 def _validate(ns):
+    number = getattr(ns, 'account_number', None)
+    if number is not None and (type(number) is not int or not -200 <= number <= -1
+                              or ns.action != 'login' or ns.profile is not None or ns.account is not None
+                              or ns.client_token is not None or getattr(ns, 'native_default', False)):
+        raise ValueError()
     if getattr(ns, 'native_default', False) and (ns.action not in (None, 'use')
                                                or ns.profile is not None or ns.account is not None):
         raise ValueError()
@@ -234,6 +239,15 @@ def _list(client, machine):
 
 
 def _select(client, ns, machine, operator):
+    account_number = getattr(ns, 'account_number', None)
+    if account_number is not None:
+        rows = _identities(client, ns, machine, operator, _list(client, machine))
+        index = -account_number - 1
+        if index < 0 or index >= len(rows):
+            raise accounts.AccountCliError('account_number_not_found')
+        row = rows[index]
+        print(f'已选择 [{index + 1}]：{ui.google_account_label(row)}', file=sys.stderr)
+        return row
     if getattr(ns, 'native_default', False):
         return None
     if ns.account:
@@ -485,7 +499,11 @@ def run(ns):
             return 0
         if ns.action == 'login':
             row = _wait_created(client, row)
-            if row.get('state') != 'ready' or ns.client_token:
+            if getattr(ns, 'account_number', None) is not None:
+                recovery = ['agf', 'agy', 'login', '--hub', client.origin, '--machine', machine,
+                            '--operator', operator, '--account', row['account_id'], '--client-token', token]
+                print('恢复登录请求：' + shlex.join(recovery), file=sys.stderr, flush=True)
+            if row.get('state') != 'ready' or ns.client_token or getattr(ns, 'account_number', None) is not None:
                 row = accounts.login_account(client, SimpleNamespace(account=row['account_id']), token,
                                       emit=False, interactive_stream=sys.stderr)
             ready = row.get('state') == 'ready' and row.get('enabled') is True

@@ -51,3 +51,14 @@
 - [x] Implement bounded local discovery and option `0`; use `None` internally for the explicitly chosen native default, never a fabricated `pa_...` record. Reject a returned task bound to a Fleet profile when native default was requested.
 - [x] Verify credentials are not read or modified, no OAuth/model calls during acceptance, and existing explicit profile behavior remains stable. Historical native email adds nine failing-then-passing checks. Combined focused regression: 394 passed, 2 platform skips (180 native/menu/identity checks plus 214 unchanged auth/account/worker checks); full-source Ruff, Python 3.10 syntax, diff and UTF-8/no-BOM checks passed. Real local native email/menu/JSON/option-0 then task-input cancellation passed with HTTP writes blocked and unchanged Fleet auth cache. Real AGY cli.log is a relative log/cli-YYYYMMDD_HHMMSS.log symlink; a failing rotation regression justified allowing only that same-namespace one-hop link, with ownership, size, target and concurrent-replacement checks.
 - [ ] Rebase latest public main, publish a PR, complete platform CI and the existing deployment workflow. Update the signed local client and verify installed list/menu/JSON/cancellation with HTTP writes blocked; retain rollback.
+
+## Numbered relogin shortcut (2026-12-03)
+
+**Goal:** Accept `agf agy login -1` / `-2` as direct relogin of the current directory's first / second independent account, including a ready account. Existing `--profile` / `--account` behavior remains compatible.
+
+**Root cause and implementation:** The parser currently has only one optional action positional, so `-1` fails before account selection. Add one bounded negative-number positional, permit it only for AGY login, reject selector conflicts before HTTP, and resolve it once using the same account directory as the numbered menu. Reuse existing login/token/flow handling. Print an ID-pinned recovery command before login writes so retries remain tied to the selected account even if the directory changes. Native `[0]` remains outside independent-account login.
+
+- [x] Reproduce unsupported `-1` and out-of-range handling with two failing HTTP/SQLite tests (both returned usage error 64).
+- [x] Implement parser, exact selection, forced relogin and human error; cover conflicts, out-of-range, existing literal names/task arguments, and recovery after directory change. `agf agy login -1` resolves the first account in the current directory order, forces login even when ready, and prints an ID-pinned recovery command.
+- [x] Run AGF/account/parser/packaging regressions; update the CLI contract. Focused account/parser suite: 362 passed, 1 skipped; product Ruff, Python 3.10 syntax, diff and UTF-8/no-BOM checks passed.
+- [ ] Rebase latest public main, publish, verify platform CI and deployment, and update the signed local client while preserving the modified previous release.
