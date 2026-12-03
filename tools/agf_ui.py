@@ -35,6 +35,7 @@ ERRORS = {
     'provider_account_not_ready': ('账号尚不可用。', '运行 agf agy login 选择账号并登录。'),
     'profile_not_found_run_login': ('未找到该 AGY 账号。', '运行 agf agy login 添加账号。'),
     'profile_ambiguous_use_account_id': ('存在同名账号。', '运行 agf agy，通过编号选择具体账号。'),
+    'account_number_not_found': ('没有这个编号的 AGY 独立账号。', '运行 agf agy accounts 查看编号；重登第 1 个用 agf agy login -1，第 2 个用 -2。'),
     'interactive_input_required': ('此操作需要终端输入。', '在终端运行，或显式指定账号和任务参数。'),
     'provider_executable_missing': ('未发现此 Agent 的 CLI。', '安装后运行 agf status 检查。'),
     'provider_status_timeout': ('查询登录状态超时。', '稍后重新运行 status。'),

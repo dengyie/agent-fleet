@@ -109,6 +109,7 @@ CLI 每 2 秒轮询，截止时间有界，临时网络错误可在期限内重�
 | `agf claude info` / `agf codex info` / `agf agy info` | 检查本机可执行文件和版本，不发起授权 |
 | `agf claude` / `agf codex` | 原有本机受管交互；`use` 是显式别名，仍要求已注册项目 |
 | `agf agy login` | 按编号选择已有独立账号，或选“添加新的独立账号”后输入新名称 |
+| `agf agy login -1` / `agf agy login -2` | 直接重新登录目录中第 1 / 第 2 个 Fleet 独立账号，跳过编号菜单；可用账号也会重新授权 |
 | `agf agy login --profile second` | 创建或选择网页同名独立账号，再由节点执行原生 ACP Google 登录 |
 | `agf agy accounts` / `agf agy status` | 编号列表优先展示有本机认证证据的 Google 邮箱，名称作为备注，并显示中文状态；`--json` 保留结构化目录 |
 | `agf agy status --profile second` | 查看指定独立账号真实状态；目录存在不等于 ready |
@@ -145,6 +146,10 @@ Hub 地址和目标节点默认从本机 `~/.config/agent-fleet/runner.yaml` 的
 `profile_ambiguous_use_account_id`，改用 `--account pa_...` 精确选择。未指定 profile 的登录会提示
 输入名称；`use` 在仅有一个独立账号且未发现本机原生默认目录时选它，否则提示输入列表编号。编号直接绑定该次列表中的
 account ID，可选择重名账号；名称为数字也不会与编号混淆，`--profile 2` 始终按名称匹配。
+重新登录可直接用 `agf agy login -1`（第 1 个）、`-2`（第 2 个），编号与当前 `agf agy accounts`
+列表一致，范围为 1–200；原生默认账号 `[0]` 不属于独立账号重登。快捷编号不能与 `--profile`、
+`--account`、`--native-default` 或恢复用的 `--client-token` 混用。目录会变化；响应丢失时复制命令打印的“恢复登录请求”，
+它已固定原账号 ID 和 client token，避免重新按编号误选别的账号。
 未登录、已过期或停用的账号显示原因，不能提交任务；输入错误编号可重试。账号目录为空时
 且未发现原生目录时提示先登录。取消选择返回 130，不提交任务、不修改默认账号。非交互调用用 `--profile`、
 `--account` 或 `--native-default` 明确选择账号，并在 `--` 后传入任务。不会隐式回退到原生默认账号。

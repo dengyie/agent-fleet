@@ -18,13 +18,7 @@
 
 ## 最新更新
 
-2026-11-30（Fleet CLI 登录）：`agf login` 支持网页授权与 `--method password`，登录态跨命令复用；`agf whoami/logout` 查看和撤销登录，Agy 命令不再重复询问 Fleet 密码。见 [登录 SOP](docs/native-cli-api.md#fleet-登录先登录一次)。
-
-2026-11-30（统一 CLI 命令）：`agf claude/codex login|status|info|use` 与 `agf agy login|status|accounts|info|use`。Agy 命名账号和任务复用网页现有账号/ACP 链路，支持第二账号隔离与断线回执恢复。见 [CLI 操作说明](docs/native-cli-api.md#登录账号和使用)。
-
-2026-11-30（已部署，Mac/Windows 签名客户端 s45）：新增 [`agf` 本机交互 CLI](docs/native-cli-api.md)，提供终端启动、只读诊断和受管会话停止；复用签名客户端、加密采集及既有网页控制。Claude/Pi 采用精确原生绑定，未绑定的交互会话保持消息只读；Agy 终端入口暂不开放，已有主动登录与 ACP worker 独立保留。范围、生产证据与官方 Agent 待验收边界见 [CLI 验收记录](docs/superpowers/plans/2026-11-29-agent-fleet-cli-acceptance.md)。
-
-2026-11-29：新增 Fleet CLI 的 AGY 独立账号管理与[用户主动登录 SOP](docs/native-provider-accounts.md#用户主动登录-sop网页--fleet-cli)。用户可在 CLI 执行 `provider-accounts ... login` 或在网页点击「登录」，自行完成 Google 授权；查看状态、创建 profile 和客户端升级不会发起授权。完整历史见 [Release Notes](docs/releases/release-notes.md)。
+2026-12-03：AGY 独立账号支持 `agf agy login -1`、`-2` 直接重新登录对应编号，编号与 `agf agy accounts` 一致。重新登录会显示选中的账号，并提供可复制的恢复命令。见 [CLI 操作说明](docs/native-cli-api.md#登录账号和使用)；完整历史见 [Release Notes](docs/releases/release-notes.md)。
 
 ## Why Agent Fleet?
 

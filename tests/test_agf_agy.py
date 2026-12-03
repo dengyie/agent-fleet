@@ -63,6 +63,107 @@ def test_login_ready_without_token_is_read_only(live, monkeypatch, capsys):
     assert len(live[4]) == count
 
 
+def test_negative_login_index_reauthenticates_exact_existing_account(live, monkeypatch, capsys):
+    ready_profiles(live, monkeypatch, capsys, 'first', 'second')
+    assert invoke(live, monkeypatch, 'accounts') == 0
+    directory = last_output(capsys)['accounts']
+    selected, other = directory
+    before = len(live[4])
+    monkeypatch.setattr(getpass, 'getpass', lambda prompt: CODE)
+    assert agf.main(['agy', 'login', '-1', '--hub', live[0], '--machine', 'fixture-mac',
+                     '--operator', EMAIL, '--json']) == 0
+    result = last_output(capsys)['account']
+    assert result['account_id'] == selected['account_id']
+    assert result['state'] == 'ready'
+    writes = [wire['payload'] for wire in live[4][before:]]
+    assert [row['operation'] for row in writes] == ['login', 'submit_login']
+    assert {row['account_id'] for row in writes} == {selected['account_id']}
+    assert other['account_id'] not in {row['account_id'] for row in writes}
+
+
+def test_negative_login_index_out_of_range_does_not_create_or_login(live, monkeypatch, capsys):
+    ready_profiles(live, monkeypatch, capsys, 'only')
+    before = len(live[4])
+    assert agf.main(['agy', 'login', '-2', '--hub', live[0], '--machine', 'fixture-mac',
+                     '--operator', EMAIL, '--json']) == 1
+    assert last_output(capsys)['error'] == 'account_number_not_found'
+    assert len(live[4]) == before
+
+
+@pytest.mark.parametrize('argv', [
+    ['agy', 'login', '-0'], ['agy', 'login', '-01'], ['agy', 'login', '-201'],
+    ['agy', 'login', '1'], ['agy', 'login', '-1', '-2'],
+    ['agy', 'login', '-1', '--profile', 'second'],
+    ['agy', 'login', '-1', '--account', 'pa_' + 'a' * 32],
+    ['agy', 'login', '-1', '--client-token', 'original-login'],
+    ['agy', 'login', '-1', '--native-default'], ['agy', 'use', '-1'],
+    ['agy', 'status', '-1'], ['codex', 'login', '-1'],
+])
+def test_negative_login_index_rejects_invalid_or_conflicting_selectors_before_io(monkeypatch, argv):
+    monkeypatch.setattr(accounts.ProviderAccountClient, 'request', lambda *a, **kw: pytest.fail('invalid selector reached HTTP'))
+    assert agf.main(argv) == 64
+
+
+def test_negative_login_index_recovery_pins_original_id_after_directory_change(live, monkeypatch, capsys):
+    import shlex
+    ready_profiles(live, monkeypatch, capsys, 'first', '2')
+    assert invoke(live, monkeypatch, 'accounts') == 0
+    directory = last_output(capsys)['accounts']
+    selected = directory[1]
+    original = accounts.ProviderAccountClient.request
+    dropped = []
+    def lose(self, path, body=None, **kwargs):
+        value = original(self, path, body, **kwargs)
+        if body and body.get('operation') == 'login' and not dropped:
+            dropped.append(value['operation']['command_id'])
+            raise accounts.AccountCliError('transport_unknown')
+        return value
+    monkeypatch.setattr(accounts.ProviderAccountClient, 'request', lose)
+    before = len(live[4])
+    assert invoke(live, monkeypatch, 'login', '-2') == 1
+    output = capsys.readouterr()
+    assert json.loads(output.out)['error'] == 'transport_unknown'
+    recovery = next(line.removeprefix('恢复登录请求：') for line in output.err.splitlines()
+                    if line.startswith('恢复登录请求：'))
+    argv = shlex.split(recovery)[1:]
+    assert '--account' in argv and selected['account_id'] in argv and '-2' not in argv
+    monkeypatch.setattr(agf_agy, '_list', lambda *a: list(reversed(directory)))
+    assert agf.main([*argv, '--json']) == 0
+    assert last_output(capsys)['account']['account_id'] == selected['account_id']
+    writes = [wire['payload'] for wire in live[4][before:]]
+    assert [row['operation'] for row in writes] == ['login', 'submit_login']
+    assert {row['account_id'] for row in writes} == {selected['account_id']}
+
+
+def test_negative_profile_name_and_task_text_keep_literal_meaning():
+    ns = agf.build_parser().parse_args(['agy', 'login', '--profile', '-1'])
+    assert ns.profile == '-1' and ns.account_number is None
+    ns = agf.build_parser().parse_args(['agy', 'use', '--native-default', '--', '-1'])
+    assert ns.provider_args == ['-1'] and ns.account_number is None
+    ns = agf.build_parser().parse_args([
+        'agy', 'login', '--hub', 'https://fleet.example.test', '--json', '-2',
+    ])
+    assert ns.account_number == -2
+    ns = agf.build_parser().parse_args([
+        'agy', 'login', '-2', '--hub', 'https://fleet.example.test', '--json',
+    ])
+    assert ns.account_number == -2
+
+
+def test_negative_login_index_retries_failed_account_without_creating_another(live, monkeypatch, capsys):
+    live[5]['fail'] = True
+    assert invoke(live, monkeypatch, 'login', '--profile', 'expired') == 1
+    assert last_output(capsys)['error'] == 'provider_login_failed'
+    assert invoke(live, monkeypatch, 'accounts') == 0
+    failed = last_output(capsys)['accounts'][0]
+    assert failed['state'] == 'failed'
+    live[5]['fail'] = False
+    before = len(live[4])
+    assert invoke(live, monkeypatch, 'login', '-1') == 0
+    assert last_output(capsys)['account']['account_id'] == failed['account_id']
+    assert [wire['payload']['operation'] for wire in live[4][before:]] == ['login', 'submit_login']
+
+
 def test_login_menu_selects_existing_account_without_new_oauth(live, monkeypatch, capsys):
     ready_profiles(live, monkeypatch, capsys, 'first', '2')
     assert invoke(live, monkeypatch, 'accounts') == 0
