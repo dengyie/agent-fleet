@@ -52,6 +52,7 @@ NODE_ENTRY_MODULES = (
     "tools.session.sync",
     "tools.session.bridge",
     "tools.session.capture.hooks",
+    "tools.session.transcript_archive",
     "tools.supervisor.supervisor",
     "tools.supervisor.control_client",
     "tools.supervisor.control_client_cli",

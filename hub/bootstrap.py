@@ -1,6 +1,8 @@
 """Application assembly for the hub Flask process."""
 
 import time
+import base64
+import os
 from typing import Any
 
 from flask import Flask
@@ -18,7 +20,8 @@ DISK_PRESSURE_KEEP_DAYS = 2
 PURGE_BATCHES_PER_CYCLE = 200
 
 
-def _platform_retention(config, platform_repository, session_search=None):
+def _platform_retention(config, platform_repository, session_search=None,
+                        transcript_archive=None):
     """Bounded platform-table retention, run hourly by the lease reconciler.
 
     Also prunes ``redacted_events``, transcript ``audit`` and
@@ -39,7 +42,47 @@ def _platform_retention(config, platform_repository, session_search=None):
     policy = RetentionPolicy.with_history_days(
         float(getattr(config, "history_retention_days", 90.0)))
     return PlatformRetention(platform_db, policy, transcript_db=transcript_db,
-                             task_db=task_db, session_search=session_search)
+                             task_db=task_db, session_search=session_search,
+                             transcript_archive_enabled=transcript_archive is not None)
+
+
+def _transcript_archive_adapter(config, repositories):
+    """Build the opt-in cold store from deployment configuration only.
+
+    The default path remains dependency-free. Credentials/key material are
+    consumed only when the explicit gate is enabled and are never included in
+    exceptions or Flask configuration.
+    """
+    existing = repositories.get("transcript_archive")
+    if existing is not None:
+        return existing
+    extra = getattr(config, "extra", {}) or {}
+    if not extra.get("transcript_archive_enabled"):
+        return None
+    required = [extra.get(name) or os.environ.get(env_name, "") for name, env_name in zip((
+        "transcript_archive_url", "transcript_archive_user",
+        "transcript_archive_password", "transcript_archive_path",
+        "transcript_archive_key_b64", "transcript_archive_key_id"), (
+        "AGENT_FLEET_MANGODRIVE_URL", "AGENT_FLEET_MANGODRIVE_USER",
+        "AGENT_FLEET_MANGODRIVE_PASSWORD", "AGENT_FLEET_MANGODRIVE_PATH",
+        "AGENT_FLEET_TRANSCRIPT_ARCHIVE_KEY_B64", "AGENT_FLEET_TRANSCRIPT_ARCHIVE_KEY_ID"))]
+    if any(not isinstance(value, str) or not value for value in required):
+        raise ValueError("transcript archive configuration is incomplete")
+    try:
+        key = base64.b64decode(required[4], validate=True)
+    except (ValueError, TypeError):
+        raise ValueError("transcript archive key is invalid") from None
+    if len(key) != 32:
+        raise ValueError("transcript archive key is invalid")
+    from hub.infrastructure.transcript_archive import MangoDriveStore, TranscriptArchive, TranscriptArchiveIndex
+    if config.session_transcript_root is None:
+        raise ValueError("transcript archive requires session repositories")
+    db_path = config.session_transcript_root
+    index_path = db_path.with_name(db_path.name + ".archive-index.db")
+    index = TranscriptArchiveIndex(index_path)
+    index.init()
+    return TranscriptArchive(index, MangoDriveStore(required[0], required[1], required[2], required[3]),
+                             key, required[5])
 
 
 def create_app(
@@ -77,6 +120,9 @@ def create_app(
     )
 
     repositories = repositories or {}
+    archive = _transcript_archive_adapter(config, repositories)
+    if archive is not None:
+        repositories["transcript_archive"] = archive
     platform = build_platform(config, repositories)
     sessions = build_sessions(config, repositories)
     core = build_core(config, repositories, publisher, sessions, platform)
@@ -88,7 +134,8 @@ def create_app(
     register_fleet_extension(
         app, config, repositories, core, platform, sessions, control,
         retention=_platform_retention(config, platform.platform_repository,
-                                      sessions.session_search_service),
+                                      sessions.session_search_service,
+                                      repositories.get("transcript_archive")),
     )
     if config.platform_workflows_enabled:
         workflow_dependencies = dict(repositories)

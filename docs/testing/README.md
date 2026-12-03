@@ -1,5 +1,26 @@
 # 全流程测试与质量门禁
 
+Transcript cold-storage regression (local encrypted pages, MangoDrive
+transport bounds, readback corruption, cursor merge, restart idempotency and
+archive-gated retention):
+
+```sh
+python3 -m pytest tests/test_transcript_archive.py tests/test_transcript_repository.py \
+  tests/test_transcript_cursors.py tests/test_review_store_retention.py \
+  tests/test_data_retention_indexes.py tests/test_boundaries.py -q
+```
+
+The archive suite includes MangoDrive transport tests with a fake store only;
+it never performs a real login or upload. Before enabling the production gate,
+run the CLI dry-run against the production transcript database and preserve its
+output together with a readback/hash verification record. Do not run archive
+or restore against production until the dedicated key and account ownership
+review is complete. The operator CLI validates an existing transcript schema
+without creating, migrating, or initializing the primary database; missing,
+old, or damaged databases are rejected. Hub and the CLI share archive
+transactions in `fleet_core.session.transcript_archive_repository`, while Hub
+remains the owner of primary transcript initialization and ingestion.
+
 ## 性能与内存基线
 
 基线命令、查询计划观察和后续阈值记录在
