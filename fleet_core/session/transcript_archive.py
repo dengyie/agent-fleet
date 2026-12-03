@@ -478,10 +478,12 @@ class TranscriptArchive:
                 page = self.index.page_exact(session_id, start, end)
                 if page is None:
                     encrypted = self._seal(session_id, start, end, events)
-                    obj_path = f"v1/{session_id}/{start}-{end}.aftr"
+                    digest = hashlib.sha256(encrypted).hexdigest()
+                    # Random AEAD nonces make concurrent attempts distinct.
+                    # A losing writer must never overwrite the indexed object.
+                    obj_path = f"v1/{session_id}/{start}-{end}-{digest}.aftr"
                     self.store.put(obj_path, encrypted)
                     check = self.store.get(obj_path)
-                    digest = hashlib.sha256(encrypted).hexdigest()
                     if hashlib.sha256(check).hexdigest() != digest:
                         raise ArchiveError("archive_readback_mismatch")
                     page = {"session_id": session_id, "start_cursor": start,

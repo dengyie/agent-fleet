@@ -20,7 +20,9 @@ review is complete. The operator CLI validates an existing transcript schema
 without creating, migrating, or initializing the primary database; missing,
 old, or damaged databases are rejected. Hub and the CLI share archive
 transactions in `fleet_core.session.transcript_archive_repository`, while Hub
-remains the owner of primary transcript initialization and ingestion.
+remains the owner of primary transcript initialization and ingestion. The
+archive regression also exercises concurrent writers and verifies that the
+operator's default receipt-index path matches Hub's composition-root path.
 
 ## 性能与内存基线
 

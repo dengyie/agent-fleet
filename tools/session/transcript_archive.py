@@ -54,7 +54,7 @@ def _key() -> bytes:
     return raw
 
 
-def _service(root: Path, *, index_path: Path | None = None) -> TranscriptArchive:
+def _service(transcript_db: Path, *, index_path: Path | None = None) -> TranscriptArchive:
     base = os.environ.get("AGENT_FLEET_MANGODRIVE_URL", "")
     user = os.environ.get("AGENT_FLEET_MANGODRIVE_USER", "")
     password = os.environ.get("AGENT_FLEET_MANGODRIVE_PASSWORD", "")
@@ -62,15 +62,10 @@ def _service(root: Path, *, index_path: Path | None = None) -> TranscriptArchive
     key_id = os.environ.get("AGENT_FLEET_TRANSCRIPT_ARCHIVE_KEY_ID", "")
     if not all((base, user, password, path, key_id)):
         raise SystemExit("MangoDrive archive settings are not configured")
-    index = TranscriptArchiveIndex(index_path or (root / "archive-index.db"))
+    index = TranscriptArchiveIndex(index_path or transcript_db.with_name(
+        transcript_db.name + ".archive-index.db"))
     index.init()
     return TranscriptArchive(index, MangoDriveStore(base, user, password, path), _key(), key_id)
-
-
-def _service_from_index(index_path: Path) -> TranscriptArchive:
-    """Build the service using the exact operator-selected receipt index."""
-    base = index_path.parent
-    return _service(base, index_path=index_path)
 
 
 def main(argv=None) -> int:
@@ -115,8 +110,7 @@ def _main(argv=None) -> int:
         if args.dry_run:
             print({"session_id": args.session_id, **summary, "dry_run": True})
             return 0
-        root = args.archive_index.parent if args.archive_index else args.transcript_db.parent
-        archive_service = _service_from_index(args.archive_index) if args.archive_index else _service(root)
+        archive_service = _service(args.transcript_db, index_path=args.archive_index)
         print(archive_service.archive_session(repo, args.session_id,
                                               cutoff=cutoff, page_size=args.page_size))
         return 0
@@ -124,8 +118,7 @@ def _main(argv=None) -> int:
     repo.init()
     # Restore is explicit and bounded. The object reader verifies AEAD/hash
     # before this repository write transaction starts.
-    root = args.archive_index.parent if args.archive_index else args.transcript_db.parent
-    archive_service = _service_from_index(args.archive_index) if args.archive_index else _service(root)
+    archive_service = _service(args.transcript_db, index_path=args.archive_index)
     restored = 0
     processed = 0
     cursor = 0

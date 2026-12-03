@@ -178,6 +178,53 @@ def test_operator_cli_rejects_damaged_database_with_bounded_error(tmp_path):
     assert db_path.read_bytes() == before
 
 
+def test_concurrent_archive_cannot_overwrite_a_verified_remote_page(tmp_path):
+    repo, index, store, archive, _ = _fixture(tmp_path)
+    competitor_index = TranscriptArchiveIndex(index.path)
+    competitor = TranscriptArchive(competitor_index, store, b"a" * 32, "key-1")
+    original_lookup = index.page_exact
+    competed = False
+
+    def stale_lookup(session_id, start, end):
+        nonlocal competed
+        found = original_lookup(session_id, start, end)
+        if not competed:
+            competed = True
+            assert found is None
+            competitor.archive_session(repo, session_id, cutoff=time.time())
+            assert _prune(repo)["redacted_events"] == 5
+        return found
+
+    with patch.object(index, "page_exact", side_effect=stale_lookup):
+        with pytest.raises(ArchiveError) as conflict:
+            archive.archive_session(repo, "sess_t5_tr1", cutoff=time.time())
+    assert conflict.value.code == "archive_index_conflict"
+    repo.archive_reader = archive
+    assert [row["payload"]["text"] for row in repo.read_redacted("sess_t5_tr1")] == [
+        f"private turn {seq}" for seq in range(1, 6)]
+
+
+def test_operator_default_index_matches_hub_archive_index(tmp_path, monkeypatch):
+    import base64
+    from types import SimpleNamespace
+    from hub.bootstrap import _transcript_archive_adapter
+    from tools.session import transcript_archive as cli
+
+    for name, value in {
+        "AGENT_FLEET_MANGODRIVE_URL": "https://drive.example",
+        "AGENT_FLEET_MANGODRIVE_USER": "user",
+        "AGENT_FLEET_MANGODRIVE_PASSWORD": "password",
+        "AGENT_FLEET_MANGODRIVE_PATH": "/transcripts",
+        "AGENT_FLEET_TRANSCRIPT_ARCHIVE_KEY_B64": base64.b64encode(b"a" * 32).decode(),
+        "AGENT_FLEET_TRANSCRIPT_ARCHIVE_KEY_ID": "key-1",
+    }.items():
+        monkeypatch.setenv(name, value)
+    db_path = tmp_path / "transcripts.db"
+    hub_archive = _transcript_archive_adapter(SimpleNamespace(
+        extra={"transcript_archive_enabled": True}, session_transcript_root=db_path), {})
+    assert cli._service(db_path).index.path == hub_archive.index.path
+
+
 def test_archive_roundtrip_is_encrypted_verified_and_transparently_pageable(tmp_path):
     repo, _index, store, archive, _ = _fixture(tmp_path)
     summary = archive.archive_session(repo, "sess_t5_tr1", cutoff=time.time() + 1)

@@ -59,6 +59,9 @@ restore, and rejects a missing, legacy, or damaged database without creating
 or migrating it. Hub remains the owner of transcript initialization and event
 ingestion; Hub and CLI share archive transactions and cursor/receipt checks in
 `fleet_core.session`.
+The default index filename is `<transcript-db>.archive-index.db`, matching the
+Hub composition root. Archive object names include their ciphertext SHA-256,
+so concurrent archive attempts cannot overwrite a verified remote page.
 Production
 enablement requires an explicitly provisioned MangoDrive application account,
 protected key source, and a successful dry-run/readback review; this code does
