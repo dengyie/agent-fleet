@@ -2,6 +2,8 @@
 import hashlib
 import json
 import os
+from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 
@@ -52,6 +54,80 @@ def test_owned_current_login_shows_actual_email_and_never_tokens(local_account):
     assert 'google_identity' not in row
     assert 'SECRET' not in json.dumps(result)
     assert {p: p.read_bytes() for p in directory.rglob('*') if p.is_file()} == before
+
+
+def test_identity_log_scanner_uses_bounded_reads_and_handles_split_marker(monkeypatch):
+    marker = 'consumerOAuth: authenticated successfully as split@example.test\n'
+    data = ('x' * (identity._LOG_CHUNK_SIZE - len(marker) + 5) + '\n' + marker).encode('utf-8')
+    reads = []
+
+    class Stream:
+        def __init__(self):
+            self.offset = 0
+
+        def read(self, size=-1):
+            assert size >= 0
+            reads.append(size)
+            chunk = data[self.offset:self.offset + size]
+            self.offset += len(chunk)
+            return chunk
+
+    @contextmanager
+    def fake_open(path, limit, *, private=False):
+        yield Stream(), SimpleNamespace(st_size=len(data))
+
+    monkeypatch.setattr(identity, '_open_bounded', fake_open, raising=False)
+    emails = identity._scan_emails(identity.Path('ignored.log'), 1 << 20, identity._SUCCESS)
+    assert emails == {'split@example.test'}
+    assert reads and max(reads) <= identity._LOG_CHUNK_SIZE
+
+
+def test_identity_log_scanner_stops_after_second_email(monkeypatch):
+    first = 'consumerOAuth: authenticated successfully as first@example.test\n'
+    second = 'consumerOAuth: authenticated successfully as second@example.test\n'
+    data = (first + second + ('x' * identity._LOG_CHUNK_SIZE * 4)).encode('utf-8')
+    reads = []
+
+    class Stream:
+        def __init__(self):
+            self.offset = 0
+
+        def read(self, size=-1):
+            assert size >= 0
+            reads.append(size)
+            chunk = data[self.offset:self.offset + size]
+            self.offset += len(chunk)
+            return chunk
+
+    @contextmanager
+    def fake_open(path, limit, *, private=False):
+        yield Stream(), SimpleNamespace(st_size=len(data))
+
+    monkeypatch.setattr(identity, '_open_bounded', fake_open, raising=False)
+    emails = identity._scan_emails(identity.Path('ignored.log'), 1 << 20, identity._SUCCESS)
+    assert len(emails) == 2
+    assert sum(reads) < len(data)
+
+
+def test_identity_log_scanner_does_not_accept_provisional_chunk_end_marker(monkeypatch):
+    marker = 'consumerOAuth: authenticated successfully as split@example.test'
+    data = (marker + '!').encode('utf-8')
+
+    class Stream:
+        def __init__(self):
+            self.offset = 0
+
+        def read(self, size=-1):
+            chunk = data[self.offset:self.offset + size]
+            self.offset += len(chunk)
+            return chunk
+
+    @contextmanager
+    def fake_open(path, limit, *, private=False):
+        yield Stream(), SimpleNamespace(st_size=len(data))
+
+    monkeypatch.setattr(identity, '_open_bounded', fake_open, raising=False)
+    assert identity._scan_emails(identity.Path('ignored.log'), 1 << 20, identity._SUCCESS) == set()
 
 
 @pytest.mark.parametrize('mismatch', ['owner', 'hub', 'machine', 'revision', 'login', 'state', 'mtime', 'pid'])
