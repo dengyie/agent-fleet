@@ -243,6 +243,10 @@ FleetStore.prototype._indexMachineSummaries = function (rows) {
   if (!Array.isArray(rows)) {
     return;
   }
+  // A status response is a complete snapshot. Replace the index before
+  // applying its rows so nodes removed from the authoritative response cannot
+  // remain visible through the overview's live-machine fallback.
+  this._state.machines = {};
   for (var i = 0; i < rows.length; i += 1) {
     var row = rows[i];
     if (isObject(row) && typeof row.machine === 'string' && row.machine) {

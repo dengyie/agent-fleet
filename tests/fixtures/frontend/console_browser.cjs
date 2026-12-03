@@ -13,14 +13,21 @@ const [origin, taskId] = process.argv.slice(2);
     const output = process.env.FLEET_SCREENSHOTS || '/tmp/agent-fleet-console-evidence';
     fs.mkdirSync(output, {recursive: true});
     await page.addInitScript(() => { const Native = window.EventSource; window.EventSource = class extends Native { constructor(...args) { super(...args); window.reviewSse = this; } }; });
+    await page.route('**/api/events*', route => route.fulfill({
+      status: 503,
+      contentType: 'application/json',
+      body: JSON.stringify({ok: false, error: 'unavailable', detail: 'events unavailable'}),
+    }));
     await page.goto(origin, {waitUntil: 'domcontentloaded'});
     await page.locator('.fleet-secondary-detail').first().waitFor({timeout: 5000}).catch(async error => {
       throw new Error('Overview did not render: ' + await page.locator('#route-view').innerText() +
         '; page errors: ' + errors.join(' | ') + '; ' + error.message);
     });
     await page.getByRole('heading', {name: '计算节点', exact: true}).waitFor();
+    await page.getByRole('link', {name: 'studio-mac', exact: true}).waitFor();
     const eventDisclosure = page.locator('.fleet-secondary-detail').last();
     await eventDisclosure.locator('summary').click();
+    await eventDisclosure.getByText(/事件加载失败/).waitFor();
     await page.evaluate(() => window.reviewSse.dispatchEvent(new MessageEvent('machine_update', {
       data: JSON.stringify({machine:'studio-mac', online:true, ts:Date.now()/1000,
         event_seq:100001, agents:{codex:{active_count:1}}, system:{load:'0.44'}, changes:[]}),

@@ -358,6 +358,11 @@ if (fixture === 'task_reject') {
   // machine_update 更新机器摘要
   const s4 = new S();
   s4.setStatus({ updated_at: 'u', machines: [{ machine: 'mac', online: false, desc: 'desc' }] });
+  s4.setStatus({ updated_at: 'v', machines: [{ machine: 'win', online: true }] });
+  const snapshotMachines = s4.getState().machines;
+  if (Object.keys(snapshotMachines).length === 1 && snapshotMachines.win && !snapshotMachines.mac) ok('store.status_snapshot_replaces_machine_index');
+  else fail('store.status_snapshot_replaces_machine_index', JSON.stringify(Object.keys(snapshotMachines)));
+  s4.setStatus({ updated_at: 'w', machines: [{ machine: 'mac', online: false, desc: 'desc' }] });
   s4.applySseEvent({ type: 'machine_update', data: { machine: 'mac', online: true, ts: 30, changes: ['online'], agents: { codex: {} }, system: {} } });
   const machine = s4.getState().status.machines.find((m) => m.machine === 'mac');
   if (machine && machine.online === true && machine.desc === 'desc') ok('store.machine_update_merges_summary');
@@ -1317,6 +1322,12 @@ class ViewBoundaryTests(unittest.TestCase):
         machine = (FRONTEND_DIR / 'assets' / 'views' / 'machine.js').read_text()
         self.assertIn('store.subscribe', fleet)
         self.assertIn('store.subscribe', machine)
+
+    def test_fleet_status_survives_event_load_failure(self):
+        fleet = (FRONTEND_DIR / 'assets' / 'views' / 'fleet.js').read_text()
+        self.assertIn('viewState.eventError', fleet)
+        self.assertIn('function loadEvents()', fleet)
+        self.assertNotIn('Promise.all([\n        clientMethods.getStatus(),\n        clientMethods.getEvents(50),\n      ])', fleet)
 
     def test_views_encode_page_navigation_with_page_path(self):
         fleet = (FRONTEND_DIR / 'assets' / 'views' / 'fleet.js').read_text()

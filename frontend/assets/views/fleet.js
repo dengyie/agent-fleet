@@ -230,6 +230,8 @@ export function mountFleet(root, store, client) {
     loading: true,
     error: null,
     initialEvents: null,
+    eventError: null,
+    eventsLoading: false,
     sessions: [],
     sessionError: null,
   };
@@ -294,7 +296,21 @@ export function mountFleet(root, store, client) {
     eventDetails.open = openDisclosures.has('events');
     eventDetails.appendChild(h('summary', null, '最近系统事件'));
     var eventList = h('div', 'event-stream fleet-event-list');
-    renderEventList(eventList, eventSnapshot(store, viewState));
+    if (viewState.eventError) {
+      var eventError = h('div', 'err');
+      eventError.appendChild(document.createTextNode('事件加载失败：' +
+        fmtValue(viewState.eventError.detail || viewState.eventError.code ||
+          viewState.eventError.message || viewState.eventError)));
+      var retryEvents = h('button', 'button secondary', '重试');
+      retryEvents.type = 'button';
+      retryEvents.addEventListener('click', loadEvents);
+      eventError.appendChild(retryEvents);
+      eventList.appendChild(eventError);
+    } else if (viewState.eventsLoading) {
+      eventList.appendChild(h('div', 'meta', '正在加载事件…'));
+    } else {
+      renderEventList(eventList, eventSnapshot(store, viewState));
+    }
     eventDetails.appendChild(eventList);
     mainColumn.appendChild(eventDetails);
     layout.appendChild(mainColumn);
@@ -317,26 +333,40 @@ export function mountFleet(root, store, client) {
   // 订阅后立即渲染一次，让 loading 态先绘制出来。
   render();
 
+  function loadEvents() {
+    if (disposed) return;
+    viewState.eventsLoading = true;
+    viewState.eventError = null;
+    render();
+    clientMethods.getEvents(50)
+      .then(function (events) {
+        if (disposed) return;
+        if (events && Array.isArray(events.events)) {
+          viewState.initialEvents = events.events;
+        }
+        viewState.eventsLoading = false;
+        viewState.eventError = null;
+        render();
+      })
+      .catch(function (err) {
+        if (disposed) return;
+        viewState.eventsLoading = false;
+        viewState.eventError = err || new Error('事件加载失败');
+        render();
+      });
+  }
+
   Promise.resolve()
-    .then(function () {
-      return Promise.all([
-        clientMethods.getStatus(),
-        clientMethods.getEvents(50),
-      ]);
-    })
-    .then(function (results) {
+    .then(function () { return clientMethods.getStatus(); })
+    .then(function (status) {
       if (disposed) return;
-      var status = results[0];
-      var events = results[1];
       if (status) {
         store.setStatus(status);
-      }
-      if (events && Array.isArray(events.events)) {
-        viewState.initialEvents = events.events;
       }
       viewState.loading = false;
       viewState.error = null;
       render();
+      loadEvents();
 
       if (typeof clientMethods.listSessions === 'function') {
         clientMethods.listSessions({ limit: 50, active: true })
