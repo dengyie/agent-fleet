@@ -11,8 +11,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
-from fleet_core.session.errors import TranscriptError  # noqa: F401 - public compatibility export
-
 class SessionError(RuntimeError):
     """Bounded session repository error: only a stable short code is exposed.
 
@@ -28,6 +26,19 @@ class SessionError(RuntimeError):
         return self.code
 
 
+class TranscriptError(RuntimeError):
+    """Bounded transcript repository error: only a stable short code.
+
+    ``str(err)`` and ``code`` carry the bounded code only - never paths,
+    exception text, raw input, or key material.
+    """
+
+    def __init__(self, code: str):
+        self.code = code
+        super().__init__(code)
+
+    def __str__(self) -> str:
+        return self.code
 
 
 @dataclass(frozen=True)

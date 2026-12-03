@@ -17,6 +17,7 @@ from hub.infrastructure.transcript_archive import (
 from hub.infrastructure.transcript_repository import TranscriptError, TranscriptRepository
 from hub.infrastructure.platform_retention import PlatformRetention, RetentionPolicy
 from fleet_core.session.transcript_archive_repository import TranscriptArchiveRepository
+from fleet_core.session.errors import TranscriptError as OperatorTranscriptError
 from tests.test_transcript_repository import _event
 
 
@@ -59,7 +60,7 @@ def _fixture(tmp_path, *, page_size=2):
 def test_operator_archive_repository_is_read_only_during_schema_validation(tmp_path):
     db_path = tmp_path / "transcripts.db"
     operator_repo = TranscriptArchiveRepository(db_path)
-    with pytest.raises(TranscriptError) as missing:
+    with pytest.raises(OperatorTranscriptError) as missing:
         operator_repo.init()
     assert missing.value.code == "archive_repository_not_ready"
     assert not db_path.exists()
@@ -91,7 +92,7 @@ def test_operator_archive_repository_rejects_old_or_damaged_schema_without_repai
     schema_before = conn.execute("PRAGMA schema_version").fetchone()[0]
     conn.close()
 
-    with pytest.raises(TranscriptError) as raised:
+    with pytest.raises(OperatorTranscriptError) as raised:
         TranscriptArchiveRepository(db_path).init()
     assert raised.value.code == "archive_repository_not_ready"
     conn = sqlite3.connect(db_path)
@@ -107,7 +108,7 @@ def test_operator_archive_repository_rejects_old_or_damaged_schema_without_repai
     with valid._connect() as conn:
         conn.execute("DROP INDEX uq_archived_event_cursor")
         schema_before = conn.execute("PRAGMA schema_version").fetchone()[0]
-    with pytest.raises(TranscriptError) as damaged:
+    with pytest.raises(OperatorTranscriptError) as damaged:
         TranscriptArchiveRepository(valid.db_path).init()
     assert damaged.value.code == "archive_repository_not_ready"
     with valid._connect() as conn:

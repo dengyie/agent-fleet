@@ -7,7 +7,8 @@ archive-gated retention):
 ```sh
 python3 -m pytest tests/test_transcript_archive.py tests/test_transcript_repository.py \
   tests/test_transcript_cursors.py tests/test_review_store_retention.py \
-  tests/test_data_retention_indexes.py tests/test_boundaries.py -q
+  tests/test_data_retention_indexes.py tests/test_boundaries.py \
+  tests/test_agent_capability_layers.py -q
 ```
 
 The archive suite includes MangoDrive transport tests with a fake store only;

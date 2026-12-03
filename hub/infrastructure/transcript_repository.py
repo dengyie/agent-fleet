@@ -43,8 +43,8 @@ Design rules enforced here (from the Task 5 brief and tests):
 
 from __future__ import annotations
 
-from hub.domain.session_ports import IngestResult  # compatibility export
-from fleet_core.session.transcript_archive_repository import TranscriptError, TranscriptArchiveRepository
+from hub.domain.session_ports import TranscriptError, IngestResult  # compatibility exports
+from fleet_core.session.transcript_archive_repository import TranscriptArchiveRepository
 
 import json
 import os
@@ -96,6 +96,8 @@ class TranscriptRepository(TranscriptArchiveRepository):
     Constructor-injected ``db_path`` and explicit ``key`` keep the
     persistence layer free of module-level path lookups and credentials.
     """
+
+    _error_type = TranscriptError
 
     def __init__(
         self,
