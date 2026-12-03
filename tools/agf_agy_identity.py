@@ -7,14 +7,16 @@ Missing proof is unknown, not a reason to start OAuth.
 """
 from __future__ import annotations
 
+import codecs
 import hashlib
 import itertools
 import json
 import math
 import os
-from pathlib import Path
 import re
 import stat
+from contextlib import contextmanager
+from pathlib import Path
 
 from fleet_core.provider_accounts import account_id
 
@@ -23,22 +25,81 @@ _SUCCESS = re.compile(r'\bconsumerOAuth: authenticated successfully as\s+(' + _E
 _DEFAULT_SUCCESS = re.compile(
     r'^I\d{4} \d{2}:\d{2}:\d{2}\.\d+\s+\d+ server_oauth\.go:\d+\] '
     r'OAuth: authenticated successfully as (' + _EMAIL + r')\s*$', re.MULTILINE)
+_LOG_CHUNK_SIZE = 64 * 1024
+_LOG_OVERLAP = 4096
 
 
-def _read(path, limit, *, private=False):
+@contextmanager
+def _open_bounded(path, limit, *, private=False):
     """Only bounded, regular, owned files; never follow the final symlink."""
     if path.is_symlink():
         raise ValueError()
     fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
-    with os.fdopen(fd, 'rb') as stream:
-        info = os.fstat(stream.fileno())
-        if (not stat.S_ISREG(info.st_mode) or info.st_size > limit
-                or os.name != 'nt' and (info.st_uid != os.getuid() or private and info.st_mode & 0o077)):
-            raise ValueError()
+    try:
+        with os.fdopen(fd, 'rb') as stream:
+            fd = None
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_size > limit
+                    or os.name != 'nt' and (info.st_uid != os.getuid() or private and info.st_mode & 0o077)):
+                raise ValueError()
+            yield stream, info
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _read(path, limit, *, private=False):
+    with _open_bounded(path, limit, private=private) as (stream, info):
         raw = stream.read(limit + 1)
     if len(raw) > limit:
         raise ValueError()
     return raw, info
+
+
+def _scan_emails(path, limit, pattern, *, with_info=False):
+    """Scan a bounded UTF-8 log without allocating the whole file."""
+    decoder = codecs.getincrementaldecoder('utf-8')('strict')
+    emails = set()
+    tail = ''
+    total = 0
+
+    def finish():
+        return (emails, info) if with_info else emails
+
+    def collect(window, complete):
+        for match in pattern.finditer(window):
+            # A `$` at a chunk boundary is provisional: the next byte may
+            # invalidate the marker. Keep that suffix in the overlap and let
+            # the next chunk (or EOF) decide.
+            if not complete and match.end() == len(window):
+                continue
+            emails.add(match.group(1))
+
+    with _open_bounded(path, limit) as (stream, info):
+        while total < limit:
+            size = min(_LOG_CHUNK_SIZE, limit - total)
+            chunk = stream.read(size)
+            if len(chunk) > size:
+                raise ValueError()
+            if not chunk:
+                break
+            total += len(chunk)
+            text = decoder.decode(chunk, final=False)
+            if text:
+                window = tail + text
+                collect(window, complete=False)
+                if len(emails) > 1:
+                    return finish()
+                tail = window[-_LOG_OVERLAP:]
+        if total == limit:
+            extra = stream.read(1)
+            if len(extra) > 1:
+                raise ValueError()
+            if extra:
+                raise ValueError()
+        text = decoder.decode(b'', final=True)
+        collect(tail + text, complete=True)
+    return finish()
 
 
 def _json(path):
@@ -76,8 +137,7 @@ def native_default(root):
                     or re.fullmatch(r'cli-\d{8}_\d{6}\.log', target_parts[1]) is None):
                 return None
             target = log_directory / target_parts[1]
-        raw, info = _read(target, 1 << 20)
-        emails = set(_DEFAULT_SUCCESS.findall(raw.decode('utf-8', 'strict')))
+        emails, info = _scan_emails(target, 1 << 20, _DEFAULT_SUCCESS, with_info=True)
         if len(emails) != 1:
             return None
         # Refuse a replaced/rewritten log during the read, without caching it.
@@ -94,8 +154,9 @@ def native_default(root):
 
 
 def _local_root(config_path, origin, machine):
-    from tools.agf import DEFAULT_CONFIG_PATH
     import yaml
+
+    from tools.agf import DEFAULT_CONFIG_PATH
     raw, _ = _read((config_path or DEFAULT_CONFIG_PATH).expanduser(), 65536)
     try:
         cfg = yaml.safe_load(raw)
@@ -153,10 +214,12 @@ def _identity(root, row, owner_id):
     for path in paths:
         if not re.fullmatch(r'acp-login-\d{8}_\d{6}-' + str(pid) + r'\.log', path.name):
             continue
-        raw, info = _read(path, 1 << 20)
+        found, info = _scan_emails(path, 1 << 20, _SUCCESS, with_info=True)
         if not expires - 300 <= info.st_mtime <= expires:
             continue
-        emails.update(_SUCCESS.findall(raw.decode('utf-8', 'strict')))
+        emails.update(found)
+        if len(emails) > 1:
+            raise ValueError()
     if len(emails) != 1:
         raise ValueError()
     # Re-read after IO so a concurrent login/logout cannot lend its predecessor's

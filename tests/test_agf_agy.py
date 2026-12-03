@@ -1,13 +1,13 @@
 """AGF commands against real operator HTTP/SQLite; independent node receipts."""
-from concurrent.futures import ThreadPoolExecutor
 import getpass
 import json
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
 
-from tests.test_provider_accounts_cli import live, PASSWORD, EMAIL, CODE  # noqa: F401
 from tests.test_agf_agy_identity import local_account  # noqa: F401
+from tests.test_provider_accounts_cli import CODE, EMAIL, PASSWORD, live  # noqa: F401
 from tools import agf, agf_agy
 from tools import provider_accounts_cli as accounts
 
@@ -88,6 +88,38 @@ def test_negative_login_index_out_of_range_does_not_create_or_login(live, monkey
                      '--operator', EMAIL, '--json']) == 1
     assert last_output(capsys)['error'] == 'account_number_not_found'
     assert len(live[4]) == before
+
+
+def test_negative_selection_enriches_only_selected_row(monkeypatch, capsys):
+    rows = [
+        {'account_id': 'pa_' + 'a' * 32, 'machine': 'fixture-mac', 'name': 'first',
+         'state': 'ready', 'enabled': True},
+        {'account_id': 'pa_' + 'b' * 32, 'machine': 'fixture-mac', 'name': 'second',
+         'state': 'ready', 'enabled': True},
+    ]
+    calls = []
+    monkeypatch.setattr(agf_agy, '_list', lambda *args: rows)
+
+    def record(client, ns, machine, operator, selected):
+        calls.append(selected)
+        return selected
+
+    monkeypatch.setattr(agf_agy, '_identities', record)
+    ns = SimpleNamespace(account_number=-1)
+    result = agf_agy._select(object(), ns, 'fixture-mac', 'operator')
+    assert result == rows[0]
+    assert calls == [[rows[0]]]
+    assert '已选择 [1]' in capsys.readouterr().err
+
+
+def test_negative_selection_checks_range_before_identity_scan(monkeypatch):
+    rows = [{'account_id': 'pa_' + 'a' * 32, 'machine': 'fixture-mac', 'name': 'only',
+             'state': 'ready', 'enabled': True}]
+    monkeypatch.setattr(agf_agy, '_list', lambda *args: rows)
+    monkeypatch.setattr(agf_agy, '_identities',
+                        lambda *args: pytest.fail('out-of-range selection scanned local identities'))
+    with pytest.raises(accounts.AccountCliError, match='account_number_not_found'):
+        agf_agy._select(object(), SimpleNamespace(account_number=-2), 'fixture-mac', 'operator')
 
 
 @pytest.mark.parametrize('argv', [
@@ -452,6 +484,7 @@ def test_human_account_directory_and_status_preserve_json_opt_in(live, monkeypat
 
 def test_actual_email_survives_http_directory_json_and_task_menu(live, local_account, monkeypatch, capsys):
     import hashlib
+
     from tools.agf_auth import authenticated_client
 
     ready_profiles(live, monkeypatch, capsys, 'first', '2')

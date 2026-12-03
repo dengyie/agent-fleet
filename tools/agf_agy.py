@@ -18,8 +18,8 @@ from types import SimpleNamespace
 from urllib.parse import quote
 
 from fleet_core.provider_accounts import account_id, client_token
-from tools import provider_accounts_cli as accounts
 from tools import agf_ui as ui
+from tools import provider_accounts_cli as accounts
 
 _ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z')
 _COMMAND = re.compile(r'cmd_[a-f0-9]{32}\Z')
@@ -91,9 +91,10 @@ def _local_target(config_path, origin, machine):
     """Whether local discovery belongs in the target's numbered menu."""
     if not isinstance(machine, str) or not _ID.fullmatch(machine):
         return False
+    import yaml
+
     from tools.agf import DEFAULT_CONFIG_PATH
     from tools.agf_agy_identity import _read
-    import yaml
     try:
         raw, _ = _read((config_path or DEFAULT_CONFIG_PATH).expanduser(), 65536)
         cfg = yaml.safe_load(raw.decode('utf-8'))
@@ -149,8 +150,9 @@ def _configuration(ns):
     data = {}
     need_file = ns.hub is None or ns.machine is None or (ns.action in (None, 'use') and ns.project is None)
     if need_file:
-        from tools.runner_config import DEFAULT_CONFIG_PATH
         import yaml
+
+        from tools.runner_config import DEFAULT_CONFIG_PATH
         path = (ns.config or DEFAULT_CONFIG_PATH).expanduser()
         try:
             with path.open('rb') as stream:
@@ -241,11 +243,11 @@ def _list(client, machine):
 def _select(client, ns, machine, operator):
     account_number = getattr(ns, 'account_number', None)
     if account_number is not None:
-        rows = _identities(client, ns, machine, operator, _list(client, machine))
+        rows = _list(client, machine)
         index = -account_number - 1
-        if index < 0 or index >= len(rows):
+        if not 0 <= index < len(rows):
             raise accounts.AccountCliError('account_number_not_found')
-        row = rows[index]
+        row = _identities(client, ns, machine, operator, [rows[index]])[0]
         print(f'已选择 [{index + 1}]：{ui.google_account_label(row)}', file=sys.stderr)
         return row
     if getattr(ns, 'native_default', False):
