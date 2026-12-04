@@ -184,10 +184,29 @@ def start_background_jobs(
                              - DISK_PRESSURE_KEEP_DAYS))
             horizon = horizon_dt.isoformat().replace("+00:00", "Z")
             removed = 0
+            # 2026-12-04 四十轮: locked 错误按指数退避重试(0.5/1/2s, 共3次额外机会)。
+            # 此前一条 database is locked 打断整轮 purge(观测连续数日), 存量过期
+            # 行永远清不掉; 业务写入高峰期 5s busy_timeout 不够, 重试窗口内多半能拿到锁。
+            import sqlite3 as _sqlite3
+            import time as _time
+
+            def _purge_once():
+                return transcript_repo.purge_expired_raw(
+                    now=horizon, limit=MAX_RAW_PURGE_BATCH_SIZE)
+
             try:
                 for _ in range(PURGE_BATCHES_PER_CYCLE):
-                    batch = transcript_repo.purge_expired_raw(
-                        now=horizon, limit=MAX_RAW_PURGE_BATCH_SIZE)
+                    for attempt in range(4):
+                        try:
+                            batch = _purge_once()
+                            break
+                        except Exception as exc:
+                            locked = isinstance(getattr(exc, "__cause__", None),
+                                                _sqlite3.OperationalError) and (
+                                    "locked" in str(getattr(exc, "__cause__")).lower())
+                            if not locked or attempt == 3:
+                                raise
+                            _time.sleep(0.5 * (2 ** attempt))
                     removed += len(batch)
                     if len(batch) < MAX_RAW_PURGE_BATCH_SIZE:
                         break

@@ -73,6 +73,67 @@ def test_pressure_retention_surfaces_failed_purge_for_retry(monkeypatch):
         _retention_callback(monkeypatch, transcript)()
 
 
+def test_pressure_retention_retries_sqlite_locked_errors(monkeypatch):
+    transcript = RecordingTranscriptRepository()
+    attempts = []
+    sleeps = []
+
+    def purge(**kwargs):
+        attempts.append(kwargs)
+        if len(attempts) < 4:
+            try:
+                raise sqlite3.OperationalError("database is locked")
+            except sqlite3.OperationalError as exc:
+                raise RuntimeError("store_unavailable") from exc
+        return []
+
+    transcript.purge_expired_raw = purge
+    monkeypatch.setattr("hub.bootstrap.time.sleep", sleeps.append)
+    assert _retention_callback(monkeypatch, transcript)() == 0
+    assert len(attempts) == 4
+    assert sleeps == [0.5, 1.0, 2.0]
+
+
+def test_pressure_retention_does_not_retry_non_lock_sqlite_errors(monkeypatch):
+    transcript = RecordingTranscriptRepository()
+    attempts = []
+    sleeps = []
+
+    def purge(**kwargs):
+        attempts.append(kwargs)
+        try:
+            raise sqlite3.OperationalError("disk I/O error")
+        except sqlite3.OperationalError as exc:
+            raise RuntimeError("store_unavailable") from exc
+
+    transcript.purge_expired_raw = purge
+    monkeypatch.setattr("hub.bootstrap.time.sleep", sleeps.append)
+    with pytest.raises(RuntimeError, match="store_unavailable"):
+        _retention_callback(monkeypatch, transcript)()
+    assert len(attempts) == 1
+    assert sleeps == []
+
+
+def test_pressure_retention_bounds_retries_when_sqlite_stays_locked(monkeypatch):
+    transcript = RecordingTranscriptRepository()
+    attempts = []
+    sleeps = []
+
+    def purge(**kwargs):
+        attempts.append(kwargs)
+        try:
+            raise sqlite3.OperationalError("database is locked")
+        except sqlite3.OperationalError as exc:
+            raise RuntimeError("store_unavailable") from exc
+
+    transcript.purge_expired_raw = purge
+    monkeypatch.setattr("hub.bootstrap.time.sleep", sleeps.append)
+    with pytest.raises(RuntimeError, match="store_unavailable"):
+        _retention_callback(monkeypatch, transcript)()
+    assert len(attempts) == 4
+    assert sleeps == [0.5, 1.0, 2.0]
+
+
 @pytest.mark.parametrize("metrics,remaining", [
     ({"free_bytes": 10 * 1024 ** 3, "reusable_bytes": 1024 ** 3}, {1, 2}),
     ({"free_bytes": 1024 ** 3, "reusable_bytes": 1024 ** 3}, {1}),
