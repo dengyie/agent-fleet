@@ -778,6 +778,14 @@ def validate_event(event: Mapping[str, Any]) -> dict[str, Any]:
         clean['payload'] = clean_payload
     if redaction is not None:
         clean['redaction'] = _sane_redaction(redaction)
+    if 'native_ref' in event:
+        from fleet_core.session.native_history import KINDS, locator
+        try:
+            if kind not in KINDS:
+                raise ValueError('invalid_native_ref')
+            clean['native_ref'] = locator(event['native_ref'])
+        except ValueError:
+            raise SessionValidationError('invalid_native_ref', 'invalid native history reference') from None
     return clean
 
 

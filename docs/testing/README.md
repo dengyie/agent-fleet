@@ -3,7 +3,7 @@
 ## Transcript 重复存储与容量诊断
 
 契约：[会话存储](../native-session-api.md#storage-inspection-and-node-history-boundary)；
-边界与后续节点缓存设计：[存储精简计划](../superpowers/plans/2026-12-04-transcript-thin-cache.md)。
+节点缓存设计：[存储精简计划](../superpowers/plans/2026-12-04-transcript-thin-cache.md)。
 
 ```sh
 python3 -m pytest -q tests/test_transcript_storage_policy.py tests/test_transcript_storage_report.py \
@@ -15,7 +15,19 @@ python3 -m tools.session.transcript_storage --db /path/to/transcripts --sample-r
 跨会话并发共享额度、raw 统计失败不阻断公开事件、UTF-8/旧转义 JSON/孤立 surrogate
 兼容、过期会话与 raw 同事务清理以及失败回滚。诊断覆盖旧库、缺失/损坏库、采样和
 字节上限、内容脱敏与进程级超时；不自动迁移或整理输入数据库。
-这些测试不证明节点远程历史分页已实现，也不授权删除线上正文。
+新增节点取回与旧记录回填专项：
+
+```sh
+python3 -m pytest -q tests/test_native_history_cache.py tests/test_review_node_sync.py \
+  tests/test_supervisor_control.py tests/test_native_delivery_receipts.py \
+  tests/test_handoff.py tests/test_handoff_routes.py
+```
+
+使用真实 JSONL、Flask、SQLite、签名命令和本地节点读取器，覆盖正文淘汰/原游标恢复、
+并发页面合并、HTTP 回执丢失、源丢失/变化、秘密脱敏、凭据隔离、控制优先级、
+存量引用回填不重传、迁移损坏拒绝、缓存额度和取回页短时保护。Windows/macOS CI
+都运行本模块；Hub POSIX 命令库测试在 Windows 跳过，签名节点文件读取在两平台执行。
+不运行真实 Agent、OAuth 或模型。这些结果不能代替线上备份、恢复和节点升级验收。
 
 ## 性能与内存基线
 

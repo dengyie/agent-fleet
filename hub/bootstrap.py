@@ -184,6 +184,16 @@ def start_background_jobs(
                              - DISK_PRESSURE_KEEP_DAYS))
             horizon = horizon_dt.isoformat().replace("+00:00", "Z")
             removed = 0
+            # Only new, proven node-backed payloads participate. The signing
+            # channel must be available before replacing any Hub payload.
+            if getattr(fleet_config, 'supervisor_enabled', False):
+                supervisor = fleet.get('services', {}).get('supervisor')
+                if supervisor is not None and supervisor.public_key() is not None:
+                    evict = getattr(transcript_repo, 'evict_native_payloads', None)
+                    if evict is not None:
+                        for _ in range(10):
+                            if evict() < 200:
+                                break
             # 2026-12-04 四十轮: locked 错误按指数退避重试(0.5/1/2s, 共3次额外机会)。
             # 此前一条 database is locked 打断整轮 purge(观测连续数日), 存量过期
             # 行永远清不掉; 业务写入高峰期 5s busy_timeout 不够, 重试窗口内多半能拿到锁。

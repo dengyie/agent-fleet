@@ -114,6 +114,7 @@ def build_control_plane(config, repositories: dict[str, Any], core,
             sessions.transcript_repo = TranscriptRepository(
                 config.session_transcript_root,
                 key=load_encryption_key(config),
+                raw_capture_enabled=config.session_raw_capture_enabled,
             )
             sessions.transcript_repo.init()
         # Task 12: the FINAL receipt hook must also notify the adoption

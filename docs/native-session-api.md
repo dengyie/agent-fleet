@@ -570,18 +570,97 @@ same transaction, including raw byte-counter updates. It does not purge raw
 copies belonging to retained sessions. Existing orphan metadata from earlier
 maintenance is not automatically repaired by startup.
 
-The intended next storage policy is a **recent-context cache on the Hub**, with
-older native pages fetched on demand from the owning node. Existing probes
-currently push history; the event HTTP endpoint reads Hub storage. There is no
-complete remote history-fetch path yet, so deleting old display events cannot
-be advertised as transparently recoverable. Native files/checkpoints and existing
-Hub display history are preserved in this change. Stable source references,
-original Hub cursor mapping, operator-authorized bounded node pages, and explicit
-offline/missing-source errors are prerequisites for enabling age/byte eviction.
-The [storage plan](superpowers/plans/2026-12-04-transcript-thin-cache.md) records
-candidate limits and the transition boundary. MangoDrive is optional protection
-for sources that need independent backup, rather than a required full-history
-mirror for every cache eviction.
+Native JSONL history now uses a **recent payload cache on the Hub**. Codex,
+Claude Code, Pi and ZCode CLI can attach a private, versioned source locator to
+an event after re-projecting the exact native row through the existing bridge
+and redactor. Only an identical `(kind, payload)` digest qualifies. The node
+must have its supervisor signing key and credential configured. File paths stay
+in the node's existing private recovery record; references never appear in a
+public event DTO. SQLite/desktop sources (including AGY and Hermes), stateful
+projections that cannot be reproduced exactly, and unmatched legacy records
+keep their payloads. This release does not claim to make every provider's
+history recoverable from a file locator.
+
+A new `native_cache_schema=1` migration atomically creates the cache index,
+per-session/global byte counters, their triggers and bounded query indexes.
+Unknown, incomplete or incompatible layouts fail closed. It does not scan or
+rewrite old content at startup. A node can separately backfill legacy locators:
+it builds a resumable text-free local index, queries at most 64 Hub ingestion
+rows per request, and binds only exact payload matches. Matching content is a
+recovery proof, **never a deduplication key**: every original event ID, sequence,
+delivery alias and Hub cursor remains separate and unchanged. The temporary
+index is limited to 64 MiB per file and a 128 MiB node admission budget; failures
+leave the original Hub content intact. Capture checkpoints and ACKs do not rewind.
+
+The maintenance target is 7 days of cached payloads, up to 500 recoverable events
+or 8 MiB per session, and 2 GiB across recoverable payloads. Oldest original Hub
+cursors are evicted first under byte/count pressure. Each transaction changes at
+most 200 payloads. The background sweep runs only with a configured signing
+channel. These are payload-cache targets, not a bound on the whole SQLite file:
+legacy/unrecoverable content, lightweight identities, counters and indexes are
+outside this budget, and maintenance catches up in bounded batches. A fetched
+page stays pinned for 5 minutes, including when the usual budget is exceeded.
+Eviction removes the optional raw copy in the same transaction and keeps all
+sequence/ACK/cursor rows. Ordinary whole-session retention preserves sessions
+with node-backed identities. Missing handoff evidence returns unavailable rather
+than generating an incomplete continuation prompt.
+
+The public API remains `GET /api/sessions/<id>/events` with the existing `tail`,
+`before_cursor`, `after_cursor`, `limit`, and `include_source` parameters. A
+fully cached or restored page returns the same HTTP 200 DTO and original Hub
+cursors. A cold page queues one fixed signed `read_native_history` operation,
+coalesced durably by operator/session/page within a 5-minute window. Requests
+contain at most 16 private references and expire within 120 seconds; the node
+reads at most 16 MiB and reports at most 256 KiB. It does not adopt a process,
+execute a CLI, call a model, change a source, or change control precedence.
+
+While awaiting the node, the HTTP response is deliberately an error rather than
+a successful page containing missing text:
+
+```http
+GET /api/sessions/runner_example/events?before_cursor=800&limit=50
+HTTP/1.1 503 Service Unavailable
+Retry-After: 2
+```
+
+```json
+{"ok":false,"error":"native_history_pending","detail":"会话正文暂未就绪，请重试当前页","request_id":"opaque"}
+```
+
+Retry the **identical page** and retain its current cursor until HTTP 200. No
+second public lookup API or native pagination identity is introduced. A missing
+file reports `native_source_missing`; a changed byte range or incompatible
+projection reports `native_source_changed`; unsupported registration reports
+`native_history_unsupported`. An expired read reports `native_history_timeout`
+(the server cannot distinguish a powered-off node from an unreachable network).
+A node/read-store failure reports `native_history_unavailable`; bounded read
+exhaustion reports `native_history_budget`. These return HTTP 503, never an empty
+HTTP 200 history. A terminal failed page can retry in the next coalescing window.
+Every public retry rechecks existing operator/account authorization. Node,
+runner and ingest credentials cannot read this endpoint.
+
+Two internal machine endpoints complete the existing transport:
+
+- `POST /api/supervisor/native-history/report` accepts `{command_id, items}`
+  using the owning supervisor credential. The command must be dispatched,
+  unexpired and bound to that machine/session; its exact event set must match.
+  Each `{event_id, kind, payload}` must match the retained digest, or a fixed
+  `{event_id, error}` records unavailability. An entire page commits atomically;
+  response-loss replay restores the same rows, never creates events. Success is
+  `{ok:true, restored:4}`. Content mismatch is bounded 409; malformed reports are
+  400; SQLite failure is 503.
+- `POST /api/runner-native-history/index` accepts
+  `{session_id, after_cursor:0, matches:[]}` from the owning runner. It returns
+  `{items:[{event_id,payload_hash}], next_cursor:"64", has_more:true}`. Submit up
+  to 64 `{event_id,ref}` bindings as `matches` with the next request. Empty/sparse
+  pages still advance the original Hub scan cursor; no text is returned.
+
+Neither endpoint accepts a local path or command to execute. Native files and
+spool checkpoints remain the node's responsibility. SQLite deletions and payload
+replacement create reusable pages; physical compaction requires its own verified
+backup and maintenance procedure. MangoDrive remains optional independent backup,
+not a full-history mirror required for each cache eviction. See the
+[storage plan](superpowers/plans/2026-12-04-transcript-thin-cache.md).
 
 ## Session directory
 

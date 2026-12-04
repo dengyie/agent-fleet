@@ -546,6 +546,7 @@ class SupervisorCommandRepository:
                     "SELECT * FROM supervisor_commands WHERE session_id=? AND "
                     "((attempt_id IS NULL AND ? IS NULL) OR attempt_id=?) AND "
                     "status NOT IN ('succeeded','already_finished','failed','rejected','expired') "
+                    "AND action<>'read_native_history' "
                     "ORDER BY issued_s DESC LIMIT 1", (session_id, attempt_id, attempt_id)
                 ).fetchone()
                 return self._decode(row)
@@ -609,7 +610,7 @@ class SupervisorCommandRepository:
             target = conn.execute(
                 "SELECT action FROM supervisor_commands WHERE session_id=? AND "
                 "((attempt_id IS NULL AND ? IS NULL) OR attempt_id=?) AND "
-                "status IN ('queued','delivered') ORDER BY issued_s DESC LIMIT 1",
+                "status IN ('queued','delivered') AND action<>'read_native_history' ORDER BY issued_s DESC LIMIT 1",
                 (session_id, attempt_id, attempt_id),
             ).fetchone()
             if (target and target["action"] in ("terminate_session", "quarantine_session")

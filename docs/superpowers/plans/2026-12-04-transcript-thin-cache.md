@@ -2,7 +2,7 @@
 
 > **For agentic workers:** Execute this plan inline, with evidence and tests at each checkpoint.
 
-**Goal:** Reduce duplicate Hub transcript storage and measure existing waste, while defining the transition to a recent-context cache backed by node history.
+**Goal:** Reduce duplicate Hub transcript storage and measure existing waste, and implement recent payload caching with node-backed native JSONL recovery.
 
 **Architecture:** Keep Flask/application/repository boundaries and existing event IDs, ingestion cursors, acknowledgement and control receipts. Stop the optional encrypted duplicate at Hub composition by default, retain key-based reads of existing raw records, and enforce a database-wide quota when diagnostic raw capture is explicitly enabled. A standalone read-only SQLite report must not initialize or migrate its input database.
 
@@ -13,7 +13,7 @@
 - No frontend product changes, provider processes, model calls or OAuth.
 - UTF-8 without BOM; preserve existing native source files and checkpoints.
 - No production content deletion before an exact recovery path exists.
-- No schema migration or automatic VACUUM during application startup.
+- Only an additive, atomically validated cache-index migration at startup; no automatic VACUUM.
 - A local test is not production deployment evidence.
 
 ## Evidence and decision
@@ -80,31 +80,56 @@ Files: `docs/native-session-api.md`, `docs/testing/README.md`.
   prerequisites. A retention purge cannot be presented as on-demand history.
 - [x] Verify focused regressions, boundary checks, Ruff, diff and UTF-8.
 
-## Node-backed cache design (not enabled by this change)
+## Implemented cache boundary
 
-The desired policy is a short event-age horizon plus per-session and total byte
-limits, rather than whole-session inactivity. Candidate defaults for validation:
-7 days, 500 recent display events / 8 MiB per session, 2 GiB total Hub payload.
-These numbers are targets, not existing effective limits. Raw diagnostics are
-off by default; source-only records need a much shorter optional horizon.
+The follow-up retains original Hub event IDs, order cursors and sequence/ACK
+records, replacing only proven recoverable payloads with private references.
+The defaults are 7 days, 500 recoverable events / 8 MiB per session and 2 GiB
+of recoverable payloads globally. A bounded maintenance pass converges toward
+those budgets; fetched pages are pinned for 5 minutes. This is not a total
+SQLite-file bound. Unsupported SQLite/desktop providers (AGY/Hermes), unmatched
+legacy rows and metadata remain retained. Source bytes are never deleted.
 
-Before evicting original Hub display events, capture must persist stable native
-source references alongside their original Hub ingestion identities. Existing
-random source IDs and byte checkpoints are insufficient to recreate old Hub
-cursors from a full native replay. A read-only, signed, operator-authorized page
-request must resolve a fixed registered source on its owning node, redact before
-upload, return a bounded page, and avoid changing capture/ack/control state.
-Node offline, native source missing, unsupported provider layout and history
-expiry must be distinct unavailable states; no empty-success fallback and no
-automatic Agent execution. Hot and fetched pages need one identity mapping,
-concurrent-request coalescing, a bounded temporary cache and resumable pagination.
-
-Until that path is implemented and exercised on macOS and Windows, keep display
-history and node files. MangoDrive remains optional backup for irreplaceable
-sources; it is not a prerequisite for every cache eviction. The prior cold
-archive implementation remains on its own branch / Draft PR #185.
+The existing event page initiates a signed read and returns bounded 503 with
+Retry-After until complete. It never returns missing text in a successful page.
+Legacy JSONL rows gain locators through a bounded digest-only backfill, without
+reimporting content or changing original cursors. The previous MangoDrive
+archive branch remains separate; no archive module is imported here.
 
 ## Verification and delivery status
+
+## Follow-up: preserve Hub identity while paging from native files
+
+Execute inline. The first recoverable format is the existing JSONL capture
+path (Codex, Claude Code, Pi and ZCode CLI). SQLite/desktop sources and legacy
+events without a proven locator retain their existing payloads. Do not claim
+those sources have been evicted or recovered through this path.
+
+- [x] Add `fleet_core/session/native_history.py`: a strict, path-free JSONL
+  locator, bounded read command, canonical payload digest and fixed errors.
+- [x] Add `tools/session/native_history.py`: register an exact local source in
+  the private capture record; read only the byte range named by a signed Hub
+  request; validate source and projected payload digests before returning it.
+  Reuse SessionBridge projection and redaction with a bounded memory sink.
+- [x] Connect located JSONL rows to SessionBridge. Attach a locator only when
+  a stateless re-projection produces exactly the payload being uploaded.
+  Leave state-dependent or unsupported projections fully cached.
+- [x] Add an atomic, validated cache-index migration in
+  `hub/infrastructure/transcript_cache.py`. Eviction replaces only the payload
+  of proven recoverable rows, keeping event IDs, ingestion cursors, sequence
+  acknowledgements and delivery receipts. Retain recent payloads; restore
+  older pages temporarily after digest verification.
+- [x] Reuse the supervisor signed command queue for `read_native_history`.
+  The node reads registered files without process adoption or Agent execution.
+  `GET .../events` returns bounded 503 pending/unavailable errors until a
+  complete page with original cursors is ready. Repeating the same page coalesces the request. A supervisor-only
+  report endpoint restores matching payloads, never creates transcript events.
+- [x] Test real JSONL/SQLite/Flask behavior: eviction and exact restoration,
+  cursor/ack stability, concurrency, secret redaction, revoked operator,
+  wrong node/command, changed/missing source, unsupported old records,
+  migration rollback/corruption, and source checkpoint stability.
+- [ ] Run focused regressions, review the actual diff, update the API and test
+  documents, then reassess production snapshot/restore and rollout conditions.
 
 - Focused storage, ingress, query, bridge, native API, retention, cursor, search
   and boundary regression: **320 passed, 12 subtests passed**.
@@ -114,5 +139,37 @@ archive implementation remains on its own branch / Draft PR #185.
 - Ruff E9/F63/F7/F82, compileall, Python 3.10 syntax, UTF-8 without BOM and
   `git diff --check` passed. No schema migration is introduced.
 - Production inspection was read-only. No production history was deleted, no
-  configuration switched, and no deployment performed. The node-backed history
-  reader and bounded hot-window eviction remain unimplemented, as specified above.
+  configuration switched, and no deployment performed. These initial results predate the node-backed follow-up below.
+
+### Follow-up evidence (in progress)
+
+- Initial native cache tests failed for missing reader/table. JSONL capture,
+  payload replacement, restoration, old-record backfill and signed HTTP delivery
+  now execute against real temporary files and SQLite.
+- The 26-module regression passed **581 tests / 12 subtests**, with one native
+  Windows-only packaging case skipped on macOS. Additional cache pinning and
+  delivery alias regressions were added after that run and require final rerun.
+- PR188's initial full CI exposed four earlier raw-default/quota/launch-policy
+  failures. Raw-specific fixtures now explicitly opt in, the per-session quota
+  test separately configures a larger global diagnostic budget, and the storage
+  report subprocess uses the common cross-platform launch policy.
+- Production preflight: 12,701,061,120 transcript bytes and 23,303,503,872 free
+  bytes. The live online backup exceeded its 300-second budget and left a
+  verified empty generated file. Under the existing idle/maintenance hooks,
+  a consistent 12,808,028,160-byte snapshot completed in 195.47 seconds; the
+  original `7d874156` service was restored and verified. Snapshot integrity,
+  off-host recovery and candidate rollout remain separate pending steps.
+
+- Final follow-up regression: **838 passed, 3 platform skips, 57 subtests**
+  across 34 modules in 39.48 seconds. Covers all newly added cache tests plus
+  ingestion, control, source capture, handoff, search, spool, schema and storage
+  boundaries. CI includes the new node/cache module on Windows and macOS.
+- Final storage/control recheck after review fixes: **282 passed / 4 subtests**
+  in 21.02 seconds; Ruff and diff checks passed. Source readers close their
+  SQLite index before cleanup on Windows; cache counters fail closed if damaged.
+- Snapshot-only foreign-key validation with a 180-second process limit and
+  128 MiB SQLite cache completed in 57.53 seconds: **1,979,828 orphan ordering
+  rows and 2,675 orphan delivery aliases**. These are exact snapshot counts.
+  Full integrity validation at the default SQLite cache exceeded its time
+  budget and was stopped; no successful integrity/restore claim is made.
+  The live database and receiver configuration have not been changed.
