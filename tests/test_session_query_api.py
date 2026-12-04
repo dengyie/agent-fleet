@@ -128,6 +128,19 @@ class SessionQueryAuthTests(SessionQueryTestBase):
         resp = self.client.get("/api/sessions/sess_q_2/policy-signals")
         self.assertEqual(resp.status_code, 401)
 
+    def test_node_credentials_cannot_read_policy_diagnostics(self):
+        from unittest.mock import patch
+        repository = self.app.extensions["fleet"]["services"]["sessions"].transcript_repo
+        with patch.object(repository, "read_policy_signals",
+                          side_effect=AssertionError("unauthorized repository access")):
+            for prefix in ("/api", "/api/v1"):
+                for headers in ({"X-Agent-Fleet-Token": "ingest-secret"},
+                                {"X-Runner-Credential": "mac-q-1:runner-secret"}):
+                    with self.subTest(prefix=prefix, headers=headers):
+                        resp = self.client.get(prefix + "/sessions/sess_q_2/policy-signals",
+                                               headers=headers)
+                        self.assertEqual(resp.status_code, 401)
+
     def test_operator_header_grants_access(self):
         resp = self.client.get(
             "/api/sessions",
@@ -333,10 +346,26 @@ class SessionQueryDtoTests(SessionQueryTestBase):
         self.assertEqual(resp.status_code, 200)
         body = resp.get_json()
         self.assertIn("signals", body)
+        self.assertEqual(body["scope"], "latest")
+        self.assertEqual(body["limit"], 1000)
         reasons = [s.get("reason") for s in body["signals"]]
         self.assertIn("llm_uncertain", reasons)
         self.assertNotIn("password", str(body))
         self.assertNotIn("secret", str(body))
+
+    def test_policy_signals_corrupt_database_returns_bounded_error(self):
+        repository = self.app.extensions["fleet"]["services"]["sessions"].transcript_repo
+        marker = b"private-diagnostic-database-content"
+        repository.db_path.write_bytes(marker)
+        for prefix in ("/api", "/api/v1"):
+            with self.subTest(prefix=prefix):
+                response = self.client.get(prefix + "/sessions/sess_q_2/policy-signals")
+                self.assertEqual(response.status_code, 503)
+                body = response.get_data(as_text=True)
+                self.assertIn("session_unavailable", body)
+                self.assertNotIn(marker.decode(), body)
+                self.assertNotIn(str(repository.db_path), body)
+        self.assertEqual(repository.db_path.read_bytes(), marker)
 
     def test_session_event_payload_is_passthrough(self):
         # Session query DTO keeps agent text; observation status stays metadata-only.

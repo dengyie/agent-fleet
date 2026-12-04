@@ -64,6 +64,7 @@ from hub.infrastructure.execution_window_repository import EXECUTION_WINDOW_CHIL
 from hub.infrastructure.platform_db import freeze_run_request_summary
 from hub.infrastructure.platform_schedule_repository import TERMINAL_TRIGGER_STATES
 from hub.infrastructure.sqlite import connect as sqlite_connect
+from hub.infrastructure.transcript_retention import TranscriptRetentionBatch, prune_idle_sessions
 
 logger = logging.getLogger(__name__)
 
@@ -75,8 +76,6 @@ REDACTED_EVENT_RETENTION_DAYS = 30.0
 HISTORY_RETENTION_DAYS = 90.0
 MIN_HISTORY_RETENTION_DAYS = 7.0
 MAX_HISTORY_RETENTION_DAYS = 3650.0
-#: julianday('1970-01-01T00:00:00Z')：unix 秒 → SQLite julian day 的换算偏移
-UNIX_EPOCH_JULIAN_DAY = 2440587.5
 SQLITE_CONNECT_TIMEOUT_S = 10.0
 COMMAND_CHILD_TABLES = (
     "platform_command_outbox",
@@ -144,6 +143,7 @@ class PlatformRetention:
         self.policy = policy or RetentionPolicy()
         self.clock = clock
         self._pruned_sessions: set[str] = set()
+        self._transcript_after: str | None = None
 
     def __call__(self, *, now: float | None = None) -> dict[str, int]:
         return self.run(now=now)
@@ -151,6 +151,8 @@ class PlatformRetention:
     def run(self, *, now: float | None = None) -> dict[str, int]:
         now = float(self.clock() if now is None else now)
         policy = self.policy
+        if type(policy.batch_size) is not int or policy.batch_size < 1:
+            raise ValueError('invalid_retention_limit')
         deleted: dict[str, int] = {}
         if self.db_path is not None and self.db_path.exists():
             deleted.update(self._run_jobs(self.db_path, (
@@ -201,9 +203,17 @@ class PlatformRetention:
                     continue
                 total = 0
                 for _ in range(max(1, int(policy.max_batches))):
-                    count = self._batch(conn, prune, cutoff, tables)
+                    result = self._batch(conn, prune, cutoff, tables)
+                    if isinstance(result, TranscriptRetentionBatch):
+                        # _batch has committed. Failed/rolled-back writes must
+                        # not advance traversal or report a pruned session.
+                        self._transcript_after = result.after_session
+                        self._pruned_sessions.update(result.touched_sessions)
+                        count, has_more = result.deleted, result.has_more
+                    else:
+                        count, has_more = result, result >= policy.batch_size
                     total += count
-                    if count < policy.batch_size:
+                    if not has_more:
                         break
                 if total:
                     deleted[label[0] if label else table] = total
@@ -212,7 +222,7 @@ class PlatformRetention:
             conn.close()
 
     @staticmethod
-    def _batch(conn, prune, cutoff, tables) -> int:
+    def _batch(conn, prune, cutoff, tables) -> int | TranscriptRetentionBatch:
         conn.execute("BEGIN IMMEDIATE")
         try:
             count = prune(conn, cutoff, tables)
@@ -302,37 +312,9 @@ class PlatformRetention:
             (*run_ids, self.policy.batch_size),
         ).rowcount
 
-    def _prune_redacted_events(self, conn, cutoff, tables) -> int:
-        # emitted_at 是 RFC3339 文本（可带小数秒/时区偏移），用 julianday 统一换算；
-        # 按会话判定：会话内最新一条都早于 cutoff 才整会话清理，避免截断活跃长会话。
-        # julianday 解析失败为 NULL → MAX 忽略/为 NULL → 永不视为过期（fail safe）。
-        # 分组走覆盖索引 idx_redacted_session_emitted(session_id, emitted_at)，
-        # 不再读取含 redacted_json 的整表行。
-        cutoff_jd = cutoff / DAY_S + UNIX_EPOCH_JULIAN_DAY
-        rows = conn.execute(
-            "SELECT rowid, session_id, event_id FROM redacted_events WHERE session_id IN ("
-            "SELECT session_id FROM redacted_events GROUP BY session_id "
-            "HAVING MAX(julianday(upper(emitted_at)))<?) "
-            + ("AND NOT EXISTS (SELECT 1 FROM native_cache n WHERE n.session_id=redacted_events.session_id "
-               ") " if 'native_cache' in tables else '')
-            + "LIMIT ?",
-            (cutoff_jd, self.policy.batch_size),
-        ).fetchall()
-        if not rows:
-            return 0
-        # raw_events predates FK cascades. Delete only the exact selected
-        # copies, in the same transaction, so old imports cannot leave raw
-        # content behind after the public transcript expires. Its existing
-        # triggers also release the per-session quota accounting.
-        if 'raw_events' in tables:
-            conn.executemany('DELETE FROM raw_events WHERE session_id=? AND event_id=?',
-                             [(row[1], row[2]) for row in rows])
-        self._pruned_sessions.update(row[1] for row in rows)
-        id_marks = ",".join("?" for _ in rows)
-        return conn.execute(
-            f"DELETE FROM redacted_events WHERE rowid IN ({id_marks})",
-            tuple(row[0] for row in rows),
-        ).rowcount
+    def _prune_redacted_events(self, conn, cutoff, tables) -> TranscriptRetentionBatch:
+        return prune_idle_sessions(conn, cutoff, tables, self.policy.batch_size,
+                                   after_session=self._transcript_after)
 
     def _prune_session_search(self, cutoff: float) -> int:
         """Mirror transcript retention into the session search index.
