@@ -186,3 +186,28 @@ marks. It does not migrate storage or vacuum the database. Snapshot identity,
 WAL/journal rejection and resumable private progress prevent accidental reuse
 of a changed/incomplete recovery source. The existing deploy lock and external
 process deadline are required for production execution.
+
+### Repair review and rollout boundary (December 5)
+
+- Production repair completed: 1,979,828 orphan ordering rows and 2,675 orphan
+  receipt rows removed; no transcript bodies deleted or cursors renumbered.
+  Live FK validation returned zero errors; 462,467,072 bytes became reusable
+  SQLite pages. This is not a physical file reduction or cache deployment.
+- Review reproduced destructive DELETE triggers and dependent foreign keys in
+  real SQLite fixtures. The maintenance tool now rejects unsupported version
+  markers, child definitions, foreign keys, triggers and dependent tables.
+  SQLite case-insensitive identifiers and schema changes between batches are
+  covered; checks run before deletion under the same transaction lock.
+- CI for `6d855e77` passed on Linux (9,844 tests), Windows (1,682 tests) and
+  macOS (1,484 tests; an existing ACP timing fixture passed on rerun). Those
+  results do not substitute for checks on subsequent commits.
+- A separate host cleanup removed the archive staging directory during upload.
+  The original standalone snapshot survived through its second hard link and
+  was moved, without copying bytes, into the dedicated recovery directory.
+  The partial cloud upload is not a verified backup; the sole local recovery
+  snapshot must be preserved. Receiver snapshot guards remain unchanged.
+- Existing successful event DTOs and request cursors are compatible. The
+  frontend currently clears the older-page request on any error, so it must
+  preserve and retry the same `before_cursor` page after `native_history_pending`
+  before transparent old-history eviction can be enabled. No frontend product
+  code was edited. PR188 remains a candidate, not a production release.
