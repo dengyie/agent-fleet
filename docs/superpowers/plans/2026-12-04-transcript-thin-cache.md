@@ -128,8 +128,9 @@ those sources have been evicted or recovered through this path.
   cursor/ack stability, concurrency, secret redaction, revoked operator,
   wrong node/command, changed/missing source, unsupported old records,
   migration rollback/corruption, and source checkpoint stability.
-- [ ] Run focused regressions, review the actual diff, update the API and test
-  documents, then reassess production snapshot/restore and rollout conditions.
+- [x] Run focused regressions, review the actual diff, update the API and test
+  documents. Production snapshot/restore and rollout conditions remain under
+  separate verification below.
 
 - Focused storage, ingress, query, bridge, native API, retention, cursor, search
   and boundary regression: **320 passed, 12 subtests passed**.
@@ -173,3 +174,15 @@ those sources have been evicted or recovered through this path.
   Full integrity validation at the default SQLite cache exceeded its time
   budget and was stopped; no successful integrity/restore claim is made.
   The live database and receiver configuration have not been changed.
+
+### Bounded orphan-index repair
+
+The immutable snapshot is the failing evidence: 1,979,828 ordering rows and
+2,675 delivery aliases have no parent event. An explicit maintenance command
+now scans indexed keyset windows, requires an exact snapshot copy of every
+deleted child, and rechecks the missing parent in the deletion transaction.
+It preserves all bodies, native files, cache references and cursor high-water
+marks. It does not migrate storage or vacuum the database. Snapshot identity,
+WAL/journal rejection and resumable private progress prevent accidental reuse
+of a changed/incomplete recovery source. The existing deploy lock and external
+process deadline are required for production execution.

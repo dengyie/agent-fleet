@@ -7,7 +7,8 @@
 
 ```sh
 python3 -m pytest -q tests/test_transcript_storage_policy.py tests/test_transcript_storage_report.py \
-  tests/test_transcript_repository.py tests/test_transcript_retention_job.py tests/test_data_retention_indexes.py
+  tests/test_transcript_repository.py tests/test_transcript_retention_job.py tests/test_data_retention_indexes.py \
+  tests/test_transcript_index_repair.py
 python3 -m tools.session.transcript_storage --db /path/to/transcripts --sample-rows 500 --timeout 15
 ```
 
@@ -15,6 +16,9 @@ python3 -m tools.session.transcript_storage --db /path/to/transcripts --sample-r
 跨会话并发共享额度、raw 统计失败不阻断公开事件、UTF-8/旧转义 JSON/孤立 surrogate
 兼容、过期会话与 raw 同事务清理以及失败回滚。诊断覆盖旧库、缺失/损坏库、采样和
 字节上限、内容脱敏与进程级超时；不自动迁移或整理输入数据库。
+索引修复专项覆盖真实孤儿行、独立快照逐行证明、批次中断续跑、锁竞争、事务回滚、
+进度写入失败、快照变更/WAL 拒绝、正文恢复后保留，以及节点缓存和原始游标不变。
+这是显式运维命令；测试通过不会触发生产删除或自动 VACUUM。
 新增节点取回与旧记录回填专项：
 
 ```sh

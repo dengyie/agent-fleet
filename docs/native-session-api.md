@@ -570,6 +570,27 @@ same transaction, including raw byte-counter updates. It does not purge raw
 copies belonging to retained sessions. Existing orphan metadata from earlier
 maintenance is not automatically repaired by startup.
 
+An operator can repair historical orphan **ordering/receipt indexes only** with
+an existing, separate, standalone SQLite snapshot:
+
+```sh
+python3 -m tools.session.transcript_repair --db /path/to/transcripts \
+  --backup /path/to/frozen-snapshot --state /private/repair-progress.json --apply --budget 30
+```
+
+Use the existing deployment lock and an external process timeout when operating
+on production. Each short transaction scans at most 2,000 indexed rows (default
+1,000). A row is removed only if its exact cursor/receipt exists in the snapshot
+and its parent is still absent in the live database. The tool never deletes
+event bodies, raw rows, sessions or the cursor high-water mark. It rejects
+replaced snapshots, snapshots with nonempty WAL/journal files, incompatible
+schemas, and mismatched progress. Repeat with the same state until `complete`.
+Writer contention yields an incomplete, resumable result. After a process or
+state-file failure, replay is safe; aggregate counts cover persisted progress
+and may omit the last committed batch if its state write failed. Keep the
+snapshot until the repair and recovery checks are complete. Freed pages are
+reused by SQLite; this command does not shrink the physical file or run VACUUM.
+
 Native JSONL history now uses a **recent payload cache on the Hub**. Codex,
 Claude Code, Pi and ZCode CLI can attach a private, versioned source locator to
 an event after re-projecting the exact native row through the existing bridge
