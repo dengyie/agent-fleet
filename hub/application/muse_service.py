@@ -370,7 +370,18 @@ class MuseService:
         except Exception as exc:
             log_failure(logger, 'muse_auto_approval_repository_failed', exc)
             return
-        now = time.time()
+        # These entries live in process memory and the backing accounts table
+        # allows disconnect/recreate cycles. Drop keys for accounts that no
+        # longer request auto-approval before consulting the retry window, so
+        # stale failures cannot accumulate for the lifetime of this worker.
+        active_keys = {
+            (entry.get('owner') if isinstance(entry, dict) else None,
+             entry.get('account_id') if isinstance(entry, dict) else None)
+            for entry in accounts
+        }
+        for key in self._approval_fail_until.keys() - active_keys:
+            self._approval_fail_until.pop(key, None)
+        now = time.monotonic()
         for entry in accounts:
             owner = entry.get('owner') if isinstance(entry, dict) else None
             account_id = entry.get('account_id') if isinstance(entry, dict) else None
@@ -381,7 +392,7 @@ class MuseService:
                 self.auto_approve_once(owner, account_id)
                 self._approval_fail_until.pop(key, None)
             except Exception as exc:
-                self._approval_fail_until[key] = time.time() + self.APPROVAL_RETRY_BACKOFF_S
+                self._approval_fail_until[key] = time.monotonic() + self.APPROVAL_RETRY_BACKOFF_S
                 log_failure(logger, 'muse_auto_approval_account_failed', exc,
                             owner_hash=self._identity_digest(owner),
                             account_hash=self._identity_digest(account_id))

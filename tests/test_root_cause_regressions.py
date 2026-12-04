@@ -178,7 +178,7 @@ def test_muse_auto_approval_failure_backs_off_per_account(monkeypatch):
     service = MuseService(Repository())
     calls = []
     now = [100.0]
-    monkeypatch.setattr("hub.application.muse_service.time.time", lambda: now[0])
+    monkeypatch.setattr("hub.application.muse_service.time.monotonic", lambda: now[0])
 
     def approve(owner, account_id):
         calls.append((owner, account_id))
@@ -192,6 +192,32 @@ def test_muse_auto_approval_failure_backs_off_per_account(monkeypatch):
     now[0] += service.APPROVAL_RETRY_BACKOFF_S
     service._auto_approve_tick()
     assert calls[-2:] == [("first", "a"), ("second", "b")]
+
+
+def test_muse_auto_approval_backoff_forgets_disconnected_accounts():
+    from hub.application.muse_service import MuseService
+
+    class Repository:
+        rows = [{"owner": "first", "account_id": "a"}]
+
+        def enabled_accounts(self):
+            return list(self.rows)
+
+    repository = Repository()
+    service = MuseService(repository)
+
+    def fail_approval(*_):
+        raise RuntimeError("expired cookie")
+
+    service.auto_approve_once = fail_approval
+    service._auto_approve_tick()
+    assert service._approval_fail_until
+
+    repository.rows = [{"owner": "second", "account_id": "b"}]
+    service.auto_approve_once = lambda *_: None
+    service._auto_approve_tick()
+
+    assert service._approval_fail_until == {}
 
 
 def test_muse_receipts_use_audit_index_and_bounded_tombstones(tmp_path, monkeypatch):

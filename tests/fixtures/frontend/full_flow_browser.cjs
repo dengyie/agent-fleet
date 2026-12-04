@@ -36,6 +36,11 @@ const origin = process.argv[2];
     for (const [name, label] of [['workspace.list', '列出目录'], ['workspace.write', '写入文件'], ['workspace.read', '读取文件'], ['workspace.artifact', '保存产物']]) {
       const badge = page.locator(`.assistant-events tool-call-badge[name="${name}"]`);
       await badge.getByRole('button', {name: new RegExp(label)}).waitFor();
+      // The event row and its expandable button render before the final
+      // receipt state arrives. Wait on the attribute transition itself so a
+      // page that already contains the completed tool cannot be observed in
+      // its transient `running` state.
+      await page.locator(`.assistant-events tool-call-badge[name="${name}"][status="success"]`).waitFor();
       assert.equal(await badge.getAttribute('status'), 'success');
     }
     await page.getByRole('tab', {name: '产物', exact: true}).click();
