@@ -3,6 +3,7 @@ import hashlib
 import logging
 import re
 import threading
+import time
 import uuid
 import base64
 from contextlib import contextmanager
@@ -37,6 +38,10 @@ class MuseService:
         self.stop_event = threading.Event()
         self.worker = None
         self.worker_lock = threading.Lock()
+        # 2026-12-04 四十轮: 同账号自动审批失败退避(失效cookie曾以每5s一条
+        # 刷爆错误日志5.2万条)。失败后 30min 内不再尝试该账号。
+        self._approval_fail_until = {}
+        self.APPROVAL_RETRY_BACKOFF_S = 30 * 60
 
     def _lock(self, owner, account_id=None):
         key = owner + ':' + (account_id or 'default')
@@ -365,12 +370,18 @@ class MuseService:
         except Exception as exc:
             log_failure(logger, 'muse_auto_approval_repository_failed', exc)
             return
+        now = time.time()
         for entry in accounts:
             owner = entry.get('owner') if isinstance(entry, dict) else None
             account_id = entry.get('account_id') if isinstance(entry, dict) else None
+            key = (owner, account_id)
+            if now < self._approval_fail_until.get(key, 0):
+                continue  # backoff window
             try:
                 self.auto_approve_once(owner, account_id)
+                self._approval_fail_until.pop(key, None)
             except Exception as exc:
+                self._approval_fail_until[key] = time.time() + self.APPROVAL_RETRY_BACKOFF_S
                 log_failure(logger, 'muse_auto_approval_account_failed', exc,
                             owner_hash=self._identity_digest(owner),
                             account_hash=self._identity_digest(account_id))
