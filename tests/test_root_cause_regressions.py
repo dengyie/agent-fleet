@@ -167,6 +167,33 @@ def test_muse_auto_approval_account_failure_does_not_starve_later_accounts(caplo
     assert "provider response" not in caplog.text
 
 
+def test_muse_auto_approval_failure_backs_off_per_account(monkeypatch):
+    from hub.application.muse_service import MuseService
+
+    class Repository:
+        def enabled_accounts(self):
+            return [{"owner": "first", "account_id": "a"},
+                    {"owner": "second", "account_id": "b"}]
+
+    service = MuseService(Repository())
+    calls = []
+    now = [100.0]
+    monkeypatch.setattr("hub.application.muse_service.time.time", lambda: now[0])
+
+    def approve(owner, account_id):
+        calls.append((owner, account_id))
+        if owner == "first":
+            raise RuntimeError("expired cookie")
+
+    service.auto_approve_once = approve
+    service._auto_approve_tick()
+    service._auto_approve_tick()
+    assert calls == [("first", "a"), ("second", "b"), ("second", "b")]
+    now[0] += service.APPROVAL_RETRY_BACKOFF_S
+    service._auto_approve_tick()
+    assert calls[-2:] == [("first", "a"), ("second", "b")]
+
+
 def test_muse_receipts_use_audit_index_and_bounded_tombstones(tmp_path, monkeypatch):
     from hub.infrastructure.muse_repository import MuseRepository
 
