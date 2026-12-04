@@ -70,6 +70,10 @@ DEFAULT_RAW_RETENTION_DAYS = 14
 DEFAULT_MAX_TOTAL_RAW_BYTES = 128 * 1024 * 1024
 DEFAULT_RAW_PURGE_BATCH_SIZE = 500
 MAX_RAW_PURGE_BATCH_SIZE = 1000
+DEFAULT_POLICY_SIGNAL_LIMIT = 1000
+MAX_POLICY_SIGNAL_LIMIT = 1000
+DEFAULT_AUDIT_LIMIT = 1000
+MAX_AUDIT_LIMIT = 1000
 
 # AEAD key contract (aligned with fleet_core.session.crypto.KEY_LENGTH).
 _AEAD_KEY_LENGTH = 32
@@ -140,6 +144,10 @@ class TranscriptRepository:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = self._connect()
         try:
+            # Do not replace a future/damaged declared version with this
+            # binary's marker. Inspect before any schema initializer writes.
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone():
+                self._check_schema_version(conn)
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS meta (
@@ -201,23 +209,42 @@ class TranscriptRepository:
                     ON policy_signals(emitted_at);
                 """
             )
-            # Enforce the stream ordering identity when legacy data is clean.
-            # If an old database already contains conflicts, keep it writable
-            # and let the application conflict check return a bounded error.
-            duplicate = conn.execute(
-                "SELECT 1 FROM redacted_events GROUP BY machine_id, session_id, COALESCE(stream_id,''), sequence "
-                "HAVING COUNT(*) > 1 LIMIT 1").fetchone()
-            if duplicate is None:
-                conn.execute(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_redacted_stream_sequence "
-                    "ON redacted_events(machine_id, session_id, COALESCE(stream_id,''), sequence)")
+            self._init_stream_identity(conn)
             self._init_raw_bytes_counter(conn)
             self._init_event_order(conn)
             self._init_delivery_receipts(conn)
+            from hub.infrastructure.transcript_retention import initialize as initialize_retention
+            initialize_retention(conn)
             from hub.infrastructure.transcript_cache import initialize
             initialize(conn)
         finally:
             conn.close()
+
+    @staticmethod
+    def _init_stream_identity(conn) -> None:
+        """Inspect an installed index, scanning history only for legacy upgrade."""
+        sql = ('CREATE UNIQUE INDEX uq_redacted_stream_sequence '
+               "ON redacted_events(machine_id, session_id, COALESCE(stream_id,''), sequence)")
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            existing = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name='uq_redacted_stream_sequence'").fetchone()
+            if existing is not None:
+                if existing[0] != sql:
+                    raise ValueError('transcript_stream_index_schema')
+            else:
+                # Preserve the legacy conflict behavior. The same write lock
+                # covers inspection and installation, so ingestion cannot
+                # introduce a conflicting row between these operations.
+                duplicate = conn.execute(
+                    "SELECT 1 FROM redacted_events GROUP BY machine_id, session_id, COALESCE(stream_id,''), sequence "
+                    "HAVING COUNT(*) > 1 LIMIT 1").fetchone()
+                if duplicate is None:
+                    conn.execute(sql)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
 
     @staticmethod
     def _init_delivery_receipts(conn) -> None:
@@ -246,12 +273,28 @@ class TranscriptRepository:
                         (0, 0, 'redacted_events', 'session_id', 'session_id', 'NO ACTION', 'CASCADE', 'NONE'),
                         (0, 1, 'redacted_events', 'event_id', 'event_id', 'NO ACTION', 'CASCADE', 'NONE')}):
                 raise ValueError('delivery_receipts_schema')
+            # The receipt PK serves sequence/ACK reads; parent deletion needs
+            # the full FK tuple to avoid rescanning every alias in a session.
+            index_sql = ('CREATE INDEX idx_delivery_receipts_event '
+                         'ON delivery_receipts(session_id,event_id)')
+            index = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name='idx_delivery_receipts_event'").fetchone()
+            if index is None:
+                conn.execute(index_sql)
+            elif index[0] != index_sql:
+                raise ValueError('delivery_receipts_schema')
             if version is None:
                 conn.execute("INSERT INTO meta(key,value) VALUES('delivery_receipts_schema','1')")
             conn.commit()
         except BaseException:
             conn.rollback()
             raise
+
+    @staticmethod
+    def _check_schema_version(conn) -> None:
+        version = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+        if version is not None and version[0] not in {'1', str(SCHEMA_VERSION)}:
+            raise ValueError('transcript_schema_version')
 
     @staticmethod
     def _init_event_order(conn) -> None:
@@ -263,6 +306,9 @@ class TranscriptRepository:
         """
         conn.execute('BEGIN IMMEDIATE')
         try:
+            # Recheck while holding the marker-write lock: another initializer
+            # may have upgraded the version since init's early compatibility check.
+            TranscriptRepository._check_schema_version(conn)
             exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='redacted_event_order'").fetchone()
             conn.execute('CREATE TABLE IF NOT EXISTS redacted_event_order ('
                          'cursor INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, event_id TEXT NOT NULL, '
@@ -955,12 +1001,15 @@ class TranscriptRepository:
         finally:
             conn.close()
 
-    def read_audit(self) -> list[dict]:
+    def read_audit(self, *, limit: int = DEFAULT_AUDIT_LIMIT) -> list[dict]:
+        if type(limit) is not int or not 1 <= limit <= MAX_AUDIT_LIMIT:
+            raise TranscriptError("invalid_query_limit")
         conn = self._connect()
         try:
             rows = conn.execute(
                 "SELECT id, ts, actor, action, target, detail"
-                " FROM audit ORDER BY id ASC").fetchall()
+                " FROM (SELECT id, ts, actor, action, target, detail"
+                " FROM audit ORDER BY id DESC LIMIT ?) ORDER BY id ASC", (limit,)).fetchall()
         finally:
             conn.close()
         out: list[dict[str, Any]] = []
@@ -997,17 +1046,20 @@ class TranscriptRepository:
         finally:
             conn.close()
 
-    def read_policy_signals(self, session_id: str) -> list[dict]:
+    def read_policy_signals(self, session_id: str, *,
+                            limit: int = DEFAULT_POLICY_SIGNAL_LIMIT) -> list[dict]:
         self._validate_session_id(session_id)
+        if type(limit) is not int or not 1 <= limit <= MAX_POLICY_SIGNAL_LIMIT:
+            raise TranscriptError("invalid_query_limit")
         conn = self._connect()
         try:
             rows = conn.execute(
                 "SELECT session_id, emitted_at, severity, reason"
                 " FROM policy_signals WHERE session_id=?"
-                " ORDER BY emitted_at ASC", (session_id,)).fetchall()
+                " ORDER BY emitted_at DESC, rowid DESC LIMIT ?", (session_id, limit)).fetchall()
         finally:
             conn.close()
-        return [dict(r) for r in rows]
+        return [dict(r) for r in reversed(rows)]
 
     # -- retention / purge --------------------------------------------------------
 

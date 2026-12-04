@@ -1,5 +1,26 @@
 # 全流程测试与质量门禁
 
+## Transcript 数据库深度审查与性能回归
+
+契约：[索引与保留](../native-session-api.md#indexed-transcript-initialization-and-retention)；
+[审查计划与测量](../superpowers/plans/2026-12-05-transcript-database-review.md)。
+
+```sh
+python3 -m pytest -q tests/test_transcript_database_performance.py tests/test_transcript_repository.py \
+  tests/test_native_delivery_receipts.py tests/test_transcript_index_repair.py tests/test_native_history_cache.py \
+  tests/test_transcript_storage_policy.py tests/test_transcript_storage_report.py tests/test_transcript_retention_job.py \
+  tests/test_review_store_retention.py tests/test_data_retention_indexes.py tests/test_workflow_retention.py \
+  tests/test_performance_bounds.py tests/test_session_query_api.py tests/test_application_boundaries.py
+python3 tests/transcript_database_probe.py --events 30000
+```
+
+使用真实 SQLite 和 50,000 指令预算验证热启动、正文/回执级联删除及小批历史清理，
+覆盖无效/相对时间戳、时区与边界、批间新写入、回滚后重试、活跃会话前缀与扫描回绕，
+以及索引原子升级、旧 writer、错误索引/未知数据库版本拒绝。诊断窗口复用已有后端
+候选实现，验证最多读取最新 1,000 条、稀疏会话、鉴权与错误脱敏。新专项进入 Windows
+和 macOS CI。独立 probe 只创建合成临时库，报告 SQLite 指令量和索引大小；不连接生产、
+不运行 Agent，不把本机测量当成生产容量或延迟承诺。
+
 ## Transcript 重复存储与容量诊断
 
 契约：[会话存储](../native-session-api.md#storage-inspection-and-node-history-boundary)；

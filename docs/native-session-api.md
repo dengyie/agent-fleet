@@ -546,6 +546,58 @@ The native chat client requests the same endpoint with `include_source=0`; its
 message timeline still includes every retained, allowlisted user-visible text,
 tool, and lifecycle event, without fetching the separate source archive.
 
+## Bounded diagnostic windows
+
+`GET /api/sessions/<id>/policy-signals` returns at most the newest 1,000
+signals, with `scope: "latest"` and `limit: 1000` alongside `signals`.
+The selected window is ordered chronologically; equal timestamps retain
+insertion order. This is a recent diagnostic view, not a full-history export.
+Existing operator/account authorization and bounded error responses apply.
+
+Repository audit reads also select at most the newest 1,000 rows before
+ordering the result by increasing audit ID. Both repository readers accept
+an integer-only `limit` in 1..1000 and reject invalid limits before opening
+the database. These read limits do not delete stored audit or policy rows.
+
+## Indexed transcript initialization and retention
+
+Transcript schema 2 retains its existing event and receipt identity. Warm
+initialization verifies an already installed stream-identity index using
+schema metadata instead of grouping all historical rows again. A missing
+legacy index still requires the original one-time duplicate check; existing
+conflicting legacy data remains readable and is not silently deduplicated.
+Unknown declared transcript versions fail before schema initialization rather
+than being overwritten with the current version.
+
+Two additive indexes serve different queries:
+
+- `idx_delivery_receipts_event(session_id,event_id)` supports parent deletion
+  without scanning unrelated delivery aliases from the same session.
+- `idx_redacted_retention_time` indexes session identity and the normalized
+  explicit timestamp. Relative/unknown dates are indexed as NULL.
+
+Each index is installed in a transaction and an unexpected named definition
+is rejected. Previous writers maintain these indexes through ordinary SQLite
+writes. The first installation scans existing rows and requires its normal
+index/temp space; metadata-only warm startup does not make this initial build
+free. No content table or timestamp column is copied or rewritten.
+
+Whole-session retention now seeks at most 64 sessions per transaction, using
+indexed checks for unknown timestamps and activity at/after the cutoff. One
+unknown timestamp protects the entire session. Only fully expired sessions
+without native-cache identities qualify. A transaction deletes at most the
+configured parent-event batch (capped at 1,000), including matching raw copies
+and existing FK cascades. Sessions are checked again in every transaction, so
+new activity between batches prevents further deletion. Invalid batch values
+(non-integer, boolean, zero or negative) fail before any retention database job.
+
+The existing bounded sweep coordinator advances its in-memory session boundary
+only after commit, including when a page contains only active sessions. The
+scan wraps at the end; a restart begins another sweep. This boundary is a
+scheduling hint, not a saved eligibility decision. Rollback never advances it.
+Recovery snapshots and receiver deployment guards remain required; neither
+index installation nor retention runs a physical VACUUM.
+
 ## Storage inspection and node-history boundary
 
 The read-only operator command requires an existing database:
