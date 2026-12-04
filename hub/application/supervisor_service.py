@@ -205,7 +205,7 @@ class SupervisorService:
         """Public capability metadata; never expose keys to tool declarations."""
         if self.public_key() is None:
             return frozenset()
-        actions = set(CONTROL_ACTIONS) - {'append_user_turn', 'apply_local_profile', 'configure_model', 'answer_native_request'}
+        actions = set(CONTROL_ACTIONS) - {'append_user_turn', 'apply_local_profile', 'configure_model', 'answer_native_request', 'read_native_history'}
         if self._append_user_turn_enabled:
             actions.add('append_user_turn')
             actions.add('configure_model')
@@ -239,6 +239,18 @@ class SupervisorService:
                 or row['status'] not in {'delivered', 'accepted', 'executing'}
                 or row['expires_s'] <= self._now_fn()):
             raise SupervisorServiceError('model_command_unavailable', '', 409)
+        return row['wire']
+
+    def native_history_command(self, machine, command_id):
+        """A node report must belong to a dispatched, unexpired read command."""
+        try:
+            row = self._command_repository.find_command(command_id)
+        except SupervisorCommandRepositoryError as exc:
+            raise SupervisorServiceError(exc.code, '', 503) from exc
+        if (not row or row['machine'] != machine or row['action'] != 'read_native_history'
+                or row['status'] not in {'delivered', 'accepted', 'executing', 'succeeded'}
+                or row['expires_s'] <= self._now_fn()):
+            raise SupervisorServiceError('history_command_unavailable', '', 409)
         return row['wire']
 
     # ------------------------------------------------------------------
@@ -299,7 +311,7 @@ class SupervisorService:
             raise SupervisorServiceError(exc.code, "", 503) from exc
 
         now = self._now_fn()
-        expires_at_s = now + self._ttl_s
+        expires_at_s = now + (min(120.0, self._ttl_s) if action == 'read_native_history' else self._ttl_s)
         body = {
             "command_id": new_command_id(),
             "action": action,

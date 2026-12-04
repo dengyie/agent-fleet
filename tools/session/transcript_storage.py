@@ -130,7 +130,8 @@ def main(argv=None):
         print(json.dumps(result, sort_keys=True))
         return 0
     try:
-        child = subprocess.run(
+        from fleet_core.process.local_process import run
+        child = run(
             [sys.executable, str(Path(__file__).resolve()), '--worker', '--db', str(args.db),
              '--sample-rows', str(args.sample_rows), '--timeout', str(args.timeout)],
             capture_output=True, timeout=args.timeout, check=False)

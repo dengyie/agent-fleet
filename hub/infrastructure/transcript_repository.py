@@ -214,6 +214,8 @@ class TranscriptRepository:
             self._init_raw_bytes_counter(conn)
             self._init_event_order(conn)
             self._init_delivery_receipts(conn)
+            from hub.infrastructure.transcript_cache import initialize
+            initialize(conn)
         finally:
             conn.close()
 
@@ -422,6 +424,40 @@ class TranscriptRepository:
              int(clean["sequence"]), clean["kind"], clean["capture_quality"],
              clean["emitted_at"],
              _storage_json(redacted)))
+        from hub.infrastructure.transcript_cache import record
+        record(conn, redacted)
+
+    def evict_native_payloads(self, **options) -> int:
+        from hub.infrastructure.transcript_cache import evict
+        conn = self._connect()
+        try:
+            return evict(conn, **options)
+        except (sqlite3.Error, ValueError, KeyError, TypeError) as exc:
+            raise TranscriptError('native_cache_unavailable') from exc
+        finally:
+            conn.close()
+
+    def restore_native_payloads(self, session_id, items) -> int:
+        from hub.infrastructure.transcript_cache import restore
+        self._validate_session_id(session_id)
+        conn = self._connect()
+        try:
+            return restore(conn, session_id, items)
+        except (sqlite3.Error, ValueError, KeyError, TypeError) as exc:
+            raise TranscriptError('native_cache_unavailable') from exc
+        finally:
+            conn.close()
+
+    def backfill_native_history(self, session_id, after_cursor, matches):
+        from hub.infrastructure.transcript_cache import backfill_page
+        self._validate_session_id(session_id)
+        conn = self._connect()
+        try:
+            return backfill_page(conn, session_id, after_cursor, matches)
+        except (sqlite3.Error, ValueError, KeyError, TypeError) as exc:
+            raise TranscriptError('native_cache_unavailable') from exc
+        finally:
+            conn.close()
 
     # -- ingest -----------------------------------------------------------------------
 
@@ -492,7 +528,13 @@ class TranscriptRepository:
                     # delivery only; never allocate another public event.
                     redacted = clean if kind == 'source_record' else Redactor().redact_event(clean)[0]
                     previous = json.loads(existing['redacted_json'])
-                    compare = lambda value: {k: v for k, v in value.items() if k not in {'sequence', 'emitted_at'}}
+                    if previous.get('content_state') == 'on_node':
+                        from fleet_core.session.native_history import payload_digest
+                        if payload_digest(kind, redacted.get('payload', {})) != previous.get('native_ref', {}).get('payload_hash'):
+                            return IngestResult('rejected', event_id=event_id, reason='event_id_conflict', raw_written=False)
+                        previous = dict(previous, payload=redacted.get('payload', {}))
+                        previous.pop('content_state', None)
+                    compare = lambda value: {k: v for k, v in value.items() if k not in {'sequence', 'emitted_at', 'native_ref'}}
                     if compare(previous) != compare(redacted):
                         return IngestResult('rejected', event_id=event_id, reason='event_id_conflict', raw_written=False)
                     identity = (session_id, sequence, clean.get('machine_id') or '', clean.get('stream_id') or '')
@@ -542,6 +584,8 @@ class TranscriptRepository:
                 existing_compare = dict(json.loads(sequence_row["redacted_json"]))
                 incoming_compare.pop("event_id", None)
                 existing_compare.pop("event_id", None)
+                incoming_compare.pop('native_ref', None)
+                existing_compare.pop('native_ref', None)
                 incoming_json = json.dumps(incoming_compare, ensure_ascii=True,
                                             sort_keys=True, separators=(",", ":"))
                 existing_json = json.dumps(existing_compare, ensure_ascii=True,
@@ -730,8 +774,9 @@ class TranscriptRepository:
             params.append(bounded)
             rows = conn.execute(
                 "SELECT o.cursor,e.event_id, e.session_id, stream_id, machine_id, sequence,"
-                " kind, capture_quality, emitted_at, redacted_json"
+                " kind, capture_quality, emitted_at, redacted_json,n.error AS history_error"
                 " FROM redacted_event_order o JOIN redacted_events e USING(session_id,event_id)"
+                " LEFT JOIN native_cache n ON n.session_id=e.session_id AND n.event_id=e.event_id"
                 " WHERE o.session_id=? " + position_sql
                 + ("AND e.kind<>'source_record' " if not include_source else "")
                 + "ORDER BY o.cursor " + order + " LIMIT ?",
@@ -744,6 +789,7 @@ class TranscriptRepository:
         out: list[dict[str, Any]] = []
         ordered_rows = reversed(rows) if tail or before_cursor is not None else rows
         for row in ordered_rows:
+            parsed = {}
             try:
                 parsed = json.loads(row["redacted_json"])
                 payload = parsed.get("payload")
@@ -764,6 +810,9 @@ class TranscriptRepository:
                 "capture_quality": row["capture_quality"],
                 "emitted_at": row["emitted_at"],
                 "payload": payload,
+                **({'native_ref': parsed['native_ref']} if isinstance(parsed, dict) and 'native_ref' in parsed else {}),
+                **({'content_state': 'on_node', 'history_error': row['history_error'] or ''}
+                   if isinstance(parsed, dict) and parsed.get('content_state') == 'on_node' else {}),
             })
         return out
 
@@ -798,6 +847,9 @@ class TranscriptRepository:
             except (ValueError, TypeError, RecursionError) as exc:
                 raise TranscriptError("invalid_handoff_event") from exc
             payload = parsed.get("payload") if isinstance(parsed, dict) else None
+            if (isinstance(parsed, dict) and parsed.get('content_state') == 'on_node'
+                    and row['kind'] != 'source_record'):
+                raise TranscriptError('handoff_history_on_node')
             # Do not copy source_record or other non-allowlisted fields.
             out.append({"event_id": row["event_id"], "sequence": row["sequence"],
                         "kind": row["kind"], "capture_quality": row["capture_quality"],

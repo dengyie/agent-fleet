@@ -191,7 +191,7 @@ jobs:
           tests/test_native_continuation.py tests/test_runner_config.py
           tests/test_session_bridge.py tests/test_session_upload_recovery.py tests/test_agy_native_history.py
           tests/test_performance_bounds.py tests/test_application_boundaries.py
-          tests/test_native_history_discovery.py tests/test_hermes_native_history.py tests/test_native_delivery_receipts.py tests/test_native_initialization_recovery.py tests/test_control_client_cli.py
+          tests/test_native_history_cache.py tests/test_native_history_discovery.py tests/test_hermes_native_history.py tests/test_native_delivery_receipts.py tests/test_native_initialization_recovery.py tests/test_control_client_cli.py
           tests/test_agf_provider_actions.py tests/test_agf_inventory.py tests/test_agf_agy.py tests/test_agf_auth.py tests/test_agf_multiuser.py tests/test_agf_human_ui.py tests/test_agf_agy_identity.py
           tests/test_agf_cli_contract.py tests/test_agf_packaging.py tests/test_session_capture_sources.py
           tests/test_agf_supervisor.py tests/test_agf_posix_terminal.py tests/test_agf_launcher.py
@@ -245,7 +245,7 @@ jobs:
           tests/test_runner_config.py tests/test_review_runner_spawn.py
           tests/test_session_bridge.py tests/test_session_upload_recovery.py tests/test_agy_native_history.py tests/test_session_probe.py
           tests/test_performance_bounds.py tests/test_application_boundaries.py
-          tests/test_native_history_discovery.py tests/test_hermes_native_history.py tests/test_native_delivery_receipts.py tests/test_native_initialization_recovery.py tests/test_control_client_cli.py
+          tests/test_native_history_cache.py tests/test_native_history_discovery.py tests/test_hermes_native_history.py tests/test_native_delivery_receipts.py tests/test_native_initialization_recovery.py tests/test_control_client_cli.py
           tests/test_agf_provider_actions.py tests/test_agf_inventory.py tests/test_agf_agy.py tests/test_agf_auth.py tests/test_agf_multiuser.py tests/test_agf_human_ui.py tests/test_agf_agy_identity.py
           tests/test_agf_cli_contract.py tests/test_agf_packaging.py tests/test_session_capture_sources.py
           tests/test_agf_control_recovery.py

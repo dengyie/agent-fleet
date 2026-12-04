@@ -394,6 +394,7 @@ class SessionBridge:
         self._reported_quality: str | None = None
         self._native_event_scope = None
         self._native_event_index = 0
+        self.native_history_refs = {}
         self.sources = select_sources(self._manifest)
         self.source = self.sources[0] if self.sources else "metadata"
         self._init_adapters()
@@ -1120,6 +1121,17 @@ class SessionBridge:
         redacted = redact_event_secrets(event)
         if event["kind"] != "source_record":
             redacted = self._redactor.redact_event(redacted)[0]
+        if self.native_history_refs:
+            from fleet_core.session.native_history import payload_digest
+            reference = self.native_history_refs.get(payload_digest(redacted['kind'], redacted.get('payload', {})))
+            if reference is not None:
+                referenced = dict(redacted, native_ref=reference)
+                try:
+                    validate_event(referenced)
+                except (ValueError, TypeError):
+                    pass  # optional locator must never make a valid turn oversize
+                else:
+                    redacted = referenced
         try:
             result = self._spool.append(redacted)
         except (ValueError, TypeError, SpoolError) as exc:

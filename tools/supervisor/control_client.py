@@ -333,6 +333,7 @@ class ControlClient:
         continuation=None,
         desktop=None,
         provider_accounts=None,
+        native_history=None,
     ):
         if not isinstance(machine_id, str) or not machine_id:
             raise ValueError("machine_id required")
@@ -363,6 +364,7 @@ class ControlClient:
         self.continuation = continuation
         self.desktop = desktop
         self.provider_accounts = provider_accounts
+        self.native_history = native_history
         self._adoption_recovery_after: str | None = "" if bridge_factory is not None else None
         # nonce/回执目录的周期清理（限频，首次 poll 即执行一次）
         self._last_prune = 0.0
@@ -468,7 +470,7 @@ class ControlClient:
         # and every other action still require a live session and a missing one
         # yields the bounded ``unknown_session`` receipt.
         state = None
-        if action in {"adopt", "manage_provider_account"}:
+        if action in {"adopt", "manage_provider_account", "read_native_history"}:
             if not (isinstance(session_id, str) and session_id):
                 self._receipt(cid, "rejected", "scope_mismatch")
                 return
@@ -537,6 +539,18 @@ class ControlClient:
         nonce = command.get("nonce")
         if not self._nonces.mark(nonce):
             self._receipt(cid, "rejected", "nonce_replay")
+            return
+
+        if action == 'read_native_history':
+            # Read-only history is independent of live process manifests and
+            # cannot adopt, resume or mutate a native Agent session.
+            status, reason = 'rejected', 'history_unavailable'
+            if self.native_history is not None:
+                try:
+                    status, reason = self.native_history.execute(command, self._transport, self._headers())
+                except Exception:
+                    status, reason = 'failed', 'history_read_failed'
+            self._receipt(cid, status, reason)
             return
 
         # 4. local conflict/state gate (a stale resume never resurrects a

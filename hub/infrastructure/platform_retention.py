@@ -312,7 +312,10 @@ class PlatformRetention:
         rows = conn.execute(
             "SELECT rowid, session_id, event_id FROM redacted_events WHERE session_id IN ("
             "SELECT session_id FROM redacted_events GROUP BY session_id "
-            "HAVING MAX(julianday(upper(emitted_at)))<?) LIMIT ?",
+            "HAVING MAX(julianday(upper(emitted_at)))<?) "
+            + ("AND NOT EXISTS (SELECT 1 FROM native_cache n WHERE n.session_id=redacted_events.session_id "
+               ") " if 'native_cache' in tables else '')
+            + "LIMIT ?",
             (cutoff_jd, self.policy.batch_size),
         ).fetchall()
         if not rows:
