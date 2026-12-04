@@ -19,9 +19,10 @@ Design rules enforced here (from the Task 5 brief and tests):
   treated as unavailable, so ``AeadBox``/ingest can never raise
   ``TypeError``/``ValueError``/``OverflowError`` from key material and raw
   reads never downgrade to plaintext;
-- the default Hub raw budget is 320 MiB and raw retention defaults to 14
-  days; the raw quota is accounted PER SESSION when multiple sessions share
-  one repository (constructor overrides are honoured);
+- Hub raw duplication is opt-in at composition; the repository retains its
+  standalone constructor behavior for existing callers. Raw diagnostics have
+  a 128 MiB database-wide cap as well as the 320 MiB per-session cap, with
+  14-day retention (constructor overrides are honoured);
 - a sequence gap for a session still stores redacted (+raw) rows but
   returns ``gap``;
 - raw-quota overflow keeps the redacted row durable (it is the transcript
@@ -66,6 +67,7 @@ SCHEMA_VERSION = 2
 
 DEFAULT_MAX_RAW_BYTES = 320 * 1024 * 1024  # 320 MiB default Hub raw budget (raised 2026-12-02: 4 giant sessions hit 256MiB and their new events were rejected, wedging the ack cursor; raw retention is 14d so the cap only needs headroom, not unbounded growth)
 DEFAULT_RAW_RETENTION_DAYS = 14
+DEFAULT_MAX_TOTAL_RAW_BYTES = 128 * 1024 * 1024
 DEFAULT_RAW_PURGE_BATCH_SIZE = 500
 MAX_RAW_PURGE_BATCH_SIZE = 1000
 
@@ -89,6 +91,12 @@ def _retention_iso(days: int) -> str:
     return cutoff.isoformat().replace("+00:00", "Z")
 
 
+def _storage_json(value: dict) -> str:
+    """Compact UTF-8 JSON, retaining legacy JSON's escaped lone surrogates."""
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode(
+        "utf-8", "backslashreplace").decode("utf-8")
+
+
 class TranscriptRepository:
     """Bounded redacted stream + encrypted raw stream in one SQLite DB.
 
@@ -103,6 +111,8 @@ class TranscriptRepository:
         key: bytes | None = None,
         max_raw_bytes: int = DEFAULT_MAX_RAW_BYTES,
         raw_retention_days: int = DEFAULT_RAW_RETENTION_DAYS,
+        raw_capture_enabled: bool = True,
+        max_total_raw_bytes: int = DEFAULT_MAX_TOTAL_RAW_BYTES,
     ):
         self.db_path = Path(db_path)
         # Fail closed at construction: only exact 32-byte byte-string keys are
@@ -116,6 +126,8 @@ class TranscriptRepository:
         )
         self._max_raw_bytes = int(max_raw_bytes)
         self._raw_retention_days = int(raw_retention_days)
+        self._raw_capture_enabled = bool(raw_capture_enabled)
+        self._max_total_raw_bytes = max(0, int(max_total_raw_bytes))
 
     # -- connection / schema ------------------------------------------------------
 
@@ -364,9 +376,8 @@ class TranscriptRepository:
     def _raw_store_bytes(self, conn, session_id: str | None = None) -> int:
         """Total raw bytes stored, optionally scoped to one session.
 
-        The quota is owned per session when a repository shares one physical
-        database across many sessions, so a heavy session can never exhaust
-        another session's budget.
+        Admission checks both per-session and whole-database budgets. The
+        latter sums the small trigger-maintained counter table, not raw blobs.
         """
         # 计数表由 init() 建立并由触发器维护：O(1) 主键查找，不再全表 SUM。
         if session_id is None:
@@ -410,7 +421,7 @@ class TranscriptRepository:
              clean.get("stream_id"), clean.get("machine_id"),
              int(clean["sequence"]), clean["kind"], clean["capture_quality"],
              clean["emitted_at"],
-             json.dumps(redacted, ensure_ascii=True)))
+             _storage_json(redacted)))
 
     # -- ingest -----------------------------------------------------------------------
 
@@ -543,20 +554,21 @@ class TranscriptRepository:
                 return IngestResult("rejected", event_id=event_id,
                                     reason="sequence_conflict", raw_written=False)
 
-            # Raw quota: the cap is on total raw bytes stored PER SESSION when
-            # many sessions share this repository.  Compute what adding this
-            # raw row would cost against that session's budget.  Over budget
+            # Raw quota: enforce both session and whole-database budgets in
+            # this admission transaction. Compute what adding this raw row
+            # would cost against both budgets. Over budget
             # only the raw extra is skipped: the redacted row is the durable
             # transcript the runner acks, so refusing it would stall the
             # session's contiguous sequence forever.
             cipher = None
-            if self._key is not None:
+            if self._key is not None and self._raw_capture_enabled:
                 try:
-                    raw_plain = json.dumps(clean, ensure_ascii=True,
-                                           separators=(",", ":")).encode("utf-8")
+                    raw_plain = _storage_json(clean).encode("utf-8")
                     cipher = self._encrypt_raw(raw_plain, event_id)
                     projected = (self._raw_store_bytes(conn, session_id)
                                  + (len(cipher) if cipher is not None else 0))
+                    projected_total = (self._raw_store_bytes(conn)
+                                       + (len(cipher) if cipher is not None else 0))
                 except Exception:
                     # Raw encryption / accounting failed (defensive: key shape
                     # is already validated at construction, so this is not an
@@ -578,7 +590,8 @@ class TranscriptRepository:
                     return IngestResult(status, event_id=event_id,
                                         reason="raw_write_failed",
                                         raw_written=False)
-                if projected > self._max_raw_bytes:
+                if (projected > self._max_raw_bytes
+                        or projected_total > self._max_total_raw_bytes):
                     # Skip only the raw cipher; keep the redacted stream
                     # durable and acknowledged with an explicit reason.
                     status = "gap" if is_gap else "accepted"
@@ -984,6 +997,8 @@ class TranscriptRepository:
             "reusable_bytes": reusable_bytes,
             "db_bytes": db_bytes,
             "raw_retention_days": self._raw_retention_days,
+            "raw_capture_enabled": self._raw_capture_enabled,
+            "max_total_raw_bytes": self._max_total_raw_bytes,
         }
 
     def purge_expired_raw(

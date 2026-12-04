@@ -1,5 +1,22 @@
 # 全流程测试与质量门禁
 
+## Transcript 重复存储与容量诊断
+
+契约：[会话存储](../native-session-api.md#storage-inspection-and-node-history-boundary)；
+边界与后续节点缓存设计：[存储精简计划](../superpowers/plans/2026-12-04-transcript-thin-cache.md)。
+
+```sh
+python3 -m pytest -q tests/test_transcript_storage_policy.py tests/test_transcript_storage_report.py \
+  tests/test_transcript_repository.py tests/test_transcript_retention_job.py tests/test_data_retention_indexes.py
+python3 -m tools.session.transcript_storage --db /path/to/transcripts --sample-rows 500 --timeout 15
+```
+
+专项使用真实 SQLite 验证 Hub 默认关闭额外 raw 写入、显式开启/关闭与旧数据受限读取、
+跨会话并发共享额度、raw 统计失败不阻断公开事件、UTF-8/旧转义 JSON/孤立 surrogate
+兼容、过期会话与 raw 同事务清理以及失败回滚。诊断覆盖旧库、缺失/损坏库、采样和
+字节上限、内容脱敏与进程级超时；不自动迁移或整理输入数据库。
+这些测试不证明节点远程历史分页已实现，也不授权删除线上正文。
+
 ## 性能与内存基线
 
 基线命令、查询计划观察和后续阈值记录在
