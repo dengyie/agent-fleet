@@ -44,6 +44,7 @@ def build_sessions(config, repositories: dict[str, Any]) -> SessionComponents:
         s.transcript_repo = TranscriptRepository(
             config.session_transcript_root,
             key=load_encryption_key(config),
+            raw_capture_enabled=config.session_raw_capture_enabled,
         )
         s.transcript_repo.init()
     if config.session_search_enabled:

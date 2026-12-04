@@ -417,13 +417,28 @@ criteria are specified by [Agent observation contract](agent-observability.md).
 
 `POST /api/session-events` and `POST /api/runner-session-events` retain the
 validated redacted event independently of the optional encrypted raw copy.
-When the per-session raw-byte budget is full, a valid redacted event is still
+The Hub defaults to `AGENT_FLEET_SESSION_RAW_CAPTURE_ENABLED=0`: ordinary
+operator events, reasoning/tool display records, ingestion cursors and control
+receipts are persisted, without an additional encrypted copy of each event.
+The existing feature-gate file/environment/explicit-argument precedence applies.
+Keeping the encryption key configured still permits restricted reads of old raw
+rows; turning off new raw writes does not remove or decrypt old data implicitly.
+Set the switch to `1` only when the additional diagnostic copy is needed.
+
+When either the per-session raw-byte budget or the default **128 MiB total raw
+payload budget for the entire database** is full, a valid redacted event is still
 durable and participates in the contiguous `accepted_through` acknowledgement;
 the raw copy is omitted with the bounded ingest reason `raw_quota_exceeded`.
 The public batch response does not expose that internal raw-storage detail.
 Retries use the existing session/stream/sequence receipts and do not create a
 second redacted event. A genuine missing sequence still prevents acknowledgement
 from advancing past that gap.
+
+Both quotas are checked under the same SQLite write transaction; concurrent
+writers in different sessions cannot multiply the database budget. Existing
+over-budget raw rows expire through retention; admission does not delete them.
+New persisted JSON uses compact UTF-8, preserving the existing decoded DTO and
+event identity. Existing escaped JSON remains readable and deduplicates normally.
 
 Encrypted raw rows normally retain for 14 days. If transcript-volume free space
 falls below 4 GiB or reusable SQLite pages fall below 512 MiB, the existing
@@ -514,6 +529,43 @@ Example response:
 The native chat client requests the same endpoint with `include_source=0`; its
 message timeline still includes every retained, allowlisted user-visible text,
 tool, and lifecycle event, without fetching the separate source archive.
+
+## Storage inspection and node-history boundary
+
+The read-only operator command requires an existing database:
+
+```sh
+python3 -m tools.session.transcript_storage --db /path/to/transcripts --sample-rows 500 --timeout 15
+```
+
+It reports physical/logical file bytes, WAL/SHM bytes, reusable SQLite pages,
+raw-payload counters and a distributed rowid sample grouped by allowlisted event
+kind. The sample is capped at 1,000 records, 64 KiB per record and 4 MiB total.
+`sample.complete` means the sampling pass completed, not that the whole database
+was scanned. Clipped samples are lower bounds. `reencoded_original_bytes` and
+`utf8_compact_bytes` compare only successfully decoded sample records; they are
+not a guaranteed whole-database saving. No transcript content, session/event IDs,
+credentials or paths are returned. Missing/unsupported/corrupt storage returns
+`storage_report_unavailable`; the process deadline returns `storage_report_timeout`.
+The command does not initialize, migrate, checkpoint or modify the database.
+
+Expired whole-session cleanup also deletes its exact matching raw rows in the
+same transaction, including raw byte-counter updates. It does not purge raw
+copies belonging to retained sessions. Existing orphan metadata from earlier
+maintenance is not automatically repaired by startup.
+
+The intended next storage policy is a **recent-context cache on the Hub**, with
+older native pages fetched on demand from the owning node. Existing probes
+currently push history; the event HTTP endpoint reads Hub storage. There is no
+complete remote history-fetch path yet, so deleting old display events cannot
+be advertised as transparently recoverable. Native files/checkpoints and existing
+Hub display history are preserved in this change. Stable source references,
+original Hub cursor mapping, operator-authorized bounded node pages, and explicit
+offline/missing-source errors are prerequisites for enabling age/byte eviction.
+The [storage plan](superpowers/plans/2026-12-04-transcript-thin-cache.md) records
+candidate limits and the transition boundary. MangoDrive is optional protection
+for sources that need independent backup, rather than a required full-history
+mirror for every cache eviction.
 
 ## Session directory
 

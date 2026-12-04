@@ -310,13 +310,20 @@ class PlatformRetention:
         # 不再读取含 redacted_json 的整表行。
         cutoff_jd = cutoff / DAY_S + UNIX_EPOCH_JULIAN_DAY
         rows = conn.execute(
-            "SELECT rowid, session_id FROM redacted_events WHERE session_id IN ("
+            "SELECT rowid, session_id, event_id FROM redacted_events WHERE session_id IN ("
             "SELECT session_id FROM redacted_events GROUP BY session_id "
             "HAVING MAX(julianday(upper(emitted_at)))<?) LIMIT ?",
             (cutoff_jd, self.policy.batch_size),
         ).fetchall()
         if not rows:
             return 0
+        # raw_events predates FK cascades. Delete only the exact selected
+        # copies, in the same transaction, so old imports cannot leave raw
+        # content behind after the public transcript expires. Its existing
+        # triggers also release the per-session quota accounting.
+        if 'raw_events' in tables:
+            conn.executemany('DELETE FROM raw_events WHERE session_id=? AND event_id=?',
+                             [(row[1], row[2]) for row in rows])
         self._pruned_sessions.update(row[1] for row in rows)
         id_marks = ",".join("?" for _ in rows)
         return conn.execute(
