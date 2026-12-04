@@ -23,6 +23,47 @@ PRIMARY_KEYS = {
     'delivery_receipts': ['session_id', 'sequence', 'machine_id', 'stream_id'],
     'redacted_events': ['session_id', 'event_id'],
 }
+TYPES = {
+    'redacted_event_order': ['INTEGER', 'TEXT', 'TEXT'],
+    'delivery_receipts': ['TEXT', 'TEXT', 'TEXT', 'INTEGER', 'TEXT'],
+}
+
+
+def _schema_markers(db, schema):
+    versions = dict(db.execute(f"SELECT key,value FROM {schema}.meta "
+                              "WHERE key IN ('schema_version','delivery_receipts_schema')"))
+    if versions != {'schema_version': '2', 'delivery_receipts_schema': '1'}:
+        raise ValueError('unsupported_repair_schema')
+    return db.execute(f'PRAGMA {schema}.schema_version').fetchone()[0]
+
+
+def _validate_schema(db, schema):
+    version = _schema_markers(db, schema)
+    for table, columns in TABLES.items():
+        info = db.execute(f'PRAGMA {schema}.table_info({table})').fetchall()
+        if ([r[1] for r in info] != columns or [r[2].upper() for r in info] != TYPES[table]
+                or [r[3] for r in info] != ([0, 1, 1] if table == 'redacted_event_order' else [1] * 5)):
+            raise ValueError('unsupported_repair_schema')
+        if {tuple(r) for r in db.execute(f'PRAGMA {schema}.foreign_key_list({table})')} != {
+                (0, 0, 'redacted_events', 'session_id', 'session_id', 'NO ACTION', 'CASCADE', 'NONE'),
+                (0, 1, 'redacted_events', 'event_id', 'event_id', 'NO ACTION', 'CASCADE', 'NONE')}:
+            raise ValueError('unsupported_repair_schema')
+        if db.execute(f'SELECT 1 FROM {schema}.sqlite_master WHERE type=\'trigger\' AND tbl_name=? COLLATE NOCASE', (table,)).fetchone():
+            raise ValueError('unsupported_repair_schema')
+    for table, keys in PRIMARY_KEYS.items():
+        info = db.execute(f'PRAGMA {schema}.table_info({table})').fetchall()
+        if [r[1] for r in sorted(info, key=lambda r: r[5]) if r[5]] != keys:
+            raise ValueError('unsupported_repair_schema')
+    # Unexpected dependent tables could cascade-delete unique data. Inspect
+    # only bounded schema metadata, never their contents.
+    tables = db.execute(f'SELECT name FROM {schema}.sqlite_master WHERE type=\'table\' LIMIT 65').fetchall()
+    if len(tables) > 64:
+        raise ValueError('unsupported_repair_schema')
+    for (name,) in tables:
+        escaped = name.replace('"', '""')
+        if any(row[2].lower() in TABLES for row in db.execute(f'PRAGMA {schema}.foreign_key_list("{escaped}")')):
+            raise ValueError('unsupported_repair_schema')
+    return version
 
 
 def _snapshot_identity(path):
@@ -75,15 +116,11 @@ def repair_indexes(database, backup, state_path, *, batch_size=1000, budget_s=30
         db.execute('PRAGMA foreign_keys=ON')
         db.execute('PRAGMA cache_size=-32768')
         db.execute('ATTACH DATABASE ? AS recovery', (backup.as_uri() + '?mode=ro&immutable=1',))
-        for schema in ('main', 'recovery'):
-            for table, columns in TABLES.items():
-                if [row[1] for row in db.execute(f'PRAGMA {schema}.table_info({table})')] != columns:
-                    raise ValueError('unsupported_repair_schema')
-            for table, keys in PRIMARY_KEYS.items():
-                info = db.execute(f'PRAGMA {schema}.table_info({table})').fetchall()
-                actual = [r[1] for r in sorted(info, key=lambda r: r[5]) if r[5]]
-                if actual != keys:
-                    raise ValueError('unsupported_repair_schema')
+        db.execute('BEGIN')
+        try:
+            schemas = {name: _validate_schema(db, name) for name in ('main', 'recovery')}
+        finally:
+            db.rollback()
         for table, done_key, after_key in (
                 ('redacted_event_order', 'order_done', 'order_after'),
                 ('delivery_receipts', 'receipt_done', 'receipt_after')):
@@ -93,6 +130,8 @@ def repair_indexes(database, backup, state_path, *, batch_size=1000, budget_s=30
                     if _snapshot_identity(backup) != identity['backup_file']:
                         raise ValueError('repair_snapshot_changed')
                     db.execute('BEGIN IMMEDIATE')
+                    if any(_schema_markers(db, name) != version for name, version in schemas.items()):
+                        raise ValueError('unsupported_repair_schema')
                     if table == 'redacted_event_order':
                         rows = db.execute('SELECT o.cursor,o.session_id,o.event_id,'
                             '(e.event_id IS NULL AND b.cursor IS NOT NULL) AS removable '

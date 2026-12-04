@@ -584,7 +584,12 @@ on production. Each short transaction scans at most 2,000 indexed rows (default
 and its parent is still absent in the live database. The tool never deletes
 event bodies, raw rows, sessions or the cursor high-water mark. It rejects
 replaced snapshots, snapshots with nonempty WAL/journal files, incompatible
-schemas, and mismatched progress. Repeat with the same state until `complete`.
+schemas, and mismatched progress. Both databases must have supported schema
+markers, exact child columns/keys and the expected parent foreign keys. Triggers
+on either repair target or other tables referencing those targets are rejected,
+including case variants of SQLite table names. Every batch checks the schema
+version under the write lock; a concurrent migration stops further deletion.
+Repeat with the same state until `complete`.
 Writer contention yields an incomplete, resumable result. After a process or
 state-file failure, replay is safe; aggregate counts cover persisted progress
 and may omit the last committed batch if its state write failed. Keep the

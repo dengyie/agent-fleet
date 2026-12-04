@@ -52,16 +52,22 @@ def test_unbacked_or_restored_parent_indexes_are_preserved(tmp_path):
     assert repo.read_redacted(event['session_id'])
 
 
-def test_failure_rolls_back_batch_and_can_resume_from_original_state(tmp_path):
+def test_failure_rolls_back_batch_and_can_resume_from_original_state(tmp_path, monkeypatch):
     repo, event, backup, state = fixture(tmp_path)
-    with sqlite3.connect(repo.db_path) as db:
-        db.execute("CREATE TRIGGER fail_repair BEFORE DELETE ON redacted_event_order BEGIN SELECT RAISE(ABORT,'private failure'); END")
-    with pytest.raises(sqlite3.IntegrityError):
-        repair_indexes(repo.db_path, backup, state)
+    connect = sqlite3.connect
+    class Failing(sqlite3.Connection):
+        def executemany(self, sql, parameters):
+            result = super().executemany(sql, parameters)
+            if 'DELETE FROM main.redacted_event_order' in sql:
+                raise sqlite3.OperationalError('private fixture failure after deletion')
+            return result
+    with monkeypatch.context() as scoped:
+        scoped.setattr(sqlite3, 'connect', lambda *a, **kw: connect(*a, **kw, factory=Failing))
+        with pytest.raises(sqlite3.OperationalError):
+            repair_indexes(repo.db_path, backup, state)
     assert not state.exists()
     with sqlite3.connect(repo.db_path) as db:
         assert db.execute('SELECT COUNT(*) FROM redacted_event_order').fetchone()[0] == 2
-        db.execute('DROP TRIGGER fail_repair')
     assert repair_indexes(repo.db_path, backup, state)['removed']['redacted_event_order'] == 1
 
 
@@ -159,3 +165,52 @@ def test_repair_preserves_evicted_native_cache_and_original_event_identity(tmp_p
     result = repair_indexes(repo.db_path, backup, tmp_path / 'progress.json')
     assert result['removed']['redacted_event_order'] == 1
     assert repo.read_redacted(sid) == before
+
+
+@pytest.mark.parametrize('damage', ['foreign_key', 'delete_trigger', 'uppercase_trigger', 'future_version', 'referencing_table', 'uppercase_reference'])
+def test_repair_rejects_unknown_relationships_before_deleting_anything(tmp_path, damage):
+    repo, event, backup, state = fixture(tmp_path)
+    with sqlite3.connect(repo.db_path) as db:
+        if damage == 'foreign_key':
+            db.execute('ALTER TABLE delivery_receipts RENAME TO previous_receipts')
+            db.execute('CREATE TABLE delivery_receipts(session_id TEXT NOT NULL, machine_id TEXT NOT NULL, '
+                       'stream_id TEXT NOT NULL, sequence INTEGER NOT NULL, event_id TEXT NOT NULL, '
+                       'PRIMARY KEY(session_id,sequence,machine_id,stream_id)) WITHOUT ROWID')
+            db.execute('INSERT INTO delivery_receipts SELECT * FROM previous_receipts')
+        elif damage in {'delete_trigger', 'uppercase_trigger'}:
+            target = 'REDACTED_EVENT_ORDER' if damage == 'uppercase_trigger' else 'redacted_event_order'
+            db.execute(f'CREATE TRIGGER unexpected_delete AFTER DELETE ON {target} '
+                       'BEGIN DELETE FROM redacted_events; END')
+        elif damage in {'referencing_table', 'uppercase_reference'}:
+            target = 'REDACTED_EVENT_ORDER' if damage == 'uppercase_reference' else 'redacted_event_order'
+            db.execute(f'CREATE TABLE user_notes(cursor INTEGER REFERENCES {target}(cursor) ON DELETE CASCADE, note TEXT)')
+            db.execute("INSERT INTO user_notes SELECT cursor,'unique fixture note' FROM redacted_event_order WHERE session_id='orphan-session'")
+        else:
+            db.execute("UPDATE meta SET value='99' WHERE key='delivery_receipts_schema'")
+    with pytest.raises(ValueError, match='unsupported_repair_schema'):
+        repair_indexes(repo.db_path, backup, state)
+    with sqlite3.connect(repo.db_path) as db:
+        assert db.execute('SELECT COUNT(*) FROM redacted_events').fetchone()[0] == 1
+        assert db.execute('SELECT COUNT(*) FROM redacted_event_order').fetchone()[0] == 2
+        assert db.execute('SELECT COUNT(*) FROM delivery_receipts').fetchone()[0] == 1
+        if damage in {'referencing_table', 'uppercase_reference'}:
+            assert db.execute('SELECT COUNT(*) FROM user_notes').fetchone()[0] == 1
+
+
+def test_schema_change_between_batches_stops_before_trigger_can_delete_bodies(tmp_path):
+    repo, event, backup, state = fixture(tmp_path)
+    before = repo.read_redacted(event['session_id'])
+
+    def change_schema(_delay):
+        with sqlite3.connect(repo.db_path) as db:
+            db.execute('CREATE TRIGGER unexpected_delete AFTER DELETE ON redacted_event_order '
+                       'BEGIN DELETE FROM redacted_events; END')
+
+    with patch('tools.session.transcript_repair.time.sleep', side_effect=change_schema):
+        with pytest.raises(ValueError, match='unsupported_repair_schema'):
+            repair_indexes(repo.db_path, backup, state, batch_size=1)
+    assert repo.read_redacted(event['session_id']) == before
+    with sqlite3.connect(repo.db_path) as db:
+        assert db.execute('SELECT COUNT(*) FROM redacted_event_order').fetchone()[0] == 2
+        assert db.execute('SELECT COUNT(*) FROM delivery_receipts').fetchone()[0] == 1
+    assert json.loads(state.read_text())['scanned'] == 1
