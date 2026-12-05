@@ -598,6 +598,13 @@ scheduling hint, not a saved eligibility decision. Rollback never advances it.
 Recovery snapshots and receiver deployment guards remain required; neither
 index installation nor retention runs a physical VACUUM.
 
+The native chat reader retains an explicitly requested before-cursor page when
+the endpoint returns `503 native_history_pending`. Its existing read backoff
+retries that same cursor; it advances the older boundary only after a successful
+page. Existing messages stay visible during recovery, and these read retries
+never resend user messages or control commands. Other errors retain their
+existing explicit-retry behavior.
+
 ## Storage inspection and node-history boundary
 
 The read-only operator command requires an existing database:

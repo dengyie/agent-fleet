@@ -21,6 +21,17 @@ python3 tests/transcript_database_probe.py --events 30000
 和 macOS CI。独立 probe 只创建合成临时库，报告 SQLite 指令量和索引大小；不连接生产、
 不运行 Agent，不把本机测量当成生产容量或延迟承诺。
 
+上线兼容性还需运行真实 Chromium/HTTP 用例（`FLEET_PLAYWRIGHT_MODULE` 指向已安装的
+Playwright）：
+
+```sh
+FLEET_PLAYWRIGHT_MODULE=/path/to/playwright python3 -m pytest -q tests/test_native_chat_frontend.py \
+  -k 'history-pending-retry or history-pagination or agf-history-recovery or agf-live-recovery or agf-window-recovery'
+```
+
+`history-pending-retry` 先复现冷页 503 后原翻页请求丢失，再验证连续两次 pending
+自动重试同一 before cursor、继续下一页、桌面/手机无重复消息及零控制/消息写入。
+
 ## Transcript 重复存储与容量诊断
 
 契约：[会话存储](../native-session-api.md#storage-inspection-and-node-history-boundary)；
