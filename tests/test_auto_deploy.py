@@ -173,7 +173,10 @@ def test_deployment_example_declares_snapshot_and_compatible_databases():
     config = json.loads(example.read_text(encoding='utf-8'))
     assert 'var/supervisor/commands.db' in config['databases']
     assert 'state/muse/muse.db' in config['databases']
-    assert config['rollback_compatible_databases'] == ['var/sessions/transcripts']
+    assert 'var/sessions/transcripts' in config['databases']
+    assert config['rollback_compatible_databases'] == []
+    assert config['snapshot_cache_mib'] == 128
+    assert config['deployment_timeout_seconds'] == 7200
 
 
 @pytest.fixture
@@ -254,7 +257,7 @@ def test_configured_snapshot_cache_applies_to_real_backup_and_keeps_full_checks(
         assert argv[-1] == '64'
         assert 'PRAGMA integrity_check' in argv[2]
         assert 'PRAGMA foreign_key_check' in argv[2]
-        assert options['timeout'] == 3600
+        assert options['timeout'] == 600
         assert options['stdout'] == options['stderr'] == subprocess.DEVNULL
     saved = Path(result['backup']) / 'databases/var/data.db'
     with sqlite3.connect(saved) as db:
@@ -321,7 +324,7 @@ def test_snapshot_check_timeout_rolls_back_before_publication(deployment, monkey
 
 
 @pytest.mark.parametrize('key', ['snapshot_cache_mib', 'deployment_timeout_seconds', 'startup_timeout_seconds'])
-@pytest.mark.parametrize('value', [None, True, '600', 1.5, -1, 0, 999999])
+@pytest.mark.parametrize('value', [None, True, '600', 1.5, -1, 0, 7201, 999999])
 def test_invalid_receiver_resource_budgets_reject_before_any_host_action(deployment, key, value):
     manager, _, hooks = deployment
     manager.config[key] = value
@@ -330,12 +333,31 @@ def test_invalid_receiver_resource_budgets_reject_before_any_host_action(deploym
     assert hooks.calls == []
 
 
+def test_large_snapshot_verification_uses_transaction_budget(tmp_path, monkeypatch):
+    path = tmp_path / 'snapshot.db'
+    with sqlite3.connect(path) as db:
+        db.execute('CREATE TABLE records(value TEXT)')
+        db.commit()
+    observed = {}
+
+    def run(argv, **kwargs):
+        observed['argv'] = argv
+        observed.update(kwargs)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(release.subprocess, 'run', run)
+    assert release.deployment_resource_budgets({'deployment_timeout_seconds': 7200})[
+        'deployment_timeout_seconds'] == 7200
+    release.verify_database_backup(path, cache_mib=128, timeout_seconds=7200)
+    assert observed['timeout'] == 7200
+
+
 @pytest.mark.parametrize('startup,stop', [(90, 120), (600, 840)])
 def test_receiver_job_uses_root_configured_finite_systemd_budget(tmp_path, monkeypatch, startup, stop):
     import hashlib
     body = b'bounded upload'
     config = tmp_path / 'config.json'
-    config.write_text(json.dumps({'state': str(tmp_path / 'state'), 'deployment_timeout_seconds': 3600,
+    config.write_text(json.dumps({'state': str(tmp_path / 'state'), 'deployment_timeout_seconds': 7200,
                                  'startup_timeout_seconds': startup}))
     config.chmod(0o600)
     monkeypatch.setattr(ssh, 'CONFIG', config)
@@ -351,7 +373,7 @@ def test_receiver_job_uses_root_configured_finite_systemd_budget(tmp_path, monke
     observed = []
     monkeypatch.setattr(ssh.subprocess, 'run', lambda argv, **kw: observed.append(argv) or SimpleNamespace(returncode=0))
     ssh.main()
-    assert '--property=RuntimeMaxSec=3600' in observed[0]
+    assert '--property=RuntimeMaxSec=7200' in observed[0]
     assert f'--property=TimeoutStopSec={stop}' in observed[0]
 
 
@@ -914,6 +936,7 @@ def test_ci_deploy_is_main_only_after_tests_and_same_run_packaging():
     assert "github.event_name == 'push'" in job['if']
     assert job['environment'] == 'production'
     assert job['concurrency']['cancel-in-progress'] is False
+    assert job['timeout-minutes'] == 120
     downloads = [step['with'] for step in job['steps'] if step.get('uses', '').startswith('actions/download-artifact@')]
     assert {item['name'] for item in downloads} == {'agent-fleet-release', 'agent-fleet-frontend'}
     assert all('run-id' not in item and 'repository' not in item for item in downloads)

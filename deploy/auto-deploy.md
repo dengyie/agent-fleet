@@ -22,14 +22,14 @@
 
 | 字段 | 默认 | 有效范围 | 用途 |
 | --- | --- | --- | --- |
-| `snapshot_cache_mib` | 2 MiB | 整数 2..1024 | backup 完成后的完整 integrity/FK 校验缓存，每个库校验后关闭连接 |
-| `deployment_timeout_seconds` | 600 秒 | 整数 600..3600 | systemd 发布事务运行上限 |
+| `snapshot_cache_mib` | 128 MiB | 整数 2..1024 | backup 完成后的完整 integrity/FK 校验缓存，每个库校验后关闭连接 |
+| `deployment_timeout_seconds` | 600 秒 | 整数 600..7200 | systemd 发布事务运行上限；生产大库实测配置为 7200 秒 |
 | `startup_timeout_seconds` | 90 秒 | 整数 90..600 | 冷启动就绪等待，外层容器命令额外保留 45 秒账号校验时间 |
 
 非法值（包括布尔值、浮点、字符串和 null）在宿主操作前以
 `invalid_deployment_resource_budget` 拒绝。默认终止等待仍为 120 秒；使用较长
 启动预算时，systemd 终止等待为启动预算加 240 秒，以留出快照恢复和旧版探活时间。
-Actions deploy job 的外层上限为 80 分钟，覆盖最大 60 分钟事务及有限回滚；不会
+Actions deploy job 的外层上限为 120 分钟，覆盖最大 120 分钟事务及有限回滚；不会
 主动延长正常发布，也不会修改 test/package 门禁。完整 `integrity_check` 和
 `foreign_key_check` 始终执行；校验在有限时子进程中运行，事务收到 SIGTERM 时会终止并
 回收校验子进程，再执行原有回滚，避免 SQLite 原生阶段不进入 VM 回调而延误取消。
@@ -64,7 +64,7 @@ restrict,command="sudo -n /usr/local/sbin/agent-fleet-deploy \"$SSH_ORIGINAL_COM
 ## 发布事务
 
 1. Receiver 校验命令、完整 SHA、run ID、压缩包大小（最多 128 MiB）和 SHA-256；传输限时 120 秒。tar 拒绝路径穿越、软/硬链接、设备、重复项、非法顶层文件、超过 30000 项或展开超过 512 MiB。剩余磁盘不足 1 GiB 时拒绝新上传。
-2. 使用 systemd 启动独立事务；SSH 断开不杀部署。事务保存 `pending.json`，防止进程异常中断后下一次发布覆盖现场。systemd 运行上限 600 秒，TERM 留 120 秒完成回滚。
+2. 使用 systemd 启动独立事务；SSH 断开不杀部署。事务保存 `pending.json`，防止进程异常中断后下一次发布覆盖现场。systemd 运行上限由 `deployment_timeout_seconds` 配置（最大 7200 秒），TERM 留 120 秒完成回滚。
 3. 检查原实例的唯一 Hub/guardian、活动 Run/任务、账号会话、readiness；在容器临时目录导入候选代码，并在候选运行时显式导入 Flask、PyYAML、cryptography、websocket-client 和 jsonschema。缺少生产依赖时在切换前失败。版本必须与后台 RELEASE_ORIGIN、前端 manifest 和同一个 run 完全一致。预检由宿主预安装的 receiver 执行；更新仓库文件或发布应用包不会自动更新该 receiver，应单独核对已安装版本。
 4. 保存旧代码和 Nginx，建立现有 launcher 的维护屏障；Nginx 临时返回 503，阻止公网新请求。再查活动任务；如果已有新任务，恢复访问并退出，不停止任务。
 5. 只停止 UID、cwd、脚本和进程启动时间均匹配的 guardian/Hub；停写后对 `databases` 中每个 SQLite 数据库使用 backup API，并检查 integrity/FK。`rollback_compatible_databases` 在维护前也会检查路径和 schema 可读性；若新版本失败且这类库 schema 前进，回滚保留其写入并通过旧版健康探测验证兼容性。清单应含任务、平台、账号、会话元数据、接管、Supervisor outbox 与需要完整快照的 Muse 库；新增持久 SQLite repository 时，必须明确选择快照策略并同步更新宿主配置和示例测试。
