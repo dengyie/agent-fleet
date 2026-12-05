@@ -2,12 +2,12 @@
 import io
 import json
 import signal
-from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 import tarfile
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -350,6 +350,15 @@ def test_large_snapshot_verification_uses_transaction_budget(tmp_path, monkeypat
         'deployment_timeout_seconds'] == 7200
     release.verify_database_backup(path, cache_mib=128, timeout_seconds=7200)
     assert observed['timeout'] == 7200
+
+
+def test_snapshot_capacity_is_rejected_before_maintenance(deployment, monkeypatch):
+    manager, _, hooks = deployment
+    monkeypatch.setattr(release.shutil, 'disk_usage',
+                        lambda _: SimpleNamespace(free=release.SNAPSHOT_FREE_RESERVE_BYTES))
+    with pytest.raises(release.DeployError, match='insufficient_snapshot_disk'):
+        manager.apply(manager.config and manager.live.parent / 'stage', NEW, '100')
+    assert hooks.calls == ['preflight']
 
 
 @pytest.mark.parametrize('startup,stop', [(90, 120), (600, 840)])
@@ -864,6 +873,18 @@ def test_nginx_cutover_and_restore_keep_original_account_proxy_config(tmp_path):
     hooks.resume()
     assert nginx.read_text() == original and not marker.exists()
     assert calls.count(['nginx', '-t']) == 3
+
+
+def test_nginx_write_failure_keeps_previous_file_intact(tmp_path, monkeypatch):
+    nginx = tmp_path / 'site.conf'
+    original = 'server {\n    root /var/www/previous;\n}\n'
+    nginx.write_text(original)
+    hooks = HostHooks({'nginx_config': str(nginx), 'maintenance_marker': str(tmp_path / 'marker')})
+    monkeypatch.setattr(host.os, 'replace', lambda *_: (_ for _ in ()).throw(OSError('disk_full')))
+    with pytest.raises(OSError, match='disk_full'):
+        hooks.write_nginx(original.replace('previous', 'candidate'))
+    assert nginx.read_text() == original
+    assert list(tmp_path.glob('.site.conf.*.tmp')) == []
 
 
 @pytest.mark.parametrize('first_response', ['maintenance', 'old_version'])

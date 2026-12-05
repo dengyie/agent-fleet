@@ -4,7 +4,6 @@ import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path, PurePosixPath
 import re
 import shutil
 import sqlite3
@@ -12,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from pathlib import Path, PurePosixPath
 
 MANAGED = (
     'agent_profiles.py', 'README.md', 'requirements.txt', 'requirements-test.txt',
@@ -24,6 +24,11 @@ RUNTIME_FILES = ('fleet-gates.conf',)
 REQUIRED = ('hub/web.py', 'hub/bootstrap.py', 'requirements.txt', 'platform_schema.py', 'RELEASE_ORIGIN')
 MAX_ARCHIVE = 128 * 1024 * 1024
 MAX_EXPANDED = 512 * 1024 * 1024
+# A full database snapshot is written beside the live database during a
+# deployment. Keep a finite amount of headroom for SQLite journals, release
+# metadata, and the rollback result so a transaction never enters maintenance
+# with a nearly full filesystem.
+SNAPSHOT_FREE_RESERVE_BYTES = 1024 * 1024 * 1024
 # Known domain stores must never silently fall out of the host's policies.
 DOMAIN_DATABASES = (
     'state/fleet.db', 'var/platform/platform.db', 'var/accounts/accounts.db',
@@ -249,6 +254,24 @@ def validate_database_inventory(live, snapshot_paths, compatible_paths):
     return fingerprints
 
 
+def validate_snapshot_capacity(live, snapshot_paths, *, reserve_bytes=SNAPSHOT_FREE_RESERVE_BYTES):
+    """Reject a full-snapshot deployment before maintenance when disk is tight."""
+    required = 0
+    for relative in snapshot_paths:
+        path = live / relative
+        try:
+            required += path.stat().st_size
+        except OSError:
+            raise DeployError('database_unavailable') from None
+    try:
+        available = shutil.disk_usage(live).free
+    except OSError:
+        raise DeployError('deployment_disk_unavailable') from None
+    if available < required + reserve_bytes:
+        raise DeployError('insufficient_snapshot_disk')
+    return {'available_bytes': available, 'required_bytes': required, 'reserve_bytes': reserve_bytes}
+
+
 def validate_unsnapshotted_code(live, backend, compatible_paths):
     if 'var/sessions/transcripts' not in compatible_paths:
         return
@@ -364,6 +387,7 @@ class Deployment:
             compatible_paths = self.config.get('rollback_compatible_databases', [])
             database_schema_before = validate_database_inventory(
                 self.live, self.config['databases'], compatible_paths)
+            validate_snapshot_capacity(self.live, self.config['databases'])
             validate_unsnapshotted_code(self.live, stage / 'backend', compatible_paths)
             compatible_schema_before = {path: database_schema_before[path]
                                         for path in compatible_paths}
