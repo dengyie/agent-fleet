@@ -13,9 +13,9 @@ import sys
 import tempfile
 
 try:
-    from .auto_release import DeployError, Deployment, MAX_ARCHIVE, atomic_json, safe_extract, build_bundle
+    from .auto_release import DeployError, Deployment, MAX_ARCHIVE, atomic_json, safe_extract, build_bundle, deployment_resource_budgets
 except ImportError:  # Installed standalone helper.
-    from auto_release import DeployError, Deployment, MAX_ARCHIVE, atomic_json, safe_extract, build_bundle
+    from auto_release import DeployError, Deployment, MAX_ARCHIVE, atomic_json, safe_extract, build_bundle, deployment_resource_budgets
 
 CONFIG = Path('/etc/agent-fleet-deploy.json')
 
@@ -52,6 +52,7 @@ def execute_job(job_path):
     except ImportError:
         from auto_deploy_host import HostHooks
     config = json.loads(CONFIG.read_text())
+    deployment_resource_budgets(config)
     job = json.loads(job_path.read_text())
     result_path = job_path.parent / 'result.json'
     try:
@@ -90,6 +91,7 @@ def main():
         raise DeployError('forced_command_required')
     mode, sha, run, digest, size = parse_command(sys.argv[1])
     config = json.loads(CONFIG.read_text())
+    budgets = deployment_resource_budgets(config)
     inbox = Path(config['state']) / 'incoming'
     inbox.mkdir(parents=True, exist_ok=True, mode=0o700)
     if shutil.disk_usage(inbox).free < MAX_ARCHIVE * 8:
@@ -107,10 +109,13 @@ def main():
     job = directory / 'job.json'
     atomic_json(job, {'mode': mode, 'sha': sha, 'run': run})
     # systemd owns the transaction even if Actions loses its SSH connection.
+    stop_budget = (120 if budgets['startup_timeout_seconds'] == 90
+                   else budgets['startup_timeout_seconds'] + 240)
     process = subprocess.run([
         'systemd-run', '--quiet', '--wait', '--collect',
         '--unit=agent-fleet-deploy-' + directory.name,
-        '--property=Type=exec', '--property=RuntimeMaxSec=600', '--property=TimeoutStopSec=120',
+        '--property=Type=exec', f"--property=RuntimeMaxSec={budgets['deployment_timeout_seconds']}",
+        f'--property=TimeoutStopSec={stop_budget}',
         sys.executable, str(Path(__file__).resolve()), '--job', str(job),
     ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     result = directory / 'result.json'

@@ -34,6 +34,18 @@ FLEET_PLAYWRIGHT_MODULE=/path/to/playwright python3 -m pytest -q tests/test_nati
 
 ## Transcript 重复存储与容量诊断
 
+大库发布预算与回滚回归：
+
+```sh
+python3 -m pytest -q tests/test_auto_deploy.py tests/test_release_layout.py
+```
+
+用例执行真实 SQLite backup 并核对完整 integrity/FK 校验，拒绝损坏索引和外键
+孤儿；验证 root 配置有限预算、非法值在宿主动作前拒绝、systemd 运行/终止等待和
+容器内外启动预算。真实进程测试覆盖校验子进程在原生阻塞阶段收到父进程取消后被
+终止、回收；事务测试验证超时和中断后恢复原发布与原数据。生产前仍需隔离全库快照
+及迁移演练，合成小库不能代替容量验证。
+
 契约：[会话存储](../native-session-api.md#storage-inspection-and-node-history-boundary)；
 节点缓存设计：[存储精简计划](../superpowers/plans/2026-12-04-transcript-thin-cache.md)。
 

@@ -8,6 +8,8 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import sqlite3
+import subprocess
+import sys
 import tarfile
 import tempfile
 
@@ -41,6 +43,20 @@ TRANSCRIPT_STORAGE_FILES = (
 
 class DeployError(RuntimeError):
     pass
+
+
+def deployment_resource_budgets(config):
+    """Root-owned, finite budgets; defaults preserve the existing receiver."""
+    result = {}
+    for name, default, minimum, maximum in (
+            ('snapshot_cache_mib', 2, 2, 1024),
+            ('deployment_timeout_seconds', 600, 600, 3600),
+            ('startup_timeout_seconds', 90, 90, 600)):
+        value = config.get(name, default)
+        if type(value) is not int or not minimum <= value <= maximum:
+            raise DeployError('invalid_deployment_resource_budget')
+        result[name] = value
+    return result
 
 
 def identity(sha, run):
@@ -152,7 +168,35 @@ def copy_managed(source, target, *, uid=None, gid=None):
                     os.chown(path, uid, gid)
 
 
-def backup_databases(live, destination, paths):
+SNAPSHOT_CHECK = '''
+from contextlib import closing
+from pathlib import Path
+import sqlite3, sys
+with closing(sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
+    db.execute('PRAGMA cache_size=-' + str(int(sys.argv[2]) * 1024))
+    if db.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
+        sys.exit(1)
+    if db.execute('PRAGMA foreign_key_check').fetchone() is not None:
+        sys.exit(1)
+'''
+
+
+def verify_database_backup(path, *, cache_mib):
+    # Native btree integrity checks can spend minutes without a VM progress
+    # callback. Keep the receiver in Python so SIGTERM can kill/reap the check
+    # and execute rollback, even during those native phases.
+    try:
+        result = subprocess.run(
+            [sys.executable, '-c', SNAPSHOT_CHECK, str(path), str(cache_mib)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3600)
+    except (OSError, subprocess.TimeoutExpired):
+        raise DeployError('database_backup_invalid') from None
+    if result.returncode:
+        raise DeployError('database_backup_invalid')
+
+
+def backup_databases(live, destination, paths, *, cache_mib=2):
+    cache_mib = deployment_resource_budgets({'snapshot_cache_mib': cache_mib})['snapshot_cache_mib']
     destination.mkdir()
     for relative in paths:
         path = live / relative
@@ -160,11 +204,15 @@ def backup_databases(live, destination, paths):
             raise DeployError('database_unavailable')
         target = destination / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5)) as src:
-            with closing(sqlite3.connect(target)) as dst, dst:
-                src.backup(dst)
-                if dst.execute('PRAGMA integrity_check').fetchall() != [('ok',)] or dst.execute('PRAGMA foreign_key_check').fetchall():
-                    raise DeployError('database_backup_invalid')
+        try:
+            with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5)) as src:
+                with closing(sqlite3.connect(target)) as dst, dst:
+                    # Enter Python between bounded copy chunks so the receiver
+                    # can handle SIGTERM before changing live code or data.
+                    src.backup(dst, pages=8192, progress=lambda *_: None)
+        except sqlite3.Error:
+            raise DeployError('database_backup_invalid') from None
+        verify_database_backup(target, cache_mib=cache_mib)
 
 
 def validate_database_inventory(live, snapshot_paths, compatible_paths):
@@ -279,6 +327,7 @@ def tree_digest(root):
 
 class Deployment:
     def __init__(self, config, hooks):
+        deployment_resource_budgets(config)
         self.config, self.hooks = config, hooks
         self.live = Path(config['live'])
         self.state = Path(config['state'])
@@ -294,6 +343,7 @@ class Deployment:
             yield
 
     def apply(self, stage, sha, run, *, check_only=False):
+        budgets = deployment_resource_budgets(self.config)
         with self.lock():
             validate_stage(stage, sha, run)
             if self.live.is_symlink() or not self.live.is_dir():
@@ -335,7 +385,8 @@ class Deployment:
                 self.hooks.idle()  # Recheck after public admissions have stopped.
                 stopping = True
                 self.hooks.stop()
-                backup_databases(self.live, backup / 'databases', self.config['databases'])
+                backup_databases(self.live, backup / 'databases', self.config['databases'],
+                                 cache_mib=budgets['snapshot_cache_mib'])
                 databases_saved = True
                 record['phase'] = 'copying'
                 atomic_json(pending, record)
