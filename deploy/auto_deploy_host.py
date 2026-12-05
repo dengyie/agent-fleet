@@ -1,19 +1,19 @@
 """Host-specific Docker/Nginx hooks, configured outside the public repository."""
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
 import time
 
 try:
-    from .auto_release import DeployError
+    from .auto_release import DeployError, deployment_resource_budgets
 except ImportError:  # Installed standalone helper.
-    from auto_release import DeployError
+    from auto_release import DeployError, deployment_resource_budgets
 
 
 class HostHooks:
     def __init__(self, config):
+        deployment_resource_budgets(config)
         self.config = config
         self.nginx = Path(config['nginx_config'])
         self.original = self.nginx.read_text()
@@ -93,7 +93,8 @@ class HostHooks:
 
     def verify(self, sha):
         # Production cold startup has exceeded 57s; PID existence is not readiness.
-        self.container('verify', sha=sha, startup_timeout=90)
+        budget = deployment_resource_budgets(self.config)['startup_timeout_seconds']
+        self.container('verify', sha=sha, startup_timeout=budget)
 
     def publish(self, frontend):
         text = self.original

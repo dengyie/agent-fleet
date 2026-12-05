@@ -13,6 +13,9 @@
   "account_credentials": "/var/lib/agent-fleet-deploy/account.json",
   "uid": 1000,
   "gid": 1000,
+  "snapshot_cache_mib": 2,
+  "deployment_timeout_seconds": 600,
+  "startup_timeout_seconds": 90,
   "databases": [
     "state/fleet.db",
     "var/platform/platform.db",

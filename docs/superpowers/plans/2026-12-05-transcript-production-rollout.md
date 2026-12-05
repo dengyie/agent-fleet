@@ -48,3 +48,17 @@ full snapshot preparation, receiver configuration and production acceptance.
 - Current production is `a3198b3b` (run 47414491924). Transcript remains in the
   compatibility inventory until full snapshot capacity and verification are
   prepared; no receiver guard has been relaxed.
+- The former receiver ignores cache/startup/transaction budget configuration.
+  Twenty-four failing tests reproduced this before implementation. Add bounded
+  root configuration with unchanged defaults, full integrity/FK checks and
+  corruption regressions; install it only after isolated measured verification.
+  Actions' outer deploy bound must accommodate that finite transaction/rollback.
+- Production's immutable 16,688,545,792-byte snapshot did not reach a SQLite VM
+  callback in 2,360 seconds, despite reading more than the file size. Native
+  integrity phases therefore cannot rely on Python progress handlers for timely
+  cancellation. Stop that read-only validator, retain its snapshot and report,
+  and independently verify the same bytes on local SSD. Receiver checks now run
+  in a bounded child process; a real SIGTERM regression verifies that the parent
+  promptly kills/reaps the blocked child, and transaction tests verify rollback.
+  Full integrity and FK checks remain mandatory. Updated deployment/layout group:
+  130 passed / 2 subtests in 9.44 seconds.
