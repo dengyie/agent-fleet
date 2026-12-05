@@ -490,3 +490,5 @@ allows the atomic `native_identity_version=1` marker; rejected writes remain
 retryable. Its stable event ID recovers across a failed marker write through the
 existing delivery receipt path. No lifecycle, prompt or control capability is
 replayed. Flushing retained frames before repair lets ACKed data release quota.
+
+容量协商 `execution_schema=1` 的控制投递租约最多2秒，忙碌命令使用原签名、nonce及TTL重新领取；未声明该能力的节点保持原投递租约。此租约只缩短尚未执行命令的等待，不延长命令有效期或允许重复执行。会话恢复元数据以原子替换发布，持续读取不会看见写入中的半份JSON。

@@ -45,7 +45,8 @@ def test_idle_native_replay_skips_reopen_but_pending_ack_and_sweep_recover(tmp_p
     assert record.exists()
 
 
-def test_session_ingest_budget_does_not_expand_poll_or_explicit_deadline(tmp_path):
+@pytest.mark.parametrize('endpoint', ['/api/session-events', '/api/runner-session-events'])
+def test_session_ingest_budget_does_not_expand_poll_or_explicit_deadline(tmp_path, endpoint):
     from tests.test_provider_account_binding import load_runner
     from tools.session import sync
     from tools.supervisor.control_client_cli import _make_session_events_post
@@ -55,17 +56,36 @@ def test_session_ingest_budget_does_not_expand_poll_or_explicit_deadline(tmp_pat
     transport = SimpleNamespace(post_json=lambda *args, **kwargs: calls.append(kwargs) or (200, {}))
     cfg = SimpleNamespace(transport=transport, hub='https://fixture.invalid', machine='m', credential='fixture')
     runner = load_runner()
-    runner.post_json(cfg, '/api/session-events', [])
+    runner.post_json(cfg, endpoint, [])
     assert calls[-1]['timeout'] == 60
     runner.post_json(cfg, '/api/commands/poll', {})
     assert calls[-1]['timeout'] == 15
-    sync.post(cfg, '/api/session-events', [], budget_s=.1)
+    sync.post(cfg, endpoint, [], budget_s=.1)
     assert calls[-1]['timeout'] == 60 and 'deadline' in calls[-1]
-    sync.post(cfg, '/api/session-events', [])
+    sync.post(cfg, endpoint, [])
     assert calls[-1]['timeout'] == 60
     with patch('tools.supervisor.control_client_cli._OutboundTransport', return_value=transport):
         _make_session_events_post(cfg.hub, 'fixture')([])
     assert calls[-1]['timeout'] == 60
+
+
+def test_continuation_record_updates_never_truncate_concurrent_reader(tmp_path):
+    cfg = _cfg(tmp_path)
+    capture = RunnerCapture(cfg, _task(), _Hub(), execution_cwd=tmp_path)
+    try:
+        capture._mark_closed(resumable=True)
+        with capture.record.open('rb') as snapshot:
+            before = snapshot.read()
+            snapshot.seek(0)
+            capture.begin_turn('next')
+            assert snapshot.read() == before
+        with capture.record.open('rb') as snapshot:
+            before = snapshot.read()
+            snapshot.seek(0)
+            capture._mark_closed(resumable=True)
+            assert snapshot.read() == before
+    finally:
+        capture.bridge.close()
 
 
 @pytest.mark.parametrize('persistence_failure', [False, True])

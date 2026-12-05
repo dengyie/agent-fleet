@@ -242,7 +242,7 @@ def post(cfg, path, body, *, budget_s=None):
     return cfg.transport.post_json(cfg.hub + path, body, {
         'Content-Type': 'application/json', 'User-Agent': 'agent-fleet-session-sync/1',
         'X-Runner-Credential': cfg.machine + ':' + cfg.credential},
-        timeout=60 if path == '/api/session-events' else 15,
+        timeout=60 if path in {'/api/session-events', '/api/runner-session-events'} else 15,
         **({'deadline': time.monotonic() + budget_s} if budget_s is not None else {}))
 
 

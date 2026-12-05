@@ -18,6 +18,7 @@ from pathlib import Path
 
 from tools.session.bridge import SessionBridge
 from tools.session.spool import OWNER_WAIT_S, SpoolBusy
+from tools.runner_source import atomic_private_json
 from tools.supervisor.control_client_cli import _load_or_create_spool_key
 
 log = logging.getLogger(__name__)
@@ -87,7 +88,6 @@ class RunnerCapture:
         try:
             if not self.record.exists():
                 # No credential or prompt in this recovery index.
-                from tools.runner_source import atomic_private_json
                 metadata = {k: task[k] for k in
                     ('attempt_id', 'agent_type', 'task_id', 'project', 'launch_origin',
                      'terminal_kind', 'native_binding') if k in task}
@@ -112,12 +112,12 @@ class RunnerCapture:
                     self.bridge.ingest_one({'kind': 'session_metadata', 'payload': {
                         'native_resume': False, 'model_takeover': False}})
                     data['resumable'] = False
-                    self.record.write_text(json.dumps(data), encoding='utf-8')
+                    atomic_private_json(self.record, data)
                 if (data.get('closed') and data.get('resumable') and not data.get('model_takeover_version')
                         and data.get('agent_type') in AGENT_PROTOCOLS):
                     self.bridge.ingest_one({'kind': 'session_metadata', 'payload': {'model_takeover': True}})
                     data['model_takeover_version'] = 1
-                    self.record.write_text(json.dumps(data), encoding='utf-8')
+                    atomic_private_json(self.record, data)
         except Exception:
             self.bridge.close()
             raise
@@ -253,7 +253,7 @@ class RunnerCapture:
         with self.lock:
             data = json.loads(self.record.read_text())
             data.update(closed=False, resumable=True)
-            self.record.write_text(json.dumps(data), encoding='utf-8')
+            atomic_private_json(self.record, data)
             self.bridge.ingest_one({'kind': 'session_metadata', 'payload': {
                 'native_resume': True, 'resumed': True}})
             if record_user:
@@ -334,7 +334,7 @@ class RunnerCapture:
             if isinstance(data, dict) and not data.get('closed'):
                 data['closed'] = True
                 data['resumable'] = bool(resumable)
-                self.record.write_text(json.dumps(data))
+                atomic_private_json(self.record, data)
         except (OSError, ValueError):
             pass
 
@@ -392,7 +392,7 @@ def prune_if_done(capture, *, now=None):
         shutil.rmtree(capture.root / capture.session_id, ignore_errors=True)
         tomb = {k: data[k] for k in ('attempt_id', 'agent_type', 'task_id', 'project') if k in data}
         tomb.update(closed=closed, pruned=True)
-        capture.record.write_text(json.dumps(tomb))
+        atomic_private_json(capture.record, tomb)
     return True
 
 

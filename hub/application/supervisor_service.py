@@ -377,7 +377,10 @@ class SupervisorService:
             now = self._now_fn()
             rows = self._command_repository.claim_available(
                 machine, now, max(1, min(int(max_commands), 100)),
-                now + self._delivery_lease_s,
+                # Capacity-aware nodes defer an unchanged signed command
+                # before consuming its nonce. Retry that delivery promptly;
+                # command TTL and executed-operation dedup remain unchanged.
+                now + (min(2.0, self._delivery_lease_s) if execution_schema == 1 else self._delivery_lease_s),
                 audit_row={"event": "deliver", "ts": _iso(now),
                            "machine": machine}, accept_turns=accept_turns,
                 prioritize_controls=execution_schema == 1)

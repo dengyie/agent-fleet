@@ -78,6 +78,21 @@ def test_full_capacity_still_delivers_control_behind_large_turn_backlog(tmp_path
     assert len(service.poll('mac-local', execution_schema=1, accept_turns=True)) == 20
 
 
+def test_capacity_poll_redelivers_original_command_after_short_backoff(tmp_path):
+    private, _ = generate_ed25519_keypair()
+    clock = [time.time()]
+    repo = SupervisorCommandRepository(tmp_path / 'commands.db')
+    repo.init()
+    service = SupervisorService(signing_key=private, command_repository=repo,
+        now_fn=lambda: clock[0], append_user_turn_enabled=True)
+    service.enqueue('mac', 'runner_busy', None, 'append_user_turn', 'operator', payload={'text': 'next'})
+    original = service.poll('mac', execution_schema=1)
+    assert len(original) == 1
+    assert service.poll('mac', execution_schema=1) == []
+    clock[0] += 2.01
+    assert service.poll('mac', execution_schema=1) == original
+
+
 def test_slow_continuation_does_not_block_control_poll_or_duplicate_nonce(tmp_path, monkeypatch):
     import threading
     private, public = generate_ed25519_keypair()
