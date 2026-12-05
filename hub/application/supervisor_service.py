@@ -365,17 +365,25 @@ class SupervisorService:
     # poll
     # ------------------------------------------------------------------
 
-    def poll(self, machine: str, *, max_commands: int = 20) -> list[dict]:
+    def poll(self, machine: str, *, max_commands: int = 20, execution_schema: int | None = None,
+             accept_turns: bool = True) -> list[dict]:
         """Hand out queued signed envelopes for ``machine`` (each once)."""
         self.assert_keyed()
+        if (execution_schema is not None and (type(execution_schema) is not int or execution_schema != 1)
+                or type(accept_turns) is not bool or not accept_turns and execution_schema != 1):
+            raise SupervisorServiceError('invalid_execution_admission', '', 400)
         self._expire_stale()
         try:
             now = self._now_fn()
             rows = self._command_repository.claim_available(
                 machine, now, max(1, min(int(max_commands), 100)),
-                now + self._delivery_lease_s,
+                # Capacity-aware nodes defer an unchanged signed command
+                # before consuming its nonce. Retry that delivery promptly;
+                # command TTL and executed-operation dedup remain unchanged.
+                now + (min(2.0, self._delivery_lease_s) if execution_schema == 1 else self._delivery_lease_s),
                 audit_row={"event": "deliver", "ts": _iso(now),
-                           "machine": machine})
+                           "machine": machine}, accept_turns=accept_turns,
+                prioritize_controls=execution_schema == 1)
         except SupervisorCommandRepositoryError as exc:
             raise SupervisorServiceError(exc.code, "", 503) from exc
         return [dict(item["wire"]) for item in rows]

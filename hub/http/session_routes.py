@@ -232,6 +232,15 @@ def api_session_message(session_id):
         return error_response(ApplicationError(exc.code, exc.detail, exc.status))
 
 
+@bp.route('/api/sessions/<session_id>/interactions')
+@require_operator
+def api_session_interactions(session_id):
+    try:
+        return jsonify(_sessions().pending_interactions(session_id, actor=g.operator))
+    except SessionServiceError as exc:
+        return _session_error(exc)
+
+
 @bp.route("/api/sessions/<session_id>/events")
 @require_operator
 def api_session_events_query(session_id):

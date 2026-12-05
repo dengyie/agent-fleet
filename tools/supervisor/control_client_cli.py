@@ -126,7 +126,7 @@ def _make_session_events_post(hub_url: str, ingest_token: str):
                 "X-Agent-Fleet-Token": ingest_token,
                 **client_runtime.client_headers(ROLE),
             },
-            timeout=30,
+            timeout=60,
         )
         # uploader 合同（tools/session/uploader.py）：返回响应 Mapping；
         # 传输失败（status=0）返回空 Mapping（记录重试 sentinel）。
@@ -220,8 +220,13 @@ def _build_client(cfg, *, ingest_token: str, spool_key: bytes,
         provider_accounts = AgyAccountControl(cfg, supervisor=supervisor)
     except (OSError, ValueError):
         provider_accounts = None
+    from tools.supervisor.execution_capacity import ExecutionCapacity
+    capacity = ExecutionCapacity(Path(cfg.supervisor_manifest_dir) / 'execution-capacity',
+        cfg.max_parallel_turns, is_finished=supervisor.execution_finished)
     return ControlClient(
+        execution_capacity=capacity,
         continuation=ContinuationCapture(cfg, supervisor),
+        async_turns=True,
         desktop=DesktopControl(cfg),
         provider_accounts=provider_accounts,
         hub_url=cfg.hub,
@@ -282,6 +287,9 @@ def main(argv=None):
             archives.start()
         return _run(client, args, interval)
     finally:
+        close = getattr(client, 'close', None)
+        if callable(close):
+            close()
         if archives is not None:
             archives.close()
         lock.release()
@@ -324,6 +332,10 @@ def _run(client, args, interval):
 
     if args.once:
         result = _tick()
+        client.draining = True
+        while bool(getattr(client, 'active', False)):
+            time.sleep(min(1, interval))
+            _tick()
         ok = bool(result.get("ok"))
         n = int(result.get("commands") or 0)
         err = result.get("error") or ""
@@ -339,7 +351,8 @@ def _run(client, args, interval):
 
     def _on_term(signum, frame):
         state["stop"] = True
-        if not state["busy"] and not bool(getattr(getattr(client, 'continuation', None), 'active', False)):
+        if not state["busy"] and not bool(getattr(client, 'active',
+                getattr(getattr(client, 'continuation', None), 'active', False))):
             raise _Stop()
 
     try:
@@ -348,13 +361,12 @@ def _run(client, args, interval):
         pass
     backoff = MIN_BACKOFF_S
     while True:
-        continuing = bool(getattr(getattr(client, "continuation", None), "active", False))
+        continuing = bool(getattr(client, 'active',
+            getattr(getattr(client, "continuation", None), "active", False)))
         if (state["stop"] or client_runtime.drain_requested(ROLE)) and not continuing:
             print("[control-client] 退出（SIGTERM 或客户端已切换新版本）", file=sys.stderr)
             return 0
-        if continuing and (state['stop'] or client_runtime.drain_requested(ROLE)):
-            time.sleep(1)
-            continue
+        client.draining = bool(state['stop'] or client_runtime.drain_requested(ROLE))
         try:
             state["busy"] = True
             try:

@@ -542,10 +542,25 @@ class SqliteTaskRepository:
             conn.close()
 
     def lease_task(self, *, machine, runner_id, lease_ttl_s=LEASE_TTL_S, now=None,
-                   provider_account_bindings=()):
+                   provider_account_bindings=(), execution=None):
         """原子领取：BEGIN IMMEDIATE 内 选任务→改状态→作废旧 lease→写新 lease。"""
         now = time.time() if now is None else now
         now_iso = _iso(now)
+        execution_filter, execution_parameters = '', []
+        if execution is not None:
+            from fleet_core.execution_admission import ExecutionAvailability
+            if not isinstance(execution, ExecutionAvailability):
+                raise ValueError('invalid_execution_admission')
+            if execution.available == 0:
+                return None
+            if execution.active:
+                execution_filter += " AND t.agent_type='agy'"
+            if execution.native_default_busy:
+                execution_filter += " AND (t.agent_type!='agy' OR t.provider_account_id IS NOT NULL)"
+            if execution.busy_accounts:
+                placeholders = ','.join('?' for _ in execution.busy_accounts)
+                execution_filter += f' AND (t.provider_account_id IS NULL OR t.provider_account_id NOT IN ({placeholders}))'
+                execution_parameters.extend(execution.busy_accounts)
         conn = self._connect()
         try:
             with _tx(conn):
@@ -570,8 +585,8 @@ class SqliteTaskRepository:
                     # idx_tasks_machine_state_created (machine, state) in created_at order.
                     " WHERE t.machine=? AND t.state='queued' AND +t.expires_at>?"
                     " AND (g.task_id IS NULL OR g.state='confirmed')"
-                    + account_filter +
-                    " ORDER BY t.created_at LIMIT 1", (machine, now_iso)).fetchone()
+                    + account_filter + execution_filter +
+                    " ORDER BY t.created_at LIMIT 1", (machine, now_iso, *execution_parameters)).fetchone()
                 if row is None:
                     return None
                 attempt_id = uuid.uuid4().hex

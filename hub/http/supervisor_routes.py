@@ -62,6 +62,14 @@ def poll():
     machine = g.get("supervisor_machine", "")
     recovery = None
     try:
+        options = {}
+        if 'execution' in data:
+            execution = data['execution']
+            if (not isinstance(execution, dict) or set(execution) != {'schema', 'accept_turns'}
+                    or type(execution['schema']) is not int or execution['schema'] != 1
+                    or type(execution['accept_turns']) is not bool):
+                raise SupervisorServiceError('invalid_execution_admission', '', 400)
+            options = {'execution_schema': 1, 'accept_turns': execution['accept_turns']}
         if "adoption_recovery_after" in data:
             after = data["adoption_recovery_after"]
             if (not isinstance(after, str) or len(after) > 160
@@ -72,7 +80,7 @@ def poll():
                         else {"commands": [], "next_cursor": None})
         # Wait for the client to acknowledge all bindings before leasing
         # controls. A bridge failure must not consume a queued pause/stop.
-        commands = [] if recovery and recovery["commands"] else _supervisor().poll(machine)
+        commands = [] if recovery and recovery["commands"] else _supervisor().poll(machine, **options)
     except AdoptionRepositoryError:
         return error_response(ApplicationError("adoption_store", "", 503))
     except SupervisorServiceError as exc:
@@ -81,6 +89,7 @@ def poll():
     return jsonify({
         "ok": True,
         "commands": commands,
+        **({'execution_schema': 1} if 'execution' in data else {}),
         **({"adoption_recovery": recovery} if recovery is not None else {}),
         "machine": machine,
         "request_id": get_request_id(),
@@ -136,12 +145,15 @@ def api_session_control(session_id):
         if sessions is None:
             raise ApplicationError('session_unavailable', '', 503)
         data = request_json()
-        if (not isinstance(data, dict) or set(data) - {'action', 'reason_code', 'payload'}
+        if (not isinstance(data, dict) or set(data) - {'action', 'reason_code', 'payload', 'client_token'}
                 or not isinstance(data.get('action'), str)
                 or not isinstance(data.get('reason_code', 'operator_requested'), str)):
             raise ApplicationError('invalid_request', '无效的会话控制请求', 400)
+        if 'client_token' in data and not isinstance(data['client_token'], str):
+            raise ApplicationError('invalid_client_token', '', 400)
         result = sessions.control(session_id, action=data['action'], actor=g.operator,
-            reason_code=data.get('reason_code', 'operator_requested'), payload=data.get('payload'))
+            reason_code=data.get('reason_code', 'operator_requested'), payload=data.get('payload'),
+            **({'client_token': data['client_token']} if 'client_token' in data else {}))
         return jsonify({**result, 'ok': True, 'action': data['action'], 'request_id': get_request_id()}), 202
     except ApplicationError as exc:
         return error_response(exc)

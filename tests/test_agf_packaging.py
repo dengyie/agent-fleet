@@ -39,6 +39,10 @@ def test_release_closed_over_bin_and_interactive_modules():
     assert 'tools/agf_auth_store.py' in files
     assert 'tools/agf_ui.py' in files
     assert 'tools/agf_agy_identity.py' in files
+    for module in ('tools/agf_agy_chat.py', 'tools/agf_chat_store.py', 'tools/agf_chat_terminal.py',
+                   'tools/private_json_store.py', 'tools/runner_dispatch.py',
+                   'tools/supervisor/execution_capacity.py', 'fleet_core/execution_admission.py'):
+        assert module in files
     assert 'tools/interactive/launcher.py' in files
     assert 'tools/interactive/windows_terminal.py' in files
     assert not any('/.cache/' in path or path.endswith('.db') or 'credentials/' in path.lower()

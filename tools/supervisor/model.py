@@ -102,6 +102,7 @@ class ManagedSessionManifest:
     created_at: str = ""
     updated_at: str = ""
     reason: str = ""  # bounded last-transition code
+    execution_id: str | None = None  # private per-turn capacity incarnation
 
     def as_dict(self) -> dict[str, Any]:
         """Public/bounded serialization (no privates)."""
@@ -127,7 +128,10 @@ class ManagedSessionManifest:
         return data
 
     def to_json(self) -> str:
-        return json.dumps(self.as_dict(), sort_keys=True, ensure_ascii=True)
+        value = self.as_dict()
+        if self.execution_id is not None:
+            value['execution_id'] = self.execution_id
+        return json.dumps(value, sort_keys=True, ensure_ascii=True)
 
     @classmethod
     def from_json(cls, raw: str | Mapping[str, Any]) -> "ManagedSessionManifest":
@@ -155,6 +159,7 @@ class ManagedSessionManifest:
             created_at=str(clean.get("created_at") or "")[:64],
             updated_at=str(clean.get("updated_at") or "")[:64],
             reason=str(clean.get("reason") or "")[:64],
+            execution_id=sanitize_opaque(clean.get('execution_id'), 'execution_id'),
         )
 
 

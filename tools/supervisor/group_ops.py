@@ -39,9 +39,10 @@ _SIGCONT = getattr(signal, "SIGCONT", 18)
 class GroupError(RuntimeError):
     """Stable, bounded process-group error (no raw text)."""
 
-    def __init__(self, code: str, detail: str = ""):
+    def __init__(self, code: str, detail: str = "", *, process_absent: bool = False):
         self.code = code
         self.detail = detail[:200]
+        self.process_absent = process_absent
         super().__init__(code)
 
 
@@ -164,8 +165,8 @@ class POSIXGroupOps(GroupOps):
                 restore_signals=True,
                 bufsize=0,
             )
-        except OSError:
-            raise GroupError("spawn_failed")
+        except OSError as exc:
+            raise GroupError("spawn_failed", process_absent=True) from exc
         return _Bound(proc=proc)
 
     def proc_poll(self, handle):
@@ -424,10 +425,10 @@ class WindowsGroupOps(GroupOps):
                 close_fds=True,
                 bufsize=0,
             )
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
             if job is not None:
                 self._close_job_quietly(job)
-            raise GroupError("spawn_failed")
+            raise GroupError("spawn_failed", process_absent=True) from exc
         if job is not None:
             try:
                 job.start(int(proc._handle))

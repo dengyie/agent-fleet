@@ -53,6 +53,66 @@ def result(command_id='cmd_turn_1', session_id='sess_turn_1', task_id='task-turn
     return {**value, **kwargs}
 
 
+def test_concurrent_finishes_start_only_one_result_replay(tmp_path, monkeypatch):
+    import threading
+    from tools.supervisor import continuation_capture as module
+    controller = module.ContinuationCapture(SimpleNamespace(cache_dir=tmp_path), None)
+    entering, release, duplicate = threading.Event(), threading.Event(), threading.Event()
+    workers = []
+
+    class Worker:
+        def __init__(self, **kwargs):
+            self.alive = False
+            workers.append(self)
+            if len(workers) > 1:
+                duplicate.set()
+
+        def is_alive(self):
+            return self.alive
+
+        def start(self):
+            entering.set()
+            assert release.wait(2)
+            self.alive = True
+
+    monkeypatch.setattr(module, 'threading', SimpleNamespace(Thread=Worker))
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(controller.replay_results)
+        assert entering.wait(1)
+        second = executor.submit(controller.replay_results)
+        # A new worker may be published before Thread.start returns. Other
+        # finishers must not treat that not-yet-alive worker as replaceable.
+        duplicate.wait(.1)
+        release.set()
+        first.result(2)
+        second.result(2)
+    assert len(workers) == 1
+
+
+def test_capture_close_joins_replay_and_closes_lazy_scans(tmp_path, monkeypatch):
+    import threading
+    from tools.supervisor.continuation_capture import ContinuationCapture
+    controller = ContinuationCapture(SimpleNamespace(cache_dir=tmp_path), None)
+    entered, release = threading.Event(), threading.Event()
+    def replay():
+        entered.set()
+        assert release.wait(2)
+    monkeypatch.setattr(controller, '_replay_results', replay)
+    controller.results.save(result())
+    scan = os.scandir(controller.results.root)
+    controller.results._pending_scan = scan
+    controller.replay_results()
+    assert entered.wait(1)
+    release.set()
+    controller.close()
+    assert not controller._replay_worker.is_alive()
+    assert controller.results._pending_scan is None
+    assert list(scan) == []
+    old = controller._replay_worker
+    controller.replay_results()
+    assert controller._replay_worker is old
+
+
 def test_dirty_baseline_only_reports_current_turn_and_never_changes_index(project):
     root, worktree = project
     (worktree / 'app.txt').write_text('earlier turn\n', encoding='utf-8')
@@ -272,6 +332,10 @@ def test_real_http_runner_binding_operator_reads_and_startup_task_unchanged(resu
     assert 'diff_patch' not in page.get_json()['results'][0]
     detail = client.get('/api/sessions/sess_turn_1/results/' + value['command_id'])
     assert detail.status_code == 200 and detail.get_json()['result']['diff_patch'] == value['diff_patch']
+    meta = client.get('/api/sessions/sess_turn_1/results/' + value['command_id'] + '?metadata=1')
+    assert meta.status_code == 200 and 'diff_patch' not in meta.json['result']
+    assert 'test_summary' not in meta.json['result']
+    assert meta.json['result']['execution_state'] == value['execution_state']
     assert client.get('/api/sessions/sess_turn_1/results?before=00').status_code == 400
     # Machine credentials cannot stand in for operator authorization.
     assert client.get('/api/sessions/sess_turn_1/results', headers={'X-Runner-Credential': 'mac:runner-credential'}).status_code == 401

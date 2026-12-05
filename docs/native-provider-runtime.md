@@ -49,6 +49,44 @@ send another prompt.
 
 ## Layers and interfaces
 
+### Bounded local parallel turns
+
+The [parallel terminal plan](superpowers/plans/2026-12-05-agy-parallel-terminal-chat.md)
+adds `execution.max_parallel_turns` (integer 1–8, default 1). `RunnerDispatch`
+owns at most that many executing or admission-waiting futures. Each attempt gets
+its own transport state, Supervisor, capture and heartbeat. A claimed attempt
+that loses the last slot retains its original lease/nonce and renews it for at
+most 240 seconds; an unconfirmed lease never spawns a provider.
+
+Runner and ControlClient share `execution-capacity` kernel slots and a bounded
+private registry. Different AGY profiles can overlap; one profile cannot run
+two turns, and other providers remain exclusive. Before spawn, the reservation
+is armed with a fresh private `execution_id`; public `process_group_id` remains
+stable. An unknown spawn retains its slot across holder death. Only proven
+completion of that exact incarnation releases it; a previous owner record does
+not prove the new turn absent. Failed ownership publication reaps the process,
+retaining capacity if its absence cannot be durably established.
+
+Runner polling declares versioned `execution` availability; Hub filters only
+within existing machine/account/owner authority and replies `execution_schema:1`.
+New nodes with an old Hub remain serial. Control polling declares
+`{"schema":1,"accept_turns":false}` when full/draining. Hub prioritizes controls
+and retains blocked append commands under the original outbox lease and TTL.
+Node signature/scope/TTL checks precede capacity admission, which precedes nonce
+consumption. Actual native admission rechecks the signed start deadline.
+
+Slow continuation setup runs in a bounded dispatch pool; it cannot block
+approval/cancellation polling. A cancel during spawn fences the spawn owner,
+which must reap its child before success. Pending stop confirmation is bounded
+to 30 seconds; timeout reports `execution_unknown`, preserves capacity, and
+does not fabricate a successful stop. Drain stops accepting new turns and
+waits for executed work while still polling control commands. Result replay
+has one worker, stops between bounded uploads on shutdown, and closes its
+lazy scan handles. Durable uploads may resume later; prompts never replay.
+
+This is an additive implementation awaiting the release gates in the linked
+plan. Hub deployment alone does not upgrade the local signed clients.
+
 | Unit | Responsibility | Excluded responsibility |
 |---|---|---|
 | `tools/providers/acp_transport.py` | Bounded JSON-RPC framing, request IDs, separate stderr drain, cancellation and EOF | HTTP, provider identity policy, browser DTOs |
@@ -452,3 +490,5 @@ allows the atomic `native_identity_version=1` marker; rejected writes remain
 retryable. Its stable event ID recovers across a failed marker write through the
 existing delivery receipt path. No lifecycle, prompt or control capability is
 replayed. Flushing retained frames before repair lets ACKed data release quota.
+
+容量协商 `execution_schema=1` 的控制投递租约最多2秒，忙碌命令使用原签名、nonce及TTL重新领取；未声明该能力的节点保持原投递租约。此租约只缩短尚未执行命令的等待，不延长命令有效期或允许重复执行。会话恢复元数据以原子替换发布，持续读取不会看见写入中的半份JSON。

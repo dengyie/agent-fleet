@@ -35,6 +35,10 @@ _OPERATION_FIELDS = frozenset({'command_id', 'account_id', 'revision', 'operatio
 class AccountCliError(Exception):
     """Stable, bounded diagnostic; never include upstream bodies or exceptions."""
 
+    def __init__(self, code, *, status=None):
+        self.status = status
+        super().__init__(code)
+
 
 def private_input(prompt):
     try:
@@ -83,7 +87,7 @@ class ProviderAccountClient:
             with open_http(request, timeout_s=timeout) as response:
                 # Redirects never dispatch, and even error bodies are not displayed.
                 if response.status not in (200, 201, 202):
-                    raise AccountCliError(f'http_{response.status}')
+                    raise AccountCliError(f'http_{response.status}', status=response.status)
                 raw = response.read(limit + 1)
                 if len(raw) > limit:
                     raise AccountCliError('response_too_large')
@@ -103,6 +107,12 @@ class ProviderAccountClient:
                         raise AccountCliError('invalid_response')
                 elif body is None and re.fullmatch(r'/api/machines/[A-Za-z0-9._-]+', path):
                     if 'current' not in value:
+                        raise AccountCliError('invalid_response')
+                elif re.fullmatch(r'/api/sessions/[A-Za-z0-9_.-]+(?:/messages)?', path):
+                    # Legacy SessionService responses predate the ok envelope.
+                    if ('ok' in value and value['ok'] is not True) or not (
+                            isinstance(value.get('session'), dict) if body is None
+                            else isinstance(value.get('command_id'), str) and isinstance(value.get('session_id'), str)):
                         raise AccountCliError('invalid_response')
                 elif (value.get('ok') is not True
                       and not (projection and body is None and 'ok' not in value)):

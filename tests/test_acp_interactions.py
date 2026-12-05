@@ -87,6 +87,24 @@ def test_native_answer_is_one_signed_native_command_after_response_loss(native_p
     assert 'text' not in rows[0]['payload']
 
 
+def test_chat_pending_questions_authorized_and_cancel_recovery_idempotent(native_permissions):
+    app, services = native_permissions
+    client = app.test_client()
+    route = '/api/sessions/' + SID
+    owner = {'Cf-Access-Authenticated-User-Email': 'owner@example.test'}
+    result = client.get(route + '/interactions', headers=owner)
+    assert result.status_code == 200
+    assert result.json['interactions'] == [native_question()]
+    denied = client.get(route + '/interactions', headers={'Cf-Access-Authenticated-User-Email': 'other@example.test'})
+    assert denied.status_code == 403
+    body = {'action': 'cancel_attempt', 'reason_code': 'operator_requested', 'client_token': 'chat-cancel-once'}
+    first = client.post(route + '/control', json=body, headers=owner)
+    second = client.post(route + '/control', json=body, headers=owner)
+    assert first.status_code == second.status_code == 202
+    assert first.json['command_id'] == second.json['command_id']
+    assert len(commands(services)) == 1
+
+
 def test_concurrent_native_answer_produces_one_command(native_permissions):
     app, services = native_permissions
     with ThreadPoolExecutor(max_workers=6) as pool:

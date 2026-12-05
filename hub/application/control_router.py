@@ -380,11 +380,13 @@ class SupervisorReceiptHook:
         """Attach the (optional) adoption-service receipt consumer."""
         self._adoptions = adoption
 
-    def poll(self, machine: str, *, max_commands: int = 20) -> list[dict]:
+    def poll(self, machine: str, *, max_commands: int = 20,
+             execution_schema: int | None = None, accept_turns: bool = True) -> list[dict]:
         if self._session_repo is not None:
             for command in self._inner.pending_session_projections(machine):
                 self._project_session(command)
-        return self._inner.poll(machine, max_commands=max_commands)
+        options = {'execution_schema': execution_schema, 'accept_turns': accept_turns} if execution_schema is not None else {}
+        return self._inner.poll(machine, max_commands=max_commands, **options)
 
     def _project_session(self, command: Mapping[str, Any]) -> None:
         confirmed = (

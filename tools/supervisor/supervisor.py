@@ -30,13 +30,17 @@ import subprocess  # noqa: F401
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping, Sequence, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from tools.supervisor.execution_capacity import CapacityLease
 
 from report_schema import INSTANCE_FAMILIES
 from fleet_core.process.process_group import process_start_identity
 
 from tools.supervisor.model import (
     GROUP_CAPABILITY_CGROUP,
+    LAUNCHING,
     PAUSED,
     QUARANTINED,
     RUNNING,
@@ -201,6 +205,7 @@ class Supervisor(HandlesMixin, NativeResumeMixin, NativeRequestMixin):
         session_id: str | None = None,
         attempt_id: str | None = None,
         capability_manifest: Mapping[str, Any] | None = None,
+        capacity_lease: CapacityLease | None = None,
     ) -> ManagedSessionManifest:
         """Launch an allowlisted CLI as a fresh managed process group.
 
@@ -240,7 +245,18 @@ class Supervisor(HandlesMixin, NativeResumeMixin, NativeRequestMixin):
             if '--control-dir' in command:
                 raise ValueError('acp control directory is Supervisor-owned')
             command = [*command, '--control-dir', str((self._manifest_dir / 'acp' / session_id).resolve())]
-        handle = self._ops.create(command, cwd, env_allowlist)
+        if capacity_lease is not None:
+            manifest.execution_id = new_opaque_id('exec')
+            capacity_lease.arm(session_id, manifest.execution_id)
+            manifest.state = LAUNCHING
+            self._persist(manifest)
+        try:
+            handle = self._ops.create(command, cwd, env_allowlist)
+        except GroupError as exc:
+            if capacity_lease is not None and exc.process_absent:
+                self._mark_terminated(manifest, 'no_live_process')
+            raise
+        manifest.state = RUNNING
         entry = _ManagedEntry(
             manifest, handle,
             cwd=str(cwd) if cwd else None,
@@ -254,8 +270,12 @@ class Supervisor(HandlesMixin, NativeResumeMixin, NativeRequestMixin):
         self._entries[session_id] = entry
         # process_group_id stays the opaque id; the real pid is never copied.
         # cwd/env stay on the private entry so they survive handle release.
-        self._persist(manifest)
-        self._write_owner(session_id, handle)
+        try:
+            self._persist(manifest)
+            self._write_owner(session_id, handle, strict=capacity_lease is not None)
+        except BaseException:
+            self._reap_unpublished_spawn(entry, handle)
+            raise
         self._maybe_prune()
         return manifest
 
@@ -948,7 +968,40 @@ class Supervisor(HandlesMixin, NativeResumeMixin, NativeRequestMixin):
     def cancel_attempt(self, session_id: str) -> str:
         return self.terminate_session(session_id, grace_s=0.1)
 
-    def append_user_turn(self, session_id: str, text: str) -> str:
+    def execution_finished(self, session_id: str, execution_id: str) -> bool:
+        """Read-only proof for one exact capacity reservation, across restart.
+
+        A missing manifest, a newer incarnation or an escaped tree cannot free
+        capacity. Recover the existing owner only to check liveness; never send
+        signals, infer success from a dead PID, or resume a provider here.
+        """
+        disk = self._read_disk_manifest(session_id)
+        if disk is None or disk.execution_id != execution_id:
+            return False
+        if disk.state in TERMINAL_STATES:
+            return disk.reason in {'completed', 'terminated', 'terminated_forced',
+                                   'already_finished', 'no_live_process', 'group_remaining'}
+        # A previous turn's owner record cannot prove absence of the new turn
+        # in the crash gap between create() and publishing its owner record.
+        import json
+        from tools.runner_source import private_read, SourceUploadError
+        try:
+            owner = json.loads(private_read(self._owner_path(session_id), 4096))
+        except (OSError, SourceUploadError, ValueError):
+            return False
+        if not isinstance(owner, dict) or owner.get('execution_id') != execution_id:
+            return False
+        # Capacity probes need ownership/liveness only. Do not load private
+        # native environments or grow the resident Supervisor session cache.
+        entry = _ManagedEntry(disk, None)
+        handle, code = self._rebind_owner(session_id, entry)
+        return handle is None and code == 'no_live_process'
+
+    def append_user_turn(self, session_id: str, text: str, *,
+                         capacity_lease: CapacityLease | None = None,
+                         execution_id: str | None = None,
+                         expected_control_epoch: int | None = None,
+                         start_deadline: float | None = None) -> str:
         self.get(session_id)
         entry = self._entries.get(session_id)
         if entry is None:
@@ -958,6 +1011,10 @@ class Supervisor(HandlesMixin, NativeResumeMixin, NativeRequestMixin):
                 raise UnknownSessionError(session_id)
             if entry.resume_pending is not None:
                 return "unsupported_action"
+            if expected_control_epoch is not None and entry.control_epoch != expected_control_epoch:
+                return 'unsupported_action'
+            if start_deadline is not None and time.monotonic() >= start_deadline:
+                return 'command_expired'
             epoch = entry.control_epoch
             outcome = self._prepare_user_turn(session_id, text, entry)
             reservation = object() if not isinstance(outcome, str) else None
@@ -966,12 +1023,34 @@ class Supervisor(HandlesMixin, NativeResumeMixin, NativeRequestMixin):
         if isinstance(outcome, str):
             return outcome
         m, old, argv, cwd, env = outcome
-        try:
-            handle = self._ops.create(argv, cwd, env)
-        except Exception:
+        if start_deadline is not None and time.monotonic() >= start_deadline:
             with entry.control_lock:
                 if entry.resume_pending is reservation:
                     entry.resume_pending = None
+            return 'command_expired'
+        if capacity_lease is not None:
+            with entry.control_lock:
+                if entry.control_epoch != epoch or entry.resume_pending is not reservation:
+                    return 'unsupported_action'
+                try:
+                    next_execution = validate_opaque(execution_id or new_opaque_id('exec'), 'execution_id')
+                    if next_execution == m.execution_id:
+                        raise ValueError('execution incarnation must be fresh')
+                    capacity_lease.arm(session_id, next_execution)
+                    m.execution_id, m.state = next_execution, LAUNCHING
+                    self._persist(m)
+                except BaseException:
+                    entry.resume_pending = None
+                    raise
+        try:
+            handle = self._ops.create(argv, cwd, env)
+        except Exception as exc:
+            with entry.control_lock:
+                if entry.resume_pending is reservation:
+                    entry.resume_pending = None
+                if capacity_lease is not None and isinstance(exc, GroupError) and exc.process_absent:
+                    self._mark_terminated(m, 'no_live_process')
+                    return 'control_failed'
                 if entry.control_epoch != epoch or m.state in TERMINAL_STATES:
                     return "terminated" if m.state in TERMINAL_STATES else "unsupported_action"
                 return self._fail_operation(m, "control_failed")
@@ -1002,6 +1081,8 @@ class Supervisor(HandlesMixin, NativeResumeMixin, NativeRequestMixin):
                 if not group_gone or not reaped:
                     self._set_reason(m, "escape_unverified")
                     return "escape_unverified"
+                if capacity_lease is not None:
+                    self._mark_terminated(m, 'terminated')
                 if m.state in TERMINAL_STATES:
                     return m.state
                 return "unsupported_action"
@@ -1013,9 +1094,34 @@ class Supervisor(HandlesMixin, NativeResumeMixin, NativeRequestMixin):
             entry.handle = handle
             _stamp_private_identity(handle, entry)
             m.state = RUNNING
-            self._set_reason(m, "appended")
-            self._write_owner(session_id, handle)
+            try:
+                self._set_reason(m, "appended")
+                self._write_owner(session_id, handle, strict=capacity_lease is not None)
+            except BaseException:
+                self._reap_unpublished_spawn(entry, handle)
+                raise
             return "appended"
+
+    def _reap_unpublished_spawn(self, entry: _ManagedEntry, handle) -> None:
+        """Disk failure must not leave an untracked provider running."""
+        import logging
+        try:
+            self._ops.group_kill(handle, _SIGKILL)
+            gone = self._wait_gone(handle, timeout=1.0)
+            reaped = bool(self._ops.group_reap(handle, timeout=1.0))
+            self._ops.close(handle)
+            verified = gone and reaped
+        except Exception:
+            verified = False
+            logging.getLogger(__name__).warning('Unpublished process cleanup unconfirmed')
+        try:
+            if verified:
+                self._mark_terminated(entry.manifest, 'terminated')
+            else:
+                self._set_reason(entry.manifest, 'escape_unverified')
+        except Exception:
+            # Retain the original publication error and the armed reservation.
+            logging.getLogger(__name__).warning('Unpublished process cleanup proof not retained')
 
     def apply_local_profile(self, session_id: str, profile_id: str) -> str:
         """Flip the node-local cc-switch current pointer.  Never pushes keys."""
@@ -1063,6 +1169,14 @@ class Supervisor(HandlesMixin, NativeResumeMixin, NativeRequestMixin):
                                   entry: _ManagedEntry) -> str:
         """Stateful terminate: graceful SIGTERM -> bounded grace -> SIGKILL."""
         m = entry.manifest
+        if entry.resume_pending is not None and m.execution_id is not None and m.state == LAUNCHING:
+            # The spawn owner sees the epoch change and reaps the new handle.
+            # Until then even an old dead owner cannot prove this turn absent.
+            self._set_reason(m, 'cancel_pending')
+            return 'control_pending'
+        if m.execution_id is not None and m.state in TERMINAL_STATES and m.reason == 'completed':
+            self._set_reason(m, 'terminated')
+            return 'terminated'
         if m.agent == 'agy' and '--control-dir' in entry.resume_options:
             from tools.providers.acp_mailbox import AcpMailbox
             root = (self._manifest_dir / 'acp' / session_id).resolve()

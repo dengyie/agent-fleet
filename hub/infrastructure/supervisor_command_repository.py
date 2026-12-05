@@ -724,15 +724,18 @@ class SupervisorCommandRepository:
 
     def claim_available(self, machine: str, now_s: float, limit: int,
                         lease_until_s: float,
-                        audit_row: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+                        audit_row: Mapping[str, Any] | None = None, *,
+                        accept_turns: bool = True, prioritize_controls: bool = False) -> list[dict[str, Any]]:
         """Atomically lease a poll batch so concurrent workers cannot double-send."""
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            turn_filter = '' if accept_turns else " AND action!='append_user_turn'"
+            order = "(action='append_user_turn') ASC," if prioritize_controls else ''
             rows = conn.execute(
                 "SELECT command_id FROM supervisor_commands WHERE machine_id=? AND "
                 "status IN ('queued','delivered') AND lease_until_s<=? AND expires_s>=? "
-                "ORDER BY issued_s ASC, command_id ASC LIMIT ?",
+                + turn_filter + ' ORDER BY ' + order + "issued_s ASC, command_id ASC LIMIT ?",
                 (machine, float(now_s), float(now_s), int(limit)),
             ).fetchall()
             ids = [row["command_id"] for row in rows]
