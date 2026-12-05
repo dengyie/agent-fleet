@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
 
 profile = Path(os.environ['GEMINI_HOME'])
 args = sys.argv[1:]
@@ -47,10 +48,20 @@ if '--login' in sys.argv:
     raise SystemExit(0)
 
 pending = None
+native_id = 'account-fixture-session'
+cwd = None
+barriers = []
 for line in sys.stdin.buffer:
     request = json.loads(line.decode('utf-8'))
     method = request.get('method')
     record(method)
+    if method is None and request.get('id') == 'fixture-permission':
+        assert pending is not None
+        outcome = request['result']['outcome']
+        (profile / 'fixture-answer.json').write_text(json.dumps(outcome), encoding='utf-8')
+        emit({'jsonrpc': '2.0', 'id': pending['id'], 'result': {'stopReason': 'end_turn'}})
+        pending = None
+        continue
     result = {}
     if method == 'initialize':
         result = {'protocolVersion': 1,
@@ -62,15 +73,41 @@ for line in sys.stdin.buffer:
             emit({'jsonrpc': '2.0', 'id': request['id'], 'error': {'code': -32000, 'message': 'private failure'}})
             continue
     elif method in {'session/new', 'session/resume'}:
-        result = {'sessionId': 'account-fixture-session',
+        cwd = request['params']['cwd']
+        native_id = request['params'].get('sessionId') or 'account-' + profile.parent.name[:24]
+        result = {'sessionId': native_id,
             'models': {'currentModelId': 'fixture-model', 'availableModels': [
                 {'modelId': 'fixture-model', 'name': 'Fixture'}]}}
     elif method == 'session/prompt':
         pending = request
         emit({'jsonrpc': '2.0', 'method': 'session/update', 'params': {
-            'sessionId': 'account-fixture-session', 'update': {'sessionUpdate': 'agent_message_chunk',
+            'sessionId': native_id, 'update': {'sessionUpdate': 'agent_message_chunk',
                 'content': {'type': 'text', 'text': 'Fixture account admitted'}}}})
         if request['params']['prompt'][0]['text'] == 'hold':
+            continue
+        if request['params']['prompt'][0]['text'] == 'permission':
+            emit({'jsonrpc': '2.0', 'id': 'fixture-permission', 'method': 'session/request_permission', 'params': {
+                'sessionId': native_id, 'toolCall': {'toolCallId': 'fixture-tool', 'title': 'Read fixture?',
+                    'kind': 'read', 'status': 'pending'}, 'options': [
+                    {'optionId': 'yes', 'name': '允许一次', 'kind': 'allow_once'},
+                    {'optionId': 'no', 'name': '拒绝', 'kind': 'reject_once'}]}})
+            continue
+        if request['params']['prompt'][0]['text'] == 'barrier':
+            gate = profile / 'fixture-release'
+            (profile / 'fixture-running.json').write_text(json.dumps({
+                'pid': os.getpid(), 'cwd': cwd, 'native_id': native_id,
+                'profile': str(profile)}), encoding='utf-8')
+
+            def release_turn(identifier):
+                import time
+                deadline = time.monotonic() + 15
+                while not gate.exists() and time.monotonic() < deadline:
+                    time.sleep(.02)
+                emit({'jsonrpc': '2.0', 'id': identifier, 'result': {'stopReason': 'end_turn'}})
+
+            worker = threading.Thread(target=release_turn, args=(request['id'],), daemon=True)
+            barriers.append(worker)
+            worker.start()
             continue
         result = {'stopReason': 'end_turn'}
     elif method == 'session/cancel':

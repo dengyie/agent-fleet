@@ -56,6 +56,22 @@ def test_two_accounts_share_capacity_and_same_account_never_overlaps(tmp_path: P
     assert pool.snapshot()['active'] == 0
 
 
+@pytest.mark.parametrize('missing', [False, True])
+def test_release_cannot_confirm_missing_or_foreign_reservation(tmp_path, missing):
+    pool = ExecutionCapacity(tmp_path / 'capacity', 1)
+    lease = pool.try_acquire(key(1), 'a')
+    with pool._guard():
+        state = pool._read()
+        if missing:
+            state['slots'].clear()
+        else:
+            state['slots']['0']['nonce'] = 'f' * 32
+        pool._write(state)
+    with pytest.raises(CapacityError, match='execution_lease_conflict'):
+        lease.release()
+    assert lease.release() is False
+
+
 def test_independent_processes_cannot_both_take_last_slot(tmp_path: Path) -> None:
     context = multiprocessing.get_context('spawn')
     start, release = context.Event(), context.Event()
@@ -222,12 +238,10 @@ def test_real_supervisor_proof_preserves_running_group_then_reclaims(tmp_path: P
     supervisor = Supervisor(manifest_dir=tmp_path / 'manifests', machine_id='mac-local')
     pool = ExecutionCapacity(tmp_path / 'capacity', 1, is_finished=supervisor.execution_finished)
     lease = pool.try_acquire(key(1), 'a')
-    # This test exercises post-spawn proof; launch integration separately tests
-    # that arm is written BEFORE create. The process never contacts a provider.
+    # The process never contacts a provider.
     manifest = supervisor.launch(agent='agy', command=[sys.executable, '-c',
         'import time; time.sleep(30)'], cwd=str(tmp_path), env_allowlist=dict(os.environ),
-        session_id='session-a')
-    lease.arm(manifest.session_id, manifest.process_group_id)
+        session_id='session-a', capacity_lease=lease)
     try:
         assert not lease.release()
         assert pool.snapshot()['active'] == 1
@@ -257,8 +271,7 @@ pool = ExecutionCapacity(Path(sys.argv[1]), 1)
 lease = pool.try_acquire(CapacityKey('mac-local', 'agy', 'pa_' + '1' * 32), 'a')
 supervisor = Supervisor(manifest_dir=Path(sys.argv[2]), machine_id='mac-local')
 m = supervisor.launch(agent='agy', command=[sys.executable, '-c', 'import time; time.sleep(30)'],
-    cwd=sys.argv[3], env_allowlist=dict(os.environ), session_id='session-a')
-lease.arm(m.session_id, m.process_group_id)
+    cwd=sys.argv[3], env_allowlist=dict(os.environ), session_id='session-a', capacity_lease=lease)
 print(json.dumps(supervisor._ops.owner_identity(supervisor._entries[m.session_id].handle)), flush=True)
 os._exit(0)
 '''

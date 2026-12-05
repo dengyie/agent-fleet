@@ -62,22 +62,23 @@ class CapacityLease:
     def __init__(self, pool: ExecutionCapacity, slot: str, nonce: str, lock: OwnedLock) -> None:
         self._pool, self._slot, self._nonce, self._lock = pool, slot, nonce, lock
         self._released = False
+        self._confirmed = False
         self._lifecycle = threading.RLock()
 
-    def arm(self, session_id: str, group_id: str) -> None:
+    def arm(self, session_id: str, execution_id: str) -> None:
         """Persist this BEFORE creating a process, including native resume."""
         with self._lifecycle:
-            self._arm(session_id, group_id)
+            self._arm(session_id, execution_id)
 
-    def _arm(self, session_id: str, group_id: str) -> None:
-        if self._released or not _valid_id(session_id) or not _valid_id(group_id):
+    def _arm(self, session_id: str, execution_id: str) -> None:
+        if self._released or not _valid_id(session_id) or not _valid_id(execution_id):
             raise CapacityError('invalid_execution_binding')
         with self._pool._guard():
             state = self._pool._read()
             row = state['slots'].get(self._slot)
             if row is None or row['nonce'] != self._nonce or row['phase'] != 'reserved':
                 raise CapacityError('execution_lease_conflict')
-            row.update(phase='armed', session_id=session_id, group_id=group_id)
+            row.update(phase='armed', session_id=session_id, execution_id=execution_id)
             self._pool._write(state)
 
     def release(self) -> bool:
@@ -87,17 +88,22 @@ class CapacityLease:
 
     def _release(self) -> bool:
         if self._released:
-            return True
+            return self._confirmed
         try:
             with self._pool._guard():
                 row = self._pool._read()['slots'].get(self._slot)
-            confirmed = row is None or row['phase'] == 'reserved' or self._pool._finished(row)
+            if row is None or row['nonce'] != self._nonce:
+                raise CapacityError('execution_lease_conflict')
+            confirmed = row['phase'] == 'reserved' or self._pool._finished(row)
             with self._pool._guard():
                 state = self._pool._read()
                 current = state['slots'].get(self._slot)
-                if current is not None and current == row and current['nonce'] == self._nonce and confirmed:
+                if current != row:
+                    raise CapacityError('execution_lease_conflict')
+                if confirmed:
                     del state['slots'][self._slot]
                     self._pool._write(state)
+            self._confirmed = confirmed
             return confirmed
         finally:
             self._released = True
@@ -135,7 +141,7 @@ class ExecutionCapacity:
         except (OSError, ValueError) as exc:
             raise CapacityError('execution_capacity_store') from exc
 
-    def _lock(self, name: str) -> OwnedLock:
+    def _lock(self, name: str, *, timeout: float = 0) -> OwnedLock:
         path = self.root / name
         try:
             # Stable lock files are never removed/replaced. The directory is
@@ -152,7 +158,7 @@ class ExecutionCapacity:
                     raise CapacityError('execution_capacity_store')
             finally:
                 os.close(descriptor)
-            return OwnedLock(path, 'execution-capacity').acquire()
+            return OwnedLock(path, 'execution-capacity').acquire(timeout=timeout)
         except OSError as exc:
             raise CapacityError('execution_capacity_store') from exc
 
@@ -160,7 +166,7 @@ class ExecutionCapacity:
     def _guard(self) -> Iterator[None]:
         # Bounded metadata wait only; callers treat contention as temporary.
         try:
-            lock = self._lock('admission.lock')
+            lock = self._lock('admission.lock', timeout=1)
         except LockBusy as exc:
             raise CapacityError('execution_capacity_busy') from exc
         try:
@@ -196,7 +202,7 @@ class ExecutionCapacity:
         for slot, row in state['slots'].items():
             if slot not in valid_slots or not isinstance(row, dict):
                 raise ValueError('invalid slot')
-            if set(row) != {'key', 'operation_id', 'nonce', 'owner', 'phase', 'session_id', 'group_id'}:
+            if set(row) != {'key', 'operation_id', 'nonce', 'owner', 'phase', 'session_id', 'execution_id'}:
                 raise ValueError('invalid slot fields')
             key = CapacityKey(**row['key'])
             identity = ProcessIdentity.from_dict(row['owner'])
@@ -205,9 +211,9 @@ class ExecutionCapacity:
                     or row['phase'] not in {'reserved', 'armed'}
                     or row['operation_id'] in operations or key in keys):
                 raise ValueError('invalid slot identity')
-            if row['phase'] == 'armed' and not all(_valid_id(row[field]) for field in ('session_id', 'group_id')):
+            if row['phase'] == 'armed' and not all(_valid_id(row[field]) for field in ('session_id', 'execution_id')):
                 raise ValueError('invalid armed binding')
-            if row['phase'] == 'reserved' and (row['session_id'] is not None or row['group_id'] is not None):
+            if row['phase'] == 'reserved' and (row['session_id'] is not None or row['execution_id'] is not None):
                 raise ValueError('invalid reservation')
             operations.add(row['operation_id'])
             keys.add(key)
@@ -222,7 +228,7 @@ class ExecutionCapacity:
             raise CapacityError('execution_capacity_store') from exc
 
     def _finished(self, row: dict[str, Any]) -> bool:
-        return self._proof is not None and self._proof(row['session_id'], row['group_id']) is True
+        return self._proof is not None and self._proof(row['session_id'], row['execution_id']) is True
 
     def _free_holder(self, slot: str) -> OwnedLock | None:
         try:
@@ -258,17 +264,21 @@ class ExecutionCapacity:
             state['limit'] = self.limit
         return state
 
-    def try_acquire(self, key: CapacityKey, operation_id: str) -> CapacityLease | None:
+    def try_acquire(self, key: CapacityKey, operation_id: str, *,
+                    admission_limit: int | None = None) -> CapacityLease | None:
         if not isinstance(key, CapacityKey) or not _valid_id(operation_id):
             raise CapacityError('invalid_execution_key')
+        effective = self.limit if admission_limit is None else admission_limit
+        if type(effective) is not int or not 1 <= effective <= self.limit:
+            raise CapacityError('invalid_execution_capacity')
         try:
-            return self._acquire(key, operation_id)
+            return self._acquire(key, operation_id, effective)
         except CapacityError as exc:
             if exc.code == 'execution_capacity_busy':
                 return None
             raise
 
-    def _acquire(self, key: CapacityKey, operation_id: str) -> CapacityLease | None:
+    def _acquire(self, key: CapacityKey, operation_id: str, effective: int) -> CapacityLease | None:
         self._reconcile()
         identity = ProcessIdentity.current()
         if not identity.start_marker:
@@ -276,7 +286,7 @@ class ExecutionCapacity:
         with self._guard():
             state = self._state()
             rows = state['slots']
-            if len(rows) >= self.limit:
+            if len(rows) >= effective:
                 return None
             public_key = asdict(key)
             if any(row['key'] == public_key or row['operation_id'] == operation_id
@@ -289,7 +299,7 @@ class ExecutionCapacity:
             nonce = secrets.token_hex(16)
             try:
                 rows[slot] = {'key': public_key, 'operation_id': operation_id, 'nonce': nonce,
-                    'owner': identity.to_dict(), 'phase': 'reserved', 'session_id': None, 'group_id': None}
+                    'owner': identity.to_dict(), 'phase': 'reserved', 'session_id': None, 'execution_id': None}
                 self._write(state)
             except BaseException:
                 holder.release()

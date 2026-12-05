@@ -24,6 +24,27 @@ Windows 有界执行以 suspended 状态创建子进程，加入带
 
 本页说明测试如何串联，以及怎样核验“通过”的含义。[测试入口](README.md)提供环境安装和完整命令；[journeys.json](journeys.json)是必需 selector 的唯一清单；[外部验收](release-acceptance.md)定义真实服务的交付证据。
 
+## AGY 双账号终端对话
+
+[实施计划](../superpowers/plans/2026-12-05-agy-parallel-terminal-chat.md)记录当前分支及发布状态。
+自动化均使用临时 profile、独立 ACP 协议进程，不登录 Google 或调用真实模型。
+
+| 场景 | 证据入口 |
+| --- | --- |
+| 两个真实 ACP 首轮重叠、不同 profile/native ID/cwd；跨进程末槽争抢 | `test_agy_execution_admission.py`、`test_execution_capacity.py` |
+| 忙账号不挡住另一账号、非 AGY 独占、领取与容量竞争保留原 attempt/nonce、旧 Hub 串行 | `test_runner_parallel_dispatch.py` |
+| 签名续聊忙时不消费 nonce，原 outbox 重投；满槽审批/取消优先；慢启动仍可轮询控制 | `test_control_capacity.py` |
+| 首轮/续聊和双续聊重叠、原生审批隔离、取消 B 不影响 A、恢复同一 A 会话、HTTP 受理后响应丢失仍只有两个 Task | `test_agf_chat_e2e.py` 的两种模式，真实 Flask/SQLite/签名控制/独立 ACP fixture |
+| spawn 中取消、进程归属落盘失败后回收、旧 owner 不能证明新执行已退出、过期命令不启动 | `test_agy_execution_admission.py` |
+| 回复 token 恢复、不可变绑定、未确认结果不发下一轮、整页校验后才确认游标 | `test_agf_chat_interactions.py`、`test_agf_chat_recovery.py` |
+| 结果回放仅单线程、退出关闭目录迭代器、结果上传失败不重新调用模型 | `test_continuation_results.py` |
+| 10000 条增量事件内存峰值 <8 MiB、200 次模拟 HTTP 续聊保持一条恢复记录、两客户端冲突不重复提交 | `test_agf_chat_bounds.py`；这不是 AGY 模型进程内存测量 |
+| Mac 真 PTY 2000 中文字符与终端模式恢复；Windows ConPTY 中文/EOF/Ctrl-C、UTF-16 代理对和退格 | `test_agf_chat_terminal.py`、`test_agf_windows_terminal.py`；Windows 原生证据以 Windows CI 为准 |
+| 输入过长、忙轮次、写响应丢失保留对话；轮询期间 `/recover` 只延后一次 | `test_agf_chat_loop.py` |
+
+Linux 全量、macOS/Windows 定向 CI 包含上述相应平台用例。真实双 Google 账号验收、
+生产部署和本机签名升级须单独记录，不能由 fixture 通过代替。
+
 ## 从用户操作到持久化结果
 
 | 链路 | 必经阶段 | 关键断言与测试入口 | 矩阵 |

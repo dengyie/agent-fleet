@@ -8,9 +8,13 @@
 
 **Tech Stack:** Python 3.10+、现有 Flask/SQLite/Ed25519、OwnedLock/进程身份检查、现有 ACP transport/runtime、现有终端输入输出设施、pytest 与真实进程协议 fixture。首版不新增第三方运行依赖。
 
-**状态：** 2026-12-05 开始实施，功能尚未完整实现或部署。已从重新获取的公开 main `a3198b3b0680d413c1528042f2fde9d54bdef09f` 建立 `codex/agy-parallel-terminal-chat-20261205`，复用原隔离工作树并保留规划文档；本机签名客户端仍未因此升级。
+**状态：** 2026-12-05 已在 `codex/agy-parallel-terminal-chat-20261205` 实现执行层并发与终端持续对话，正在完成发布门禁。分支基于重新获取的公开 main `a3198b3b0680d413c1528042f2fde9d54bdef09f`，主工作树保持不动。尚未合并或部署，本机签名客户端尚未升级，也未开启并发2。
 
-**执行证据：** Task 1 的跨进程容量、严格配置校验和 Supervisor 只读收尾证明已落盘。新增测试先因缺失模块失败；当前容量/配置/原 Supervisor 测试 `114 passed, 2 skipped, 6 subtests passed`（平台跳过来自既有 Supervisor 测试）。真实父进程退出但子进程存活时容量保留，确认整组消失后恢复；100轮固定文件数验证通过。Ruff、Python 3.10 AST、UTF-8无BOM及diff检查通过。启动前arm、首轮/续聊接入和其余Task仍在实施，不能将这项底层验证当作双账号产品已可用。
+**本地执行证据（分组有重叠，不合计）：** 执行层/Supervisor/续聊/真实双账号集成回归355 passed、2平台跳过、6子测试；CLI/恢复/终端97 passed、1平台跳过；打包/分层/账号权限/旧命令与终端回归274 passed、8平台跳过。后续进程证明不加载原生私有续聊身份、worktree丢失不可借缓存发消息的回归49 passed；签名源码闭包12 passed、1平台跳过；ControlClient --once/drain等5 passed。所有新增故障先复现再修复，CI规定Ruff、Python3.10语法、UTF-8无BOM及diff检查通过。Windows原生控制台和全量Linux证据仍待CI；没有真实OAuth或模型调用。
+
+**审查修复：** 统一容量在spawn前arm；取消与spawn交错不提前释放；新execution不能借旧owner证明退出；进程归属落盘失败回收已启动进程；未确认stop在30秒后返回unknown但保留容量；慢续聊setup不阻塞控制poll；结果重放单worker并在退出时关闭懒扫描句柄。终端可纠正输入不退出、写响应丢失不自动重发、轮询期间/recover延后一次、Windows代理对按一个字符处理，恢复目录创建不穿透符号链接。晚到的原轮次结果可解除failed/expired投递回执的未知状态，Ctrl-C清除未提交输入。
+
+**发布前最新回归：** 28个相关模块674 passed、8平台跳过（114.12秒）；新增恢复/输入/有界测量及双账号e2e专项40 passed（11.29秒）。Ruff规定选择集、63文件Python3.10 AST/UTF-8无BOM、diff检查通过。发布前只读生产根盘可用4463226880B、无pending，当前版本仍a3198b3b；7库完整快照策略及transcript兼容保护保持，正式发布前须再次核验。
 
 ## Global Constraints
 
@@ -31,7 +35,7 @@
 
 ## 1. 产品体验与命令契约
 
-以下为拟实现命令，目前线上不支持 `chat`、`resume` 和直接 `-N` 对话。
+以下命令已在本分支实现；线上需完成 Task 6 的 Hub 与签名客户端联合发布后才能使用。
 
 ```sh
 agf agy                       # 交互终端：选择账号后进入持续对话
@@ -151,11 +155,11 @@ class ChatBinding:
 
 - [x] 先在真实临时目录、多进程测试中复现缺少统一容量约束：两个入口同时领取最后一个槽位，不允许两者都成功。
 - [x] 加入两个不同 account_id 可以同时持有、相同 account_id 不能重入、第三个账号容量忙、重复 operation_id 不产生第二次执行的用例。
-- [ ] 统一锁顺序为容量登记 → profile准入 → session启动；登录/禁用路径只能撤销并等待已有 lease，不能反向持锁等待容量。所有锁和等待有截止时间。
+- [x] 统一锁顺序为容量登记 → profile准入 → session启动；登录/禁用路径只能撤销并等待已有 lease，不能反向持锁等待容量。所有锁和等待有截止时间。
 - [x] 用现有 OwnedLock 和原子私有 JSON 构造有界 lease；不将 PID 单独视为身份，也不靠时间过期擅自释放仍存活进程的名额。
-- [ ] 注入“取得槽位后、spawn前”“spawn后、owner登记前”“取消期间”等崩溃点；恢复时查真实进程所有权。状态未知时保留占用并显示原因，不启动替代进程。
+- [x] 注入“取得槽位后、spawn前”“spawn后、owner登记前”“取消期间”等崩溃点；恢复时查真实进程所有权。状态未知时保留占用并显示原因，不启动替代进程。
 - [x] 只有验证全进程组已回收才释放执行容量；失去调用进程但子进程仍活着的场景必须覆盖。
-- [ ] 运行 `python -m pytest tests/test_execution_capacity.py tests/test_runner_config.py -q`，确认红测转绿后提交本任务。
+- [x] 运行 `python -m pytest tests/test_execution_capacity.py tests/test_runner_config.py -q`，红测已转绿，容量基础提交为26aac799，后续审查修复随产品提交。
 
 **最小成功条件示例**（使用新增模块的真实 lease，不启动模型）：
 
@@ -182,19 +186,19 @@ def test_two_accounts_can_hold_two_slots(tmp_path):
 
 **Produces:** 两个可实际重叠执行的独立账号首轮和续聊；持续可用的停止/审批通道；旧节点保持串行兼容。
 
-- [ ] 在独立 ACP 对端中加入“已启动”及显式释放屏障，记录账号 profile、session和cwd的脱敏摘要；A保持运行时B必须能进入运行，不能以两次顺序成功冒充并发。
-- [ ] 将 runner 的领取和执行拆开；活动 Future 数不超过配置上限，只在有执行名额时领取。每个 attempt 的 heartbeat、log buffer、lease clock、capture和Supervisor对象独立。
-- [ ] 为 poll 增加版本化能力字段和有界的 busy account过滤；只能缩小当前 machine/operator 已授权任务集合，不能作为额外授权。禁止忙账号A的第二项挡住后面的账号B。
-- [ ] 覆盖“Hub已领取首轮，但续聊先抢走最后名额”的竞争：只有未启动的 attempt 可以走明确的延后/退回协议；保留原投递身份并重新核验租约，禁止以执行失败触发自动重试或在无槽位时spawn。
-- [ ] 非AGY的旧串行限制保持在调度器中，所有派发仍受总执行上限约束；禁止线程池内部形成无界待执行队列。
-- [ ] 续聊在实际spawn前取得同一个容量 lease；容量忙的命令仍保留其稳定 command_id、idempotency key和TTL，禁止先消费nonce再以nonce_replay永远丢弃。
-- [ ] 定义容量协商版本：新Hub/旧节点保持原行为；新节点/旧Hub不启用并发。领取过滤只是减少争抢，最终节点准入必须再次校验。
-- [ ] 容量协商必须覆盖已投递命令的重放：完成签名/作用域/TTL检查后，在nonce落盘前尝试占槽；忙时不写执行回执、不消费nonce，优先复用原outbox租约重投。用真实repository验证这种做法与消息操作恢复兼容；只有红测证明既有状态机无法安全延后时，才设计版本化deferred状态，不能将普通失败回执假装排队成功。
-- [ ] 覆盖忙碌命令超过一批poll上限的场景；Hub筛选/排序须保证审批和取消仍可领取。等待不延长原TTL；过期后显示“未执行，等待已过期”，不得自动签发新命令重发正文。
-- [ ] 控制类命令独立处理，尤其审批答复和cancel不能因为槽位全满而阻塞正在占槽位的进程。
-- [ ] SIGTERM/updater drain先停止领取，等待所有已执行轮次结束/已确认取消后退出；单实例锁在整个drain期间保留。
-- [ ] 验证账号A禁用、账号A失败、结果上传丢失、任务租约过期均不污染账号B。未知执行结果不得自动重发模型prompt。
-- [ ] 运行 `python -m pytest tests/test_runner_parallel_dispatch.py tests/test_agy_execution_admission.py tests/test_execution_capacity.py tests/test_provider_account_binding.py tests/test_provider_account_control.py tests/test_continuation_results.py tests/test_supervisor_control.py tests/test_control_client_cli.py -q`，通过后提交。
+- [x] 在独立 ACP 对端中加入“已启动”及显式释放屏障，记录账号 profile、session和cwd的脱敏摘要；A保持运行时B必须能进入运行，不能以两次顺序成功冒充并发。
+- [x] 将 runner 的领取和执行拆开；活动 Future 数不超过配置上限，只在有执行名额时领取。每个 attempt 的 heartbeat、log buffer、lease clock、capture和Supervisor对象独立。
+- [x] 为 poll 增加版本化能力字段和有界的 busy account过滤；只能缩小当前 machine/operator 已授权任务集合，不能作为额外授权。禁止忙账号A的第二项挡住后面的账号B。
+- [x] 覆盖“Hub已领取首轮，但续聊先抢走最后名额”的竞争：只有未启动的 attempt 可以走明确的延后/退回协议；保留原投递身份并重新核验租约，禁止以执行失败触发自动重试或在无槽位时spawn。
+- [x] 非AGY的旧串行限制保持在调度器中，所有派发仍受总执行上限约束；禁止线程池内部形成无界待执行队列。
+- [x] 续聊在实际spawn前取得同一个容量 lease；容量忙的命令仍保留其稳定 command_id、idempotency key和TTL，禁止先消费nonce再以nonce_replay永远丢弃。
+- [x] 定义容量协商版本：新Hub/旧节点保持原行为；新节点/旧Hub不启用并发。领取过滤只是减少争抢，最终节点准入必须再次校验。
+- [x] 容量协商必须覆盖已投递命令的重放：完成签名/作用域/TTL检查后，在nonce落盘前尝试占槽；忙时不写执行回执、不消费nonce，优先复用原outbox租约重投。用真实repository验证这种做法与消息操作恢复兼容；只有红测证明既有状态机无法安全延后时，才设计版本化deferred状态，不能将普通失败回执假装排队成功。
+- [x] 覆盖忙碌命令超过一批poll上限的场景；Hub筛选/排序须保证审批和取消仍可领取。等待不延长原TTL；过期后显示“未执行，等待已过期”，不得自动签发新命令重发正文。
+- [x] 控制类命令独立处理，尤其审批答复和cancel不能因为槽位全满而阻塞正在占槽位的进程。
+- [x] SIGTERM/updater drain先停止领取，等待所有已执行轮次结束/已确认取消后退出；单实例锁在整个drain期间保留。真实runner入口启动两个受控子进程后发送SIGTERM，单独释放A后仍保持进程及实例锁，释放B后才退出、两子进程消失且继任者可取锁；24项派发回归通过。ControlClient --once持续poll另有证据。
+- [x] 验证账号A禁用、账号A失败、结果上传丢失、任务租约过期均不污染账号B。未知执行结果不得自动重发模型prompt。
+- [x] 运行 `python -m pytest tests/test_runner_parallel_dispatch.py tests/test_agy_execution_admission.py tests/test_execution_capacity.py tests/test_provider_account_binding.py tests/test_provider_account_control.py tests/test_continuation_results.py tests/test_supervisor_control.py tests/test_control_client_cli.py -q`，本地验证通过；提交记录在发布阶段回填。
 
 **本阶段的审查关口：** outbox延后与容量lease的原子性必须由实际 repository/nonce红测证明。若需要协议字段，写入节点能力声明与版本化测试，不能依赖“两个进程通常不会同时抢槽位”。
 
@@ -206,13 +210,13 @@ def test_two_accounts_can_hold_two_slots(tmp_path):
 
 **Produces:** `chat`、直接`-N`、裸命令菜单的精确路由；首轮启动后的 ChatBinding。
 
-- [ ] 为第1节每一种路由逐条写参数测试，尤其`login -1`、`--profile -1`、`--`边界、非TTY、`--json`和`--detach`兼容。
-- [ ] 目录只读取一次来解释编号；选择后固定account_id，再复核ready/owner；任何身份冲突均停止，禁止自动换账号。
-- [ ] 空输入、取消菜单、无效编号不创建任务。首次明确提交文本时才调用`POST /api/tasks`，先持久化稳定client_token供未知结果恢复。
-- [ ] 收到task_id后跟踪明确的session_id；再次核验task/machine/account绑定，界面显示“排队/执行/等审批/本轮结束”，不将“已受理”显示为“已完成”。
-- [ ] 首版`chat`仅绑定本机配置的machine，远端继续使用现有`use --machine`接口，避免把远程运行误称为本地终端。
-- [ ] 增加终端控制字符清理、stdout/stderr明确分工和可读错误；默认不打印整行原始JSON。
-- [ ] 运行 `python -m pytest tests/test_agf_agy_chat.py tests/test_agf_agy.py tests/test_agf_cli_contract.py tests/test_agf_human_ui.py -q`，通过后提交。
+- [x] 为第1节每一种路由逐条写参数测试，尤其`login -1`、`--profile -1`、`--`边界、非TTY、`--json`和`--detach`兼容。
+- [x] 目录只读取一次来解释编号；选择后固定account_id，再复核ready/owner；任何身份冲突均停止，禁止自动换账号。
+- [x] 空输入、取消菜单、无效编号不创建任务。首次明确提交文本时才调用`POST /api/tasks`，先持久化稳定client_token供未知结果恢复。
+- [x] 收到task_id后跟踪明确的session_id；再次核验task/machine/account绑定，界面显示“排队/执行/等审批/本轮结束”，不将“已受理”显示为“已完成”。
+- [x] 首版`chat`仅绑定本机配置的machine，远端继续使用现有`use --machine`接口，避免把远程运行误称为本地终端。
+- [x] 增加终端控制字符清理、stdout/stderr明确分工和可读错误；默认不打印整行原始JSON。
+- [x] 运行 `python -m pytest tests/test_agf_agy_chat.py tests/test_agf_agy.py tests/test_agf_cli_contract.py tests/test_agf_human_ui.py -q`，本地验证通过；提交记录在发布阶段回填。
 
 ### Task 4：多轮对话、审批与取消
 
@@ -222,14 +226,14 @@ def test_two_accounts_can_hold_two_slots(tmp_path):
 
 **Produces:** 不变的原生session/account/cwd上的后续轮次、编号审批、准确取消结果。
 
-- [ ] 后续消息使用`POST /api/sessions/{session_id}/messages`及独立稳定client_token；不得每轮创建新task或重新选账号。
-- [ ] 将“本轮完成”与“整个对话关闭”分开；只有native_resume可用且上一轮结果已结算时接受下一条输入。未确认结果时只恢复回执。
-- [ ] 从session/interaction DTO获取request_id、有效选项、状态；发送现有规范化answer格式，校验scope与request有效性。终端输入正文与审批输入由一个协调器管理，避免两条线程争抢stdin。
-- [ ] 每次轮询按游标增量输出。相同cursor/event_id不重复渲染，跨页保留顺序，空页不会自增游标；始终使用`include_source=0`。
-- [ ] Ctrl-C只发当前session的cancel；取消与自然完成并发、账号禁用和重复控制回执均使用现有幂等结果。另一个终端保持工作。
-- [ ] EOF、窗口关闭、网络断开不自动重发prompt或误注销账号；显示会话恢复标识。退出客户端等于停止观察，明确提示后台轮次状态。
-- [ ] 用真实Flask/SQLite及独立ACP fixture验证两个账号的审批互不串线、第三方operator不能续聊或审批；不将公共DTO里的account_id当授权来源。
-- [ ] 运行 `python -m pytest tests/test_agf_chat_interactions.py tests/test_acp_interactions.py tests/test_agy_session_admission.py tests/test_provider_account_e2e.py tests/test_continuation_results.py -q`，通过后提交。
+- [x] 后续消息使用`POST /api/sessions/{session_id}/messages`及独立稳定client_token；不得每轮创建新task或重新选账号。
+- [x] 将“本轮完成”与“整个对话关闭”分开；只有native_resume可用且上一轮结果已结算时接受下一条输入。未确认结果时只恢复回执。
+- [x] 从session/interaction DTO获取request_id、有效选项、状态；发送现有规范化answer格式，校验scope与request有效性。终端输入正文与审批输入由一个协调器管理，避免两条线程争抢stdin。
+- [x] 每次轮询按游标增量输出。相同cursor/event_id不重复渲染，跨页保留顺序，空页不会自增游标；始终使用`include_source=0`。
+- [x] Ctrl-C只发当前session的cancel；取消与自然完成并发、账号禁用和重复控制回执均使用现有幂等结果。另一个终端保持工作。
+- [x] EOF、窗口关闭、网络断开不自动重发prompt或误注销账号；显示会话恢复标识。退出客户端等于停止观察，明确提示后台轮次状态。
+- [x] 用真实Flask/SQLite及独立ACP fixture验证两个账号的审批互不串线、第三方operator不能续聊或审批；不将公共DTO里的account_id当授权来源。
+- [x] 运行 `python -m pytest tests/test_agf_chat_interactions.py tests/test_acp_interactions.py tests/test_agy_session_admission.py tests/test_provider_account_e2e.py tests/test_continuation_results.py -q`，本地验证通过；提交记录在发布阶段回填。
 
 ### Task 5：恢复、输入输出和内存边界
 
@@ -239,21 +243,21 @@ def test_two_accounts_can_hold_two_slots(tmp_path):
 
 **Produces:** `agf agy resume`菜单、重连不重复执行、长输出稳定内存和有界退出。
 
-- [ ] 每个Hub/operator最多保存100条可恢复会话引用；只保存task/session/account/project标识、cursor、operation token和状态，不保存Google凭据或全量对话正文。
-- [ ] 未确认消息内容只在现有私有机制能够安全保存时落盘；否则保存内容摘要和token，恢复时要求原文一致后复用原token，不创建新token掩盖未知结果。
-- [ ] 单文件上限64KiB，原子写入、拒绝symlink、不允许跨owner加载；超限仅裁剪已完成的恢复元数据，未确认操作不得悄悄丢弃。若全部为未确认操作而无法腾出空间，在提交新操作前提示恢复记录已满。
-- [ ] 恢复时先向Hub重新核验owner、machine、account和session能力；原生session已删除/账号已禁用则显示具体原因，不能回退到默认账号。
-- [ ] 活动输出按小页读取，HTTP deadline维持现有15秒；空闲状态轮询退避到5秒，活动状态使用0.5–1秒间隔；断网按1/2/4/8秒退避，超出预算进入可恢复错误状态。
-- [ ] 渲染队列限制256条且总正文不超过1MiB；满时停止拉取直到消费，禁止无限缓存或静默丢事件。消息长度遵守已有API上限，不扩大到无限输入。
-- [ ] 10000条合成增量、200轮fixture对话后测量峰值内存与线程/FD回收；比较1/2并发下同输入结果，报告实测而非声称整个AGY子进程内存固定。
+- [x] 每个Hub/operator最多保存100条可恢复会话引用；只保存task/session/account/project标识、cursor、operation token和状态，不保存Google凭据或全量对话正文。
+- [x] 未确认消息内容只在现有私有机制能够安全保存时落盘；否则保存内容摘要和token，恢复时要求原文一致后复用原token，不创建新token掩盖未知结果。
+- [x] 单文件上限64KiB，原子写入、拒绝symlink、不允许跨owner加载；超限仅裁剪已完成的恢复元数据，未确认操作不得悄悄丢弃。若全部为未确认操作而无法腾出空间，在提交新操作前提示恢复记录已满。
+- [x] 恢复时先向Hub重新核验owner、machine、account和session能力；原生session已删除/账号已禁用则显示具体原因，不能回退到默认账号。
+- [x] 活动输出按小页读取，HTTP deadline维持现有15秒；空闲状态轮询退避到5秒，活动状态使用0.5–1秒间隔；断网按1/2/4/8秒退避，超出预算进入可恢复错误状态。
+- [x] 渲染队列限制256条且总正文不超过1MiB；满时停止拉取直到消费，禁止无限缓存或静默丢事件。消息长度遵守已有API上限，不扩大到无限输入。
+- [x] 10000条合成增量峰值210838B；200轮注入HTTP对端的客户端对话在1/2个I/O worker下峰值252763/472131B，线程全部回收、FD均6→6、每会话记录小于1KiB。真实ACP并发由独立e2e验证；以上不是200轮真实AGY子进程内存测试。
 - [ ] Mac真实PTY、Windows控制台验证中文、长文本、EOF、Ctrl-C；测试退出后的进程树和文件句柄，不只断言退出码。
-- [ ] 运行 `python -m pytest tests/test_agf_chat_recovery.py tests/test_agf_chat_bounds.py tests/test_agf_posix_terminal.py tests/test_agf_windows_terminal.py tests/test_performance_bounds.py -q`，通过后提交。
+- [x] 以上模块包含在最新674 passed、8平台跳过的本地回归中；Windows原生部分仍需CI，不能将Mac平台跳过算作Windows验收。
 
 ### Task 6：文档、发布与本机双账号验收
 
 **Files:** 修改 `docs/native-cli-api.md`、`docs/native-provider-accounts.md`、`docs/native-provider-runtime.md`、`docs/testing/test-chains.md`；按发现补齐 `.github/workflows/ci.yml` 的新测试模块；本计划逐项回填证据。
 
-- [ ] 更新帮助和文档：清楚说明`chat/use/login/resume`、原生默认账号、独立worktree、首次/续聊并发和退出语义。
+- [x] 更新帮助和文档：清楚说明`chat/use/login/resume`、原生默认账号、独立worktree、首次/续聊并发和退出语义。
 - [ ] 运行改动相关测试、仓库规定lint、`git diff --check`和UTF-8无BOM检查，再由三平台CI执行真实协议对端并发及取消旅程。
 - [ ] review重点：账号权限与generation竞态、并发首轮和续聊是否同计数、控制命令饥饿、outbox/nonce恢复、未知执行不重发、drain与子进程残留。
 - [ ] rebase最新公开main后发布PR；合并仅在精确head检查通过后执行；跟踪同一个main run的test/package/deploy并验证线上回执、制品和回滚快照。
@@ -285,7 +289,7 @@ def test_two_accounts_can_hold_two_slots(tmp_path):
 
 ## 6. 实施顺序、规模与边界
 
-建议按 Task 1–2（执行层并发）→ Task 3–5（终端多轮体验）→ Task 6（发布）推进，拆成两个可独立review的实现PR和一轮联合验收。第一阶段可用两个旧式任务证明并发；第二阶段再完整交付多轮终端体验。每个PR都使用相同容量协议与测试fixture，不能各自实现账号锁。
+建议按 Task 1–2（执行层并发）→ Task 3–5（终端多轮体验）→ Task 6（发布）推进，按容量基础提交、产品实现提交和联合验收组织同一PR，保证Hub与签名客户端的接口一起审查。第一阶段可用两个旧式任务证明并发；第二阶段再完整交付多轮终端体验。每个PR都使用相同容量协议与测试fixture，不能各自实现账号锁。
 
 这是跨CLI、Runner和续聊控制链的中等规模改造，不能以“把一个函数塞进线程池”交付。主要未知是既有签名命令队列如何安全延后容量不足的续聊，以及真实供应商版本的resume/取消能力；两者在Task 2、4分别有明确的实验和拒绝路径。
 

@@ -49,7 +49,8 @@ class RunnerCapture:
     All sessions under ``cache_dir/conversations`` share one machine quota.
     """
 
-    def __init__(self, cfg, task, post, process_group_id=None, *, replay=False, preserve_source=True):
+    def __init__(self, cfg, task, post, process_group_id=None, *, replay=False, preserve_source=True,
+                 execution_cwd=None):
         self.cfg = cfg
         self.root = Path(cfg.cache_dir) / 'conversations'
         self.root.mkdir(parents=True, exist_ok=True)
@@ -87,9 +88,12 @@ class RunnerCapture:
             if not self.record.exists():
                 # No credential or prompt in this recovery index.
                 from tools.runner_source import atomic_private_json
-                atomic_private_json(self.record, {k: task[k] for k in
+                metadata = {k: task[k] for k in
                     ('attempt_id', 'agent_type', 'task_id', 'project', 'launch_origin',
-                     'terminal_kind', 'native_binding') if k in task})
+                     'terminal_kind', 'native_binding') if k in task}
+                if execution_cwd is not None:
+                    metadata['execution_cwd'] = str(Path(execution_cwd).resolve())
+                atomic_private_json(self.record, metadata)
                 self.bridge.start()
                 metadata = {'task_id': task['task_id']}
                 if task.get('agent_type') == 'agy' and task.get('provider_account_id'):

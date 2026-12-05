@@ -223,6 +223,10 @@ class HandlesMixin:
             if strict:
                 raise OSError("owner_identity_unavailable")
             return
+        entry = self._entries.get(session_id)
+        if entry is not None:
+            ident = {**ident, 'process_group_id': entry.manifest.process_group_id,
+                     'execution_id': entry.manifest.execution_id}
         target = self._owner_path(session_id)
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -264,7 +268,7 @@ class HandlesMixin:
         if m is None:
             return None
         entry = self._entries.setdefault(session_id, _ManagedEntry(m, None))
-        if entry.handle is None:
+        if entry.handle is None and entry.resume_pending is None:
             entry.manifest = m
         self._continuations.restore(entry)
         return entry
@@ -284,6 +288,11 @@ class HandlesMixin:
             return None, m.state
         try:
             raw = json.loads(self._owner_path(session_id).read_text())
+            if not isinstance(raw, dict):
+                return None, 'liveness_unknown'
+            if m.execution_id is not None and (raw.get('execution_id') != m.execution_id
+                    or raw.get('process_group_id') != m.process_group_id):
+                return None, 'liveness_unknown'
             pid, pgid, start = int(raw["pid"]), int(raw["pgid"]), str(raw["start"])
         except FileNotFoundError:
             return None, "liveness_unknown"

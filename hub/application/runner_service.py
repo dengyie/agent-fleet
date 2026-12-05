@@ -69,7 +69,7 @@ class RunnerService:
                 503,
             ) from None
 
-    def poll(self, machine: str, runner_id: str, *, provider_accounts_schema=None) -> dict:
+    def poll(self, machine: str, runner_id: str, *, provider_accounts_schema=None, execution=None) -> dict:
         """Lease the next queued task for ``machine`` and announce it.
 
         ``machine`` is the authenticated machine from the HTTP adapter; the
@@ -79,14 +79,22 @@ class RunnerService:
         if (provider_accounts_schema is not None
                 and (type(provider_accounts_schema) is not int or provider_accounts_schema != 1)):
             raise ApplicationError('invalid_runner_capability', '', 400)
+        admission = None
+        if execution is not None:
+            from fleet_core.execution_admission import ExecutionAvailability
+            try:
+                admission = ExecutionAvailability.from_wire(execution)
+            except ValueError as exc:
+                raise ApplicationError('invalid_execution_admission', '', 400) from exc
+        options = {'execution': admission} if admission is not None else {}
         if provider_accounts_schema == 1 and self.provider_accounts is not None:
             # Lock order: supervisor account store -> task store. A capability
             # declaration cannot substitute for current account/owner admission.
             with self.provider_accounts.task_delivery(machine) as bindings:
                 task = self._task_op(self.repo.lease_task, machine=machine,
-                    runner_id=runner_id, provider_account_bindings=bindings)
+                    runner_id=runner_id, provider_account_bindings=bindings, **options)
         else:
-            task = self._task_op(self.repo.lease_task, machine=machine, runner_id=runner_id)
+            task = self._task_op(self.repo.lease_task, machine=machine, runner_id=runner_id, **options)
         if task:
             if task.get("source_capture"):
                 if self.workflow_delivery is None:
@@ -97,7 +105,7 @@ class RunnerService:
                     raise _source_error(exc) from exc
                 task.update(policy)
             self._emit("task_leased", machine, task["task_id"], state="leased")
-        return {"ok": True, "task": task}
+        return {"ok": True, "task": task, **({'execution_schema': 1} if admission is not None else {})}
 
     def heartbeat(self, machine: str, attempt_id: str, nonce: str,
                   log_lines=None) -> dict:

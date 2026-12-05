@@ -8,6 +8,7 @@ import os
 import re
 import stat
 import tempfile
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -158,7 +159,14 @@ class ContinuationResultUpload:
             raise ValueError('invalid_result_store')
         return json.loads(raw)
 
-    def replay(self, limit=32):
+    def close(self) -> None:
+        for name in ('_pending_scan', '_draft_scan'):
+            scan = getattr(self, name)
+            if scan is not None:
+                scan.close()
+                setattr(self, name, None)
+
+    def replay(self, limit=32, *, stop: Callable[[], bool] | None = None):
         """One bounded pass. Acknowledged files never starve pending uploads."""
         if not self.root.exists():
             return
@@ -175,6 +183,8 @@ class ContinuationResultUpload:
             candidates = [self.root / row.name for row in batch
                 if row.name.startswith('cmd_') and row.name.endswith('.json')]
             for path in candidates:
+                if stop is not None and stop():
+                    return
                 try:
                     data = self._read(path)
                     if not isinstance(data, dict):

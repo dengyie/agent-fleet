@@ -171,6 +171,22 @@ ID. It never appends a new user turn. The general `/control` endpoint rejects
 direct native-answer dispatch with 409 `session_action_unavailable` so callers
 cannot bypass the question reservation.
 
+Terminal reconnects can read current pending questions with
+`GET /api/sessions/<session_id>/interactions`. The authenticated operator,
+managed/control authority and original personal AGY account are revalidated.
+The response is `{ok:true,session_id,interactions:[...]}` with at most 32 public
+request payloads, ordered by sequence and request ID. Closed/failed sessions
+return an empty list. Answered/reserved questions are excluded; native RPC
+IDs, answer reservations and client tokens are never returned. The bounded
+lookup uses `(session_id,status,sequence,request_id)` on `interaction_requests`.
+
+`POST /api/sessions/<session_id>/control` accepts an optional `client_token`
+for `cancel_attempt`, `operator_requested`, no payload. The existing signed
+outbox deduplicates by authenticated actor/session/token. Retrying the same
+cancel after HTTP response loss recovers its command ID. Other control shapes
+cannot use this token. A delivery receipt is not process absence proof: clients
+must wait for the final control receipt and show unknown on unconfirmed stop.
+
 HTTP 202 returns `{ "session_id": "...", "command_id": "cmd_...", "status":
 "queued" }`. This is admission. An exact retry recovers the same command ID;
 question admission continues to use `queued`, while the current delivery outcome
@@ -640,6 +656,13 @@ Hub ingestion cursor 仍是唯一公开事件身份。大段可见文本分片�
 Managed follow-up turns publish immutable, command-bound results independently of the startup task snapshot. A node posts the completed result to `POST /api/runner-continuation-results` using its existing runner credential. The command must be the same machine/session's dispatched `append_user_turn`, and the result task ID must match that command attempt. Repeating the exact result returns `{ok:true, command_id, stored:false}`; reusing the command ID with changed content returns a bounded `409 continuation_result_conflict`. Invalid bodies return `400`, wrong bindings `403`, undispatched commands `409`, and unavailable SQLite `503`. The startup task result is never updated.
 
 Operators read an immutable newest-first cursor page at `GET /api/sessions/<session_id>/results?limit=20&before=<cursor>` (limit 1–50) and fetch a patch on demand at `GET /api/sessions/<session_id>/results/<command_id>`. The first request omits `before`; `before_cursor` is the last returned opaque decimal SQLite cursor and is passed to get older results. New rows have greater cursors and do not shift existing pages. Empty history is HTTP 200 with `results:[]`, `has_more:false`, `before_cursor:"0"`; repeated, noncanonical, zero, overflow or future cursors return `400 invalid_cursor`. List rows omit `diff_patch` and structured test summaries. Both endpoints require the operator/account session, while publication requires node runner authentication; either credential does not substitute for the other.
+
+Detail accepts `?metadata=1` to omit `diff_patch` and structured test summaries
+while polling a known command's completion. Duplicate/unknown query parameters
+or any other metadata value are rejected. The existing repository read remains
+bounded by the result size limit; this projection avoids repeatedly transferring
+the full patch. A successful `appended` control receipt confirms dispatch only;
+the per-command result determines whether that continuation finished.
 
 Each DTO binds `command_id`, `session_id`, `task_id`, execution state, collection state/reason, exit status, duration, completion time, redacted bounded diff statistics/patch and an optional structured test summary. Execution can be known while collection is unavailable. Non-Git, unsafe, too-large or unverified workspaces are explicit `collection_state:"unavailable"`; malformed newly written test summaries can be partial. Patch bodies are UTF-8 bounded to 100 KiB, stat to 5 KiB, and full result JSON to 150 KiB. Only the deterministic configured task worktree is eligible; snapshots use a private Git index and safe source-file handles and never change the task index or startup result. Windows source reads reuse the pinned NT/reparse-safe artifact reader; macOS/POSIX reads use pinned no-follow directory descriptors.
 

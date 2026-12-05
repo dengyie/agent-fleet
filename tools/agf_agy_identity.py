@@ -232,12 +232,15 @@ def _identity(root, row, owner_id):
 def enrich(rows, *, config_path, origin, machine, owner_id):
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
         raise ValueError()
-    result = [{key: value for key, value in row.items() if key != 'google_identity'} for row in rows]
+    result = [{key: value for key, value in row.items() if key not in {'google_identity', 'execution_state'}} for row in rows]
     try:
         root = _local_root(config_path, origin, machine)
     except (OSError, ValueError, TypeError, RecursionError):
         return result
+    busy = _busy_accounts(root.parent, machine)
     for row in result:
+        if busy is not None and row.get('machine') == machine:
+            row['execution_state'] = 'busy' if row.get('account_id') in busy else 'idle'
         if row.get('machine') != machine or row.get('state') != 'ready':
             continue
         try:
@@ -245,3 +248,17 @@ def enrich(rows, *, config_path, origin, machine, owner_id):
         except (OSError, ValueError, TypeError, RecursionError):
             continue
     return result
+
+
+def _busy_accounts(root: Path, machine: str) -> set[str] | None:
+    """Conservative reservation snapshot; never reconciles locks or launches."""
+    from tools.supervisor.execution_capacity import CapacityError, ExecutionCapacity
+    try:
+        raw, _ = _read(root / 'execution-capacity' / 'capacity.json', 16384, private=True)
+        value = json.loads(raw)
+        ExecutionCapacity._validate(value)
+        if any(row['key']['machine'] != machine for row in value['slots'].values()):
+            return None
+        return {row['key']['account_id'] for row in value['slots'].values() if row['key']['account_id']}
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, CapacityError):
+        return None

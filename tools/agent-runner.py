@@ -453,7 +453,7 @@ def _opaque(prefix):
     return f"{prefix}_{secrets.token_hex(8)}"
 
 
-def run_task_managed(cfg, task, supervisor):
+def run_task_managed(cfg, task, supervisor, *, capacity_lease=None):
     """Run one leased task through the Agent Supervisor managed path.
 
     Spawns the allowlisted CLI via ``Supervisor.launch`` into its own process
@@ -574,6 +574,7 @@ def run_task_managed(cfg, task, supervisor):
 
         from tools.session.runner_capture import session_prefix
         session_id = session_prefix(cfg.machine) + task["attempt_id"]
+        launch_options = {'capacity_lease': capacity_lease} if capacity_lease is not None else {}
         manifest = supervisor.launch(
             agent=task.get("agent_type", "unknown"),
             command=argv,
@@ -583,8 +584,9 @@ def run_task_managed(cfg, task, supervisor):
             attempt_id=task["attempt_id"],
             capability_manifest=({'provider_account_id': account_id}
                                  if account_id is not None else None),
+            **launch_options,
         )
-        capture = _start_capture(cfg, task, process_group_id=manifest.process_group_id)
+        capture = _start_capture(cfg, task, process_group_id=manifest.process_group_id, execution_cwd=wt)
         result = supervisor.wait_session(
             manifest.session_id,
             timeout_s=timeout_s,
@@ -637,7 +639,8 @@ def run_task_managed(cfg, task, supervisor):
             capture.bridge.close()
         # 删除 worktree 前确保进程组已死：异常路径下组内进程可能仍在写 worktree
         _ensure_session_dead(supervisor, session_id)
-        if wt is not None and not (session_id and supervisor.continuation_retained(session_id)):
+        confirmed = capacity_lease is None or capacity_lease.release()
+        if confirmed and wt is not None and not (session_id and supervisor.continuation_retained(session_id)):
             worktree.cleanup_worktree(project, wt, task["task_id"])
 
 
@@ -790,14 +793,26 @@ def run_task(cfg, task):
             worktree.cleanup_worktree(project, wt, task_id)
 
 
-def poll_once(cfg):
+def poll_once(cfg, *, dispatcher=None):
     """单轮：重传任务结果，再 poll；会话历史由独立线程恢复。
 
     轮询请求网络失败（post_json 返回 status 0）抛 RunnerPollError，
     由 main() 转为指数退避——这是全局 5s→60s 退避约束的实现点。
     """
+    if cfg.managed_enabled and dispatcher is None:
+        from tools.runner_dispatch import RunnerDispatch
+        local = RunnerDispatch(cfg, run_task_managed, post_json)
+        try:
+            return poll_once(cfg, dispatcher=local)
+        finally:
+            local.close()
     flush_pending(cfg)
     request = {"runner_id": cfg.runner_id}
+    if dispatcher is not None:
+        available = dispatcher.poll_availability()
+        if available is None:
+            return False
+        request['execution'] = available.to_wire()
     if getattr(cfg, 'managed_enabled', False):
         request['provider_accounts_schema'] = 1
     status, data = post_json(cfg, "/api/commands/poll", request)
@@ -805,6 +820,8 @@ def poll_once(cfg):
         raise RunnerPollError(str(data.get("error", "网络不可达")))
     if status != 200 or not data.get("ok"):
         return False
+    if dispatcher is not None:
+        dispatcher.observe_protocol(data)
     task = data.get("task")
     if not task:
         return False
@@ -813,10 +830,8 @@ def poll_once(cfg):
         log.error("hub 下发的任务 attempt_id 非法，忽略: %r",
                   str(task.get("attempt_id") if isinstance(task, dict) else task)[:80])
         return False
-    if cfg.managed_enabled:
-        run_task_managed(cfg, task, _bf_supervisor().Supervisor(
-            manifest_dir=cfg.supervisor_manifest_dir,
-            machine_id=cfg.machine))
+    if dispatcher is not None:
+        dispatcher.submit(task)
     else:
         run_task(cfg, task)
     return True
@@ -898,6 +913,16 @@ def main(argv=None):
 
 
 def _resident_loop(cfg, interval):
+    from tools.runner_dispatch import RunnerDispatch
+    dispatcher = RunnerDispatch(cfg, run_task_managed, post_json) if cfg.managed_enabled else None
+    try:
+        return _resident_dispatch_loop(cfg, interval, dispatcher)
+    finally:
+        if dispatcher is not None:
+            dispatcher.close()
+
+
+def _resident_dispatch_loop(cfg, interval, dispatcher):
     from tools.session.runner_capture import ConversationReplay
     replay = ConversationReplay(cfg, post_json)
     stop = _GracefulStop()
@@ -916,12 +941,12 @@ def _resident_loop(cfg, interval):
             try:
                 stop.busy = True
                 try:
-                    did_work = poll_once(cfg)
+                    did_work = poll_once(cfg, **({"dispatcher": dispatcher} if dispatcher is not None else {}))
                 finally:
                     stop.busy = False
                 backoff = MIN_BACKOFF_S  # poll 成功（含空任务）→ 重置退避
                 if not did_work and not stop.requested:
-                    time.sleep(interval)
+                    time.sleep(min(interval, 1) if dispatcher is not None and dispatcher.active else interval)
             except RunnerPollError as exc:
                 # 网络失败：保留/递增 backoff，5s→60s 上限
                 log.warning("hub 不可达，%ds 后重试: %s", backoff, exc)

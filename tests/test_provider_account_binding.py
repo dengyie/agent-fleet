@@ -252,7 +252,7 @@ def load_runner():
 
 
 @pytest.mark.parametrize('managed', [True, False])
-def test_only_managed_runner_declares_account_lease_capability(monkeypatch, managed):
+def test_only_managed_runner_declares_account_lease_capability(tmp_path, monkeypatch, managed):
     runner = load_runner()
     sent = []
     monkeypatch.setattr(runner, 'flush_pending', lambda cfg: None)
@@ -260,9 +260,12 @@ def test_only_managed_runner_declares_account_lease_capability(monkeypatch, mana
         sent.append((path, body))
         return 200, {'ok': True, 'task': None}
     monkeypatch.setattr(runner, 'post_json', post)
-    assert not runner.poll_once(SimpleNamespace(runner_id='fixture', managed_enabled=managed))
+    cfg = SimpleNamespace(runner_id='fixture', managed_enabled=managed, machine='mac-local',
+        supervisor_manifest_dir=tmp_path / 'supervisor', max_parallel_turns=1)
+    assert not runner.poll_once(cfg)
     assert sent == [('/api/commands/poll', {'runner_id': 'fixture', **(
-        {'provider_accounts_schema': 1} if managed else {})})]
+        {'provider_accounts_schema': 1, 'execution': {'schema': 1, 'limit': 1, 'active': 0,
+            'busy_accounts': [], 'native_default_busy': False, 'exclusive_busy': False}} if managed else {})})]
 
 
 def test_unmanaged_runner_rejects_account_before_capture_worktree_or_spawn(tmp_path, monkeypatch):

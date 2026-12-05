@@ -20,6 +20,9 @@ class ContinuationCapture:
         self.supervisor = supervisor
         self._threads: dict[str, threading.Thread] = {}
         self._lock = threading.RLock()
+        self._recovery_lock = threading.RLock()
+        self._closed = threading.Event()
+        self._starting = set()
         from tools.supervisor.continuation_result_upload import ContinuationResultUpload
         self.results = ContinuationResultUpload(cfg, post)
         self._replay_worker = None
@@ -28,20 +31,32 @@ class ContinuationCapture:
     @property
     def active(self):
         with self._lock:
-            return any(thread.is_alive() for thread in self._threads.values())
+            return bool(self._starting) or any(thread.is_alive() for thread in self._threads.values())
 
     def replay_results(self):
         # Called from the existing control-client poll loop. Network retries
         # run independently so a pending upload cannot delay control admission.
-        if self._replay_worker is None or not self._replay_worker.is_alive():
-            self._replay_worker = threading.Thread(target=self._replay_results,
-                name='continuation-result-upload', daemon=True)
-            self._replay_worker.start()
+        with self._lock:
+            if not self._closed.is_set() and (self._replay_worker is None or not self._replay_worker.is_alive()):
+                self._replay_worker = threading.Thread(target=self._replay_results,
+                    name='continuation-result-upload', daemon=True)
+                self._replay_worker.start()
+
+    def close(self) -> None:
+        """Called after dispatch drains; retain unfinished uploads for restart."""
+        with self._lock:
+            self._closed.set()
+            workers = list(self._threads.values())
+            if self._replay_worker is not None:
+                workers.append(self._replay_worker)
+        for worker in workers:
+            worker.join()
+        self.results.close()
 
     def _replay_results(self):
         try:
             self._recover_results()
-            self.results.replay()
+            self.results.replay(stop=self._closed.is_set)
         except Exception:
             logging.getLogger(__name__).warning('Continuation result recovery pending')
 
@@ -56,9 +71,13 @@ class ContinuationCapture:
     def _recover_results(self, *, session_id=None):
         """Resolve saved drafts without launching, waiting for or signalling Agents."""
         for draft in self.results.drafts(session_id=session_id):
-            with self._lock:
+            if self._closed.is_set():
+                return
+            with self._recovery_lock:
                 cid = draft.get('command_id')
-                if cid in self._active_commands:
+                with self._lock:
+                    busy = cid in self._active_commands or (session_id is None and draft.get('session_id') in self._starting)
+                if busy:
                     continue
                 if self.results.retained(cid):
                     self.results.finish_draft(cid)
@@ -100,87 +119,115 @@ class ContinuationCapture:
                     request_replay=False)
                 self.results.finish_draft(cid)
 
-    def send(self, session_id, text, command_id=None):
+    def send(self, session_id, text, command_id=None, *, capacity_lease=None, start_deadline=None):
+        handed_off = False
         with self._lock:
-            manifest = self.supervisor.get(session_id)
-            interactive = getattr(manifest, 'capability_manifest', {}).get('launch_origin') == 'agf'
-            if not interactive:
-                # Preserve ordinary task recovery even when a new turn will
-                # subsequently fail readiness or process-state admission.
-                self._recover_results(session_id=session_id)
-            self._threads = {sid: t for sid, t in self._threads.items() if t.is_alive()}
-            if session_id in self._threads:
-                return 'session_busy'
-            if manifest.state != 'terminated' or manifest.reason != 'completed':
-                return 'session_busy' if manifest.state == 'running' else 'unsupported_action'
-            if not self.supervisor.continuation_ready(session_id):
-                return 'native_session_unbound'
-            record = self.cfg.cache_dir / 'conversations' / (session_id + '.json')
-            spawned = False
-            try:
-                task = json.loads(record.read_text(encoding='utf-8'))
-                if task.get('pruned') or not task.get('resumable'):
-                    return 'capture_unavailable'
-                taskless_interactive = (task.get('task_id') == ''
-                    and task.get('launch_origin') == 'agf'
-                    and interactive)
-                if taskless_interactive:
-                    # Local terminals have no task workspace/result binding.
-                    # Signed command receipts remain owned by ControlClient;
-                    # this optional task result journal must not invent one.
-                    command_id = None
-                else:
-                    if (not isinstance(task.get('task_id'), str)
-                            or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', task['task_id']) is None):
-                        return 'capture_unavailable'
-                    # Finalize orphaned earlier task results before another
-                    # turn can invalidate that task workspace's baseline.
-                    if interactive:
-                        self._recover_results(session_id=session_id)
-                capture = RunnerCapture(self.cfg, task, post,
-                    process_group_id=manifest.process_group_id, replay=True)
-            except (OSError, ValueError, RuntimeError):
+            if self._closed.is_set():
+                if capacity_lease is not None:
+                    capacity_lease.release()
                 return 'capture_unavailable'
-            try:
-                baseline = self._baseline(session_id, task) if command_id else None
-                draft = None
-                if command_id:
+            self._threads = {sid: t for sid, t in self._threads.items() if t.is_alive()}
+            if session_id in self._starting or session_id in self._threads:
+                if capacity_lease is not None:
+                    capacity_lease.release()
+                return 'session_busy'
+            self._starting.add(session_id)
+        try:
+            result = self._send(session_id, text, command_id, capacity_lease=capacity_lease, start_deadline=start_deadline)
+            handed_off = result == 'appended'
+            return result
+        finally:
+            with self._lock:
+                self._starting.discard(session_id)
+            if capacity_lease is not None and not handed_off:
+                capacity_lease.release()
+
+    def _send(self, session_id, text, command_id, *, capacity_lease=None, start_deadline=None):
+        manifest = self.supervisor.get(session_id)
+        entry = self.supervisor._entries.get(session_id) if capacity_lease is not None else None
+        expected_epoch = entry.control_epoch if entry is not None else None
+        interactive = getattr(manifest, 'capability_manifest', {}).get('launch_origin') == 'agf'
+        if not interactive:
+            # Preserve ordinary task recovery even when a new turn will
+            # subsequently fail readiness or process-state admission.
+            self._recover_results(session_id=session_id)
+        if manifest.state != 'terminated' or manifest.reason != 'completed':
+            return 'session_busy' if manifest.state == 'running' else 'unsupported_action'
+        if not self.supervisor.continuation_ready(session_id):
+            return 'native_session_unbound'
+        record = self.cfg.cache_dir / 'conversations' / (session_id + '.json')
+        spawned = False
+        try:
+            task = json.loads(record.read_text(encoding='utf-8'))
+            if task.get('pruned') or not task.get('resumable'):
+                return 'capture_unavailable'
+            taskless_interactive = (task.get('task_id') == ''
+                and task.get('launch_origin') == 'agf'
+                and interactive)
+            if taskless_interactive:
+                # Local terminals have no task workspace/result binding.
+                # Signed command receipts remain owned by ControlClient;
+                # this optional task result journal must not invent one.
+                command_id = None
+            else:
+                if (not isinstance(task.get('task_id'), str)
+                        or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', task['task_id']) is None):
+                    return 'capture_unavailable'
+                # Finalize orphaned earlier task results before another
+                # turn can invalidate that task workspace's baseline.
+                if interactive:
+                    self._recover_results(session_id=session_id)
+            capture = RunnerCapture(self.cfg, task, post,
+                process_group_id=manifest.process_group_id, replay=True)
+        except (OSError, ValueError, RuntimeError):
+            return 'capture_unavailable'
+        try:
+            baseline = self._baseline(session_id, task) if command_id else None
+            draft = None
+            if command_id:
+                with self._lock:
                     self._active_commands.add(command_id)
-                    draft = self._draft(command_id, session_id, task, baseline, manifest, phase='prepared')
-                    self.results.save_draft(draft)
-                outcome = self.supervisor.append_user_turn(session_id, text)
-                if outcome != 'appended':
-                    if command_id:
-                        self.results.finish_draft(command_id)
+                draft = self._draft(command_id, session_id, task, baseline, manifest, phase='prepared')
+                self.results.save_draft(draft)
+            options = {'capacity_lease': capacity_lease, 'expected_control_epoch': expected_epoch,
+                       'start_deadline': start_deadline} if capacity_lease is not None else {}
+            outcome = self.supervisor.append_user_turn(session_id, text, **options)
+            if outcome != 'appended':
+                if command_id:
+                    self.results.finish_draft(command_id)
+                    with self._lock:
                         self._active_commands.discard(command_id)
-                    capture.bridge.close()
-                    return outcome
-                spawned = True
-                if draft is not None:
-                    draft['phase'] = 'dispatched'
-                    self.results.save_draft(draft)
-                # Start capture before returning the delivery receipt; all
-                # subsequent turns share the same durable sequence checkpoint.
-                # An agf-bound transcript remains the authoritative message
-                # source across terminal and web turns. Worker stdout is raw
-                # evidence only; importing both would duplicate tools/messages.
-                native_bound = interactive and isinstance(task.get('native_binding'), dict)
-                capture.begin_turn(text, record_user=not native_bound)
-                capture.start_upload(before_flush=(lambda: self._sync_native(capture)) if native_bound else None)
-                thread = threading.Thread(target=self._finish,
-                    args=(session_id, capture, command_id, baseline, time.monotonic(), task),
-                    name='native-continuation-' + session_id[-12:], daemon=True)
+                capture.bridge.close()
+                return outcome
+            spawned = True
+            if draft is not None:
+                draft['phase'] = 'dispatched'
+                draft['process_group_id'] = self.supervisor.get(session_id).process_group_id
+                self.results.save_draft(draft)
+            # Start capture before returning the delivery receipt; all
+            # subsequent turns share the same durable sequence checkpoint.
+            # An agf-bound transcript remains the authoritative message
+            # source across terminal and web turns. Worker stdout is raw
+            # evidence only; importing both would duplicate tools/messages.
+            native_bound = interactive and isinstance(task.get('native_binding'), dict)
+            capture.begin_turn(text, record_user=not native_bound)
+            capture.start_upload(before_flush=(lambda: self._sync_native(capture)) if native_bound else None)
+            thread = threading.Thread(target=self._finish,
+                args=(session_id, capture, command_id, baseline, time.monotonic(), task, capacity_lease),
+                name='native-continuation-' + session_id[-12:], daemon=True)
+            with self._lock:
                 self._threads[session_id] = thread
                 thread.start()
-                return outcome
-            except Exception:
+            return outcome
+        except Exception:
+            with self._lock:
                 self._active_commands.discard(command_id)
-                capture.stop_upload()
-                capture.bridge.close()
-                # A failed capture setup after spawn must not orphan a writer.
-                if spawned:
-                    self.supervisor.terminate_session(session_id, grace_s=1)
-                raise
+            capture.stop_upload()
+            capture.bridge.close()
+            # A failed capture setup after spawn must not orphan a writer.
+            if spawned:
+                self.supervisor.terminate_session(session_id, grace_s=1)
+            raise
 
     @staticmethod
     def _sync_native(capture):
@@ -247,13 +294,14 @@ class ContinuationCapture:
         if request_replay:
             self.replay_results()
 
-    def _finish(self, session_id, capture, command_id=None, baseline=None, started=None, task=None):
+    def _finish(self, session_id, capture, command_id=None, baseline=None, started=None, task=None, capacity_lease=None):
         result = None
         try:
             native_bound = (task or {}).get('launch_origin') == 'agf' and isinstance((task or {}).get('native_binding'), dict)
             def source_line(line):
                 return capture.line(line, source_only=True)
-            result = self.supervisor.wait_session(session_id, timeout_s=float('inf'),
+            result = self.supervisor.wait_session(session_id,
+                timeout_s=self.cfg.agents.get((task or {}).get('agent_type', 'agy'), {}).get('timeout_s', 1800),
                 on_line=source_line if native_bound else capture.line)
             if native_bound:
                 self._sync_native(capture)
@@ -270,7 +318,11 @@ class ContinuationCapture:
                     self.results.finish_draft(command_id)
             except Exception:
                 logging.getLogger(__name__).warning('Continuation result not retained')
-            capture.stop_upload()
-            capture.bridge.close()
-            with self._lock:
-                self._active_commands.discard(command_id)
+            try:
+                capture.stop_upload()
+                capture.bridge.close()
+            finally:
+                with self._lock:
+                    self._active_commands.discard(command_id)
+                if capacity_lease is not None:
+                    capacity_lease.release()
