@@ -938,7 +938,8 @@ class SessionService:
     def session_events(self, session_id: str,
                        limit: int = DEFAULT_QUERY_LIMIT, after_cursor: int = 0,
                        at_sequence: int | None = None, include_source: bool = True,
-                       before_cursor: int | None = None, tail: bool = False) -> dict:
+                       before_cursor: int | None = None, tail: bool = False,
+                       actor: str = '') -> dict:
         """Page by stable Hub ingestion order, independent of source sequences."""
         limit = _bounded_limit(limit)
         try:
@@ -961,8 +962,14 @@ class SessionService:
         reverse_page = tail or before_cursor is not None
         has_more = len(rows) > limit
         page_rows = rows[-limit:] if reverse_page else rows[:limit]
+        from hub.application.session_history_service import SessionHistoryService
+        history = SessionHistoryService(self.session_repo, self.transcript_repo, self.supervisor).request(
+            session_id, page_rows, actor)
         events = [{**self._public_event_row(row), 'cursor': str(row['cursor'])}
                   for row in page_rows]
+        for event, row in zip(events, page_rows):
+            if row.get('content_state') == 'on_node':
+                event['content_state'] = 'on_node'
         if events:
             next_cursor = events[-1]['cursor']
             page_before_cursor = events[0]['cursor']
@@ -977,7 +984,7 @@ class SessionService:
             page_before_cursor = next_cursor
         return {'events': events, 'after_cursor': str(after_cursor),
                 'next_cursor': next_cursor, 'before_cursor': page_before_cursor,
-                'has_more': has_more}
+                'has_more': has_more, **({'history': history} if history else {})}
 
     def policy_signals(self, session_id: str) -> dict:
         """Return the bounded policy-signal index for one session."""
@@ -997,7 +1004,7 @@ class SessionService:
                 "severity": str(r.get("severity") or "")[:64],
                 "reason": str(r.get("reason") or "")[:200],
             })
-        return {"signals": bounded}
+        return {"signals": bounded, "scope": "latest", "limit": 1000}
 
 
 __all__ = [

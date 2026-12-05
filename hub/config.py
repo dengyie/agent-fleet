@@ -145,6 +145,8 @@ class FleetConfig:
     # their audit, execution windows, transcript audit and policy signals.
     history_retention_days: float = 90.0
     extra: dict[str, Any] = field(default_factory=dict, repr=False)
+    # Diagnostic encrypted duplicate; normal operator transcripts are separate.
+    session_raw_capture_enabled: bool = False
 
     @classmethod
     def from_root(
@@ -169,6 +171,7 @@ class FleetConfig:
         session_search_db: Path | None = None,
         session_encryption_raw: bytes | None = None,
         session_encryption_key_src: Mapping[str, Any] | None = None,
+        session_raw_capture_enabled: bool = False,
         supervisor_enabled: bool = False,
         supervisor_credentials: Mapping[str, str] | None = None,
         supervisor_signing_raw: bytes | None = None,
@@ -371,6 +374,7 @@ class FleetConfig:
             if session_search_enabled else None,
             session_encryption_raw=session_encryption_raw,
             session_encryption_key_src=session_encryption_key_src,
+            session_raw_capture_enabled=bool(session_raw_capture_enabled),
             supervisor_enabled=bool(supervisor_enabled),
             supervisor_credentials=supervisor_credentials,
             supervisor_signing_raw=supervisor_signing_raw,

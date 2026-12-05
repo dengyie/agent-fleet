@@ -151,16 +151,18 @@ def test_lease_task_query_uses_machine_index_without_sort(task_db):
 
 
 def test_transcript_retention_indexes(transcript_db):
+    from hub.infrastructure.transcript_retention import TIMESTAMP, INDEX_NAME
     conn = sqlite3.connect(transcript_db)
     _assert_uses(conn, "SELECT id FROM audit WHERE ts<? LIMIT ?", ("x", 5),
                  "idx_transcript_audit_ts", "audit")
     _assert_uses(conn, "SELECT rowid FROM policy_signals WHERE emitted_at<? LIMIT ?", ("x", 5),
                  "idx_policy_emitted", "policy_signals")
-    plan = _plan(conn, "SELECT session_id FROM redacted_events GROUP BY session_id "
-                       "HAVING MAX(julianday(upper(emitted_at)))<?", (1,))
-    # A GROUP BY over every session is a full pass by nature; it must read the
-    # narrow covering index, never the redacted_json table rows.
-    assert "COVERING INDEX idx_redacted_session_emitted" in plan, plan
+    _assert_uses(conn, f'SELECT 1 FROM redacted_events WHERE session_id=? '
+                      f'AND ({TIMESTAMP}) IS NULL LIMIT 1', ('s',), INDEX_NAME, 'redacted_events')
+    _assert_uses(conn, f'SELECT 1 FROM redacted_events WHERE session_id=? '
+                      f'AND ({TIMESTAMP})>=? LIMIT 1', ('s', 1), INDEX_NAME, 'redacted_events')
+    _assert_uses(conn, 'DELETE FROM delivery_receipts WHERE session_id=? AND event_id=?',
+                 ('s', 'e'), 'idx_delivery_receipts_event', 'delivery_receipts')
     conn.close()
 
 

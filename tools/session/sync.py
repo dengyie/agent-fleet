@@ -219,7 +219,9 @@ class NativeArchiveSync:
                 # and acknowledged. Large files continue next pass; pending
                 # uploads and partial lines are never marked complete.
                 checkpoint = self.cfg.cache_dir / 'conversations' / (session_prefix(self.cfg.machine) + identity + '.cursor')
-                if json.loads(checkpoint.read_text())['offset'] == stat.st_size:
+                from tools.session.native_history_index import pending as history_index_pending
+                record = checkpoint.with_suffix('.json')
+                if json.loads(checkpoint.read_text())['offset'] == stat.st_size and not history_index_pending(record):
                     self.completed[(family, path)] = fingerprint
                     self.completed.move_to_end((family, path))
                     if len(self.completed) > 4096:
@@ -416,6 +418,12 @@ def sync_file(cfg, family, path, send=post, *, desktop_group=None):
     checkpoint = capture.root / (capture.session_id + '.cursor')
     reader = tailer(str(path), checkpoint_path=str(checkpoint), max_line_bytes=MAX_LINE_BYTES)
     try:
+        from tools.session.native_history import register_source, references
+        try:
+            history_source = register_source(capture, family, path)
+        except (OSError, ValueError):
+            history_source = None
+            log.warning('Native history registration deferred: code=source_unavailable')
         if family == 'zcode':
             capture.bridge.ingest_one({'kind':'session_metadata', 'payload':{'desktop_bridge':bool(desktop_group)}})
         start = reader.offset
@@ -432,8 +440,13 @@ def sync_file(cfg, family, path, send=post, *, desktop_group=None):
         # 逐行推进 checkpoint：配额/写入失败在中途抛出时，已入 spool 的前缀
         # 已落盘为 checkpoint，下次从失败行续传，不会以新 sequence 重复上送。
         reader.offset = start
-        for row, row_end in entries:
-            capture.line(json.dumps(row, ensure_ascii=False), strict=True)
+        for (row, row_end), (row_start, row_length) in zip(entries, reader.entry_ranges):
+            capture.bridge.native_history_refs = (references(row, family, history_source, row_start, row_length)
+                                                  if history_source else {})
+            try:
+                capture.line(json.dumps(row, ensure_ascii=False), strict=True)
+            finally:
+                capture.bridge.native_history_refs = {}
             reader.offset = row_end
             reader.checkpoint_to(str(checkpoint))
         # 尾部被跳过的空行/坏行也一并确认
@@ -447,6 +460,13 @@ def sync_file(cfg, family, path, send=post, *, desktop_group=None):
         if (capture.bridge.uploader.last_error
                 or status['ack_sequence'] < status['next_sequence'] - 1):
             raise RuntimeError("conversation_upload_pending")
+        try:
+            from tools.session.native_history_index import backfill
+            backfill(capture, family, path, history_source, send)
+        except (OSError, ValueError, sqlite3.Error):
+            # Optional legacy indexing never prevents current-turn uploads or
+            # advances their source/ack checkpoints.
+            log.warning('Native history indexing deferred: code=index_unavailable')
         return len(entries)
     finally:
         capture.bridge.close()

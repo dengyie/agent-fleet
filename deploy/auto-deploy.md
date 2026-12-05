@@ -16,7 +16,26 @@
 
 ## 宿主一次性配置
 
-宿主需要 Python 3.10+、systemd、Docker 和 Nginx；容器继续使用已验证的 canonical launcher。以 `auto-deploy.example.json` 为字段模板，在宿主创建 root:root、0600 的 `/etc/agent-fleet-deploy.json`；填写**当前环境已核实**的路径和容器用户，不能直接执行示例路径。`databases` 列出需要完整 SQLite 回滚快照的持久库；`rollback_compatible_databases` 列出不做大体积快照、但经过旧版可读性验证的向后兼容库。两组路径都必须完整、唯一、位于 LIVE 内且可读，否则会在维护前拒绝发布；已存在的标准领域库遗漏任一策略也会拒绝。当前配置把 `state/muse/muse.db` 纳入完整快照，把约 14 GB 的 `var/sessions/transcripts` 单独登记为向后兼容库；候选版本的 transcript 存储实现、SQLite helper 和装配依赖必须与当前版本逐字节相同，否则会在维护前报 `unsnapshotted_database_code_changed`。需要改动这些文件时必须先将 transcript 移入完整快照清单并准备容量与时间预算；不能通过声明兼容绕过。失败回滚会保留其 schema/data，并要求旧版本 Hub 健康探测通过。改变这一策略或引入破坏性迁移前，必须先提供可承受其容量和停机窗口的 transcript 快照方案。已有宿主配置需单独核对并更新，应用发布不会改写 receiver 的 root 配置。
+宿主需要 Python 3.10+、systemd、Docker 和 Nginx；容器继续使用已验证的 canonical launcher。以 `auto-deploy.example.json` 为字段模板，在宿主创建 root:root、0600 的 `/etc/agent-fleet-deploy.json`；填写**当前环境已核实**的路径和容器用户，不能直接执行示例路径。`databases` 列出需要完整 SQLite 回滚快照的持久库；`rollback_compatible_databases` 列出不做大体积快照、但经过旧版可读性验证的向后兼容库。两组路径都必须完整、唯一、位于 LIVE 内且可读，否则会在维护前拒绝发布；已存在的标准领域库遗漏任一策略也会拒绝。当前生产配置已把 `state/muse/muse.db` 和约 18 GB 的 `var/sessions/transcripts` 一并纳入完整快照；候选版本的 transcript 存储实现、SQLite helper 和装配依赖随同数据库备份校验。此前兼容列表策略只适用于迁移准备阶段，不能再作为跳过 transcript 回滚快照的默认值。完整快照会增加停机窗口和临时磁盘需求，必须先用与生产同尺寸的副本测量并保留云端恢复证据。已有宿主配置需单独核对并更新，应用发布不会改写 receiver 的 root 配置。
+
+大库迁移可在同一 root 配置中设置经过实测的有限预算：
+
+| 字段 | 默认 | 有效范围 | 用途 |
+| --- | --- | --- | --- |
+| `snapshot_cache_mib` | 2 MiB | 整数 2..1024 | backup 完成后的完整 integrity/FK 校验缓存，每个库校验后关闭连接 |
+| `deployment_timeout_seconds` | 600 秒 | 整数 600..3600 | systemd 发布事务运行上限 |
+| `startup_timeout_seconds` | 90 秒 | 整数 90..600 | 冷启动就绪等待，外层容器命令额外保留 45 秒账号校验时间 |
+
+非法值（包括布尔值、浮点、字符串和 null）在宿主操作前以
+`invalid_deployment_resource_budget` 拒绝。默认终止等待仍为 120 秒；使用较长
+启动预算时，systemd 终止等待为启动预算加 240 秒，以留出快照恢复和旧版探活时间。
+Actions deploy job 的外层上限为 80 分钟，覆盖最大 60 分钟事务及有限回滚；不会
+主动延长正常发布，也不会修改 test/package 门禁。完整 `integrity_check` 和
+`foreign_key_check` 始终执行；校验在有限时子进程中运行，事务收到 SIGTERM 时会终止并
+回收校验子进程，再执行原有回滚，避免 SQLite 原生阶段不进入 VM 回调而延误取消。
+预算不代替快照验证。先在隔离快照上测量耗时、内存与
+磁盘，再在既有 deploy lock 下备份并原子更新宿主配置和预装 receiver。应用制品
+不会改写这些 root 文件；不要仅增加超时或缓存就宣称大库迁移已可发布。
 
 把以下四个已审查文件安装到 root:root、0755 目录 `/usr/local/lib/agent-fleet-deploy/`，文件权限 0644：
 

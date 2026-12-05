@@ -30,6 +30,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass
+from dataclasses import field
 
 MAX_LINE_BYTES = 262144  # 256 KiB per line; larger lines are skipped
 READ_LIMIT_BYTES = 4 << 20  # bound for one tail() call (4 MiB)
@@ -56,6 +57,7 @@ class JsonlTailer:
     read_limit_bytes: int = READ_LIMIT_BYTES
     disconnected: bool = False
     last_error: str | None = None
+    entry_ranges: list = field(default_factory=list)
 
     def read(self) -> list:
         """Read and decode complete JSON object lines after ``offset``.
@@ -76,6 +78,7 @@ class JsonlTailer:
         rows that were durably accepted (and resume after a mid-batch
         failure without re-sending the accepted prefix).
         """
+        self.entry_ranges = []
         try:
             size = os.path.getsize(self.path)
         except OSError:
@@ -164,6 +167,7 @@ class JsonlTailer:
                     self.disconnected = True
                     break
 
+                row_start = self.offset
                 self.offset += len(raw)
                 self.disconnected = False
                 try:
@@ -177,6 +181,7 @@ class JsonlTailer:
                 if not isinstance(obj, dict):
                     continue
                 out.append((obj, self.offset))
+                self.entry_ranges.append((row_start, len(raw)))
             return out
         finally:
             try:

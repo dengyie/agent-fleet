@@ -29,7 +29,8 @@ def management(tmp_path):
         ingest_token="observe-only", runner_credentials={"node-1": "runner-only"},
         project_whitelist={"node-1": ["project-1", "project-2"]}, tasks_enabled=True,
         platform_enabled=True, supervisor_enabled=True, session_repositories_enabled=True,
-        session_search_enabled=True, session_encryption_raw=b"s" * 32))
+        session_search_enabled=True, session_encryption_raw=b"s" * 32,
+        session_raw_capture_enabled=True))
     services = app.extensions["fleet"]["services"]
     services["tasks"].observation_repo.read_current = lambda machine: {"reachable": True}
     source, _ = services["tasks"].task_repo.create_task(machine="node-1", agent_type="codex",

@@ -433,13 +433,28 @@ criteria are specified by [Agent observation contract](agent-observability.md).
 
 `POST /api/session-events` and `POST /api/runner-session-events` retain the
 validated redacted event independently of the optional encrypted raw copy.
-When the per-session raw-byte budget is full, a valid redacted event is still
+The Hub defaults to `AGENT_FLEET_SESSION_RAW_CAPTURE_ENABLED=0`: ordinary
+operator events, reasoning/tool display records, ingestion cursors and control
+receipts are persisted, without an additional encrypted copy of each event.
+The existing feature-gate file/environment/explicit-argument precedence applies.
+Keeping the encryption key configured still permits restricted reads of old raw
+rows; turning off new raw writes does not remove or decrypt old data implicitly.
+Set the switch to `1` only when the additional diagnostic copy is needed.
+
+When either the per-session raw-byte budget or the default **128 MiB total raw
+payload budget for the entire database** is full, a valid redacted event is still
 durable and participates in the contiguous `accepted_through` acknowledgement;
 the raw copy is omitted with the bounded ingest reason `raw_quota_exceeded`.
 The public batch response does not expose that internal raw-storage detail.
 Retries use the existing session/stream/sequence receipts and do not create a
 second redacted event. A genuine missing sequence still prevents acknowledgement
 from advancing past that gap.
+
+Both quotas are checked under the same SQLite write transaction; concurrent
+writers in different sessions cannot multiply the database budget. Existing
+over-budget raw rows expire through retention; admission does not delete them.
+New persisted JSON uses compact UTF-8, preserving the existing decoded DTO and
+event identity. Existing escaped JSON remains readable and deduplicates normally.
 
 Encrypted raw rows normally retain for 14 days. If transcript-volume free space
 falls below 4 GiB or reusable SQLite pages fall below 512 MiB, the existing
@@ -530,6 +545,207 @@ Example response:
 The native chat client requests the same endpoint with `include_source=0`; its
 message timeline still includes every retained, allowlisted user-visible text,
 tool, and lifecycle event, without fetching the separate source archive.
+
+## Bounded diagnostic windows
+
+`GET /api/sessions/<id>/policy-signals` returns at most the newest 1,000
+signals, with `scope: "latest"` and `limit: 1000` alongside `signals`.
+The selected window is ordered chronologically; equal timestamps retain
+insertion order. This is a recent diagnostic view, not a full-history export.
+Existing operator/account authorization and bounded error responses apply.
+
+Repository audit reads also select at most the newest 1,000 rows before
+ordering the result by increasing audit ID. Both repository readers accept
+an integer-only `limit` in 1..1000 and reject invalid limits before opening
+the database. These read limits do not delete stored audit or policy rows.
+
+## Indexed transcript initialization and retention
+
+Transcript schema 2 retains its existing event and receipt identity. Warm
+initialization verifies an already installed stream-identity index using
+schema metadata instead of grouping all historical rows again. A missing
+legacy index still requires the original one-time duplicate check; existing
+conflicting legacy data remains readable and is not silently deduplicated.
+Unknown declared transcript versions fail before schema initialization rather
+than being overwritten with the current version.
+
+Two additive indexes serve different queries:
+
+- `idx_delivery_receipts_event(session_id,event_id)` supports parent deletion
+  without scanning unrelated delivery aliases from the same session.
+- `idx_redacted_retention_time` indexes session identity and the normalized
+  explicit timestamp. Relative/unknown dates are indexed as NULL.
+
+Each index is installed in a transaction and an unexpected named definition
+is rejected. Previous writers maintain these indexes through ordinary SQLite
+writes. The first installation scans existing rows and requires its normal
+index/temp space; metadata-only warm startup does not make this initial build
+free. No content table or timestamp column is copied or rewritten.
+
+Whole-session retention now seeks at most 64 sessions per transaction, using
+indexed checks for unknown timestamps and activity at/after the cutoff. One
+unknown timestamp protects the entire session. Only fully expired sessions
+without native-cache identities qualify. A transaction deletes at most the
+configured parent-event batch (capped at 1,000), including matching raw copies
+and existing FK cascades. Sessions are checked again in every transaction, so
+new activity between batches prevents further deletion. Invalid batch values
+(non-integer, boolean, zero or negative) fail before any retention database job.
+
+The existing bounded sweep coordinator advances its in-memory session boundary
+only after commit, including when a page contains only active sessions. The
+scan wraps at the end; a restart begins another sweep. This boundary is a
+scheduling hint, not a saved eligibility decision. Rollback never advances it.
+Recovery snapshots and receiver deployment guards remain required; neither
+index installation nor retention runs a physical VACUUM.
+
+The native chat reader retains an explicitly requested before-cursor page when
+the endpoint returns `503 native_history_pending`. Its existing read backoff
+retries that same cursor; it advances the older boundary only after a successful
+page. Existing messages stay visible during recovery, and these read retries
+never resend user messages or control commands. Other errors retain their
+existing explicit-retry behavior.
+
+## Storage inspection and node-history boundary
+
+The read-only operator command requires an existing database:
+
+```sh
+python3 -m tools.session.transcript_storage --db /path/to/transcripts --sample-rows 500 --timeout 15
+```
+
+It reports physical/logical file bytes, WAL/SHM bytes, reusable SQLite pages,
+raw-payload counters and a distributed rowid sample grouped by allowlisted event
+kind. The sample is capped at 1,000 records, 64 KiB per record and 4 MiB total.
+`sample.complete` means the sampling pass completed, not that the whole database
+was scanned. Clipped samples are lower bounds. `reencoded_original_bytes` and
+`utf8_compact_bytes` compare only successfully decoded sample records; they are
+not a guaranteed whole-database saving. No transcript content, session/event IDs,
+credentials or paths are returned. Missing/unsupported/corrupt storage returns
+`storage_report_unavailable`; the process deadline returns `storage_report_timeout`.
+The command does not initialize, migrate, checkpoint or modify the database.
+
+Expired whole-session cleanup also deletes its exact matching raw rows in the
+same transaction, including raw byte-counter updates. It does not purge raw
+copies belonging to retained sessions. Existing orphan metadata from earlier
+maintenance is not automatically repaired by startup.
+
+An operator can repair historical orphan **ordering/receipt indexes only** with
+an existing, separate, standalone SQLite snapshot:
+
+```sh
+python3 -m tools.session.transcript_repair --db /path/to/transcripts \
+  --backup /path/to/frozen-snapshot --state /private/repair-progress.json --apply --budget 30
+```
+
+Use the existing deployment lock and an external process timeout when operating
+on production. Each short transaction scans at most 2,000 indexed rows (default
+1,000). A row is removed only if its exact cursor/receipt exists in the snapshot
+and its parent is still absent in the live database. The tool never deletes
+event bodies, raw rows, sessions or the cursor high-water mark. It rejects
+replaced snapshots, snapshots with nonempty WAL/journal files, incompatible
+schemas, and mismatched progress. Both databases must have supported schema
+markers, exact child columns/keys and the expected parent foreign keys. Triggers
+on either repair target or other tables referencing those targets are rejected,
+including case variants of SQLite table names. Every batch checks the schema
+version under the write lock; a concurrent migration stops further deletion.
+Repeat with the same state until `complete`.
+Writer contention yields an incomplete, resumable result. After a process or
+state-file failure, replay is safe; aggregate counts cover persisted progress
+and may omit the last committed batch if its state write failed. Keep the
+snapshot until the repair and recovery checks are complete. Freed pages are
+reused by SQLite; this command does not shrink the physical file or run VACUUM.
+
+Native JSONL history now uses a **recent payload cache on the Hub**. Codex,
+Claude Code, Pi and ZCode CLI can attach a private, versioned source locator to
+an event after re-projecting the exact native row through the existing bridge
+and redactor. Only an identical `(kind, payload)` digest qualifies. The node
+must have its supervisor signing key and credential configured. File paths stay
+in the node's existing private recovery record; references never appear in a
+public event DTO. SQLite/desktop sources (including AGY and Hermes), stateful
+projections that cannot be reproduced exactly, and unmatched legacy records
+keep their payloads. This release does not claim to make every provider's
+history recoverable from a file locator.
+
+A new `native_cache_schema=1` migration atomically creates the cache index,
+per-session/global byte counters, their triggers and bounded query indexes.
+Unknown, incomplete or incompatible layouts fail closed. It does not scan or
+rewrite old content at startup. A node can separately backfill legacy locators:
+it builds a resumable text-free local index, queries at most 64 Hub ingestion
+rows per request, and binds only exact payload matches. Matching content is a
+recovery proof, **never a deduplication key**: every original event ID, sequence,
+delivery alias and Hub cursor remains separate and unchanged. The temporary
+index is limited to 64 MiB per file and a 128 MiB node admission budget; failures
+leave the original Hub content intact. Capture checkpoints and ACKs do not rewind.
+
+The maintenance target is 7 days of cached payloads, up to 500 recoverable events
+or 8 MiB per session, and 2 GiB across recoverable payloads. Oldest original Hub
+cursors are evicted first under byte/count pressure. Each transaction changes at
+most 200 payloads. The background sweep runs only with a configured signing
+channel. These are payload-cache targets, not a bound on the whole SQLite file:
+legacy/unrecoverable content, lightweight identities, counters and indexes are
+outside this budget, and maintenance catches up in bounded batches. A fetched
+page stays pinned for 5 minutes, including when the usual budget is exceeded.
+Eviction removes the optional raw copy in the same transaction and keeps all
+sequence/ACK/cursor rows. Ordinary whole-session retention preserves sessions
+with node-backed identities. Missing handoff evidence returns unavailable rather
+than generating an incomplete continuation prompt.
+
+The public API remains `GET /api/sessions/<id>/events` with the existing `tail`,
+`before_cursor`, `after_cursor`, `limit`, and `include_source` parameters. A
+fully cached or restored page returns the same HTTP 200 DTO and original Hub
+cursors. A cold page queues one fixed signed `read_native_history` operation,
+coalesced durably by operator/session/page within a 5-minute window. Requests
+contain at most 16 private references and expire within 120 seconds; the node
+reads at most 16 MiB and reports at most 256 KiB. It does not adopt a process,
+execute a CLI, call a model, change a source, or change control precedence.
+
+While awaiting the node, the HTTP response is deliberately an error rather than
+a successful page containing missing text:
+
+```http
+GET /api/sessions/runner_example/events?before_cursor=800&limit=50
+HTTP/1.1 503 Service Unavailable
+Retry-After: 2
+```
+
+```json
+{"ok":false,"error":"native_history_pending","detail":"会话正文暂未就绪，请重试当前页","request_id":"opaque"}
+```
+
+Retry the **identical page** and retain its current cursor until HTTP 200. No
+second public lookup API or native pagination identity is introduced. A missing
+file reports `native_source_missing`; a changed byte range or incompatible
+projection reports `native_source_changed`; unsupported registration reports
+`native_history_unsupported`. An expired read reports `native_history_timeout`
+(the server cannot distinguish a powered-off node from an unreachable network).
+A node/read-store failure reports `native_history_unavailable`; bounded read
+exhaustion reports `native_history_budget`. These return HTTP 503, never an empty
+HTTP 200 history. A terminal failed page can retry in the next coalescing window.
+Every public retry rechecks existing operator/account authorization. Node,
+runner and ingest credentials cannot read this endpoint.
+
+Two internal machine endpoints complete the existing transport:
+
+- `POST /api/supervisor/native-history/report` accepts `{command_id, items}`
+  using the owning supervisor credential. The command must be dispatched,
+  unexpired and bound to that machine/session; its exact event set must match.
+  Each `{event_id, kind, payload}` must match the retained digest, or a fixed
+  `{event_id, error}` records unavailability. An entire page commits atomically;
+  response-loss replay restores the same rows, never creates events. Success is
+  `{ok:true, restored:4}`. Content mismatch is bounded 409; malformed reports are
+  400; SQLite failure is 503.
+- `POST /api/runner-native-history/index` accepts
+  `{session_id, after_cursor:0, matches:[]}` from the owning runner. It returns
+  `{items:[{event_id,payload_hash}], next_cursor:"64", has_more:true}`. Submit up
+  to 64 `{event_id,ref}` bindings as `matches` with the next request. Empty/sparse
+  pages still advance the original Hub scan cursor; no text is returned.
+
+Neither endpoint accepts a local path or command to execute. Native files and
+spool checkpoints remain the node's responsibility. SQLite deletions and payload
+replacement create reusable pages; physical compaction requires its own verified
+backup and maintenance procedure. MangoDrive remains optional independent backup,
+not a full-history mirror required for each cache eviction. See the
+[storage plan](superpowers/plans/2026-12-04-transcript-thin-cache.md).
 
 ## Session directory
 

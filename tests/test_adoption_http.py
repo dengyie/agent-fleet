@@ -86,7 +86,8 @@ def supervisor_headers():
 
 def build_app(tmp_path, *, adoption_enabled=True,
               append_user_turn_enabled=False,
-              apply_local_profile_enabled=False):
+              apply_local_profile_enabled=False,
+              raw_capture_enabled=False):
     hub = HubStores(tmp_path / "state")
     cfg = hub.config(
         tmp_path,
@@ -99,6 +100,7 @@ def build_app(tmp_path, *, adoption_enabled=True,
         supervisor_signing_raw=b"\x01" * 32,
         session_repositories_enabled=True,
         session_encryption_raw=b"\x02" * 32,
+        session_raw_capture_enabled=raw_capture_enabled,
         adoption_repositories_enabled=adoption_enabled,
         append_user_turn_enabled=append_user_turn_enabled,
         apply_local_profile_enabled=apply_local_profile_enabled,

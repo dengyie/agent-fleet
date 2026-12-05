@@ -115,6 +115,62 @@ def test_ack_gap_does_not_sort_entire_future_history(tmp_path, monkeypatch):
     assert repo.contiguous_sequence('s', 0) == 0
 
 
+@pytest.mark.parametrize('kind', ['policy', 'audit'])
+def test_latest_diagnostic_windows_have_bounded_sqlite_work(tmp_path, monkeypatch, kind):
+    repo = TranscriptRepository(tmp_path / 'diagnostics.db')
+    repo.init()
+    with sqlite3.connect(repo.db_path) as conn:
+        if kind == 'policy':
+            conn.executemany(
+                'INSERT INTO policy_signals(session_id,emitted_at,severity,reason) '
+                "VALUES('s','2026-01-01','warning',?)",
+                ((str(i),) for i in range(30000)))
+        else:
+            conn.executemany(
+                'INSERT INTO audit(ts,actor,action,target,detail) '
+                "VALUES('2026-01-01','operator',?,'s',NULL)",
+                ((str(i),) for i in range(30000)))
+    _work_budget(monkeypatch, repo)
+    rows = repo.read_policy_signals('s') if kind == 'policy' else repo.read_audit()
+    field = 'reason' if kind == 'policy' else 'action'
+    assert len(rows) == 1000
+    assert rows[0][field] == '29000'
+    assert rows[-1][field] == '29999'
+    with sqlite3.connect(repo.db_path) as conn:
+        table = 'policy_signals' if kind == 'policy' else 'audit'
+        assert conn.execute(f'SELECT count(*) FROM {table}').fetchone()[0] == 30000
+        assert conn.execute('PRAGMA quick_check').fetchone()[0] == 'ok'
+        assert conn.execute('PRAGMA foreign_key_check').fetchall() == []
+
+
+@pytest.mark.parametrize('session_id,expected', [('sparse', ['one']), ('absent', [])])
+def test_policy_window_does_not_scan_other_sessions(tmp_path, monkeypatch, session_id, expected):
+    repo = TranscriptRepository(tmp_path / 'policy-sessions.db')
+    repo.init()
+    with sqlite3.connect(repo.db_path) as conn:
+        conn.executemany(
+            'INSERT INTO policy_signals(session_id,emitted_at,severity,reason) '
+            "VALUES('dense','2026-01-03','warning',?)",
+            ((str(i),) for i in range(30000)))
+        conn.execute(
+            'INSERT INTO policy_signals(session_id,emitted_at,severity,reason) '
+            "VALUES('sparse','2026-01-01','warning','one')")
+    _work_budget(monkeypatch, repo)
+    assert [row['reason'] for row in repo.read_policy_signals(session_id)] == expected
+
+
+@pytest.mark.parametrize('limit', [None, True, False, 0, -1, 1001, '10', 1.0, 1 << 64])
+def test_diagnostic_limits_are_validated_before_opening_database(tmp_path, monkeypatch, limit):
+    from hub.domain.session_ports import TranscriptError
+    repo = TranscriptRepository(tmp_path / 'absent.db')
+    monkeypatch.setattr(repo, '_connect', lambda: pytest.fail('invalid limit opened database'))
+    for read in (lambda: repo.read_policy_signals('s', limit=limit),
+                 lambda: repo.read_audit(limit=limit)):
+        with pytest.raises(TranscriptError) as raised:
+            read()
+        assert raised.value.code == 'invalid_query_limit'
+
+
 def test_upload_cursor_reads_do_not_scan_machine_quota(tmp_path, monkeypatch):
     spool = LocalSpool(tmp_path / 'spool', 'm', 'sess_perf_1', key=b'x' * 32)
     try:
@@ -443,10 +499,11 @@ def test_repeated_acp_peers_release_pending_requests_threads_and_processes():
 def test_default_raw_quota_adopts_live_headroom_without_becoming_unbounded(tmp_path, monkeypatch):
     # Model an already-accounted long history through the counter accessor;
     # encryption, transaction, event persistence and raw quota remain real.
-    repo = TranscriptRepository(tmp_path / 'raw-budget.db', key=b'x' * 32)
+    repo = TranscriptRepository(tmp_path / 'raw-budget.db', key=b'x' * 32,
+                                max_total_raw_bytes=512 * 1024 * 1024)
     repo.init()
     used = [256 * 1024 * 1024 + 1]
-    monkeypatch.setattr(repo, '_raw_store_bytes', lambda conn, session_id: used[0])
+    monkeypatch.setattr(repo, '_raw_store_bytes', lambda conn, session_id=None: used[0])
     first = repo.ingest(_event(1))
     assert first.status == 'accepted' and first.raw_written
     with sqlite3.connect(repo.db_path) as conn:

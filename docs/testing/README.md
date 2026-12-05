@@ -1,5 +1,84 @@
 # 全流程测试与质量门禁
 
+## Transcript 数据库深度审查与性能回归
+
+契约：[索引与保留](../native-session-api.md#indexed-transcript-initialization-and-retention)；
+[审查计划与测量](../superpowers/plans/2026-12-05-transcript-database-review.md)。
+
+```sh
+python3 -m pytest -q tests/test_transcript_database_performance.py tests/test_transcript_repository.py \
+  tests/test_native_delivery_receipts.py tests/test_transcript_index_repair.py tests/test_native_history_cache.py \
+  tests/test_transcript_storage_policy.py tests/test_transcript_storage_report.py tests/test_transcript_retention_job.py \
+  tests/test_review_store_retention.py tests/test_data_retention_indexes.py tests/test_workflow_retention.py \
+  tests/test_performance_bounds.py tests/test_session_query_api.py tests/test_application_boundaries.py
+python3 tests/transcript_database_probe.py --events 30000
+```
+
+使用真实 SQLite 和 50,000 指令预算验证热启动、正文/回执级联删除及小批历史清理，
+覆盖无效/相对时间戳、时区与边界、批间新写入、回滚后重试、活跃会话前缀与扫描回绕，
+以及索引原子升级、旧 writer、错误索引/未知数据库版本拒绝。诊断窗口复用已有后端
+候选实现，验证最多读取最新 1,000 条、稀疏会话、鉴权与错误脱敏。新专项进入 Windows
+和 macOS CI。独立 probe 只创建合成临时库，报告 SQLite 指令量和索引大小；不连接生产、
+不运行 Agent，不把本机测量当成生产容量或延迟承诺。
+
+上线兼容性还需运行真实 Chromium/HTTP 用例（`FLEET_PLAYWRIGHT_MODULE` 指向已安装的
+Playwright）：
+
+```sh
+FLEET_PLAYWRIGHT_MODULE=/path/to/playwright python3 -m pytest -q tests/test_native_chat_frontend.py \
+  -k 'history-pending-retry or history-pagination or agf-history-recovery or agf-live-recovery or agf-window-recovery'
+```
+
+`history-pending-retry` 先复现冷页 503 后原翻页请求丢失，再验证连续两次 pending
+自动重试同一 before cursor、继续下一页、桌面/手机无重复消息及零控制/消息写入。
+
+## Transcript 重复存储与容量诊断
+
+大库发布预算与回滚回归：
+
+```sh
+python3 -m pytest -q tests/test_auto_deploy.py tests/test_release_layout.py
+```
+
+用例执行真实 SQLite backup 并核对完整 integrity/FK 校验，拒绝损坏索引和外键
+孤儿；验证 root 配置有限预算、非法值在宿主动作前拒绝、systemd 运行/终止等待和
+容器内外启动预算。真实进程测试覆盖校验子进程在原生阻塞阶段收到父进程取消后被
+终止、回收；事务测试验证超时和中断后恢复原发布与原数据。生产前仍需隔离全库快照
+及迁移演练，合成小库不能代替容量验证。
+
+契约：[会话存储](../native-session-api.md#storage-inspection-and-node-history-boundary)；
+节点缓存设计：[存储精简计划](../superpowers/plans/2026-12-04-transcript-thin-cache.md)。
+
+```sh
+python3 -m pytest -q tests/test_transcript_storage_policy.py tests/test_transcript_storage_report.py \
+  tests/test_transcript_repository.py tests/test_transcript_retention_job.py tests/test_data_retention_indexes.py \
+  tests/test_transcript_index_repair.py
+python3 -m tools.session.transcript_storage --db /path/to/transcripts --sample-rows 500 --timeout 15
+```
+
+专项使用真实 SQLite 验证 Hub 默认关闭额外 raw 写入、显式开启/关闭与旧数据受限读取、
+跨会话并发共享额度、raw 统计失败不阻断公开事件、UTF-8/旧转义 JSON/孤立 surrogate
+兼容、过期会话与 raw 同事务清理以及失败回滚。诊断覆盖旧库、缺失/损坏库、采样和
+字节上限、内容脱敏与进程级超时；不自动迁移或整理输入数据库。
+索引修复专项覆盖真实孤儿行、独立快照逐行证明、批次中断续跑、锁竞争、事务回滚、
+进度写入失败、快照变更/WAL 拒绝、正文恢复后保留，以及节点缓存和原始游标不变。
+未知版本、缺失外键、额外删除触发器/依赖表（含表名大小写变体）和批次间 schema
+变化均须在危险删除前拒绝；数据库异常注入验证已执行删除仍能事务回滚。
+这是显式运维命令；测试通过不会触发生产删除或自动 VACUUM。
+新增节点取回与旧记录回填专项：
+
+```sh
+python3 -m pytest -q tests/test_native_history_cache.py tests/test_review_node_sync.py \
+  tests/test_supervisor_control.py tests/test_native_delivery_receipts.py \
+  tests/test_handoff.py tests/test_handoff_routes.py
+```
+
+使用真实 JSONL、Flask、SQLite、签名命令和本地节点读取器，覆盖正文淘汰/原游标恢复、
+并发页面合并、HTTP 回执丢失、源丢失/变化、秘密脱敏、凭据隔离、控制优先级、
+存量引用回填不重传、迁移损坏拒绝、缓存额度和取回页短时保护。Windows/macOS CI
+都运行本模块；Hub POSIX 命令库测试在 Windows 跳过，签名节点文件读取在两平台执行。
+不运行真实 Agent、OAuth 或模型。这些结果不能代替线上备份、恢复和节点升级验收。
+
 ## 性能与内存基线
 
 基线命令、查询计划观察和后续阈值记录在

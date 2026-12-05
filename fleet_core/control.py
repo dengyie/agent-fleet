@@ -50,6 +50,7 @@ CONTROL_ACTIONS = frozenset({
     "configure_model",
     "answer_native_request",
     "manage_provider_account",
+    "read_native_history",
 })
 
 #: Operator source-control tokens that require a bounded signed payload.
@@ -59,6 +60,7 @@ PAYLOAD_ACTIONS = frozenset({
     "configure_model",
     "answer_native_request",
     "manage_provider_account",
+    "read_native_history",
 })
 
 _MAX_TURN_TEXT = 2000
@@ -314,6 +316,9 @@ def validated_control_payload(action: str, payload: Any) -> dict:
     if not isinstance(payload, Mapping):
         raise ValueError("invalid_payload")
     keys = set(payload)
+    if action == 'read_native_history':
+        from fleet_core.session.native_history import read_payload
+        return read_payload(payload)
     if action == 'manage_provider_account':
         from fleet_core.provider_accounts import control_payload
         return control_payload(payload)

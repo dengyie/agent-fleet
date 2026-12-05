@@ -4,7 +4,10 @@ import json
 import signal
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tarfile
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -91,6 +94,21 @@ def test_receiver_outer_timeout_allows_startup_and_account_checks(tmp_path):
     data, timeout = observed[0]
     assert data['startup_timeout'] == 90
     assert timeout >= data['startup_timeout'] + 35
+
+
+def test_receiver_configured_startup_budget_reaches_container_and_outer_timeout(tmp_path):
+    credentials = tmp_path / 'credentials.json'
+    credentials.write_text('{}')
+    credentials.chmod(0o600)
+    hooks = HostHooks.__new__(HostHooks)
+    hooks.config = {'container_live': str(tmp_path), 'port': 8790,
+                    'public_origin': 'https://example.test', 'account_credentials': str(credentials),
+                    'container': 'fixture', 'container_user': 'fixture', 'startup_timeout_seconds': 600}
+    observed = []
+    hooks.run = lambda argv, *, input, timeout: observed.append((json.loads(input), timeout))
+    hooks.verify(NEW)
+    assert observed[0][0]['startup_timeout'] == 600
+    assert observed[0][1] == 645
 
 
 class Hooks:
@@ -215,6 +233,189 @@ def test_deployment_preserves_live_inode_runtime_and_creates_consistent_backup(d
     hooks.calls.clear()
     assert manager.apply(stage, NEW, '100')['status'] == 'already_deployed'
     assert 'stop' not in hooks.calls
+
+
+def test_configured_snapshot_cache_applies_to_real_backup_and_keeps_full_checks(deployment, monkeypatch):
+    manager, stage, _ = deployment
+    manager.config['snapshot_cache_mib'] = 64
+    run = subprocess.run
+    observed = []
+
+    def traced_run(argv, **kwargs):
+        observed.append((argv, kwargs))
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr(release.subprocess, 'run', traced_run)
+    result = manager.apply(stage, NEW, '100')
+    assert result['status'] == 'deployed'
+    assert len(observed) == 2
+    for argv, options in observed:
+        assert argv[0] == sys.executable
+        assert argv[-1] == '64'
+        assert 'PRAGMA integrity_check' in argv[2]
+        assert 'PRAGMA foreign_key_check' in argv[2]
+        assert options['timeout'] == 3600
+        assert options['stdout'] == options['stderr'] == subprocess.DEVNULL
+    saved = Path(result['backup']) / 'databases/var/data.db'
+    with sqlite3.connect(saved) as db:
+        assert db.execute('SELECT value FROM records').fetchall() == [('before',)]
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX receiver SIGTERM contract')
+def test_blocked_native_check_is_killed_and_reaped_on_receiver_sigterm(tmp_path):
+    marker = tmp_path / 'child.pid'
+    # Simulate a native SQLite phase that never enters a Python VM callback.
+    # Real processes prove cancellation reaches the parent and reaps its child.
+    script = '''
+import os, pathlib, signal, sys
+from deploy import auto_release as release
+from deploy.auto_deploy_ssh import interrupted
+release.SNAPSHOT_CHECK = 'import os,pathlib,time;pathlib.Path(' + repr(sys.argv[1]) + ').write_text(str(os.getpid()));time.sleep(30)'
+signal.signal(signal.SIGTERM, interrupted)
+try:
+    release.verify_database_backup(pathlib.Path(sys.argv[2]), cache_mib=64)
+except release.DeployError as exc:
+    print(str(exc), flush=True)
+    sys.exit(7)
+'''
+    child_pid = None
+    with subprocess.Popen([sys.executable, '-c', script, str(marker), str(tmp_path / 'snapshot')],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as receiver:
+        try:
+            deadline = time.monotonic() + 5
+            while not marker.exists() and receiver.poll() is None and time.monotonic() < deadline:
+                time.sleep(.02)
+            assert marker.exists(), receiver.communicate(timeout=1)
+            child_pid = int(marker.read_text())
+            receiver.send_signal(signal.SIGTERM)
+            stdout, stderr = receiver.communicate(timeout=3)
+            assert receiver.returncode == 7, stderr
+            assert stdout.strip() == b'deployment_interrupted'
+            import os
+            with pytest.raises(ProcessLookupError):
+                os.kill(child_pid, 0)
+        finally:
+            if receiver.poll() is None:
+                receiver.kill()
+                receiver.wait(timeout=3)
+            if child_pid is not None:
+                import os
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+
+def test_snapshot_check_timeout_rolls_back_before_publication(deployment, monkeypatch):
+    manager, stage, hooks = deployment
+
+    def timeout(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, kwargs['timeout'])
+
+    monkeypatch.setattr(release.subprocess, 'run', timeout)
+    with pytest.raises(release.DeployError, match='rolled_back'):
+        manager.apply(stage, NEW, '100')
+    assert OLD in (manager.live / 'RELEASE_ORIGIN').read_text()
+    assert 'publish:' + NEW not in hooks.calls
+    assert not (manager.state / 'pending.json').exists()
+
+
+@pytest.mark.parametrize('key', ['snapshot_cache_mib', 'deployment_timeout_seconds', 'startup_timeout_seconds'])
+@pytest.mark.parametrize('value', [None, True, '600', 1.5, -1, 0, 999999])
+def test_invalid_receiver_resource_budgets_reject_before_any_host_action(deployment, key, value):
+    manager, _, hooks = deployment
+    manager.config[key] = value
+    with pytest.raises(release.DeployError, match='invalid_deployment_resource_budget'):
+        release.Deployment(manager.config, hooks)
+    assert hooks.calls == []
+
+
+@pytest.mark.parametrize('startup,stop', [(90, 120), (600, 840)])
+def test_receiver_job_uses_root_configured_finite_systemd_budget(tmp_path, monkeypatch, startup, stop):
+    import hashlib
+    body = b'bounded upload'
+    config = tmp_path / 'config.json'
+    config.write_text(json.dumps({'state': str(tmp_path / 'state'), 'deployment_timeout_seconds': 3600,
+                                 'startup_timeout_seconds': startup}))
+    config.chmod(0o600)
+    monkeypatch.setattr(ssh, 'CONFIG', config)
+    # The test file is intentionally not root owned; only simulate that boundary.
+    original_stat = Path.stat
+    monkeypatch.setattr(Path, 'stat', lambda p, **kw: SimpleNamespace(st_uid=0, st_mode=0o600)
+                        if p == config else original_stat(p, **kw))
+    monkeypatch.setattr(ssh.os, 'geteuid', lambda: 0)
+    monkeypatch.setattr(ssh.signal, 'signal', lambda *_: None)
+    monkeypatch.setattr(ssh.signal, 'alarm', lambda *_: None)
+    monkeypatch.setattr(ssh.sys, 'stdin', SimpleNamespace(buffer=io.BytesIO(body)))
+    monkeypatch.setattr(ssh.sys, 'argv', ['receiver', f'check {NEW} 100 {hashlib.sha256(body).hexdigest()} {len(body)}'])
+    observed = []
+    monkeypatch.setattr(ssh.subprocess, 'run', lambda argv, **kw: observed.append(argv) or SimpleNamespace(returncode=0))
+    ssh.main()
+    assert '--property=RuntimeMaxSec=3600' in observed[0]
+    assert f'--property=TimeoutStopSec={stop}' in observed[0]
+
+
+def test_larger_snapshot_cache_still_rejects_foreign_key_errors(deployment):
+    manager, stage, hooks = deployment
+    manager.config['snapshot_cache_mib'] = 64
+    with sqlite3.connect(manager.live / 'var/data.db') as db:
+        db.executescript('CREATE TABLE parent(id INTEGER PRIMARY KEY);'
+                         'CREATE TABLE child(id INTEGER REFERENCES parent(id));'
+                         'INSERT INTO child VALUES(123);')
+        assert db.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
+        assert len(db.execute('PRAGMA foreign_key_check').fetchall()) == 1
+    with pytest.raises(release.DeployError, match='rolled_back'):
+        manager.apply(stage, NEW, '100')
+    assert OLD in (manager.live / 'RELEASE_ORIGIN').read_text()
+    assert 'publish:' + NEW not in hooks.calls
+    assert not (manager.state / 'pending.json').exists()
+
+
+def test_larger_snapshot_cache_still_rejects_real_corrupt_index(tmp_path):
+    live = tmp_path / 'live'
+    live.mkdir()
+    with sqlite3.connect(live / 'data.db') as db:
+        db.executescript('CREATE TABLE records(value TEXT); INSERT INTO records VALUES("row");'
+                         'CREATE INDEX first_index ON records(value);'
+                         'CREATE INDEX second_index ON records(value);'
+                         'PRAGMA writable_schema=ON;'
+                         'UPDATE sqlite_master SET rootpage=(SELECT rootpage FROM sqlite_master '
+                         'WHERE name="first_index") WHERE name="second_index";')
+    with pytest.raises(release.DeployError, match='database_backup_invalid'):
+        release.backup_databases(live, tmp_path / 'saved', ['data.db'], cache_mib=64)
+
+
+@pytest.mark.parametrize('phase', ['backup', 'integrity'])
+def test_native_sqlite_interrupt_can_resume_old_release_before_publication(deployment, monkeypatch, phase):
+    manager, stage, hooks = deployment
+    connect = sqlite3.connect
+    with connect(manager.live / 'var/data.db') as db:
+        db.executemany('INSERT INTO records VALUES(?)', [('retained',)] * 10000)
+    fired = []
+
+    class Interruptible(sqlite3.Connection):
+        def backup(self, target, *, pages=-1, progress=None, **kwargs):
+            def on_copy(*args):
+                progress(*args)
+                if phase == 'backup' and not fired:
+                    fired.append('backup')
+                    ssh.interrupted()
+            return super().backup(target, pages=pages, progress=on_copy, **kwargs)
+
+    monkeypatch.setattr(release.sqlite3, 'connect', lambda *a, **kw: connect(*a, factory=Interruptible, **kw))
+    if phase == 'integrity':
+        def interrupt(*args, **kwargs):
+            fired.append('integrity')
+            ssh.interrupted()
+        monkeypatch.setattr(release.subprocess, 'run', interrupt)
+    with pytest.raises(release.DeployError, match='rolled_back'):
+        manager.apply(stage, NEW, '100')
+    assert fired == [phase]
+    assert OLD in (manager.live / 'RELEASE_ORIGIN').read_text()
+    assert 'publish:' + NEW not in hooks.calls
+    assert not (manager.state / 'pending.json').exists()
+    with connect(manager.live / 'var/data.db') as db:
+        assert db.execute('SELECT count(*) FROM records').fetchone()[0] == 10001
 
 
 def test_check_only_never_stops_or_changes_live(deployment):
