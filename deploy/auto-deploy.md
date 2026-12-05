@@ -26,8 +26,7 @@
 | `deployment_timeout_seconds` | 600 秒 | 整数 600..7200 | systemd 发布事务运行上限；生产大库实测配置为 7200 秒 |
 | `startup_timeout_seconds` | 90 秒 | 整数 90..600 | 冷启动就绪等待，外层容器命令额外保留 45 秒账号校验时间 |
 
-发布前会在维护窗口之外计算 `databases` 中每个文件的当前字节数，并要求接收器所在文件系统至少有
-`sum(database_sizes) + 1 GiB` 可用空间。空间不足时返回 `insufficient_snapshot_disk`，不会创建维护标记、停止容器或开始 SQLite 备份。该门禁只保证快照写入的最低空间，仍需为发布包、临时 SQLite journal 和回滚元数据保留额外余量。
+发布前会在维护窗口之外对 `databases` 中每个 SQLite 库读取 `PRAGMA page_count * PRAGMA page_size`，并把 WAL 中已提交但尚未回写主文件的页面计入逻辑快照大小；因此门禁不会用当前主文件字节数低估快照需求。可用空间取接收器 `state`/快照目标目录所在的文件系统，而不是假定与 LIVE 相同。接收器要求该文件系统至少有 `sum(logical_snapshot_sizes) + 1 GiB` 可用空间。空间不足时返回 `insufficient_snapshot_disk`，不会创建维护标记、停止容器或开始 SQLite 备份；停写后还会再次检查，若空间在维护期间消失则进入既有回滚路径。该门禁只保证快照写入的最低空间，仍需为发布包、临时 SQLite journal 和回滚元数据保留额外余量。
 
 非法值（包括布尔值、浮点、字符串和 null）在宿主操作前以
 `invalid_deployment_resource_budget` 拒绝。默认终止等待仍为 120 秒；使用较长

@@ -254,17 +254,21 @@ def validate_database_inventory(live, snapshot_paths, compatible_paths):
     return fingerprints
 
 
-def validate_snapshot_capacity(live, snapshot_paths, *, reserve_bytes=SNAPSHOT_FREE_RESERVE_BYTES):
+def validate_snapshot_capacity(live, snapshot_paths, *, destination=None,
+                               reserve_bytes=SNAPSHOT_FREE_RESERVE_BYTES):
     """Reject a full-snapshot deployment before maintenance when disk is tight."""
     required = 0
     for relative in snapshot_paths:
         path = live / relative
         try:
-            required += path.stat().st_size
-        except OSError:
+            with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5)) as db:
+                page_count = db.execute('PRAGMA page_count').fetchone()[0]
+                page_size = db.execute('PRAGMA page_size').fetchone()[0]
+            required += page_count * page_size
+        except (OSError, sqlite3.Error):
             raise DeployError('database_unavailable') from None
     try:
-        available = shutil.disk_usage(live).free
+        available = shutil.disk_usage(destination or live).free
     except OSError:
         raise DeployError('deployment_disk_unavailable') from None
     if available < required + reserve_bytes:
@@ -387,16 +391,17 @@ class Deployment:
             compatible_paths = self.config.get('rollback_compatible_databases', [])
             database_schema_before = validate_database_inventory(
                 self.live, self.config['databases'], compatible_paths)
-            validate_snapshot_capacity(self.live, self.config['databases'])
             validate_unsnapshotted_code(self.live, stage / 'backend', compatible_paths)
             compatible_schema_before = {path: database_schema_before[path]
                                         for path in compatible_paths}
             if check_only:
+                validate_snapshot_capacity(self.live, self.config['databases'], destination=self.state)
                 return {'status': 'checked', 'sha': sha, 'run': str(run)}
             if last and last['sha'] == sha:
                 self.hooks.verify(sha)
                 self.hooks.public_verify(sha)
                 return {'status': 'already_deployed', 'sha': sha, 'run': str(run)}
+            validate_snapshot_capacity(self.live, self.config['databases'], destination=self.state)
             backup = Path(tempfile.mkdtemp(prefix=f'{run}-', dir=self.state))
             code = backup / 'code'
             code.mkdir()
@@ -414,6 +419,7 @@ class Deployment:
                 self.hooks.idle()  # Recheck after public admissions have stopped.
                 stopping = True
                 self.hooks.stop()
+                validate_snapshot_capacity(self.live, self.config['databases'], destination=self.state)
                 backup_databases(self.live, backup / 'databases', self.config['databases'],
                                  cache_mib=budgets['snapshot_cache_mib'],
                                  timeout_seconds=budgets['deployment_timeout_seconds'])

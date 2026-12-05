@@ -353,12 +353,60 @@ def test_large_snapshot_verification_uses_transaction_budget(tmp_path, monkeypat
 
 
 def test_snapshot_capacity_is_rejected_before_maintenance(deployment, monkeypatch):
-    manager, _, hooks = deployment
+    manager, stage, hooks = deployment
     monkeypatch.setattr(release.shutil, 'disk_usage',
                         lambda _: SimpleNamespace(free=release.SNAPSHOT_FREE_RESERVE_BYTES))
     with pytest.raises(release.DeployError, match='insufficient_snapshot_disk'):
-        manager.apply(manager.config and manager.live.parent / 'stage', NEW, '100')
+        manager.apply(stage, NEW, '100')
     assert hooks.calls == ['preflight']
+
+
+def test_snapshot_capacity_counts_committed_wal_pages_and_checks_destination(tmp_path, monkeypatch):
+    live = tmp_path / 'live'
+    live.mkdir()
+    database = live / 'events.db'
+    connection = sqlite3.connect(database)
+    connection.execute('PRAGMA journal_mode=WAL')
+    connection.execute('CREATE TABLE events(body BLOB)')
+    connection.executemany('INSERT INTO events VALUES (?)', [(b'x' * 4000,) for _ in range(64)])
+    connection.commit()
+    assert database.stat().st_size < 64 * 4000
+    main_file_bytes = database.stat().st_size
+    pages = connection.execute('PRAGMA page_count').fetchone()[0]
+    page_size = connection.execute('PRAGMA page_size').fetchone()[0]
+    destination = tmp_path / 'snapshot-destination'
+    destination.mkdir()
+    observed = []
+    monkeypatch.setattr(release.shutil, 'disk_usage',
+                        lambda path: observed.append(path) or SimpleNamespace(free=10**12))
+    result = release.validate_snapshot_capacity(live, ['events.db'], destination=destination)
+    connection.close()
+    assert result['required_bytes'] == pages * page_size
+    assert result['required_bytes'] > main_file_bytes
+    assert observed == [destination]
+
+
+def test_same_sha_revalidation_does_not_require_another_snapshot(deployment, monkeypatch):
+    manager, stage, hooks = deployment
+    assert manager.apply(stage, NEW, '100')['status'] == 'deployed'
+    hooks.calls.clear()
+    monkeypatch.setattr(release.shutil, 'disk_usage', lambda _: SimpleNamespace(free=0))
+    assert manager.apply(stage, NEW, '100')['status'] == 'already_deployed'
+    assert 'maintenance' not in hooks.calls and 'stop' not in hooks.calls
+
+
+def test_snapshot_capacity_rechecked_after_admissions_stop(deployment, monkeypatch):
+    manager, stage, hooks = deployment
+    original_stop = hooks.stop
+    def consume_free_space():
+        original_stop()
+        monkeypatch.setattr(release.shutil, 'disk_usage', lambda _: SimpleNamespace(free=0))
+    hooks.stop = consume_free_space
+    with pytest.raises(release.DeployError, match='rolled_back'):
+        manager.apply(stage, NEW, '100')
+    assert not (manager.state / 'pending.json').exists()
+    assert OLD in (manager.live / 'RELEASE_ORIGIN').read_text()
+    assert not list(manager.state.glob('100-*/databases'))
 
 
 @pytest.mark.parametrize('startup,stop', [(90, 120), (600, 840)])
