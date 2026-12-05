@@ -18,6 +18,7 @@ from pathlib import Path
 
 from tools.session.bridge import SessionBridge
 from tools.session.spool import OWNER_WAIT_S, SpoolBusy
+from tools.runner_source import atomic_private_json
 from tools.supervisor.control_client_cli import _load_or_create_spool_key
 
 log = logging.getLogger(__name__)
@@ -49,7 +50,8 @@ class RunnerCapture:
     All sessions under ``cache_dir/conversations`` share one machine quota.
     """
 
-    def __init__(self, cfg, task, post, process_group_id=None, *, replay=False, preserve_source=True):
+    def __init__(self, cfg, task, post, process_group_id=None, *, replay=False, preserve_source=True,
+                 execution_cwd=None):
         self.cfg = cfg
         self.root = Path(cfg.cache_dir) / 'conversations'
         self.root.mkdir(parents=True, exist_ok=True)
@@ -86,10 +88,12 @@ class RunnerCapture:
         try:
             if not self.record.exists():
                 # No credential or prompt in this recovery index.
-                from tools.runner_source import atomic_private_json
-                atomic_private_json(self.record, {k: task[k] for k in
+                metadata = {k: task[k] for k in
                     ('attempt_id', 'agent_type', 'task_id', 'project', 'launch_origin',
-                     'terminal_kind', 'native_binding') if k in task})
+                     'terminal_kind', 'native_binding') if k in task}
+                if execution_cwd is not None:
+                    metadata['execution_cwd'] = str(Path(execution_cwd).resolve())
+                atomic_private_json(self.record, metadata)
                 self.bridge.start()
                 metadata = {'task_id': task['task_id']}
                 if task.get('agent_type') == 'agy' and task.get('provider_account_id'):
@@ -108,12 +112,12 @@ class RunnerCapture:
                     self.bridge.ingest_one({'kind': 'session_metadata', 'payload': {
                         'native_resume': False, 'model_takeover': False}})
                     data['resumable'] = False
-                    self.record.write_text(json.dumps(data), encoding='utf-8')
+                    atomic_private_json(self.record, data)
                 if (data.get('closed') and data.get('resumable') and not data.get('model_takeover_version')
                         and data.get('agent_type') in AGENT_PROTOCOLS):
                     self.bridge.ingest_one({'kind': 'session_metadata', 'payload': {'model_takeover': True}})
                     data['model_takeover_version'] = 1
-                    self.record.write_text(json.dumps(data), encoding='utf-8')
+                    atomic_private_json(self.record, data)
         except Exception:
             self.bridge.close()
             raise
@@ -249,7 +253,7 @@ class RunnerCapture:
         with self.lock:
             data = json.loads(self.record.read_text())
             data.update(closed=False, resumable=True)
-            self.record.write_text(json.dumps(data), encoding='utf-8')
+            atomic_private_json(self.record, data)
             self.bridge.ingest_one({'kind': 'session_metadata', 'payload': {
                 'native_resume': True, 'resumed': True}})
             if record_user:
@@ -330,7 +334,7 @@ class RunnerCapture:
             if isinstance(data, dict) and not data.get('closed'):
                 data['closed'] = True
                 data['resumable'] = bool(resumable)
-                self.record.write_text(json.dumps(data))
+                atomic_private_json(self.record, data)
         except (OSError, ValueError):
             pass
 
@@ -388,7 +392,7 @@ def prune_if_done(capture, *, now=None):
         shutil.rmtree(capture.root / capture.session_id, ignore_errors=True)
         tomb = {k: data[k] for k in ('attempt_id', 'agent_type', 'task_id', 'project') if k in data}
         tomb.update(closed=closed, pruned=True)
-        capture.record.write_text(json.dumps(tomb))
+        atomic_private_json(capture.record, tomb)
     return True
 
 
@@ -405,7 +409,27 @@ def _expire_tombstone(record, data, now=None):
     return True
 
 
-def replay_pending(cfg, post, *, should_stop=lambda: False):
+def _quiet_native_record(root, record, data):
+    """Skip acknowledged native archives between periodic metadata sweeps."""
+    if (not isinstance(data, dict) or data.get('launch_origin') == 'agf'
+            or not str(data.get('attempt_id', '')).startswith(NATIVE_PREFIX)):
+        return False
+    try:
+        for suffix in ('.agy-cursor', '.hermes-cursor'):
+            try:
+                cursor = json.loads((root / (record.stem + suffix)).read_text(encoding='utf-8'))
+            except FileNotFoundError:
+                continue
+            if not isinstance(cursor, dict) or cursor.get('pending'):
+                return False
+        checkpoint = json.loads((root / record.stem / 'checkpoints' / record.name).read_text(encoding='utf-8'))
+        ack, last = checkpoint.get('ack_sequence'), checkpoint.get('last_sequence')
+        return type(ack) is int and type(last) is int and 0 <= ack == last
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def replay_pending(cfg, post, *, should_stop=lambda: False, refresh_quiet=True):
     root = Path(cfg.cache_dir) / 'conversations'
     if not root.exists():
         return
@@ -416,6 +440,8 @@ def replay_pending(cfg, post, *, should_stop=lambda: False):
         try:
             data = json.loads(record.read_text())
             if _expire_tombstone(record, data):
+                continue
+            if not refresh_quiet and _quiet_native_record(root, record, data):
                 continue
             capture = RunnerCapture(cfg, data, post, replay=True)
             if data.get('launch_origin') == 'agf':
@@ -463,9 +489,13 @@ class ConversationReplay:
 
     def start(self):
         def replay():
+            next_sweep = 0.0
             while not self.stopping.is_set():
                 try:
-                    replay_pending(self.cfg, self.post, should_stop=self.stopping.is_set)
+                    sweep = time.monotonic() >= next_sweep
+                    replay_pending(self.cfg, self.post, should_stop=self.stopping.is_set, refresh_quiet=sweep)
+                    if sweep:
+                        next_sweep = time.monotonic() + 600
                 except Exception:
                     log.exception('Conversation replay scan failed')
                 self.stopping.wait(self.interval)

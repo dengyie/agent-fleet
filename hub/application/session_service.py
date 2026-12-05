@@ -705,11 +705,21 @@ class SessionService:
 
     def control(self, session_id, *, action, actor, payload=None,
                 reason_code='operator_requested', idempotency_key=None,
-                message_binding=None):
+                message_binding=None, client_token=None):
         # Native answers must first consume their durable question reservation.
         # The public control endpoint cannot dispatch a raw answer command.
         if action == 'answer_native_request':
             raise SessionServiceError('session_action_unavailable')
+        if client_token is not None:
+            from fleet_core.provider_accounts import client_token as validate_token
+            try:
+                validate_token(client_token)
+            except ValueError as exc:
+                raise SessionServiceError('invalid_client_token') from exc
+            if action != 'cancel_attempt' or payload is not None or reason_code != 'operator_requested':
+                raise SessionServiceError('unsupported_action')
+            idempotency_key = 'session-cancel:' + hashlib.sha256(
+                canonical_json_bytes([actor, session_id, client_token])).hexdigest()
         return self._control(session_id, action=action, actor=actor, payload=payload,
             reason_code=reason_code, idempotency_key=idempotency_key,
             message_binding=message_binding)
@@ -756,6 +766,22 @@ class SessionService:
             error = SessionServiceError(exc.code)
             error.status = exc.status
             raise error from None
+
+    def pending_interactions(self, session_id: str, *, actor: str) -> dict:
+        session = self.get_session(session_id)['session']
+        self._check_control_authority(session)
+        self._check_personal_account(session, actor)
+        if session.get('status') in {'closed', 'failed'}:
+            return {'ok': True, 'session_id': session_id, 'interactions': []}
+        try:
+            rows = self.session_repo.pending_interactions(session_id)
+            # Revalidate the public projection; never return answer reservations,
+            # client tokens or the native provider's permission identifiers.
+            from session_schema import _interaction_request_payload
+            return {'ok': True, 'session_id': session_id,
+                    'interactions': [_interaction_request_payload(row) for row in rows]}
+        except (SessionError, sqlite3.Error, OSError, ValueError) as exc:
+            raise SessionServiceError('interaction_unavailable') from exc
 
     def answer_interaction(self, session_id: str, data: Mapping, *, actor: str = '') -> dict:
         """Reserve one answer; native requests use their own fixed signed action."""

@@ -91,7 +91,16 @@ def atomic_private_json(path: Path, value: object) -> None:
             stream.write(raw)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(stage, path)
+        for attempt in range(6):
+            try:
+                os.replace(stage, path)
+                break
+            except OSError as exc:
+                # Brief Windows read handles may deny delete sharing. Reuse
+                # the complete staged file and keep permanent errors visible.
+                if getattr(exc, 'winerror', None) not in {5, 32, 33} or attempt == 5:
+                    raise
+                time.sleep(.01 * (attempt + 1))
         stage = None
     finally:
         if stage is not None:

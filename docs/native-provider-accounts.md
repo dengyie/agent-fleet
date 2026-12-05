@@ -168,6 +168,17 @@ python3 tools/fleet-client.py provider-accounts --hub https://fleet.example.com 
 
 ## Authority and capability
 
+For simultaneous local use, the [terminal chat contract](native-cli-api.md#两个账号同时对话)
+binds one selected account to each sustained conversation. First and continued
+turns share node capacity; different profiles may execute concurrently after
+an explicit `execution.max_parallel_turns: 2` upgrade, while each profile has
+one active turn. The native default profile has its own key. This does not
+assert that two profiles represent different Google users, merge worktrees,
+change the ordinary `agy` default login, or pool/rotate provider quotas.
+Account disable/logout, generation fences, owner validation and no implicit
+OAuth remain unchanged. Local directory `execution_state` is an optional,
+read-only reservation snapshot (`busy`/`idle`), not authentication evidence.
+
 Public routes require the existing operator identity or active administrator
 account session. Anonymous requests receive 401, ordinary account users 403.
 Node/runner/ingest credentials cannot authorize browser routes. Account-mode

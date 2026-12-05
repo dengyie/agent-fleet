@@ -56,6 +56,24 @@ def test_owned_current_login_shows_actual_email_and_never_tokens(local_account):
     assert {p: p.read_bytes() for p in directory.rglob('*') if p.is_file()} == before
 
 
+def test_account_usage_is_read_only_scoped_and_has_no_process_metadata(local_account):
+    from tools.supervisor.execution_capacity import ExecutionCapacity, CapacityKey
+    row, kwargs, directory, _ = local_account
+    pool = ExecutionCapacity(directory.parent.parent / 'execution-capacity', 2)
+    lease = pool.try_acquire(CapacityKey('local', 'agy', row['account_id']), 'fixture-usage')
+    try:
+        before = (pool.root / 'capacity.json').read_bytes()
+        value = identity.enrich([row], **kwargs)[0]
+        assert value['execution_state'] == 'busy'
+        assert 'pid' not in value and 'owner' not in value
+        assert (pool.root / 'capacity.json').read_bytes() == before
+        forged = {**row, 'execution_state': 'busy'}
+        assert 'execution_state' not in identity.enrich([forged], **{**kwargs, 'machine': 'remote'})[0]
+    finally:
+        lease.release()
+    assert identity.enrich([row], **kwargs)[0]['execution_state'] == 'idle'
+
+
 def test_identity_log_scanner_uses_bounded_reads_and_handles_split_marker(monkeypatch):
     marker = 'consumerOAuth: authenticated successfully as split@example.test\n'
     data = ('x' * (identity._LOG_CHUNK_SIZE - len(marker) + 5) + '\n' + marker).encode('utf-8')

@@ -47,6 +47,12 @@ def page(session_id):
 @require_operator
 def detail(session_id, command_id):
     try:
-        return jsonify(_service().detail(session_id, command_id))
+        if any(key != 'metadata' or request.args.getlist(key) != ['1'] for key in request.args):
+            raise ApplicationError('invalid_request', '', 400)
+        result = _service().detail(session_id, command_id)
+        if request.args.get('metadata') == '1':
+            from fleet_core.continuation_result import metadata
+            result['result'] = metadata(result['result'])
+        return jsonify(result)
     except (ApplicationError, SessionServiceError) as exc:
         return error_response(exc)

@@ -385,6 +385,35 @@ native_windows = pytest.mark.skipif(os.name != 'nt', reason='real Windows ConPTY
 FIXTURE = Path(__file__).parent / 'fixtures' / 'interactive' / 'windows_echo_terminal.py'
 
 
+@native_windows
+@pytest.mark.parametrize('ending', [b'\x04', b'\x03'])
+@pytest.mark.parametrize('codepage', ['936', '65001'])
+def test_native_chat_console_chinese_and_exit(tmp_path, ending, codepage):
+    fixture = Path(__file__).parent / 'fixtures/interactive/chat_console.py'
+    terminal = wt.WindowsTerminalSession(stdin=io.BytesIO(), stdout=io.BytesIO())
+    terminal.spawn([sys.executable, '-X', 'utf8', str(fixture)], tmp_path,
+                   dict(os.environ, PYTHONIOENCODING='utf-8', CHAT_INPUT_CP=codepage), size=(97, 31))
+    watchdog = threading.Timer(12, terminal.terminate)
+    watchdog.daemon = True
+    watchdog.start()
+    def pump_until(marker):
+        def received():
+            terminal._read_output()
+            return marker in terminal.stdout.getvalue()
+        wait_for(received, timeout=8)
+    try:
+        pump_until(b'CHAT_READY')
+        text = '中文' * 1000
+        terminal._input_queue.put((text + '\r').encode('utf-8'), timeout=1)
+        pump_until(('DIGEST=' + hashlib.sha256(text.encode()).hexdigest()).encode())
+        terminal._input_queue.put(ending, timeout=1)
+        pump_until(b'CHAT_EOF' if ending == b'\x04' else b'CHAT_INTERRUPT')
+    finally:
+        watchdog.cancel()
+        terminal.close()
+    assert terminal.cleanup_verified
+
+
 def native_session(tmp_path, mode, *args, stdin=None):
     terminal = wt.WindowsTerminalSession(stdin=stdin if stdin is not None else io.BytesIO(), stdout=io.BytesIO())
     terminal.spawn([sys.executable, '-X', 'utf8', str(FIXTURE), mode, *args], tmp_path,

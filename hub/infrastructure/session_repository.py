@@ -293,6 +293,8 @@ class SessionRepository:
                 self._migrate_v5(conn)
                 self._migrate_v6(conn)
                 self._migrate_v7(conn)
+                conn.execute('CREATE INDEX IF NOT EXISTS idx_interaction_pending '
+                             'ON interaction_requests(session_id,status,sequence,request_id)')
                 migrate_session_queries(conn, directory_created=directory_created)
                 conn.execute("INSERT INTO meta (key,value) VALUES ('schema_version',?) "
                              "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -1096,6 +1098,17 @@ class SessionRepository:
             elif kind == "session_close":
                 conn.execute("UPDATE interaction_requests SET status='expired'"
                     " WHERE session_id=? AND status='pending' AND sequence<?", (session_id, sequence))
+        finally:
+            conn.close()
+
+    def pending_interactions(self, session_id: str) -> list[dict]:
+        self._validate_session_id(session_id)
+        conn = self._connect()
+        try:
+            rows = conn.execute('SELECT payload FROM interaction_requests '
+                'WHERE session_id=? AND status=? ORDER BY sequence,request_id LIMIT 32',
+                (session_id, 'pending')).fetchall()
+            return [json.loads(row['payload']) for row in rows]
         finally:
             conn.close()
 

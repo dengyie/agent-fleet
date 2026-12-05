@@ -24,7 +24,7 @@ from tools import provider_accounts_cli as accounts
 _ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z')
 _COMMAND = re.compile(r'cmd_[a-f0-9]{32}\Z')
 _TASK = re.compile(r't-[a-f0-9]{12,32}\Z')
-_ACCOUNT_FIELDS = ('account_id', 'machine', 'name', 'state', 'enabled', 'login_command_id', 'error', 'google_identity')
+_ACCOUNT_FIELDS = ('account_id', 'machine', 'name', 'state', 'enabled', 'login_command_id', 'error', 'google_identity', 'execution_state')
 _TERMINAL = {'succeeded', 'failed', 'cancelled', 'expired'}
 
 
@@ -73,7 +73,8 @@ def _print_accounts(rows, machine, *, stream, native=None):
     if not rows:
         print('  尚未添加独立账号。请运行 agf agy login --profile second 登录。', file=stream)
     for index, row in enumerate(rows, 1):
-        print(f'  [{index}] {ui.google_account_label(row)}  ·  {_account_state(row)}', file=stream)
+        usage = {'busy': ' · 占用中，新任务等待', 'idle': ' · 空闲'}.get(row.get('execution_state'), '')
+        print(f'  [{index}] {ui.google_account_label(row)}  ·  {_account_state(row)}{usage}', file=stream)
     if any(_cancellable(row) for row in rows):
         print('  取消等待中的登录：agf agy cancel-login（按编号选择）', file=stream)
 
@@ -148,7 +149,7 @@ def _pick_account(rows, machine, native=None):
 def _configuration(ns):
     """Read only bounded routing metadata; never load any credential/env file."""
     data = {}
-    need_file = ns.hub is None or ns.machine is None or (ns.action in (None, 'use') and ns.project is None)
+    need_file = ns.hub is None or ns.machine is None or (ns.action in (None, 'use', 'chat') and ns.project is None)
     if need_file:
         import yaml
 
@@ -169,7 +170,7 @@ def _configuration(ns):
     if not isinstance(hub, str) or not isinstance(machine, str) or not _ID.fullmatch(machine):
         raise accounts.AccountCliError('fleet_connection_required')
     project = ns.project
-    if ns.action in (None, 'use') and project is None:
+    if ns.action in (None, 'use', 'chat') and project is None:
         cwd = Path.cwd().resolve()
         projects = data.get('projects', {})
         if not isinstance(projects, dict):
@@ -188,23 +189,37 @@ def _configuration(ns):
     return hub, machine, project
 
 
+def chat_action(ns):
+    if (ns.action is None and (getattr(ns, 'account_number', None) is not None or
+            not (ns.json or ns.detach or ns.provider_args) and sys.stdin.isatty() and sys.stdout.isatty())):
+        return 'chat'
+    return ns.action
+
+
 def _validate(ns):
     number = getattr(ns, 'account_number', None)
     if number is not None and (type(number) is not int or not -200 <= number <= -1
-                              or ns.action != 'login' or ns.profile is not None or ns.account is not None
+                              or ns.action not in (None, 'chat', 'login') or ns.profile is not None or ns.account is not None
                               or ns.client_token is not None or getattr(ns, 'native_default', False)):
         raise ValueError()
-    if getattr(ns, 'native_default', False) and (ns.action not in (None, 'use')
+    if getattr(ns, 'native_default', False) and (ns.action not in (None, 'use', 'chat')
                                                or ns.profile is not None or ns.account is not None):
         raise ValueError()
     if any(getattr(ns, key) == '' for key in ('hub', 'machine', 'operator', 'project')):
         raise ValueError()
-    if (ns.device_auth or ns.session_id or ns.account and ns.profile
-            or ns.action not in (None, 'use', 'login', 'status', 'accounts', 'cancel-login')
+    if (ns.device_auth or ns.session_id and ns.action != 'resume' or ns.account and ns.profile
+            or ns.action not in (None, 'use', 'chat', 'resume', 'login', 'status', 'accounts', 'cancel-login')
             or ns.detach and ns.action not in (None, 'use')
-            or ns.project and ns.action not in (None, 'use')
+            or ns.project and ns.action not in (None, 'use', 'chat', 'resume')
             or ns.login_command_id and ns.action != 'cancel-login'):
         raise ValueError()
+    if chat_action(ns) in {'chat', 'resume'}:
+        if ns.json or ns.detach or ns.provider_args or ns.client_token:
+            raise ValueError()
+        if ns.action == 'resume' and (ns.account or ns.profile or number is not None):
+            raise ValueError()
+        if ns.session_id and not re.fullmatch(r'chat_[a-f0-9]{32}', ns.session_id):
+            raise ValueError()
     if ns.profile is not None and (not 1 <= len(ns.profile) <= 80 or ns.profile != ns.profile.strip()
             or any(ord(c) < 32 or ord(c) == 127 for c in ns.profile)):
         raise ValueError()
@@ -260,7 +275,7 @@ def _select(client, ns, machine, operator):
     rows = _identities(client, ns, machine, operator, _list(client, machine))
     name = ns.profile
     if name is None:
-        if ns.action in (None, 'use'):
+        if ns.action in (None, 'use', 'chat'):
             native = _native_default(ns, client.origin, machine)
             if len(rows) == 1 and not (native and native.get('discovered') is True):
                 return rows[0]
@@ -467,12 +482,20 @@ def run(ns):
     client = None
     try:
         _validate(ns)
+        ns.action = chat_action(ns)
+        if ns.action in {'chat', 'resume'} and not (sys.stdin.isatty() and sys.stdout.isatty()):
+            raise accounts.AccountCliError('interactive_input_required')
         hub, machine, project = _configuration(ns)
         from tools.agf_auth import authenticated_client
         client, user = authenticated_client(hub, expected_operator=ns.operator)
         if user['role'] != 'admin':
             raise accounts.AccountCliError('administrator_required')
         operator = user['id']
+        if ns.action in {'chat', 'resume'}:
+            if not _local_target(ns.config, client.origin, machine):
+                raise accounts.AccountCliError('chat_local_machine_required')
+            from tools.agf_agy_chat import run_chat
+            return run_chat(client, ns, machine, project, operator)
         if ns.action == 'accounts' or ns.action == 'status' and not (ns.profile or ns.account):
             rows = _identities(client, ns, machine, operator, _list(client, machine))
             native = _native_default(ns, client.origin, machine)
@@ -481,8 +504,8 @@ def run(ns):
                        **({'native_default': native} if native is not None else {})})
             else:
                 _print_accounts(rows, machine, stream=sys.stdout, native=native)
-                print('\n运行 agf agy 按编号选择账号并输入任务；加 --json 可输出 JSON。')
-                print('账号选择仅作用于本次 Fleet ACP 任务；直接运行 agy 仍使用原生默认登录。')
+                print('\n运行 agf agy 选择账号并持续对话；agf agy -1 / -2 直接选账号；加 --json 可输出 JSON。')
+                print('账号选择绑定本次 Fleet ACP 会话；直接运行 agy 仍使用原生默认登录。')
             return 0
         token = ns.client_token or 'agf-' + secrets.token_hex(16)
         if ns.action == 'login':

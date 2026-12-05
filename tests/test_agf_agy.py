@@ -474,7 +474,7 @@ def test_human_account_directory_and_status_preserve_json_opt_in(live, monkeypat
         assert '[1]' in output and '[2]' in output
         assert '工作账号' in output and '2' in output and '可用' in output
         assert 'agf agy' in output and '--json' in output
-        assert '本次 Fleet ACP 任务' in output and '原生默认登录' in output
+        assert '本次 Fleet ACP 会话' in output and '原生默认登录' in output
         assert 'account_id' not in output and '{' not in output
     assert invoke(live, monkeypatch, 'accounts') == 0
     assert len(last_output(capsys)['accounts']) == 2

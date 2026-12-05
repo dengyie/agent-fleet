@@ -79,6 +79,7 @@ jobs:
             '--deselect=tests/test_agf_windows_launcher.py::test_windows_launcher_lost_response_recovers_exact_durable_frames[success]' \
             '--deselect=tests/test_agf_windows_launcher.py::test_windows_launcher_lost_response_recovers_exact_durable_frames[nonzero]' \
             --deselect=tests/test_agf_windows_launcher.py::test_windows_launcher_ctrl_c_closes_capture_and_reaps_ignoring_descendant \
+            --deselect=tests/test_agf_windows_terminal.py::test_native_chat_console_chinese_and_exit \
             --deselect=tests/test_agf_windows_terminal.py::test_native_utf8_long_argv_and_real_console \
             --deselect=tests/test_agf_windows_terminal.py::test_native_input_resize_and_ctrl_c \
             --deselect=tests/test_agf_windows_terminal.py::test_native_cleanup_kills_descendant_after_leader_exit \
@@ -205,6 +206,11 @@ jobs:
           tests/test_agy_accounts.py tests/test_provider_accounts.py
           tests/test_provider_account_binding.py tests/test_provider_account_control.py
           tests/test_provider_account_e2e.py
+          tests/test_execution_capacity.py tests/test_runner_parallel_dispatch.py
+          tests/test_agy_execution_admission.py tests/test_control_capacity.py
+          tests/test_agf_agy_chat.py tests/test_agf_chat_interactions.py
+          tests/test_agf_chat_recovery.py tests/test_agf_chat_bounds.py
+          tests/test_agf_chat_terminal.py tests/test_chat_pending_interactions.py tests/test_agf_chat_loop.py
           tests/test_continuation_results.py
           --basetemp="$env:FLEET_TEST_BASETEMP"
           --junitxml=windows-results.xml
@@ -269,6 +275,12 @@ jobs:
           tests/test_agy_accounts.py tests/test_provider_accounts.py
           tests/test_provider_account_binding.py tests/test_provider_account_control.py
           tests/test_provider_account_e2e.py
+          tests/test_execution_capacity.py tests/test_runner_parallel_dispatch.py
+          tests/test_agy_execution_admission.py tests/test_control_capacity.py
+          tests/test_agf_agy_chat.py tests/test_agf_chat_interactions.py
+          tests/test_agf_chat_recovery.py tests/test_agf_chat_bounds.py
+          tests/test_agf_chat_terminal.py tests/test_chat_pending_interactions.py tests/test_agf_chat_loop.py
+          tests/test_agf_chat_e2e.py
           tests/test_continuation_results.py -q --junitxml=macos-agent-results.xml
       - name: Preserve macOS Agent test evidence
         if: always()

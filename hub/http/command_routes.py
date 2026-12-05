@@ -63,6 +63,10 @@ def poll():
     try:
         options = ({'provider_accounts_schema': data['provider_accounts_schema']}
                    if 'provider_accounts_schema' in data else {})
+        if 'execution' in data:
+            if not isinstance(data['execution'], dict):
+                raise ApplicationError('invalid_execution_admission', '', 400)
+            options['execution'] = data['execution']
         result = _commands().poll(g.runner_machine, data.get("runner_id"), **options)
     except ApplicationError as exc:
         return _error(exc)

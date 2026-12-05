@@ -70,3 +70,22 @@ def test_timeout_negative_rejected(tmp_path):
     with pytest.raises(ConfigError, match="timeout_s.*> 0"):
         load_config(p)
 
+
+@pytest.mark.parametrize('value', ['true', 'false', '0', '-1', '9', '1.0', '"2"', 'null', '[]'])
+def test_execution_capacity_rejects_non_integer_or_unbounded_values(tmp_path, value):
+    with pytest.raises(ConfigError, match='execution.max_parallel_turns'):
+        load_config(_write(tmp_path, f'execution:\n  max_parallel_turns: {value}\n'))
+
+
+def test_execution_capacity_is_serial_by_default_and_explicitly_bounded(tmp_path):
+    assert load_config(_write(tmp_path)).max_parallel_turns == 1
+    for value in (1, 2, 8):
+        assert load_config(_write(tmp_path,
+            f'execution:\n  max_parallel_turns: {value}\n')).max_parallel_turns == value
+
+
+@pytest.mark.parametrize('value', ['null', 'false', '[]', '2'])
+def test_execution_section_requires_mapping(tmp_path, value):
+    with pytest.raises(ConfigError, match='execution'):
+        load_config(_write(tmp_path, f'execution: {value}\n'))
+

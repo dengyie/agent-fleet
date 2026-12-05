@@ -85,14 +85,16 @@ class _Parser(argparse.ArgumentParser):
             raise CliError('unknown_agent_family')
         parsed.family = family
         if parsed.account_number is not None and (
-                family != 'agy' or parsed.action != 'login' or parsed.profile is not None
+                family != 'agy' or parsed.action not in (None, 'chat', 'login') or parsed.profile is not None
                 or parsed.account is not None or parsed.native_default or parsed.client_token is not None):
             raise CliError('invalid_arguments')
-        if parsed.native_default and (family != 'agy' or parsed.action not in (None, 'use')
+        if parsed.native_default and (family != 'agy' or parsed.action not in (None, 'use', 'chat')
                                       or parsed.profile is not None or parsed.account is not None):
             raise CliError('invalid_arguments')
         local_action = parsed.action in {'login', 'status', 'info', 'accounts', 'cancel-login'}
-        agy_use = family == 'agy' and parsed.action in {None, 'use'}
+        if parsed.action in {'chat', 'resume'} and family != 'agy':
+            raise CliError('invalid_arguments')
+        agy_use = family == 'agy' and parsed.action in {None, 'use', 'chat', 'resume'}
         if local_action or agy_use:
             if parsed.mode is not None or parsed.no_capture:
                 raise CliError('local_only_binding_forbidden')
@@ -114,8 +116,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest='command', required=True)
     for name, family in [('run', None), *_ALIASES.items()]:
         command = sub.add_parser(name, help='启动 Agent；查看信息或管理登录',
-                                 epilog='AGY 重登第 1 个独立账号：agf agy login -1；第 2 个用 -2。'
-                                        'Agent 参数或 AGY 任务内容放在 -- 后。')
+                                 epilog='AGY 持续对话：agf agy -1 / -2；恢复：agf agy resume。'
+                                        '重登：agf agy login -1；一次任务：agf agy use -- "任务"。'
+                                        'Agent 参数或 AGY 一次任务内容放在 -- 后。')
         if family is None:
             command.add_argument('family')
         else:
@@ -123,10 +126,10 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument('--config', type=Path, default=None)
         command.add_argument('--mode', choices=('managed', 'local-only'))
         command.add_argument('--project')
-        command.add_argument('--session-id')
+        command.add_argument('--session-id', help='本机会话 ID；AGY resume 使用退出时显示的 chat_ 恢复记录 ID')
         command.add_argument('--json', action='store_true', help='输出 JSON，便于脚本处理')
         command.add_argument('--no-capture', action='store_true')
-        command.add_argument('action', nargs='?', choices=('use', 'login', 'status', 'info', 'accounts', 'cancel-login'))
+        command.add_argument('action', nargs='?', choices=('use', 'chat', 'resume', 'login', 'status', 'info', 'accounts', 'cancel-login'))
         command.add_argument('--profile', help='Agy 独立账号名称；省略时交互选择')
         command.add_argument('--account', help='已有 Agy account_id；与 --profile 互斥')
         command.add_argument('account_number', nargs='?', type=_negative_account_number,
@@ -525,7 +528,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not sys.stdin.isatty():
                 build_parser().print_help()
                 return 0
-            choices = [('使用 AGY（选择账号并输入任务）', ['agy']),
+            choices = [('使用 AGY（选择账号并持续对话）', ['agy']),
                        ('使用 Claude Code', ['claude']), ('使用 Codex', ['codex']),
                        ('查看登录、客户端和节点状态', ['status']),
                        ('Fleet 登录', ['login']), ('切换 Fleet 账号', ['login', '--select']),

@@ -1,5 +1,8 @@
 # `agf` 本机 Agent CLI
 
+开发与发布证据：[AGY 多账号并行终端对话](superpowers/plans/2026-12-05-agy-parallel-terminal-chat.md)。本分支新增的持续对话需要 Hub 与签名客户端一同升级；发布状态以该计划记录为准。
+（2026-12-05，开发中、尚未发布；计划新增 `chat`、直接 `-N`、恢复菜单及有界并发，当前功能以下文为准）。
+
 `agf` 将本机 Agent 接到用户当前终端，复用 Runner 配置、Supervisor 进程所有权、
 RunnerCapture、SessionBridge 和加密 spool。浏览器通过[原生会话 HTTP API](native-session-api.md)
 读取和控制已验证会话；Hub 不执行本地 CLI，节点凭据不替代 operator 授权。
@@ -116,7 +119,12 @@ CLI 每 2 秒轮询，截止时间有界，临时网络错误可在期限内重�
 | `agf agy cancel-login` | 在终端按编号选择进行中的 Fleet 独立账号登录，并取消该原流程；没有进行中的登录时只读返回 |
 | `agf agy use --profile second -- "检查测试"` | 提交绑定该账号的原生任务；默认等待并向 stderr 显示可读消息/工具进度；`--json` 保留有游标的事件 JSON |
 | `agf agy use --profile second --detach -- "检查测试"` | 任务受理后返回 task_id，后续在网页跟进 |
-| `agf agy` / `agf agy use` | 多账号时显示编号菜单，输入编号选择可用账号，再输入任务；`q`、回车、Ctrl-C 取消 |
+| `agf agy` / `agf agy chat` | 交互终端选择账号后持续对话；首次明确输入才创建任务和独立 worktree |
+| `agf agy -1` / `agf agy -2` | 以当次目录中第 1 / 第 2 个独立账号进入持续对话；不同终端可选不同账号 |
+| `agf agy chat --native-default` | 使用本机原生默认 profile，作为独立容量键参与并发限制 |
+| `agf agy resume` | 按编号选择当前 Hub/Fleet 用户的本地恢复记录，重新核验原 task/session/account 绑定 |
+| `agf agy resume --session-id chat_<32位十六进制>` | 恢复退出时显示的本地记录 ID；它与 Hub 的 `runner_...` 会话 ID 不同 |
+| `agf agy use` | 沿用一次任务接口，选择账号后输入一条任务并等待结果 |
 
 Mac / Windows 使用相同参数。`info`、`status`、`login` 均可加 `--json`；stdout 只保留最终
 JSON 回执，认证交互和任务事件写 stderr。所有错误都不回显原始 argv、HTTP 错误正文或配置。
@@ -140,7 +148,45 @@ Hub 地址和目标节点默认从本机 `~/.config/agent-fleet/runner.yaml` 的
 只读有界路由元数据，不打开该文件引用的节点凭据或 agent env_file。可用 `--hub`、`--machine`
 覆盖；Fleet 身份来自先前的 `agf login`。原生 Google
 授权链接由用户手动打开，选择第二个 Google 账号，再把本次授权结果粘贴回终端隐藏输入。
-不自动打开浏览器、授权、导入默认凭据或调用模型；只有 `use` 显式执行任务。
+不自动打开浏览器、授权、导入默认凭据或调用模型；`use` 提交任务，持续对话在用户首次输入后提交。
+
+### 两个账号同时对话
+
+先升级 Hub、runner 和 control-client，再在本机 `runner.yaml` 显式启用：
+
+```yaml
+execution:
+  max_parallel_turns: 2
+```
+
+配置缺省为 1，允许整数 1–8；未协商新 Hub 协议时仍串行。首轮、终端续聊和网页续聊共用
+跨进程容量，每个 AGY profile 同时最多一轮。一个账号忙时其它账号可继续领取；审批/取消
+不消耗模型槽位。账号目录在本机有容量记录时显示“空闲”或“占用中，新任务等待”；它是
+保守的容量快照，未知进程占用会保留，不能据此推断 Google 当前配额或认证有效性。
+
+```sh
+# 终端 A，在已登记项目目录中
+agf agy -1
+# 终端 B，同一项目也可以；各会话有不同的 worktree
+agf agy -2
+```
+
+界面显示账号、项目、Hub 会话 ID、实际独立工作目录、正文/工具进度和原生审批选项。
+成功结束一轮且原生支持 resume 后，可继续输入。每条最多 2000 字；错误编号、过长输入
+或上一轮未完成会提示处理方法，不退出对话。不会自动更换账号、重登或重新发送模型输入。
+每个会话的更改位于自己的 worktree，互不自动合并。Hub、runner、control-client 都须在线。
+
+- `/status` 查看当前状态；`/help` 查看操作。
+- `/exit` 或 Ctrl-D 退出观察；活动轮次可能仍在后台运行，复制显示的恢复命令继续。
+- Ctrl-C 请求取消当前轮次，收到签名控制回执后才显示已确认；取消后需要同账号新建会话。
+- 写请求响应丢失时保留原操作 token/摘要；消息须重新输入完全相同的原文，审批/取消使用
+  `/recover`。已有 command_id 时只查询原回执，不重复提交。未知执行结果不会自动重试。
+
+持续对话要求 stdin/stdout 都为终端，不接受 `--json`、`--detach` 或 `--` 后任务正文。
+旧 `use`、裸命令的 `--json`/`--detach`/`-- "任务"` 一次任务路径保持兼容。
+本地恢复文件按 Hub/operator 隔离，最多 100 条、64 KiB，只存引用、游标及操作摘要/token，
+不存完整正文或 Google 凭据；未确认操作不得裁剪。旧客户端创建、未记录实际 worktree
+绑定的会话无法直接纳入新终端恢复，请沿用网页入口或新建对话。
 
 `--profile` 是网页账号标签，不是本地目录。它在当前管理员、Hub 和节点范围内匹配；重名时返回
 `profile_ambiguous_use_account_id`，改用 `--account pa_...` 精确选择。未指定 profile 的登录会提示
@@ -186,7 +232,7 @@ JSON `accounts` 仍仅包含 Hub 独立账号，本机发现信息单独放在 `
 不读取凭据正文、不重新登录、不建立另一份身份缓存。JSON 仅在有证据时附加
 `google_identity={email, source: native_login_log, state: last_authenticated}`。
 
-`agf agy` 的编号选择、`--native-default` 或 `--profile` / `--account` 只绑定本次 Fleet ACP 任务；它没有修改
+`agf agy` 的编号选择、`--native-default` 或 `--profile` / `--account` 绑定本次 Fleet ACP 任务及后续会话；它没有修改
 原生 `agy` 的默认账号。比如 `agf agy use --profile 2 -- "检查当前项目的测试"` 使用备注
 为 `2` 的 Fleet 独立账号。直接运行 `agy` 则仍走原生终端自己的默认登录。本机核验的
 `agy` 1.5.18 只在 `acp` 子命令公开 `--gemini-dir` / `--app-data-dir`，普通终端入口没有
