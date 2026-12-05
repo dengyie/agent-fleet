@@ -1,6 +1,7 @@
 """Finite upload passes preserve concurrent output and stop between requests."""
 import threading
 import json
+import os
 
 import pytest
 
@@ -69,6 +70,7 @@ def test_session_ingest_budget_does_not_expand_poll_or_explicit_deadline(tmp_pat
     assert calls[-1]['timeout'] == 60
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX open-file snapshot; Windows readers briefly deny replacement')
 def test_continuation_record_updates_never_truncate_concurrent_reader(tmp_path):
     cfg = _cfg(tmp_path)
     capture = RunnerCapture(cfg, _task(), _Hub(), execution_cwd=tmp_path)
@@ -86,6 +88,25 @@ def test_continuation_record_updates_never_truncate_concurrent_reader(tmp_path):
             assert snapshot.read() == before
     finally:
         capture.bridge.close()
+
+
+def test_private_record_publication_retries_transient_windows_reader(tmp_path, monkeypatch):
+    from tools import runner_source as module
+    target = tmp_path / 'record.json'
+    module.atomic_private_json(target, {'old': True})
+    replace = module.os.replace
+    attempts = []
+    def busy(source, destination):
+        attempts.append(source)
+        if len(attempts) <= 2:
+            error = PermissionError('fixture reader denies deletion')
+            error.winerror = 32
+            raise error
+        replace(source, destination)
+    monkeypatch.setattr(module.os, 'replace', busy)
+    module.atomic_private_json(target, {'new': True})
+    assert len(attempts) == 3 and len(set(attempts)) == 1
+    assert json.loads(target.read_text()) == {'new': True}
 
 
 @pytest.mark.parametrize('persistence_failure', [False, True])
