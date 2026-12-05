@@ -35,6 +35,7 @@ the bridge before dropping the supervised entry, and never signals.
 from __future__ import annotations
 
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import time
@@ -333,6 +334,8 @@ class ControlClient:
         continuation=None,
         desktop=None,
         provider_accounts=None,
+        execution_capacity=None,
+        async_turns=False,
         native_history=None,
     ):
         if not isinstance(machine_id, str) or not machine_id:
@@ -365,6 +368,13 @@ class ControlClient:
         self.desktop = desktop
         self.provider_accounts = provider_accounts
         self.native_history = native_history
+        self.execution_capacity = execution_capacity
+        self._turn_workers = (ThreadPoolExecutor(max_workers=execution_capacity.limit,
+            thread_name_prefix='signed-turn') if async_turns and execution_capacity is not None else None)
+        self._turn_futures = {}
+        self._pending_stops = {}
+        self._execution_schema_confirmed = False
+        self.draining = False
         self._adoption_recovery_after: str | None = "" if bridge_factory is not None else None
         # nonce/回执目录的周期清理（限频，首次 poll 即执行一次）
         self._last_prune = 0.0
@@ -379,6 +389,16 @@ class ControlClient:
         Never raises on a transport/parse failure — a degraded result surface is
         what the caller logs/backs off on.
         """
+        self._reap_turns()
+        for cid, (sid, execution_id, deadline) in list(self._pending_stops.items()):
+            if self._supervisor.execution_finished(sid, execution_id):
+                self._receipt(cid, 'succeeded', 'terminated')
+                del self._pending_stops[cid]
+            elif time.monotonic() >= deadline:
+                # Do not hang updater drain on an indeterminate crashed spawn.
+                # Its armed capacity remains retained until absence is proven.
+                self._receipt(cid, 'failed', 'execution_unknown')
+                del self._pending_stops[cid]
         self._maybe_prune_nonces()
         if self.provider_accounts is not None:
             try:
@@ -393,6 +413,15 @@ class ControlClient:
         try:
             request = ({"adoption_recovery_after": self._adoption_recovery_after}
                        if self._adoption_recovery_after is not None else None)
+            if self.execution_capacity is not None:
+                from tools.supervisor.execution_capacity import CapacityError
+                try:
+                    snapshot = self.execution_capacity.snapshot()
+                    accept_turns = snapshot['available'] > 0 and not snapshot['exclusive_busy']
+                except CapacityError:
+                    accept_turns = False
+                request = {**(request or {}), 'execution': {'schema': 1,
+                    'accept_turns': not self.draining and accept_turns}}
             status, body = self._transport(
                 "/api/supervisor/poll", request, self._headers())
         except Exception:
@@ -403,6 +432,7 @@ class ControlClient:
             return {"ok": False, "commands": 0, "error": str(detail)[:80]}
 
         commands = body.get("commands")
+        self._execution_schema_confirmed = type(body.get('execution_schema')) is int and body['execution_schema'] == 1
         if not isinstance(commands, list):
             return {"ok": False, "commands": 0, "error": "malformed_commands"}
         handled = 0
@@ -428,6 +458,29 @@ class ControlClient:
                 handled += 1
         return {"ok": True, "commands": handled}
 
+    def _reap_turns(self):
+        for cid, future in list(self._turn_futures.items()):
+            if future.done():
+                try:
+                    future.result()
+                except Exception:
+                    import logging
+                    logging.getLogger(__name__).exception('Signed continuation dispatch failed')
+                del self._turn_futures[cid]
+
+    @property
+    def active(self):
+        return bool(self._turn_futures or self._pending_stops) or bool(getattr(self.continuation, 'active', False))
+
+    def close(self):
+        self.draining = True
+        if self._turn_workers is not None:
+            self._turn_workers.shutdown(wait=True)
+        self._reap_turns()
+        close = getattr(self.continuation, 'close', None)
+        if callable(close):
+            close()
+
     @property
     def adoption_recovery_complete(self) -> bool:
         return self._adoption_recovery_after is None
@@ -451,6 +504,8 @@ class ControlClient:
 
     def _handle_command(self, command: Mapping[str, Any]) -> None:
         cid = str(command.get("command_id") or "")[:160]
+        if cid in self._turn_futures or cid in self._pending_stops:
+            return
         previous = self._nonces.receipt(cid)
         if previous is not None:
             try:
@@ -535,6 +590,46 @@ class ControlClient:
             self._receipt(cid, "rejected", code)
             return
 
+        capacity_lease = None
+        if (self.execution_capacity is not None and action == 'append_user_turn'
+                and session_id.startswith('runner_')):
+            if self.draining or (self._turn_workers is not None and
+                                 len(self._turn_futures) >= self.execution_capacity.limit):
+                return
+            from tools.supervisor.execution_capacity import CapacityError, CapacityKey
+            try:
+                capacity_lease = self.execution_capacity.try_acquire(
+                    CapacityKey(self._machine_id, manifest.agent,
+                        manifest.capability_manifest.get('provider_account_id')), cid,
+                    admission_limit=self.execution_capacity.limit if self._execution_schema_confirmed else 1)
+            except CapacityError as exc:
+                import logging
+                logging.getLogger(__name__).warning('Execution admission unavailable: %s', exc.code)
+                return
+            if capacity_lease is None:
+                return  # Keep original outbox lease/TTL and unused nonce.
+        if capacity_lease is not None and self._turn_workers is not None:
+            try:
+                self._turn_futures[cid] = self._turn_workers.submit(self._dispatch_turn,
+                    command, cid, session_id, action, manifest, state, capacity_lease)
+            except BaseException:
+                capacity_lease.release()
+                raise
+            return
+        self._dispatch_turn(command, cid, session_id, action,
+                            manifest if state is not None else None, state, capacity_lease)
+
+    def _dispatch_turn(self, command, cid, session_id, action, manifest, state, capacity_lease):
+        handed_off = False
+        try:
+            handed_off = self._dispatch_validated(command, cid, session_id, action,
+                                                  manifest if state is not None else None,
+                                                  state, capacity_lease)
+        finally:
+            if capacity_lease is not None and not handed_off:
+                capacity_lease.release()
+
+    def _dispatch_validated(self, command, cid, session_id, action, manifest, state, capacity_lease):
         # 3. persist the used nonce before dispatch (fail-closed on store loss).
         nonce = command.get("nonce")
         if not self._nonces.mark(nonce):
@@ -602,10 +697,19 @@ class ControlClient:
             status, reason = self._execute_adopt(command, cid, session_id)
         elif action in _PAYLOAD_ACTIONS:
             status, reason = self._execute_payload(action, cid, session_id,
-                                                   command.get("payload"))
+                command.get("payload"), capacity_lease=capacity_lease,
+                start_deadline=(time.monotonic() + max(0, (ctrl._parse_ts(command.get('expires_at')) or 0) - _now())
+                                if capacity_lease is not None else None))
         else:
             status, reason = self._execute(action, cid, session_id)
+        if reason == 'control_pending' and capacity_lease is None and self.execution_capacity is not None:
+            if len(self._pending_stops) < self.execution_capacity.limit:
+                self._pending_stops[cid] = (session_id, self._supervisor.get(session_id).execution_id,
+                                            time.monotonic() + 30)
+                return False
+            status, reason = 'failed', 'execution_unknown'
         self._receipt(cid, status, reason)
+        return status == 'succeeded' and reason == 'appended'
 
     def _execute_adopt(self, command, cid: str, session_id: str):
         """Execute a signed ``adopt``: feed the candidate through the attach +
@@ -772,7 +876,7 @@ class ControlClient:
         return list(self._bridges.values())
 
     def _execute_payload(self, action: str, cid: str, session_id: str,
-                         payload: Any):
+                         payload: Any, *, capacity_lease=None, start_deadline=None):
         """Execute a Phase 4/5 action from a bounded signed payload.
 
         Extra keys were already refused by ``validate_command``.  This path
@@ -789,8 +893,11 @@ class ControlClient:
                 if self.desktop is not None and self._supervisor.get(session_id).capability_manifest.get('desktop_bridge'):
                     return self.desktop.send(session_id, cid, clean['text'])
                 if self.continuation is not None and session_id.startswith("runner_"):
-                    result = self.continuation.send(session_id, clean["text"], command_id=cid)
+                    options = {'capacity_lease': capacity_lease, 'start_deadline': start_deadline} if capacity_lease is not None else {}
+                    result = self.continuation.send(session_id, clean["text"], command_id=cid, **options)
                 else:
+                    if capacity_lease is not None:
+                        return 'rejected', 'capture_unavailable'
                     result = self._supervisor.append_user_turn(session_id, clean["text"])
             elif action == 'configure_model':
                 code, response = self._transport('/api/supervisor/model-configuration',
@@ -820,7 +927,7 @@ class ControlClient:
         if result in ("unsupported_action", "resume_unverified",
                       "unknown_profile", "family_mismatch",
                       "invalid_payload", "session_busy", "native_session_unbound", "capture_unavailable",
-                      "interaction_expired", "interaction_unavailable"):
+                      "interaction_expired", "interaction_unavailable", 'command_expired'):
             return ("rejected", result)
         if action == 'configure_model':
             if result in {'model_configured', 'model_restored'}:
