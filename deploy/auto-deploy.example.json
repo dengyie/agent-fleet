@@ -13,8 +13,8 @@
   "account_credentials": "/var/lib/agent-fleet-deploy/account.json",
   "uid": 1000,
   "gid": 1000,
-  "snapshot_cache_mib": 2,
-  "deployment_timeout_seconds": 600,
+  "snapshot_cache_mib": 128,
+  "deployment_timeout_seconds": 7200,
   "startup_timeout_seconds": 90,
   "databases": [
     "state/fleet.db",
@@ -23,9 +23,8 @@
     "var/sessions/meta.db",
     "var/adoptions/meta.db",
     "var/supervisor/commands.db",
-    "state/muse/muse.db"
-  ],
-  "rollback_compatible_databases": [
+    "state/muse/muse.db",
     "var/sessions/transcripts"
-  ]
+  ],
+  "rollback_compatible_databases": []
 }

@@ -332,9 +332,9 @@ jobs:
     needs: [test, launch-policy-windows, agent-adapters-macos, package]
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
-    # Root configuration can grant a measured 60-minute database transaction
+    # Root configuration can grant a measured 120-minute database transaction
     # plus bounded rollback/startup. Normal receiver defaults remain 10 minutes.
-    timeout-minutes: 80
+    timeout-minutes: 120
     env:
       FRONTEND_ORIGIN: ${{ vars.FRONTEND_ORIGIN }}
     environment: production

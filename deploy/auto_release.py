@@ -50,7 +50,7 @@ def deployment_resource_budgets(config):
     result = {}
     for name, default, minimum, maximum in (
             ('snapshot_cache_mib', 2, 2, 1024),
-            ('deployment_timeout_seconds', 600, 600, 3600),
+            ('deployment_timeout_seconds', 600, 600, 7200),
             ('startup_timeout_seconds', 90, 90, 600)):
         value = config.get(name, default)
         if type(value) is not int or not minimum <= value <= maximum:
@@ -181,22 +181,27 @@ with closing(sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro&immutable=1'
 '''
 
 
-def verify_database_backup(path, *, cache_mib):
+def verify_database_backup(path, *, cache_mib, timeout_seconds=3600):
     # Native btree integrity checks can spend minutes without a VM progress
     # callback. Keep the receiver in Python so SIGTERM can kill/reap the check
     # and execute rollback, even during those native phases.
+    timeout_seconds = deployment_resource_budgets(
+        {'deployment_timeout_seconds': timeout_seconds})['deployment_timeout_seconds']
     try:
         result = subprocess.run(
             [sys.executable, '-c', SNAPSHOT_CHECK, str(path), str(cache_mib)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3600)
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout_seconds)
     except (OSError, subprocess.TimeoutExpired):
         raise DeployError('database_backup_invalid') from None
     if result.returncode:
         raise DeployError('database_backup_invalid')
 
 
-def backup_databases(live, destination, paths, *, cache_mib=2):
-    cache_mib = deployment_resource_budgets({'snapshot_cache_mib': cache_mib})['snapshot_cache_mib']
+def backup_databases(live, destination, paths, *, cache_mib=2, timeout_seconds=3600):
+    budgets = deployment_resource_budgets({'snapshot_cache_mib': cache_mib,
+                                           'deployment_timeout_seconds': timeout_seconds})
+    cache_mib = budgets['snapshot_cache_mib']
+    timeout_seconds = budgets['deployment_timeout_seconds']
     destination.mkdir()
     for relative in paths:
         path = live / relative
@@ -212,7 +217,7 @@ def backup_databases(live, destination, paths, *, cache_mib=2):
                     src.backup(dst, pages=8192, progress=lambda *_: None)
         except sqlite3.Error:
             raise DeployError('database_backup_invalid') from None
-        verify_database_backup(target, cache_mib=cache_mib)
+        verify_database_backup(target, cache_mib=cache_mib, timeout_seconds=timeout_seconds)
 
 
 def validate_database_inventory(live, snapshot_paths, compatible_paths):
@@ -386,7 +391,8 @@ class Deployment:
                 stopping = True
                 self.hooks.stop()
                 backup_databases(self.live, backup / 'databases', self.config['databases'],
-                                 cache_mib=budgets['snapshot_cache_mib'])
+                                 cache_mib=budgets['snapshot_cache_mib'],
+                                 timeout_seconds=budgets['deployment_timeout_seconds'])
                 databases_saved = True
                 record['phase'] = 'copying'
                 atomic_json(pending, record)
