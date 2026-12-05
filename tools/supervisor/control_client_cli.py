@@ -126,7 +126,7 @@ def _make_session_events_post(hub_url: str, ingest_token: str):
                 "X-Agent-Fleet-Token": ingest_token,
                 **client_runtime.client_headers(ROLE),
             },
-            timeout=30,
+            timeout=60,
         )
         # uploader 合同（tools/session/uploader.py）：返回响应 Mapping；
         # 传输失败（status=0）返回空 Mapping（记录重试 sentinel）。

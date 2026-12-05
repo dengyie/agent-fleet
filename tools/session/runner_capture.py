@@ -409,7 +409,27 @@ def _expire_tombstone(record, data, now=None):
     return True
 
 
-def replay_pending(cfg, post, *, should_stop=lambda: False):
+def _quiet_native_record(root, record, data):
+    """Skip acknowledged native archives between periodic metadata sweeps."""
+    if (not isinstance(data, dict) or data.get('launch_origin') == 'agf'
+            or not str(data.get('attempt_id', '')).startswith(NATIVE_PREFIX)):
+        return False
+    try:
+        for suffix in ('.agy-cursor', '.hermes-cursor'):
+            try:
+                cursor = json.loads((root / (record.stem + suffix)).read_text(encoding='utf-8'))
+            except FileNotFoundError:
+                continue
+            if not isinstance(cursor, dict) or cursor.get('pending'):
+                return False
+        checkpoint = json.loads((root / record.stem / 'checkpoints' / record.name).read_text(encoding='utf-8'))
+        ack, last = checkpoint.get('ack_sequence'), checkpoint.get('last_sequence')
+        return type(ack) is int and type(last) is int and 0 <= ack == last
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def replay_pending(cfg, post, *, should_stop=lambda: False, refresh_quiet=True):
     root = Path(cfg.cache_dir) / 'conversations'
     if not root.exists():
         return
@@ -420,6 +440,8 @@ def replay_pending(cfg, post, *, should_stop=lambda: False):
         try:
             data = json.loads(record.read_text())
             if _expire_tombstone(record, data):
+                continue
+            if not refresh_quiet and _quiet_native_record(root, record, data):
                 continue
             capture = RunnerCapture(cfg, data, post, replay=True)
             if data.get('launch_origin') == 'agf':
@@ -467,9 +489,13 @@ class ConversationReplay:
 
     def start(self):
         def replay():
+            next_sweep = 0.0
             while not self.stopping.is_set():
                 try:
-                    replay_pending(self.cfg, self.post, should_stop=self.stopping.is_set)
+                    sweep = time.monotonic() >= next_sweep
+                    replay_pending(self.cfg, self.post, should_stop=self.stopping.is_set, refresh_quiet=sweep)
+                    if sweep:
+                        next_sweep = time.monotonic() + 600
                 except Exception:
                     log.exception('Conversation replay scan failed')
                 self.stopping.wait(self.interval)

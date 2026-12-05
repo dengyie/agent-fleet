@@ -241,7 +241,8 @@ def post(cfg, path, body, *, budget_s=None):
         cfg.transport = Transport()
     return cfg.transport.post_json(cfg.hub + path, body, {
         'Content-Type': 'application/json', 'User-Agent': 'agent-fleet-session-sync/1',
-        'X-Runner-Credential': cfg.machine + ':' + cfg.credential}, timeout=15,
+        'X-Runner-Credential': cfg.machine + ':' + cfg.credential},
+        timeout=60 if path == '/api/session-events' else 15,
         **({'deadline': time.monotonic() + budget_s} if budget_s is not None else {}))
 
 
@@ -380,8 +381,10 @@ def _sync_zcode_native_tool_events(capture, state, checkpoint, native_id):
     for event in events:
         if event.get('kind') not in {'tool_call', 'tool_result'}:
             continue
+        # strict raises on failed persistence. False alone means this native
+        # shape produced no normalized event; replaying it cannot repair it.
         if not capture.bridge.ingest_one(event, strict=True):
-            raise RuntimeError('native_tool_event_not_persisted')
+            log.debug('Native desktop tool record skipped: family=zcode kind=%s', event.get('kind'))
     if next_cursor != cursor:
         state['native_cursor'] = next_cursor
         _write_desktop_checkpoint(checkpoint, state)

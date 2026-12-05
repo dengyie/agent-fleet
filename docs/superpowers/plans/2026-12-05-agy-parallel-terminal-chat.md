@@ -8,7 +8,7 @@
 
 **Tech Stack:** Python 3.10+、现有 Flask/SQLite/Ed25519、OwnedLock/进程身份检查、现有 ACP transport/runtime、现有终端输入输出设施、pytest 与真实进程协议 fixture。首版不新增第三方运行依赖。
 
-**状态：** 2026-12-05 已在 `codex/agy-parallel-terminal-chat-20261205` 实现执行层并发与终端持续对话，正在完成发布门禁。分支基于重新获取的公开 main `a3198b3b0680d413c1528042f2fde9d54bdef09f`，主工作树保持不动。尚未合并或部署，本机签名客户端尚未升级，也未开启并发2。
+**状态：** 2026-12-05 已在 `codex/agy-parallel-terminal-chat-20261205` 实现执行层并发与终端持续对话，正在完成发布门禁；公开PR190已创建（初版head9cd7a2c7，CI47516038356）。分支基于重新获取的公开 main `a3198b3b0680d413c1528042f2fde9d54bdef09f`，主工作树保持不动。尚未合并或部署，本机签名客户端尚未升级，也未开启并发2。
 
 **本地执行证据（分组有重叠，不合计）：** 执行层/Supervisor/续聊/真实双账号集成回归355 passed、2平台跳过、6子测试；CLI/恢复/终端97 passed、1平台跳过；打包/分层/账号权限/旧命令与终端回归274 passed、8平台跳过。后续进程证明不加载原生私有续聊身份、worktree丢失不可借缓存发消息的回归49 passed；签名源码闭包12 passed、1平台跳过；ControlClient --once/drain等5 passed。所有新增故障先复现再修复，CI规定Ruff、Python3.10语法、UTF-8无BOM及diff检查通过。Windows原生控制台和全量Linux证据仍待CI；没有真实OAuth或模型调用。
 
@@ -263,7 +263,7 @@ def test_two_accounts_can_hold_two_slots(tmp_path):
 - [ ] rebase最新公开main后发布PR；合并仅在精确head检查通过后执行；跟踪同一个main run的test/package/deploy并验证线上回执、制品和回滚快照。
 - [ ] 部署前重新检查磁盘与必要快照容量。本次上一轮回执曾显示剩余空间约3.27GB，不能把它当作未来足够；容量不足保持receiver保护，复用既有归档SOP，不删除当前/必要回滚或唯一恢复数据。
 - [ ] 本功能改变客户端源码，必须验证新的签名manifest/版本和源码闭包，并升级本机runner/control-client。Hub上线本身不等于本机新功能可用。
-- [ ] 本机s56已知4处运行时修改及6份备份先校验保全，升级时逐项处理其兼容性，不能无条件覆盖后宣称无漂移。
+- [ ] 本机s56已知4处运行时修改及6份备份已保存摘要；候选源码正规纳入其60秒事件上传预算、静默native记录跳过及周期metadata复核、ZCode无法规范化记录推进（真实持久化失败不推进）。quiet sweep改为每worker私有时钟，仅跳过已确认native记录；保留原目录和备份，正式升级后再复核。额外异常堆栈日志不作为必须迁移的运行行为。
 - [ ] 在升级前保持并发1；fixture验证双进程实际重叠、控制响应和drain通过后，设置本机`execution.max_parallel_turns: 2`，其它节点缺省仍1。
 - [ ] 最终用户实测：账号1主动重登为ready；两个终端分别`agf agy -1`、`agf agy -2`，各发一条明确输入并同时运行；各续聊一轮、分别回答审批、取消其中一轮、关闭并恢复一个终端，确认另一边与原生默认登录均正常。
 - [ ] 记录实际PR、main SHA、CI run、客户端sequence、回滚路径和自动/用户实测边界；更新Obsidian既有canonical入口，在master执行`python3 .local/bin/doc-check`。

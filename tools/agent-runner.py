@@ -156,6 +156,8 @@ def post_json(cfg, path, body, timeout=15, *, deadline=None, should_cancel=None)
         **client_runtime.client_headers(ROLE),
     }
     options = {} if deadline is None else {"deadline": deadline, "should_cancel": should_cancel}
+    if path == '/api/session-events' and timeout == 15:
+        timeout = 60  # Finite event batches need headroom; polling stays short.
     return cfg.transport.post_json(cfg.hub + path, body, headers, timeout=timeout, **options)
 
 

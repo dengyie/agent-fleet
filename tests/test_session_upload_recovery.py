@@ -1,5 +1,6 @@
 """Finite upload passes preserve concurrent output and stop between requests."""
 import threading
+import json
 
 import pytest
 
@@ -7,6 +8,97 @@ from tests.test_session_uploader import _evt, make_spool
 from tests.test_review_node_runner_capture import _cfg, _task, _Hub
 from tools.session.runner_capture import RunnerCapture, replay_pending
 from tools.session.uploader import SessionUploader
+
+
+def test_idle_native_replay_skips_reopen_but_pending_ack_and_sweep_recover(tmp_path, monkeypatch):
+    from tools.session import runner_capture as module
+    cfg = _cfg(tmp_path)
+    task = {**_task(), 'attempt_id': module.NATIVE_PREFIX + 'fixture'}
+    capture = RunnerCapture(cfg, task, _Hub())
+    capture.flush()
+    record = capture.record
+    root, sid = capture.root, capture.session_id
+    capture.bridge.close()
+    opened = []
+    original = module.RunnerCapture
+
+    def counted(*args, **kwargs):
+        opened.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(module, 'RunnerCapture', counted)
+    replay_pending(cfg, _Hub(), refresh_quiet=False)
+    assert not opened
+    replay_pending(cfg, _Hub(), refresh_quiet=True)
+    assert len(opened) == 1
+    cursor = root / (sid + '.agy-cursor')
+    cursor.write_text(json.dumps({'pending': {'event_id': 'pending'}}))
+    replay_pending(cfg, _Hub(), refresh_quiet=False)
+    assert len(opened) == 2
+    cursor.write_text('{}')
+    checkpoint = root / sid / 'checkpoints' / (sid + '.json')
+    data = json.loads(checkpoint.read_text())
+    data['last_sequence'] += 1
+    checkpoint.write_text(json.dumps(data))
+    replay_pending(cfg, _Hub(), refresh_quiet=False)
+    assert len(opened) == 3
+    assert record.exists()
+
+
+def test_session_ingest_budget_does_not_expand_poll_or_explicit_deadline(tmp_path):
+    from tests.test_provider_account_binding import load_runner
+    from tools.session import sync
+    from tools.supervisor.control_client_cli import _make_session_events_post
+    from unittest.mock import patch
+    from types import SimpleNamespace
+    calls = []
+    transport = SimpleNamespace(post_json=lambda *args, **kwargs: calls.append(kwargs) or (200, {}))
+    cfg = SimpleNamespace(transport=transport, hub='https://fixture.invalid', machine='m', credential='fixture')
+    runner = load_runner()
+    runner.post_json(cfg, '/api/session-events', [])
+    assert calls[-1]['timeout'] == 60
+    runner.post_json(cfg, '/api/commands/poll', {})
+    assert calls[-1]['timeout'] == 15
+    sync.post(cfg, '/api/session-events', [], budget_s=.1)
+    assert calls[-1]['timeout'] == 60 and 'deadline' in calls[-1]
+    sync.post(cfg, '/api/session-events', [])
+    assert calls[-1]['timeout'] == 60
+    with patch('tools.supervisor.control_client_cli._OutboundTransport', return_value=transport):
+        _make_session_events_post(cfg.hub, 'fixture')([])
+    assert calls[-1]['timeout'] == 60
+
+
+@pytest.mark.parametrize('persistence_failure', [False, True])
+def test_desktop_tool_cursor_skips_unshaped_records_but_never_failed_writes(tmp_path, monkeypatch, persistence_failure):
+    from tools.session.sync import _sync_zcode_native_tool_events
+    from tools.session import native_storage
+    cfg = _cfg(tmp_path)
+    capture = RunnerCapture(cfg, {**_task(), 'agent_type': 'zcode'}, _Hub())
+    checkpoint = tmp_path / 'desktop.json'
+    state = {'native_cursor': 0}
+    monkeypatch.setattr(native_storage, 'read_events', lambda *args, **kwargs:
+        ([{'kind': 'tool_result', 'payload': {}}], 1))
+    # No normalized event is produced for this unsupported native shape;
+    # any real spool rejection must still keep the cursor for retry.
+    if persistence_failure:
+        def reject(*args, **kwargs):
+            raise RuntimeError('event_not_persisted')
+        monkeypatch.setattr(capture.bridge, 'ingest_one', reject)
+    else:
+        monkeypatch.setattr(capture.bridge, '_normalize', lambda *args: [])
+        monkeypatch.setattr(capture.bridge, '_state_event_from_raw', lambda *args: None)
+        monkeypatch.setattr(capture.bridge, '_states_from_events', lambda *args: [])
+    try:
+        if persistence_failure:
+            with pytest.raises(RuntimeError, match='event_not_persisted'):
+                _sync_zcode_native_tool_events(capture, state, checkpoint, 'fixture')
+            assert state['native_cursor'] == 0 and not checkpoint.exists()
+        else:
+            _sync_zcode_native_tool_events(capture, state, checkpoint, 'fixture')
+            assert state['native_cursor'] == 1
+            assert json.loads(checkpoint.read_text())['native_cursor'] == 1
+    finally:
+        capture.bridge.close()
 
 
 def test_close_releases_fully_acked_final_segment_and_keeps_sequence(tmp_path):
