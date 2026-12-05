@@ -387,11 +387,12 @@ FIXTURE = Path(__file__).parent / 'fixtures' / 'interactive' / 'windows_echo_ter
 
 @native_windows
 @pytest.mark.parametrize('ending', [b'\x04', b'\x03'])
-def test_native_chat_console_chinese_and_exit(tmp_path, ending):
+@pytest.mark.parametrize('codepage', ['936', '65001'])
+def test_native_chat_console_chinese_and_exit(tmp_path, ending, codepage):
     fixture = Path(__file__).parent / 'fixtures/interactive/chat_console.py'
     terminal = wt.WindowsTerminalSession(stdin=io.BytesIO(), stdout=io.BytesIO())
     terminal.spawn([sys.executable, '-X', 'utf8', str(fixture)], tmp_path,
-                   dict(os.environ, PYTHONIOENCODING='utf-8'), size=(97, 31))
+                   dict(os.environ, PYTHONIOENCODING='utf-8', CHAT_INPUT_CP=codepage), size=(97, 31))
     watchdog = threading.Timer(12, terminal.terminate)
     watchdog.daemon = True
     watchdog.start()

@@ -6,6 +6,10 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from tools.agf_chat_terminal import ChatTerminal
 
+if os.name == 'nt' and os.environ.get('CHAT_INPUT_CP'):
+    import ctypes
+    assert ctypes.windll.kernel32.SetConsoleCP(int(os.environ['CHAT_INPUT_CP']))
+
 with ChatTerminal() as terminal:
     print('CHAT_READY', flush=True)
     try:

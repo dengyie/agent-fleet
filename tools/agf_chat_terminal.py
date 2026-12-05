@@ -19,6 +19,7 @@ class ChatTerminal:
         self._surrogate: str | None = None
         self._invalid = False
         self._termios = None
+        self._windows_input = None
 
     def __enter__(self):
         if os.name != 'nt' and self.stdin.isatty():
@@ -93,20 +94,20 @@ class ChatTerminal:
         return text
 
     def _windows(self, timeout: float) -> str | None:
-        import msvcrt
+        if self._windows_input is None:
+            self._windows_input = _WindowsInput()
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if not msvcrt.kbhit():
+            char = self._windows_input.read()
+            if char is None:
                 time.sleep(min(.02, max(0, deadline - time.monotonic())))
                 continue
-            char = msvcrt.getwch()
+            if not char:
+                continue
             if char == '\x03':
                 raise KeyboardInterrupt()
             if char in {'\x04', '\x1a'}:
                 raise EOFError()
-            if char in {'\x00', '\xe0'}:
-                msvcrt.getwch()
-                continue
             if char in {'\r', '\n'}:
                 value = ''.join(self.characters)
                 self.characters.clear()
@@ -147,3 +148,57 @@ class ChatTerminal:
             self.characters.append(char)
             print(char, file=self.stdout, end='', flush=True)
         return None
+
+
+class _WindowsInput:
+    """Read Unicode console events without CRT narrow/wide input mixing.
+
+    On DBCS consoles, kbhit() can report no input when a Chinese key-up
+    precedes Enter. Consume all event kinds with the wide Win32 API instead.
+    The console handle is borrowed; repeat counts need one scalar, no queue.
+    """
+
+    def __init__(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        class Key(ctypes.Structure):
+            _fields_ = [('down', wintypes.BOOL), ('repeat', wintypes.WORD),
+                ('virtual_key', wintypes.WORD), ('scan', wintypes.WORD),
+                ('char', ctypes.c_wchar), ('state', wintypes.DWORD)]
+
+        class Event(ctypes.Union):
+            _fields_ = [('key', Key), ('padding', ctypes.c_byte * 16)]
+
+        class Record(ctypes.Structure):
+            _fields_ = [('kind', wintypes.WORD), ('event', Event)]
+
+        self._api = ctypes.WinDLL('kernel32', use_last_error=True)
+        self._api.GetStdHandle.argtypes = [wintypes.DWORD]
+        self._api.GetStdHandle.restype = wintypes.HANDLE
+        for name in ('PeekConsoleInputW', 'ReadConsoleInputW'):
+            call = getattr(self._api, name)
+            call.argtypes = [wintypes.HANDLE, ctypes.POINTER(Record),
+                            wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+            call.restype = wintypes.BOOL
+        self._handle = self._api.GetStdHandle(-10 & 0xffffffff)
+        self._record, self._count = Record(), wintypes.DWORD()
+        self._ref = ctypes.byref
+        self._remaining, self._char = 0, ''
+
+    def read(self) -> str | None:
+        if self._remaining:
+            self._remaining -= 1
+            return self._char
+        args = (self._handle, self._ref(self._record), 1, self._ref(self._count))
+        if not self._api.PeekConsoleInputW(*args):
+            raise AccountCliError('chat_terminal_unavailable')
+        if not self._count.value:
+            return None
+        if not self._api.ReadConsoleInputW(*args) or self._count.value != 1:
+            raise AccountCliError('chat_terminal_unavailable')
+        key = self._record.event.key
+        if self._record.kind != 1 or not key.down or key.char == '\x00':
+            return ''
+        self._remaining, self._char = max(0, key.repeat - 1), key.char
+        return self._char

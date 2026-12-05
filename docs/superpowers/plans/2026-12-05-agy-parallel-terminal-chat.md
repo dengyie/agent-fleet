@@ -20,6 +20,8 @@
 
 **Windows发布验证修正：** CI47518536088的Windows报告8项失败（1801 passed）。取消期间启动测试错误复用了依赖POSIX信号的fake，现改为真实子进程；三个真实Hub outbox用例限定POSIX，节点控制测试改用真正签名的消息并保留Windows覆盖。200轮句柄测量在executor退出后仍持有其同步对象，Windows实机最小复现证明释放fixture引用后句柄恢复（139→145→139、139→147→139），恢复原严格增量门限。撤销临时的Hub权限条件放宽。本轮Mac专项22 passed；Windows实机专项8 passed、3个Hub平台跳过（79.19秒），200轮单路句柄208→206、双路206→206，真实取消回收通过。完整三平台新head CI待核验。
 
+**Windows原生中文修复：** 实机额外验收复现纯中文后Enter延迟至下一按键；`kbhit()`返回0时Unicode队列仍有中文key-up，传统CRT窄/宽读取混用导致漏判。改为有界的`PeekConsoleInputW`/`ReadConsoleInputW`，按Unicode事件消费key-up和repeat，借用控制台句柄且不改变模式/代码页。原生回归明确覆盖936/65001代码页、2000字中文、Ctrl-D/C及进程回收，Windows43 passed/2个POSIX跳过；Mac相关75 passed/9个Windows跳过。
+
 ## Global Constraints
 
 - 所有新增、修改代码和文档使用 UTF-8 without BOM。
@@ -254,7 +256,7 @@ def test_two_accounts_can_hold_two_slots(tmp_path):
 - [x] 活动输出按小页读取，HTTP deadline维持现有15秒；空闲状态轮询退避到5秒，活动状态使用0.5–1秒间隔；断网按1/2/4/8秒退避，超出预算进入可恢复错误状态。
 - [x] 渲染队列限制256条且总正文不超过1MiB；满时停止拉取直到消费，禁止无限缓存或静默丢事件。消息长度遵守已有API上限，不扩大到无限输入。
 - [x] 10000条合成增量峰值210838B；200轮注入HTTP对端的客户端对话在1/2个I/O worker下峰值252763/472131B，线程全部回收、FD均6→6、每会话记录小于1KiB。真实ACP并发由独立e2e验证；以上不是200轮真实AGY子进程内存测试。
-- [ ] Mac真实PTY、Windows控制台验证中文、长文本、EOF、Ctrl-C；测试退出后的进程树和文件句柄，不只断言退出码。
+- [x] Mac真实PTY、Windows控制台验证中文、长文本、EOF、Ctrl-C；测试退出后的进程树和文件句柄，不只断言退出码。Windows两种代码页实机43 passed/2个POSIX跳过，Mac相关75 passed/9个Windows跳过。
 - [x] 以上模块包含在最新674 passed、8平台跳过的本地回归中；Windows原生部分仍需CI，不能将Mac平台跳过算作Windows验收。
 
 ### Task 6：文档、发布与本机双账号验收

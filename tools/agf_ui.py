@@ -38,6 +38,7 @@ ERRORS = {
     'chat_store_invalid': ('恢复记录损坏或超过容量限制。', '保留该文件并检查原会话状态。'),
     'chat_input_too_long': ('输入不能超过 2000 字，也不能包含空字符。', '缩短输入后重试。'),
     'chat_input_invalid': ('终端输入不是有效 UTF-8。', '请使用 UTF-8 终端。'),
+    'chat_terminal_unavailable': ('无法读取终端键盘输入。', '请在 Windows Terminal 或系统终端中重新打开对话。'),
     'chat_invalid_answer': ('该选项不属于当前审批。', '从当前审批菜单重新选择。'),
     'invalid_arguments': ('参数不正确。', '运行 agf --help 查看用法。'),
     'fleet_login_required': ('尚未登录 Fleet。', '运行 agf login 登录。'),

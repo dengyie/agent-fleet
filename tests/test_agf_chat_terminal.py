@@ -11,36 +11,36 @@ from tools.agf_chat_terminal import ChatTerminal
 from tools.provider_accounts_cli import AccountCliError
 
 
-def test_windows_surrogate_pairs_are_one_character_and_backspace_is_whole(tmp_path, monkeypatch):
+def test_windows_surrogate_pairs_are_one_character_and_backspace_is_whole():
     import io
     from types import SimpleNamespace
     from collections import deque
     chars = deque(['\ud83d', '\ude00', '\b'] + ['\ud83d', '\ude00'] * 2000 + ['\r'])
-    monkeypatch.setitem(sys.modules, 'msvcrt', SimpleNamespace(kbhit=lambda: bool(chars), getwch=chars.popleft))
     output = io.TextIOWrapper(io.BytesIO(), encoding='utf-8', errors='strict')
     terminal = ChatTerminal(stdout=output)
+    terminal._windows_input = SimpleNamespace(read=lambda: chars.popleft() if chars else None)
     assert terminal._windows(2) == '😀' * 2000
 
 
-def test_windows_invalid_surrogate_is_rejected_without_poisoning_next_line(monkeypatch):
+def test_windows_invalid_surrogate_is_rejected_without_poisoning_next_line():
     import io
     from types import SimpleNamespace
     from collections import deque
-    chars = deque(['\ud83d', '\r', '中', '\r'])
-    monkeypatch.setitem(sys.modules, 'msvcrt', SimpleNamespace(kbhit=lambda: bool(chars), getwch=chars.popleft))
+    chars = deque(['\ud83d', '\r', '', '中', 'à', '\r'])
     terminal = ChatTerminal(stdout=io.StringIO())
+    terminal._windows_input = SimpleNamespace(read=lambda: chars.popleft() if chars else None)
     with pytest.raises(AccountCliError, match='chat_input_invalid'):
         terminal._windows(1)
-    assert terminal._windows(1) == '中'
+    assert terminal._windows(1) == '中à'
 
 
-def test_interrupt_reset_removes_all_partial_input(monkeypatch):
+def test_interrupt_reset_removes_all_partial_input():
     import io
     from types import SimpleNamespace
     from collections import deque
     chars = deque(['旧', '\ud83d', '\x03', '新', '\r'])
-    monkeypatch.setitem(sys.modules, 'msvcrt', SimpleNamespace(kbhit=lambda: bool(chars), getwch=chars.popleft))
     terminal = ChatTerminal(stdout=io.StringIO())
+    terminal._windows_input = SimpleNamespace(read=lambda: chars.popleft() if chars else None)
     terminal.buffer.extend('旧'.encode())
     with pytest.raises(KeyboardInterrupt):
         terminal._windows(1)
