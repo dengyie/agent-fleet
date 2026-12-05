@@ -19,12 +19,12 @@ full snapshot preparation, receiver configuration and production acceptance.
   browser/HTTP fixture; preserve that recoverable request and its original cursor.
   Check desktop/mobile, consecutive pages, no duplicate events or write requests,
   and unchanged non-recoverable error behavior.
-- [ ] Validate prior frozen snapshot using measured memory/I/O budgets. Build an
+- [x] Validate prior frozen snapshot using measured memory/I/O budgets. Build an
   isolated restored database, run full integrity/FK checks, candidate migration,
   bounded cache/retention and old-reader compatibility. Record actual results.
-- [ ] Prepare the existing receiver's complete eight-database snapshot inventory
+- [x] Prepare the existing receiver's complete eight-database snapshot inventory
   and a measured finite job budget; validate atomically and preserve old root config.
-- [ ] Run fresh related tests, diff/encoding/architecture checks and all three CI
+- [x] Run fresh related tests, diff/encoding/architecture checks and all three CI
   jobs. Rebase latest public main, publish exact public ancestry, merge via GitHub.
 - [ ] Follow main CI through packaging/deployment. Verify same-run backend/frontend
   files, runtime SHA, database indexes/versions, HTTP auth and representative session
@@ -32,6 +32,30 @@ full snapshot preparation, receiver configuration and production acceptance.
 - [ ] Update API/testing/operations records and report actual deployment status.
 
 ## Verified evidence and remaining gates
+
+### 2026-12-05 production preparation
+
+- The current 16,688,545,792-byte transcript snapshot was archived as 995
+  16-MiB gzip chunks. Every chunk was read back and verified; the source hash is
+  `85776fb8e8dc1f0ce7219df2c0adfa0e6f12634f6b9f0d8a78435b19f8d11400`.
+- Independent local reconstruction passed SQLite `integrity_check` and
+  `foreign_key_check` with 512 MiB cache in 574.33 seconds. The candidate
+  migration drill preserved the newest 100 event hash, cursor high-water mark
+  `4996159`, and raw byte total `3548081819`; first initialization was 52.99
+  seconds, warm initialization 0 seconds, full migration integrity/FK passed,
+  the old reader remained compatible, and retention protected the cloned data.
+- The regenerated snapshot was removed only after the cloud chunk manifest,
+  local validation, and the retained 4.74 GB gzip recovery copy were checked.
+  The production root filesystem returned to 21.97 GB free (65% used).
+- The root receiver is now installed from this reviewed tree and backed up at
+  `/var/lib/agent-fleet-deploy/receiver-backup-20261205-transcript-full-snapshot`.
+  Its root configuration contains all eight persistent SQLite stores, including
+  `var/sessions/transcripts`, with `snapshot_cache_mib=256`, a 3600-second
+  deployment budget, and a 120-second startup budget. The live service remained
+  on main `6fa0df77` during this change.
+- Four obsolete deployment directories were removed one at a time only after
+  their local archives and MangoDrive full readback receipts were verified. The
+  current success backup and the latest three rollback backups remain.
 
 - The browser regression failed before the reader fix and passed after it. Full
   `tests/test_native_chat_frontend.py`: 50 passed, 167.08 seconds; the five focused

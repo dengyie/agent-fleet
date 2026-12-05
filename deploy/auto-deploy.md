@@ -16,7 +16,7 @@
 
 ## 宿主一次性配置
 
-宿主需要 Python 3.10+、systemd、Docker 和 Nginx；容器继续使用已验证的 canonical launcher。以 `auto-deploy.example.json` 为字段模板，在宿主创建 root:root、0600 的 `/etc/agent-fleet-deploy.json`；填写**当前环境已核实**的路径和容器用户，不能直接执行示例路径。`databases` 列出需要完整 SQLite 回滚快照的持久库；`rollback_compatible_databases` 列出不做大体积快照、但经过旧版可读性验证的向后兼容库。两组路径都必须完整、唯一、位于 LIVE 内且可读，否则会在维护前拒绝发布；已存在的标准领域库遗漏任一策略也会拒绝。当前配置把 `state/muse/muse.db` 纳入完整快照，把约 14 GB 的 `var/sessions/transcripts` 单独登记为向后兼容库；候选版本的 transcript 存储实现、SQLite helper 和装配依赖必须与当前版本逐字节相同，否则会在维护前报 `unsnapshotted_database_code_changed`。需要改动这些文件时必须先将 transcript 移入完整快照清单并准备容量与时间预算；不能通过声明兼容绕过。失败回滚会保留其 schema/data，并要求旧版本 Hub 健康探测通过。改变这一策略或引入破坏性迁移前，必须先提供可承受其容量和停机窗口的 transcript 快照方案。已有宿主配置需单独核对并更新，应用发布不会改写 receiver 的 root 配置。
+宿主需要 Python 3.10+、systemd、Docker 和 Nginx；容器继续使用已验证的 canonical launcher。以 `auto-deploy.example.json` 为字段模板，在宿主创建 root:root、0600 的 `/etc/agent-fleet-deploy.json`；填写**当前环境已核实**的路径和容器用户，不能直接执行示例路径。`databases` 列出需要完整 SQLite 回滚快照的持久库；`rollback_compatible_databases` 列出不做大体积快照、但经过旧版可读性验证的向后兼容库。两组路径都必须完整、唯一、位于 LIVE 内且可读，否则会在维护前拒绝发布；已存在的标准领域库遗漏任一策略也会拒绝。当前生产配置已把 `state/muse/muse.db` 和约 18 GB 的 `var/sessions/transcripts` 一并纳入完整快照；候选版本的 transcript 存储实现、SQLite helper 和装配依赖随同数据库备份校验。此前兼容列表策略只适用于迁移准备阶段，不能再作为跳过 transcript 回滚快照的默认值。完整快照会增加停机窗口和临时磁盘需求，必须先用与生产同尺寸的副本测量并保留云端恢复证据。已有宿主配置需单独核对并更新，应用发布不会改写 receiver 的 root 配置。
 
 大库迁移可在同一 root 配置中设置经过实测的有限预算：
 
