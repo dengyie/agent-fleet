@@ -22,6 +22,24 @@ python3 tests/performance_probe.py --sessions 100000 --events 10000
 新增 suite 同时进入 Windows/macOS CI；ACP 用独立 Python stdio 对端检查重复请求后的
 pending/队列清空和进程/线程回收。迁移覆盖旧库回填、旧 writer、损坏/未来版本拒绝及原子回滚。
 
+PR #175 的诊断读取候选补充了 `test_latest_diagnostic_windows_have_bounded_sqlite_work`
+和 `test_diagnostic_limits_are_validated_before_opening_database`：真实 SQLite 的 30,000 条
+audit/policy 历史只读最新 1,000 条，并在 50,000 条 VM 指令预算内完成；非法 limit 在打开库前
+拒绝。HTTP 和应用服务回归锁定 `scope=latest, limit=1000`。该候选的发布仍要求完整
+transcript 快照容量与恢复演练，不以专项通过替代生产准入。
+
+2026-12-03 补充乱序时间戳/并列时间戳、稀疏或不存在会话的查询预算、损坏 SQLite 的
+503 脱敏错误，以及 ingest/runner 凭据在 v1 和现有 operator 接口上均于读取前拒绝。
+AGF 历史恢复验收等待实际失败/重试 `before_cursor` 响应，不把并发实时读取的错误提示
+当作历史页完成信号；不修改前端产品代码。
+
+```sh
+python3 -m pytest tests/test_transcript_repository.py tests/test_performance_bounds.py \
+  tests/test_application_boundaries.py tests/test_session_query_api.py tests/test_auto_deploy.py -q
+FLEET_PLAYWRIGHT_MODULE=/path/to/playwright python3 -m pytest \
+  tests/test_native_chat_frontend.py -k 'agf and recovery' -q
+```
+
 ## 本机交互 CLI `agf`
 
 命令/回执/采集边界见 [`agf` 契约](../native-cli-api.md)，逐平台证据与未完成项见
