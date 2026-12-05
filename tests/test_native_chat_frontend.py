@@ -200,7 +200,7 @@ assert.equal(maximum, 1); assert.equal(reads, 2); assert.equal(publications, 1, 
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize('scenario', ['read-send', 'lost-response', 'reload-recovery', 'directory', 'directory-pagination', 'directory-lifetime', 'directory-capability-backfill', 'directory-continuation-state', 'directory-failure-state', 'directory-deep-link', 'directory-more-failure', 'directory-stale-filter', 'directory-inbox', 'history-pagination', 'revoked', 'question-draft', 'missing-targets', 'create', 'task-recovery', 'long-message', 'snapshot-revision', 'receipt-failure', 'delivery-disclosure', 'refresh-targets', 'target-resume', 'target-cache-resume', 'source-record', 'native-metadata', 'directory-metadata', 'local-profile', 'stale-authority', 'target-links', 'control-confirmation', 'profile-revocation', 'offline-target', 'results', 'result-file-concurrency', 'task-results-binding', 'continuation-results', 'zcode-desktop-tools', 'native-stream-interruption', 'cleanup-receipt', 'agf-terminal', 'agf-history-recovery', 'agf-live-recovery', 'agf-window-recovery', 'launch-guide'])
+@pytest.mark.parametrize('scenario', ['read-send', 'lost-response', 'reload-recovery', 'directory', 'directory-pagination', 'directory-lifetime', 'directory-capability-backfill', 'directory-continuation-state', 'directory-failure-state', 'directory-deep-link', 'directory-more-failure', 'directory-stale-filter', 'directory-inbox', 'history-pagination', 'history-pending-retry', 'revoked', 'question-draft', 'missing-targets', 'create', 'task-recovery', 'long-message', 'snapshot-revision', 'receipt-failure', 'delivery-disclosure', 'refresh-targets', 'target-resume', 'target-cache-resume', 'source-record', 'native-metadata', 'directory-metadata', 'local-profile', 'stale-authority', 'target-links', 'control-confirmation', 'profile-revocation', 'offline-target', 'results', 'result-file-concurrency', 'task-results-binding', 'continuation-results', 'zcode-desktop-tools', 'native-stream-interruption', 'cleanup-receipt', 'agf-terminal', 'agf-history-recovery', 'agf-live-recovery', 'agf-window-recovery', 'launch-guide'])
 def test_native_chat_browser(tmp_path, scenario):
     if not os.environ.get('FLEET_PLAYWRIGHT_MODULE'):
         pytest.skip('Set FLEET_PLAYWRIGHT_MODULE for native web acceptance')
@@ -301,8 +301,8 @@ def test_native_chat_browser(tmp_path, scenario):
             services['sessions'].session_repo.upsert_session({
                 'session_id':f'pagination_{index:03}', 'machine_id':'m1', 'managed':False,
                 'agent_family':'codex', 'status':'idle', 'started_at':f'2026-11-21T00:{index // 60:02}:{index % 60:02}Z'})
-    if scenario == 'history-pagination':
-        for index in range(105):
+    if scenario in {'history-pagination', 'history-pending-retry'}:
+        for index in range(205 if scenario == 'history-pending-retry' else 105):
             item = event(index + 6, 'assistant_message', {'text':f'History page message {index}', 'is_complete':True})
             item['session_id'] = row.session_id
             item['stream_id'] = f'history_{index}'

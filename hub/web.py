@@ -69,6 +69,7 @@ from hub.auth import MACHINE_RE, resolve_ingest_token  # noqa: F401
 #: means raw capture is fail-closed while redacted/audit surfaces work.
 _SESSION_ENABLE_ENV = "AGENT_FLEET_SESSION_REPOSITORIES_ENABLED"
 _SESSION_SEARCH_ENABLE_ENV = "AGENT_FLEET_SESSION_SEARCH_ENABLED"
+_SESSION_RAW_CAPTURE_ENV = "AGENT_FLEET_SESSION_RAW_CAPTURE_ENABLED"
 _SUPERVISOR_ENABLE_ENV = "AGENT_FLEET_SUPERVISOR_ENABLED"
 _ADOPTION_ENABLE_ENV = "AGENT_FLEET_ADOPTION_REPOSITORIES_ENABLED"
 _APPEND_TURN_ENABLE_ENV = "AGENT_FLEET_APPEND_USER_TURN_ENABLED"
@@ -240,7 +241,8 @@ def make_app(ingest_token=None, require_token=True, dev_operator=None,
              platform_memory_context_enabled=None,
              history_retention_days=None,
              state_dir=None, event_log=None, task_db=None, publisher=None,
-             session_encryption_raw=None, session_encryption_key_src=None):
+             session_encryption_raw=None, session_encryption_key_src=None,
+             session_raw_capture_enabled=None):
     """Compatibility wrapper around ``hub.bootstrap.create_app``.
 
     ``state_dir`` / ``event_log`` / ``task_db`` select the observation,
@@ -396,6 +398,8 @@ def make_app(ingest_token=None, require_token=True, dev_operator=None,
         session_search_enabled=session_search_on,
         session_encryption_raw=session_encryption_raw,
         session_encryption_key_src=session_encryption_key_src,
+        session_raw_capture_enabled=_feature_on(
+            session_raw_capture_enabled, env=_SESSION_RAW_CAPTURE_ENV),
         supervisor_enabled=supervisor_on,
         adoption_repositories_enabled=adoption_on,
         append_user_turn_enabled=append_turn_on,

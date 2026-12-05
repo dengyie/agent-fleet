@@ -38,7 +38,7 @@ PATH = "/api/adoptions"   # plural ``adoptions``, exactly this task's route
 
 @pytest.fixture
 def client(tmp_path):
-    app = build_app(tmp_path)
+    app = build_app(tmp_path, raw_capture_enabled=True)
     yield app.test_client()
 
 

@@ -19,9 +19,10 @@ Design rules enforced here (from the Task 5 brief and tests):
   treated as unavailable, so ``AeadBox``/ingest can never raise
   ``TypeError``/``ValueError``/``OverflowError`` from key material and raw
   reads never downgrade to plaintext;
-- the default Hub raw budget is 320 MiB and raw retention defaults to 14
-  days; the raw quota is accounted PER SESSION when multiple sessions share
-  one repository (constructor overrides are honoured);
+- Hub raw duplication is opt-in at composition; the repository retains its
+  standalone constructor behavior for existing callers. Raw diagnostics have
+  a 128 MiB database-wide cap as well as the 320 MiB per-session cap, with
+  14-day retention (constructor overrides are honoured);
 - a sequence gap for a session still stores redacted (+raw) rows but
   returns ``gap``;
 - raw-quota overflow keeps the redacted row durable (it is the transcript
@@ -66,8 +67,13 @@ SCHEMA_VERSION = 2
 
 DEFAULT_MAX_RAW_BYTES = 320 * 1024 * 1024  # 320 MiB default Hub raw budget (raised 2026-12-02: 4 giant sessions hit 256MiB and their new events were rejected, wedging the ack cursor; raw retention is 14d so the cap only needs headroom, not unbounded growth)
 DEFAULT_RAW_RETENTION_DAYS = 14
+DEFAULT_MAX_TOTAL_RAW_BYTES = 128 * 1024 * 1024
 DEFAULT_RAW_PURGE_BATCH_SIZE = 500
 MAX_RAW_PURGE_BATCH_SIZE = 1000
+DEFAULT_POLICY_SIGNAL_LIMIT = 1000
+MAX_POLICY_SIGNAL_LIMIT = 1000
+DEFAULT_AUDIT_LIMIT = 1000
+MAX_AUDIT_LIMIT = 1000
 
 # AEAD key contract (aligned with fleet_core.session.crypto.KEY_LENGTH).
 _AEAD_KEY_LENGTH = 32
@@ -89,6 +95,12 @@ def _retention_iso(days: int) -> str:
     return cutoff.isoformat().replace("+00:00", "Z")
 
 
+def _storage_json(value: dict) -> str:
+    """Compact UTF-8 JSON, retaining legacy JSON's escaped lone surrogates."""
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode(
+        "utf-8", "backslashreplace").decode("utf-8")
+
+
 class TranscriptRepository:
     """Bounded redacted stream + encrypted raw stream in one SQLite DB.
 
@@ -103,6 +115,8 @@ class TranscriptRepository:
         key: bytes | None = None,
         max_raw_bytes: int = DEFAULT_MAX_RAW_BYTES,
         raw_retention_days: int = DEFAULT_RAW_RETENTION_DAYS,
+        raw_capture_enabled: bool = True,
+        max_total_raw_bytes: int = DEFAULT_MAX_TOTAL_RAW_BYTES,
     ):
         self.db_path = Path(db_path)
         # Fail closed at construction: only exact 32-byte byte-string keys are
@@ -116,6 +130,8 @@ class TranscriptRepository:
         )
         self._max_raw_bytes = int(max_raw_bytes)
         self._raw_retention_days = int(raw_retention_days)
+        self._raw_capture_enabled = bool(raw_capture_enabled)
+        self._max_total_raw_bytes = max(0, int(max_total_raw_bytes))
 
     # -- connection / schema ------------------------------------------------------
 
@@ -128,6 +144,10 @@ class TranscriptRepository:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = self._connect()
         try:
+            # Do not replace a future/damaged declared version with this
+            # binary's marker. Inspect before any schema initializer writes.
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone():
+                self._check_schema_version(conn)
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS meta (
@@ -189,21 +209,42 @@ class TranscriptRepository:
                     ON policy_signals(emitted_at);
                 """
             )
-            # Enforce the stream ordering identity when legacy data is clean.
-            # If an old database already contains conflicts, keep it writable
-            # and let the application conflict check return a bounded error.
-            duplicate = conn.execute(
-                "SELECT 1 FROM redacted_events GROUP BY machine_id, session_id, COALESCE(stream_id,''), sequence "
-                "HAVING COUNT(*) > 1 LIMIT 1").fetchone()
-            if duplicate is None:
-                conn.execute(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_redacted_stream_sequence "
-                    "ON redacted_events(machine_id, session_id, COALESCE(stream_id,''), sequence)")
+            self._init_stream_identity(conn)
             self._init_raw_bytes_counter(conn)
             self._init_event_order(conn)
             self._init_delivery_receipts(conn)
+            from hub.infrastructure.transcript_retention import initialize as initialize_retention
+            initialize_retention(conn)
+            from hub.infrastructure.transcript_cache import initialize
+            initialize(conn)
         finally:
             conn.close()
+
+    @staticmethod
+    def _init_stream_identity(conn) -> None:
+        """Inspect an installed index, scanning history only for legacy upgrade."""
+        sql = ('CREATE UNIQUE INDEX uq_redacted_stream_sequence '
+               "ON redacted_events(machine_id, session_id, COALESCE(stream_id,''), sequence)")
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            existing = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name='uq_redacted_stream_sequence'").fetchone()
+            if existing is not None:
+                if existing[0] != sql:
+                    raise ValueError('transcript_stream_index_schema')
+            else:
+                # Preserve the legacy conflict behavior. The same write lock
+                # covers inspection and installation, so ingestion cannot
+                # introduce a conflicting row between these operations.
+                duplicate = conn.execute(
+                    "SELECT 1 FROM redacted_events GROUP BY machine_id, session_id, COALESCE(stream_id,''), sequence "
+                    "HAVING COUNT(*) > 1 LIMIT 1").fetchone()
+                if duplicate is None:
+                    conn.execute(sql)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
 
     @staticmethod
     def _init_delivery_receipts(conn) -> None:
@@ -232,12 +273,28 @@ class TranscriptRepository:
                         (0, 0, 'redacted_events', 'session_id', 'session_id', 'NO ACTION', 'CASCADE', 'NONE'),
                         (0, 1, 'redacted_events', 'event_id', 'event_id', 'NO ACTION', 'CASCADE', 'NONE')}):
                 raise ValueError('delivery_receipts_schema')
+            # The receipt PK serves sequence/ACK reads; parent deletion needs
+            # the full FK tuple to avoid rescanning every alias in a session.
+            index_sql = ('CREATE INDEX idx_delivery_receipts_event '
+                         'ON delivery_receipts(session_id,event_id)')
+            index = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name='idx_delivery_receipts_event'").fetchone()
+            if index is None:
+                conn.execute(index_sql)
+            elif index[0] != index_sql:
+                raise ValueError('delivery_receipts_schema')
             if version is None:
                 conn.execute("INSERT INTO meta(key,value) VALUES('delivery_receipts_schema','1')")
             conn.commit()
         except BaseException:
             conn.rollback()
             raise
+
+    @staticmethod
+    def _check_schema_version(conn) -> None:
+        version = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+        if version is not None and version[0] not in {'1', str(SCHEMA_VERSION)}:
+            raise ValueError('transcript_schema_version')
 
     @staticmethod
     def _init_event_order(conn) -> None:
@@ -249,6 +306,9 @@ class TranscriptRepository:
         """
         conn.execute('BEGIN IMMEDIATE')
         try:
+            # Recheck while holding the marker-write lock: another initializer
+            # may have upgraded the version since init's early compatibility check.
+            TranscriptRepository._check_schema_version(conn)
             exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='redacted_event_order'").fetchone()
             conn.execute('CREATE TABLE IF NOT EXISTS redacted_event_order ('
                          'cursor INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, event_id TEXT NOT NULL, '
@@ -364,9 +424,8 @@ class TranscriptRepository:
     def _raw_store_bytes(self, conn, session_id: str | None = None) -> int:
         """Total raw bytes stored, optionally scoped to one session.
 
-        The quota is owned per session when a repository shares one physical
-        database across many sessions, so a heavy session can never exhaust
-        another session's budget.
+        Admission checks both per-session and whole-database budgets. The
+        latter sums the small trigger-maintained counter table, not raw blobs.
         """
         # 计数表由 init() 建立并由触发器维护：O(1) 主键查找，不再全表 SUM。
         if session_id is None:
@@ -410,7 +469,41 @@ class TranscriptRepository:
              clean.get("stream_id"), clean.get("machine_id"),
              int(clean["sequence"]), clean["kind"], clean["capture_quality"],
              clean["emitted_at"],
-             json.dumps(redacted, ensure_ascii=True)))
+             _storage_json(redacted)))
+        from hub.infrastructure.transcript_cache import record
+        record(conn, redacted)
+
+    def evict_native_payloads(self, **options) -> int:
+        from hub.infrastructure.transcript_cache import evict
+        conn = self._connect()
+        try:
+            return evict(conn, **options)
+        except (sqlite3.Error, ValueError, KeyError, TypeError) as exc:
+            raise TranscriptError('native_cache_unavailable') from exc
+        finally:
+            conn.close()
+
+    def restore_native_payloads(self, session_id, items) -> int:
+        from hub.infrastructure.transcript_cache import restore
+        self._validate_session_id(session_id)
+        conn = self._connect()
+        try:
+            return restore(conn, session_id, items)
+        except (sqlite3.Error, ValueError, KeyError, TypeError) as exc:
+            raise TranscriptError('native_cache_unavailable') from exc
+        finally:
+            conn.close()
+
+    def backfill_native_history(self, session_id, after_cursor, matches):
+        from hub.infrastructure.transcript_cache import backfill_page
+        self._validate_session_id(session_id)
+        conn = self._connect()
+        try:
+            return backfill_page(conn, session_id, after_cursor, matches)
+        except (sqlite3.Error, ValueError, KeyError, TypeError) as exc:
+            raise TranscriptError('native_cache_unavailable') from exc
+        finally:
+            conn.close()
 
     # -- ingest -----------------------------------------------------------------------
 
@@ -481,7 +574,13 @@ class TranscriptRepository:
                     # delivery only; never allocate another public event.
                     redacted = clean if kind == 'source_record' else Redactor().redact_event(clean)[0]
                     previous = json.loads(existing['redacted_json'])
-                    compare = lambda value: {k: v for k, v in value.items() if k not in {'sequence', 'emitted_at'}}
+                    if previous.get('content_state') == 'on_node':
+                        from fleet_core.session.native_history import payload_digest
+                        if payload_digest(kind, redacted.get('payload', {})) != previous.get('native_ref', {}).get('payload_hash'):
+                            return IngestResult('rejected', event_id=event_id, reason='event_id_conflict', raw_written=False)
+                        previous = dict(previous, payload=redacted.get('payload', {}))
+                        previous.pop('content_state', None)
+                    compare = lambda value: {k: v for k, v in value.items() if k not in {'sequence', 'emitted_at', 'native_ref'}}
                     if compare(previous) != compare(redacted):
                         return IngestResult('rejected', event_id=event_id, reason='event_id_conflict', raw_written=False)
                     identity = (session_id, sequence, clean.get('machine_id') or '', clean.get('stream_id') or '')
@@ -531,6 +630,8 @@ class TranscriptRepository:
                 existing_compare = dict(json.loads(sequence_row["redacted_json"]))
                 incoming_compare.pop("event_id", None)
                 existing_compare.pop("event_id", None)
+                incoming_compare.pop('native_ref', None)
+                existing_compare.pop('native_ref', None)
                 incoming_json = json.dumps(incoming_compare, ensure_ascii=True,
                                             sort_keys=True, separators=(",", ":"))
                 existing_json = json.dumps(existing_compare, ensure_ascii=True,
@@ -543,20 +644,21 @@ class TranscriptRepository:
                 return IngestResult("rejected", event_id=event_id,
                                     reason="sequence_conflict", raw_written=False)
 
-            # Raw quota: the cap is on total raw bytes stored PER SESSION when
-            # many sessions share this repository.  Compute what adding this
-            # raw row would cost against that session's budget.  Over budget
+            # Raw quota: enforce both session and whole-database budgets in
+            # this admission transaction. Compute what adding this raw row
+            # would cost against both budgets. Over budget
             # only the raw extra is skipped: the redacted row is the durable
             # transcript the runner acks, so refusing it would stall the
             # session's contiguous sequence forever.
             cipher = None
-            if self._key is not None:
+            if self._key is not None and self._raw_capture_enabled:
                 try:
-                    raw_plain = json.dumps(clean, ensure_ascii=True,
-                                           separators=(",", ":")).encode("utf-8")
+                    raw_plain = _storage_json(clean).encode("utf-8")
                     cipher = self._encrypt_raw(raw_plain, event_id)
                     projected = (self._raw_store_bytes(conn, session_id)
                                  + (len(cipher) if cipher is not None else 0))
+                    projected_total = (self._raw_store_bytes(conn)
+                                       + (len(cipher) if cipher is not None else 0))
                 except Exception:
                     # Raw encryption / accounting failed (defensive: key shape
                     # is already validated at construction, so this is not an
@@ -578,7 +680,8 @@ class TranscriptRepository:
                     return IngestResult(status, event_id=event_id,
                                         reason="raw_write_failed",
                                         raw_written=False)
-                if projected > self._max_raw_bytes:
+                if (projected > self._max_raw_bytes
+                        or projected_total > self._max_total_raw_bytes):
                     # Skip only the raw cipher; keep the redacted stream
                     # durable and acknowledged with an explicit reason.
                     status = "gap" if is_gap else "accepted"
@@ -717,8 +820,9 @@ class TranscriptRepository:
             params.append(bounded)
             rows = conn.execute(
                 "SELECT o.cursor,e.event_id, e.session_id, stream_id, machine_id, sequence,"
-                " kind, capture_quality, emitted_at, redacted_json"
+                " kind, capture_quality, emitted_at, redacted_json,n.error AS history_error"
                 " FROM redacted_event_order o JOIN redacted_events e USING(session_id,event_id)"
+                " LEFT JOIN native_cache n ON n.session_id=e.session_id AND n.event_id=e.event_id"
                 " WHERE o.session_id=? " + position_sql
                 + ("AND e.kind<>'source_record' " if not include_source else "")
                 + "ORDER BY o.cursor " + order + " LIMIT ?",
@@ -731,6 +835,7 @@ class TranscriptRepository:
         out: list[dict[str, Any]] = []
         ordered_rows = reversed(rows) if tail or before_cursor is not None else rows
         for row in ordered_rows:
+            parsed = {}
             try:
                 parsed = json.loads(row["redacted_json"])
                 payload = parsed.get("payload")
@@ -751,6 +856,9 @@ class TranscriptRepository:
                 "capture_quality": row["capture_quality"],
                 "emitted_at": row["emitted_at"],
                 "payload": payload,
+                **({'native_ref': parsed['native_ref']} if isinstance(parsed, dict) and 'native_ref' in parsed else {}),
+                **({'content_state': 'on_node', 'history_error': row['history_error'] or ''}
+                   if isinstance(parsed, dict) and parsed.get('content_state') == 'on_node' else {}),
             })
         return out
 
@@ -785,6 +893,9 @@ class TranscriptRepository:
             except (ValueError, TypeError, RecursionError) as exc:
                 raise TranscriptError("invalid_handoff_event") from exc
             payload = parsed.get("payload") if isinstance(parsed, dict) else None
+            if (isinstance(parsed, dict) and parsed.get('content_state') == 'on_node'
+                    and row['kind'] != 'source_record'):
+                raise TranscriptError('handoff_history_on_node')
             # Do not copy source_record or other non-allowlisted fields.
             out.append({"event_id": row["event_id"], "sequence": row["sequence"],
                         "kind": row["kind"], "capture_quality": row["capture_quality"],
@@ -890,12 +1001,15 @@ class TranscriptRepository:
         finally:
             conn.close()
 
-    def read_audit(self) -> list[dict]:
+    def read_audit(self, *, limit: int = DEFAULT_AUDIT_LIMIT) -> list[dict]:
+        if type(limit) is not int or not 1 <= limit <= MAX_AUDIT_LIMIT:
+            raise TranscriptError("invalid_query_limit")
         conn = self._connect()
         try:
             rows = conn.execute(
                 "SELECT id, ts, actor, action, target, detail"
-                " FROM audit ORDER BY id ASC").fetchall()
+                " FROM (SELECT id, ts, actor, action, target, detail"
+                " FROM audit ORDER BY id DESC LIMIT ?) ORDER BY id ASC", (limit,)).fetchall()
         finally:
             conn.close()
         out: list[dict[str, Any]] = []
@@ -932,17 +1046,20 @@ class TranscriptRepository:
         finally:
             conn.close()
 
-    def read_policy_signals(self, session_id: str) -> list[dict]:
+    def read_policy_signals(self, session_id: str, *,
+                            limit: int = DEFAULT_POLICY_SIGNAL_LIMIT) -> list[dict]:
         self._validate_session_id(session_id)
+        if type(limit) is not int or not 1 <= limit <= MAX_POLICY_SIGNAL_LIMIT:
+            raise TranscriptError("invalid_query_limit")
         conn = self._connect()
         try:
             rows = conn.execute(
                 "SELECT session_id, emitted_at, severity, reason"
                 " FROM policy_signals WHERE session_id=?"
-                " ORDER BY emitted_at ASC", (session_id,)).fetchall()
+                " ORDER BY emitted_at DESC, rowid DESC LIMIT ?", (session_id, limit)).fetchall()
         finally:
             conn.close()
-        return [dict(r) for r in rows]
+        return [dict(r) for r in reversed(rows)]
 
     # -- retention / purge --------------------------------------------------------
 
@@ -984,6 +1101,8 @@ class TranscriptRepository:
             "reusable_bytes": reusable_bytes,
             "db_bytes": db_bytes,
             "raw_retention_days": self._raw_retention_days,
+            "raw_capture_enabled": self._raw_capture_enabled,
+            "max_total_raw_bytes": self._max_total_raw_bytes,
         }
 
     def purge_expired_raw(

@@ -18,7 +18,7 @@ from flask import Blueprint, current_app, g, jsonify, request
 
 from hub.application.session_service import SessionService, SessionServiceError
 from hub.application.session_search_service import SessionSearchServiceError
-from hub.auth import require_ingest_token, require_operator, require_runner
+from hub.auth import require_ingest_token, require_operator, require_runner, require_supervisor
 from hub.http.errors import ApplicationError, error_response, get_request_id
 from hub.http._common import request_json
 
@@ -257,10 +257,43 @@ def api_session_events_query(session_id):
         result = _sessions().session_events(
             session_id, limit=_query_limit(), after_cursor=after_cursor or 0,
             before_cursor=before_cursor, tail=tail, at_sequence=at_sequence,
-            include_source=_include_source_records())
+            include_source=_include_source_records(), actor=g.operator)
     except SessionServiceError as exc:
         return _session_error(exc)
+    history = result.get('history')
+    if history:
+        # Never let existing clients advance their cursor over absent text.
+        # Repeat the identical page after the signed read has completed.
+        code = 'native_history_pending' if history['state'] == 'pending' else history['error']
+        response, status = error_response(ApplicationError(code, '会话正文暂未就绪，请重试当前页', 503))
+        response.headers['Retry-After'] = str(history.get('retry_after_s', 30))
+        return response, status
     return jsonify(result)
+
+
+@bp.post('/api/supervisor/native-history/report')
+@require_supervisor
+def api_native_history_report():
+    from hub.application.session_history_service import SessionHistoryService
+    try:
+        service = _sessions()
+        result = SessionHistoryService(service.session_repo, service.transcript_repo, service.supervisor).report(
+            g.supervisor_machine, request_json())
+        return jsonify(result)
+    except ApplicationError as exc:
+        return error_response(ApplicationError(exc.code, '', exc.status))
+
+
+@bp.post('/api/runner-native-history/index')
+@require_runner
+def api_native_history_index():
+    from hub.application.session_history_service import SessionHistoryService
+    try:
+        service = _sessions()
+        return jsonify(SessionHistoryService(service.session_repo, service.transcript_repo, service.supervisor).index(
+            g.runner_machine, request_json()))
+    except ApplicationError as exc:
+        return error_response(exc)
 
 
 @bp.route("/api/sessions/<session_id>/policy-signals")

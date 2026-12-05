@@ -526,6 +526,15 @@ const [origin, scenario, sid, taskId] = process.argv.slice(2);
           const response = await page.request.post(origin + '/_fixture/native-event',{data:{phase:'start'}});
           assert.deepEqual((await response.json()).rejected,[]);
         }
+        const pendingHistoryCursors = [];
+        if (scenario === 'history-pending-retry') await page.route('**/api/sessions/' + sid + '/events?*', route => {
+          const before = new URL(route.request().url()).searchParams.get('before_cursor');
+          if (!before) return route.continue();
+          pendingHistoryCursors.push(before);
+          if (pendingHistoryCursors.length <= 2) return route.fulfill({status:503,
+            headers:{'Retry-After':'2'}, json:{ok:false,error:'native_history_pending',detail:'History is being recovered',request_id:null}});
+          return route.continue();
+        });
         await page.goto(origin + '/session/' + sid + '?view=chat');
         if (scenario === 'agf-terminal') {
           await page.locator('.native-capture-notice').filter({hasText:'本机交互终端'}).waitFor();
@@ -634,6 +643,21 @@ const [origin, scenario, sid, taskId] = process.argv.slice(2);
             assert.ok(detail.includes(fact), 'missing session detail fact: ' + fact + '\n' + detail);
           }
           await page.getByText('会话信息更新 · model-x / provider-y',{exact:true}).waitFor();
+          assert.deepEqual(errors,[]); await page.close(); continue;
+        }
+        if (scenario === 'history-pending-retry') {
+          await page.getByText('History page message 204',{exact:true}).waitFor();
+          const older = page.getByRole('button',{name:'加载更早记录',exact:true});
+          await older.click();
+          await page.locator('.native-chat-notice .err').waitFor();
+          assert.equal(await page.getByText('History page message 204',{exact:true}).count(),1);
+          await page.getByText('History page message 5',{exact:true}).waitFor({timeout:16000});
+          assert.equal(pendingHistoryCursors.length,3,'pending history must retry automatically');
+          assert.equal(new Set(pendingHistoryCursors).size,1,'all recovery retries retain the original before cursor');
+          await page.getByRole('button',{name:'加载更早记录',exact:true}).click();
+          await page.getByText('History page message 0',{exact:true}).waitFor();
+          assert.equal(await page.locator('.assistant-message.assistant').count(),206,'all history survives with no repeated messages');
+          assert.equal(writes,0,'read retries never resend a message or control command');
           assert.deepEqual(errors,[]); await page.close(); continue;
         }
         if (scenario === 'history-pagination') {

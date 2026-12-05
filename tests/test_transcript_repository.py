@@ -25,7 +25,6 @@ Coverage (from the Task 5 brief):
 """
 
 import json  # noqa: F401 (kept for parity with sibling test files)
-import os
 import sqlite3
 import tempfile
 import threading
@@ -470,6 +469,58 @@ class PolicySignalAndAuditTests(unittest.TestCase):
         signals = repo.read_policy_signals("sess_pol")
         self.assertEqual(len(signals), 1)
         self.assertEqual(signals[0]["severity"], "warn")
+
+    def test_policy_signal_reads_are_bounded_and_keep_oldest_order(self):
+        repo = TranscriptRepository(Path(tempfile.mkdtemp()) / "p-limit.db",
+                                    key=_key())
+        repo.init()
+        for index in range(5):
+            repo.append_policy_signal("sess_pol", "warn", f"reason-{index}")
+        self.assertEqual(len(repo.read_policy_signals("sess_pol")), 5)
+        signals = repo.read_policy_signals("sess_pol", limit=2)
+        self.assertEqual([row["reason"] for row in signals], ["reason-3", "reason-4"])
+        with self.assertRaises(TranscriptError) as ctx:
+            repo.read_policy_signals("sess_pol", limit=1001)
+        self.assertEqual(ctx.exception.code, "invalid_query_limit")
+
+    def test_policy_window_orders_timestamps_then_insertion_with_session_isolation(self):
+        repo = TranscriptRepository(Path(tempfile.mkdtemp()) / "p-order.db",
+                                    key=_key())
+        repo.init()
+        rows = [("sess_pol", "2026-01-03", "warn", "latest-first"),
+                ("sess_other", "2026-01-04", "warn", "other-session"),
+                ("sess_pol", "2026-01-02", "warn", "older"),
+                ("sess_pol", "2026-01-03", "warn", "latest-second"),
+                ("sess_pol", "2026-01-01", "warn", "oldest-inserted-last")]
+        with sqlite3.connect(repo.db_path) as conn:
+            conn.executemany(
+                "INSERT INTO policy_signals(session_id,emitted_at,severity,reason)"
+                " VALUES(?,?,?,?)", rows)
+        signals = repo.read_policy_signals("sess_pol", limit=2)
+        self.assertEqual([row["reason"] for row in signals],
+                         ["latest-first", "latest-second"])
+        self.assertEqual(repo.read_policy_signals("sess_absent", limit=2), [])
+
+    def test_audit_reads_are_bounded_from_newest_without_unbounded_fetch(self):
+        repo = TranscriptRepository(Path(tempfile.mkdtemp()) / "a-limit.db",
+                                    key=_key())
+        repo.init()
+        with sqlite3.connect(repo.db_path) as conn:
+            conn.executemany(
+                "INSERT INTO audit(ts,actor,action,target,detail) VALUES(?,?,?,?,?)",
+                (("2026-01-01T00:00:00Z", "supervisor", f"action-{index}",
+                  "sess_pol", None) for index in range(1005)),
+            )
+        bounded = repo.read_audit()
+        self.assertEqual(len(bounded), 1000)
+        self.assertEqual(bounded[0]["action"], "action-5")
+        self.assertEqual(bounded[-1]["action"], "action-1004")
+        audit = repo.read_audit(limit=2)
+        self.assertEqual([row["action"] for row in audit],
+                         ["action-1003", "action-1004"])
+        with self.assertRaises(TranscriptError) as ctx:
+            repo.read_audit(limit=1001)
+        self.assertEqual(ctx.exception.code, "invalid_query_limit")
 
 
 class LegacyStoreIsolationTests(unittest.TestCase):
