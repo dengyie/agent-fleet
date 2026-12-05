@@ -6,6 +6,77 @@ CLI, read node files, or call main-assistant management RPCs. Authentication
 uses the existing operator or administrator account identity. Runner, machine,
 and ingest credentials do not authorize these routes.
 
+## Transcript cold pages (MangoDrive)
+
+The optional transcript archive keeps the newest active window in the local
+SQLite projection and moves verified older event pages to MangoDrive. Pages are
+ordered by the immutable Hub ingestion `cursor`; they are gzip compressed,
+AES-256-GCM encrypted with a configured archive key, uploaded in bounded
+objects, and read back before a page is marked verified. The object name and
+MangoDrive signed URL are never exposed in the HTTP DTO.
+
+When an archive adapter is injected into the Hub, `GET
+/api/sessions/<id>/events` continues to use the existing `tail`, `before_cursor`
+and `after_cursor` contract. The service merges cold pages and hot rows by
+cursor, so initial latest-page reads, continuous older-page reads, and live
+incremental reads keep the same stable event identity. A missing, corrupt, or
+unavailable cold page returns the bounded `archive_unavailable` error; the Hub
+does not silently return a partial transcript.
+
+Only a verified page can be compacted locally. Compaction retains the event
+ID, session, source sequence, Hub cursor, and delivery receipts as a small
+identity stub, so old-node replays remain duplicate-safe. The retention job is
+archive-gated only when the adapter is explicitly enabled; without that gate,
+legacy retention behavior is unchanged. New events arriving after the archive
+watermark remain hot and are never removed by the old page's receipt.
+Derived event-ID lookups (including session-search hydration) resolve cold
+receipts through the archive adapter and validate the returned event against
+the durable identity digest. A missing receipt or object fails closed instead
+of producing a successful event with an empty payload.
+
+Operators can run the explicit, bounded workflow without touching the browser:
+
+```sh
+AGENT_FLEET_MANGODRIVE_URL=https://api-drive.mangoqwq.com \
+AGENT_FLEET_MANGODRIVE_USER=... AGENT_FLEET_MANGODRIVE_PASSWORD=... \
+AGENT_FLEET_MANGODRIVE_PATH=/agent-fleet/transcripts \
+AGENT_FLEET_TRANSCRIPT_ARCHIVE_KEY_B64=... \
+AGENT_FLEET_TRANSCRIPT_ARCHIVE_KEY_ID=transcript-2026-12 \
+python3 tools/session/transcript_archive.py --transcript-db var/sessions/transcripts archive \
+  --session-id sess_example --older-than-days 30 --dry-run
+```
+
+`archive --dry-run` performs no upload or mutation. A normal archive is
+idempotent after a process restart; a failed upload/readback or changed source
+leaves the event page online. `restore --session-id` is an operational
+rehydration path and preserves the original cursor and event IDs; it reads
+bounded batches until the requested limit or the archive is exhausted. The
+receipt index is selected with `--archive-index` (otherwise it lives beside
+the transcript database). `--dry-run` does not require MangoDrive credentials,
+does not contact the network, and does not mutate the transcript or index.
+The CLI validates the current transcript schema read-only before archive or
+restore, and rejects a missing, legacy, or damaged database without creating
+or migrating it. Hub remains the owner of transcript initialization and event
+ingestion; Hub and CLI share archive transactions and cursor/receipt checks in
+`fleet_core.session`.
+The default index filename is `<transcript-db>.archive-index.db`, matching the
+Hub composition root. Archive object names include their ciphertext SHA-256,
+so concurrent archive attempts cannot overwrite a verified remote page.
+Production
+enablement requires an explicitly provisioned MangoDrive application account,
+protected key source, and a successful dry-run/readback review; this code does
+not enable production uploads by default.
+
+The web process has the same default-off gate. Set
+`AGENT_FLEET_TRANSCRIPT_ARCHIVE_ENABLED=1` only after provisioning all of
+`AGENT_FLEET_MANGODRIVE_URL`, `AGENT_FLEET_MANGODRIVE_USER`,
+`AGENT_FLEET_MANGODRIVE_PASSWORD`, `AGENT_FLEET_MANGODRIVE_PATH`,
+`AGENT_FLEET_TRANSCRIPT_ARCHIVE_KEY_B64` (exactly 32 decoded bytes), and
+`AGENT_FLEET_TRANSCRIPT_ARCHIVE_KEY_ID`. Startup fails closed when a gated
+setting is missing or invalid; no secret is written to logs or HTTP errors.
+Only the complete-session receipt (`event_count` and maximum Hub cursor) opens
+the retention gate, so a partially uploaded session remains online.
+
 Session metadata and event fields remain the existing public DTOs. Responses do
 not expose node paths, credentials, signed command payloads, or native database
 details. Errors use the shared bounded shape with a stable `error` code and

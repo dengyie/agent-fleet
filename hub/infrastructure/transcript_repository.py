@@ -44,6 +44,7 @@ Design rules enforced here (from the Task 5 brief and tests):
 from __future__ import annotations
 
 from hub.domain.session_ports import TranscriptError, IngestResult  # compatibility exports
+from fleet_core.session.transcript_archive_repository import TranscriptArchiveRepository
 
 import json
 import os
@@ -89,12 +90,14 @@ def _retention_iso(days: int) -> str:
     return cutoff.isoformat().replace("+00:00", "Z")
 
 
-class TranscriptRepository:
+class TranscriptRepository(TranscriptArchiveRepository):
     """Bounded redacted stream + encrypted raw stream in one SQLite DB.
 
     Constructor-injected ``db_path`` and explicit ``key`` keep the
     persistence layer free of module-level path lookups and credentials.
     """
+
+    _error_type = TranscriptError
 
     def __init__(
         self,
@@ -116,6 +119,7 @@ class TranscriptRepository:
         )
         self._max_raw_bytes = int(max_raw_bytes)
         self._raw_retention_days = int(raw_retention_days)
+        self.archive_reader = None
 
     # -- connection / schema ------------------------------------------------------
 
@@ -202,6 +206,7 @@ class TranscriptRepository:
             self._init_raw_bytes_counter(conn)
             self._init_event_order(conn)
             self._init_delivery_receipts(conn)
+            self._init_archive_receipts(conn)
         finally:
             conn.close()
 
@@ -238,6 +243,11 @@ class TranscriptRepository:
         except BaseException:
             conn.rollback()
             raise
+
+
+
+
+
 
     @staticmethod
     def _init_event_order(conn) -> None:
@@ -412,6 +422,24 @@ class TranscriptRepository:
              clean["emitted_at"],
              json.dumps(redacted, ensure_ascii=True)))
 
+
+    @classmethod
+    def _archive_event_matches_identity(cls, event: dict, expected: dict,
+                                        session_id: str) -> bool:
+        """Validate a cold event against either its durable receipt or hot stub."""
+        digest = expected.get("identity_sha256") or expected.get("_archive_digest")
+        return (
+            isinstance(event, dict)
+            and event.get("event_id") == expected.get("event_id")
+            and event.get("session_id") == session_id
+            and event.get("sequence") == expected.get("sequence")
+            and event.get("kind") == expected.get("kind")
+            and (event.get("stream_id") or "") == (expected.get("stream_id") or "")
+            and (event.get("machine_id") or "") == (expected.get("machine_id") or "")
+            and isinstance(digest, str)
+            and cls._archive_identity_digest(event) == digest
+        )
+
     # -- ingest -----------------------------------------------------------------------
 
     def ingest(self, event) -> IngestResult:
@@ -499,8 +527,27 @@ class TranscriptRepository:
                 return IngestResult("duplicate", event_id=event_id,
                                     reason=None, raw_written=False)
 
-            receipt = conn.execute('SELECT 1 FROM delivery_receipts WHERE session_id=? AND sequence=? AND machine_id=? AND stream_id=?',
-                                   (session_id, sequence, clean.get('machine_id') or '', clean.get('stream_id') or '')).fetchone()
+            archived = conn.execute("SELECT identity_sha256 FROM archived_event_receipts "
+                                    "WHERE session_id=? AND event_id=?", (session_id, event_id)).fetchone()
+            if archived is not None:
+                redacted = clean if kind == "source_record" else Redactor().redact_event(clean)[0]
+                if archived["identity_sha256"] != self._archive_identity_digest(redacted):
+                    return IngestResult("rejected", event_id=event_id, reason="event_id_conflict")
+                machine_id, stream_id = clean.get("machine_id") or "", clean.get("stream_id") or ""
+                conflict = conn.execute("SELECT event_id FROM archived_delivery_receipts WHERE session_id=? "
+                    "AND machine_id=? AND stream_id=? AND sequence=?",
+                    (session_id, machine_id, stream_id, sequence)).fetchone()
+                if conflict is not None and conflict[0] != event_id:
+                    return IngestResult("rejected", event_id=event_id, reason="sequence_conflict")
+                conn.execute("INSERT OR IGNORE INTO archived_delivery_receipts VALUES(?,?,?,?,?)",
+                             (session_id, machine_id, stream_id, sequence, event_id))
+                conn.commit()
+                return IngestResult("duplicate", event_id=event_id)
+
+            receipt = conn.execute('SELECT 1 FROM delivery_receipts WHERE session_id=? AND sequence=? AND machine_id=? AND stream_id=? '
+                                   'UNION ALL SELECT 1 FROM archived_delivery_receipts WHERE session_id=? AND sequence=? AND machine_id=? AND stream_id=?',
+                                   (session_id, sequence, clean.get('machine_id') or '', clean.get('stream_id') or '',
+                                    session_id, sequence, clean.get('machine_id') or '', clean.get('stream_id') or '')).fetchone()
             if receipt:
                 return IngestResult('rejected', event_id=event_id, reason='sequence_conflict', raw_written=False)
 
@@ -508,8 +555,9 @@ class TranscriptRepository:
             row = conn.execute(
                 "SELECT MAX(max_seq) AS max_seq FROM ("
                 "SELECT COALESCE(MAX(sequence),0) AS max_seq FROM redacted_events WHERE session_id=? "
-                "UNION ALL SELECT COALESCE(MAX(sequence),0) FROM delivery_receipts WHERE session_id=?)",
-                (session_id, session_id)
+                "UNION ALL SELECT COALESCE(MAX(sequence),0) FROM delivery_receipts WHERE session_id=? "
+                "UNION ALL SELECT COALESCE(MAX(sequence),0) FROM archived_delivery_receipts WHERE session_id=?)",
+                (session_id, session_id, session_id)
             ).fetchone()
             max_seq = int(row["max_seq"]) if row is not None and row["max_seq"] is not None else 0
             is_gap = sequence > max_seq + 1
@@ -645,13 +693,63 @@ class TranscriptRepository:
                 " JOIN redacted_event_order o USING(session_id,event_id)"
                 " WHERE e.session_id=? AND e.event_id IN (" + ",".join("?" for _ in ids)
                 + ") ORDER BY o.cursor ASC LIMIT 100", (session_id, *ids)).fetchall()
-            result = []
+            archive_rows = conn.execute(
+                "SELECT cursor,event_id,session_id,stream_id,machine_id,sequence,kind,identity_sha256 "
+                "FROM archived_event_receipts WHERE session_id=? AND event_id IN (" +
+                ",".join("?" for _ in ids) + ") ORDER BY cursor ASC LIMIT 100",
+                (session_id, *ids)).fetchall()
+            result_by_cursor = {}
+            cold_by_cursor = {}
             for row in rows:
                 parsed = json.loads(row["redacted_json"])
                 item = {key: row[key] for key in row.keys() if key != "redacted_json"}
                 item["payload"] = parsed.get("payload") if isinstance(parsed, dict) else None
-                result.append(item)
-            return result
+                if isinstance(parsed, dict) and "_archive_stub_v1" in parsed:
+                    item["_archive_digest"] = parsed["_archive_stub_v1"].get("identity_sha256")
+                    cold_by_cursor[int(row["cursor"])] = item
+                else:
+                    result_by_cursor[int(row["cursor"])] = item
+            for receipt in archive_rows:
+                cursor = int(receipt["cursor"])
+                # A verified restored event is self-contained in the hot
+                # projection; avoid an unnecessary remote read on this path.
+                if cursor in result_by_cursor:
+                    continue
+                # The compact hot row and durable receipt describe the same
+                # identity. A mismatch is corruption, never a reason to return
+                # a partial event or silently prefer one copy.
+                hot = cold_by_cursor.get(cursor)
+                if hot is not None and any(hot.get(name) != receipt[name] for name in (
+                        "event_id", "session_id", "sequence", "kind")):
+                    raise TranscriptError("archive_unavailable")
+                if hot is not None and ((hot.get("stream_id") or "") != receipt["stream_id"]
+                                        or (hot.get("machine_id") or "") != receipt["machine_id"]):
+                    raise TranscriptError("archive_unavailable")
+                cold_by_cursor[cursor] = dict(receipt)
+            if cold_by_cursor:
+                read_by_cursors = getattr(self.archive_reader, "read_events_by_cursors", None)
+                if not callable(read_by_cursors):
+                    raise TranscriptError("archive_unavailable")
+                try:
+                    archived = read_by_cursors(session_id, list(cold_by_cursor))
+                except TranscriptError:
+                    raise
+                except Exception as exc:
+                    raise TranscriptError("archive_unavailable") from exc
+                if not isinstance(archived, dict):
+                    raise TranscriptError("archive_unavailable")
+                for cursor, receipt in cold_by_cursor.items():
+                    event = archived.get(cursor)
+                    if not self._archive_event_matches_identity(event, receipt, session_id):
+                        raise TranscriptError("archive_unavailable")
+                    result_by_cursor[cursor] = {
+                        name: event.get(name) for name in (
+                            "event_id", "session_id", "stream_id", "machine_id", "sequence",
+                            "kind", "capture_quality", "emitted_at", "payload")}
+                    result_by_cursor[cursor]["cursor"] = cursor
+            return [result_by_cursor[cursor] for cursor in sorted(result_by_cursor)]
+        except TranscriptError:
+            raise
         except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
             raise TranscriptError("transcript_unavailable") from exc
         finally:
@@ -662,134 +760,178 @@ class TranscriptRepository:
         from contextlib import closing
         self._validate_session_id(session_id)
         with closing(self._connect()) as conn:
-            row = conn.execute('SELECT MIN(o.cursor) FROM redacted_event_order o '
+            row = conn.execute('SELECT MIN(cursor) FROM ('
+                               'SELECT o.cursor FROM redacted_event_order o '
                                'JOIN redacted_events e USING(session_id,event_id) '
-                               'WHERE o.session_id=? AND e.sequence=?', (session_id, sequence)).fetchone()
+                               'WHERE o.session_id=? AND e.sequence=? '
+                               'UNION ALL SELECT cursor FROM archived_event_receipts '
+                               'WHERE session_id=? AND sequence=?)',
+                               (session_id, sequence, session_id, sequence)).fetchone()
             if row[0] is None:
-                row = conn.execute('SELECT MIN(o.cursor) FROM redacted_event_order o '
+                row = conn.execute('SELECT MIN(cursor) FROM ('
+                                   'SELECT o.cursor FROM redacted_event_order o '
                                    'JOIN redacted_events e USING(session_id,event_id) '
-                                   'WHERE o.session_id=? AND e.sequence>?', (session_id, sequence)).fetchone()
+                                   'WHERE o.session_id=? AND e.sequence>? '
+                                   'UNION ALL SELECT cursor FROM archived_event_receipts '
+                                   'WHERE session_id=? AND sequence>?)',
+                                   (session_id, sequence, session_id, sequence)).fetchone()
             if row[0] is not None:
                 return int(row[0]) - 1
-            return int(conn.execute('SELECT COALESCE(MAX(cursor),0) FROM redacted_event_order WHERE session_id=?',
-                                    (session_id,)).fetchone()[0])
+            return int(conn.execute('SELECT COALESCE(MAX(cursor),0) FROM ('
+                                    'SELECT cursor FROM redacted_event_order WHERE session_id=? '
+                                    'UNION ALL SELECT cursor FROM archived_event_receipts WHERE session_id=?)',
+                                    (session_id, session_id)).fetchone()[0])
 
     def read_redacted(self, session_id: str, *, limit: int = 100, after_cursor: int = 0,
                       before_cursor: int | None = None, tail: bool = False,
                       include_source: bool = True) -> list[dict]:
+        """Select bounded hot/cold identities first; fetch each needed object once."""
         self._validate_session_id(session_id)
         try:
-            bounded = max(1, min(int(limit), 1001))  # Public 1000-row page plus one lookahead.
+            bounded = max(1, min(int(limit), 1001))
         except (TypeError, ValueError):
             bounded = 100
-        if (type(after_cursor) is not int or after_cursor < 0
-                or after_cursor > (1 << 63) - 1
+        if (type(after_cursor) is not int or not 0 <= after_cursor <= (1 << 63) - 1
                 or (before_cursor is not None and
-                    (type(before_cursor) is not int or before_cursor < 0
-                     or before_cursor > (1 << 63) - 1))
-                or (before_cursor is not None and tail)
+                    (type(before_cursor) is not int or not 0 <= before_cursor <= (1 << 63) - 1))
+                or (before_cursor is not None and (tail or after_cursor != 0))
                 or (tail and after_cursor != 0)):
             raise TranscriptError("invalid_cursor")
         conn = self._connect()
         try:
             conn.execute("BEGIN")
-            high_water_row = conn.execute(
-                "SELECT COALESCE((SELECT seq FROM sqlite_sequence "
-                "WHERE name='redacted_event_order'),0)").fetchone()
-            high_water = int(high_water_row[0] or 0)
+            high_water = int(conn.execute("SELECT COALESCE((SELECT seq FROM sqlite_sequence "
+                                         "WHERE name='redacted_event_order'),0)").fetchone()[0])
             if after_cursor > high_water or (before_cursor is not None and before_cursor > high_water):
                 raise TranscriptError("invalid_cursor")
-            if tail:
-                position_sql = ""
-                position = None
-                order = "DESC"
-            elif before_cursor is not None:
-                position_sql = "AND o.cursor<? "
-                position = before_cursor
-                order = "DESC"
-            else:
-                position_sql = "AND o.cursor>? "
-                position = after_cursor
-                order = "ASC"
-            params = [session_id]
-            if position is not None:
-                params.append(position)
-            params.append(bounded)
+            backward = tail or before_cursor is not None
+            order = "DESC" if backward else "ASC"
+            position = before_cursor if before_cursor is not None else after_cursor
+            comparison = "<" if backward else ">"
+            position_sql = "" if tail else f"AND o.cursor{comparison}? "
+            params = [session_id] + ([] if tail else [position]) + [bounded]
             rows = conn.execute(
-                "SELECT o.cursor,e.event_id, e.session_id, stream_id, machine_id, sequence,"
-                " kind, capture_quality, emitted_at, redacted_json"
-                " FROM redacted_event_order o JOIN redacted_events e USING(session_id,event_id)"
-                " WHERE o.session_id=? " + position_sql
+                "SELECT o.cursor,e.event_id,e.session_id,e.stream_id,e.machine_id,e.sequence,"
+                "e.kind,e.capture_quality,e.emitted_at,e.redacted_json "
+                "FROM redacted_event_order o JOIN redacted_events e USING(session_id,event_id) "
+                "WHERE o.session_id=? " + position_sql
                 + ("AND e.kind<>'source_record' " if not include_source else "")
-                + "ORDER BY o.cursor " + order + " LIMIT ?",
-                params).fetchall()
+                + "ORDER BY o.cursor " + order + " LIMIT ?", params).fetchall()
+            refs = conn.execute(
+                "SELECT o.* FROM archived_event_receipts o WHERE o.session_id=? " + position_sql
+                + ("AND o.kind<>'source_record' " if not include_source else "")
+                + "ORDER BY o.cursor " + order + " LIMIT ?", params).fetchall()
+            # Both inputs contain at most one requested page. Restored/hot
+            # copies win; the original cursor is the sole merge identity.
+            hot = {int(row["cursor"]): row for row in rows}
+            receipts = {int(row["cursor"]): row for row in refs}
+            cursors = sorted(hot.keys() | receipts.keys(), reverse=backward)[:bounded]
+            cursors.sort()
             conn.commit()
+        except sqlite3.Error as exc:
+            raise TranscriptError("transcript_unavailable") from exc
         finally:
             if conn.in_transaction:
                 conn.rollback()
             conn.close()
-        out: list[dict[str, Any]] = []
-        ordered_rows = reversed(rows) if tail or before_cursor is not None else rows
-        for row in ordered_rows:
+        output, cold, hot_stubs = {}, [], {}
+        for cursor in cursors:
+            row = hot.get(cursor)
+            if row is None:
+                cold.append(cursor)
+                continue
             try:
                 parsed = json.loads(row["redacted_json"])
-                payload = parsed.get("payload")
-            except (ValueError, TypeError):
-                # Never poison: a corrupt payload row still yields a row.
-                payload = None
-            out.append({
-                "cursor": row["cursor"],
-                "event_id": row["event_id"],
-                "session_id": row["session_id"],
-                "stream_id": row["stream_id"],
-                "machine_id": row["machine_id"],
-                # Keep the SQLite scalar intact.  The application DTO boundary
-                # validates the sequence and can degrade a corrupt row to a
-                # bounded skeleton instead of turning one bad row into a 503.
-                "sequence": row["sequence"],
-                "kind": row["kind"],
-                "capture_quality": row["capture_quality"],
-                "emitted_at": row["emitted_at"],
-                "payload": payload,
-            })
-        return out
+            except (ValueError, TypeError, RecursionError):
+                parsed = None
+            if isinstance(parsed, dict) and "_archive_stub_v1" in parsed:
+                cold.append(cursor)
+                stub = parsed.get("_archive_stub_v1")
+                hot_stubs[cursor] = stub if isinstance(stub, dict) else {}
+                continue
+            output[cursor] = {name: row[name] for name in row.keys() if name != "redacted_json"}
+            output[cursor]["payload"] = parsed.get("payload") if isinstance(parsed, dict) else None
+        if cold:
+            reader = getattr(self.archive_reader, "read_events_by_cursors", None)
+            if not callable(reader):
+                raise TranscriptError("archive_unavailable")
+            try:
+                events = reader(session_id, cold)
+                expected_by_cursor = {}
+                for cursor in cold:
+                    row = hot.get(cursor)
+                    receipt = receipts.get(cursor)
+                    if row is None:
+                        if receipt is None:
+                            raise TranscriptError("archive_unavailable")
+                        expected = dict(receipt)
+                    else:
+                        stub = hot_stubs.get(cursor)
+                        if not isinstance(stub, dict):
+                            raise TranscriptError("archive_unavailable")
+                        digest = stub.get("identity_sha256")
+                        expected = {
+                            "event_id": row["event_id"], "session_id": session_id,
+                            "stream_id": row["stream_id"] or "",
+                            "machine_id": row["machine_id"] or "",
+                            "sequence": row["sequence"], "kind": row["kind"],
+                            "_archive_digest": digest,
+                        }
+                        if receipt is not None:
+                            receipt = dict(receipt)
+                            if (any(expected.get(name) != receipt.get(name) for name in (
+                                    "event_id", "session_id", "stream_id", "machine_id", "sequence", "kind"))
+                                    or receipt.get("identity_sha256") != digest):
+                                raise TranscriptError("archive_unavailable")
+                            expected = receipt
+                    expected_by_cursor[cursor] = expected
+                for cursor in cold:
+                    event = events.get(cursor)
+                    if not self._archive_event_matches_identity(
+                            event, expected_by_cursor[cursor], session_id):
+                        raise TranscriptError("archive_unavailable")
+                    output[cursor] = {name: event.get(name) for name in (
+                        "event_id", "session_id", "stream_id", "machine_id", "sequence", "kind",
+                        "capture_quality", "emitted_at", "payload")}
+                    output[cursor]["cursor"] = cursor
+            except TranscriptError:
+                raise
+            except Exception as exc:
+                raise TranscriptError("archive_unavailable") from exc
+        return [output[cursor] for cursor in cursors]
+
+
+
+
 
     def read_handoff_events(self, session_id: str, *, limit: int = 1000) -> tuple[list[dict], bool]:
-        """First user goal plus a bounded latest window, from redacted storage only."""
+        """First user goal plus a bounded latest window, from hot/cold redacted storage."""
         self._validate_session_id(session_id)
         bounded = max(2, min(int(limit), 1000))
         conn = self._connect()
         try:
-            conn.execute("BEGIN")
-            first = conn.execute(
-                "SELECT event_id, sequence, kind, capture_quality, redacted_json"
-                " FROM redacted_events WHERE session_id=? AND kind='user_message'"
-                " ORDER BY sequence LIMIT 1", (session_id,)).fetchone()
-            rows = conn.execute(
-                "SELECT event_id, sequence, kind, capture_quality, redacted_json"
-                " FROM redacted_events WHERE session_id=? ORDER BY sequence DESC LIMIT ?",
-                (session_id, bounded + 1)).fetchall()
-            conn.execute("COMMIT")
+            first_hot = conn.execute("SELECT o.cursor,e.sequence FROM redacted_events e "
+                "JOIN redacted_event_order o USING(session_id,event_id) "
+                "WHERE e.session_id=? AND e.kind='user_message' ORDER BY e.sequence,o.cursor LIMIT 1",
+                (session_id,)).fetchone()
+            first_cold = conn.execute("SELECT cursor,sequence FROM archived_event_receipts "
+                "WHERE session_id=? AND kind='user_message' ORDER BY sequence,cursor LIMIT 1",
+                (session_id,)).fetchone()
+            candidates = [row for row in (first_hot, first_cold) if row is not None]
+            first = min(candidates, key=lambda r: (r["sequence"], r["cursor"])) if candidates else None
         finally:
             conn.close()
-        truncated = len(rows) > bounded
-        rows = rows[:bounded]
-        if first and all(row["event_id"] != first["event_id"] for row in rows):
-            truncated = truncated or len(rows) == bounded
-            rows = rows[:bounded - 1]
-            rows.append(first)
-        out = []
-        for row in rows:
-            try:
-                parsed = json.loads(row["redacted_json"])
-            except (ValueError, TypeError, RecursionError) as exc:
-                raise TranscriptError("invalid_handoff_event") from exc
-            payload = parsed.get("payload") if isinstance(parsed, dict) else None
-            # Do not copy source_record or other non-allowlisted fields.
-            out.append({"event_id": row["event_id"], "sequence": row["sequence"],
-                        "kind": row["kind"], "capture_quality": row["capture_quality"],
-                        "payload": payload})
-        return out, truncated
+        latest = self.read_redacted(session_id, limit=bounded + 1, tail=True)
+        truncated = len(latest) > bounded
+        latest = latest[-bounded:]
+        if first is not None and all(row["cursor"] != first["cursor"] for row in latest):
+            first_rows = self.read_redacted(session_id, limit=1, after_cursor=int(first["cursor"]) - 1)
+            if not first_rows or first_rows[0]["cursor"] != first["cursor"]:
+                raise TranscriptError("archive_unavailable")
+            truncated = truncated or len(latest) == bounded
+            latest = latest[-(bounded - 1):] + first_rows
+        return [{name: row[name] for name in ("event_id", "sequence", "kind", "capture_quality", "payload")}
+                for row in sorted(latest, key=lambda r: (r["sequence"], r["cursor"]))], truncated
 
     def read_handoff_signals(self, session_id: str) -> list[dict]:
         self._validate_session_id(session_id)
@@ -814,8 +956,9 @@ class TranscriptRepository:
             rows = conn.execute(
                 "SELECT sequence FROM redacted_events WHERE session_id=? AND sequence>? "
                 "UNION SELECT sequence FROM delivery_receipts WHERE session_id=? AND sequence>? "
+                "UNION SELECT sequence FROM archived_delivery_receipts WHERE session_id=? AND sequence>? "
                 "ORDER BY sequence ASC",
-                (session_id, cursor, session_id, cursor),
+                (session_id, cursor, session_id, cursor, session_id, cursor),
             )
             for row in rows:
                 sequence = int(row["sequence"])

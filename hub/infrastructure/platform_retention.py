@@ -135,12 +135,14 @@ class PlatformRetention:
     """Callable retention job: ``retention(now=...) -> {table: deleted}``."""
 
     def __init__(self, db_path, policy: RetentionPolicy | None = None, *, clock=time.time,
-                 transcript_db=None, task_db=None, session_search=None):
+                 transcript_db=None, task_db=None, session_search=None,
+                 transcript_archive_enabled=False):
         self.db_path = Path(db_path) if db_path is not None else None
         self.transcript_db = Path(transcript_db) if transcript_db is not None else None
         self.task_db = Path(task_db) if task_db is not None else None
         # Duck-typed ``purge_before(rfc3339) -> int`` / ``delete_session(id) -> int``.
         self.session_search = session_search
+        self.transcript_archive_enabled = bool(transcript_archive_enabled)
         self.policy = policy or RetentionPolicy()
         self.clock = clock
         self._pruned_sessions: set[str] = set()
@@ -309,12 +311,29 @@ class PlatformRetention:
         # 分组走覆盖索引 idx_redacted_session_emitted(session_id, emitted_at)，
         # 不再读取含 redacted_json 的整表行。
         cutoff_jd = cutoff / DAY_S + UNIX_EPOCH_JULIAN_DAY
-        rows = conn.execute(
-            "SELECT rowid, session_id FROM redacted_events WHERE session_id IN ("
-            "SELECT session_id FROM redacted_events GROUP BY session_id "
-            "HAVING MAX(julianday(upper(emitted_at)))<?) LIMIT ?",
-            (cutoff_jd, self.policy.batch_size),
-        ).fetchall()
+        if not self.transcript_archive_enabled:
+            rows = conn.execute(
+                "SELECT rowid, session_id FROM redacted_events WHERE session_id IN ("
+                "SELECT session_id FROM redacted_events GROUP BY session_id "
+                "HAVING MAX(julianday(upper(emitted_at)))<?) LIMIT ?",
+                (cutoff_jd, self.policy.batch_size),
+            ).fetchall()
+        else:
+            if {"transcript_archive_pages", "transcript_archive_sessions"} - tables:
+                return 0
+            rows = conn.execute(
+                "SELECT e.rowid,e.session_id FROM redacted_events e "
+                "JOIN redacted_event_order o USING(session_id,event_id) "
+                "JOIN transcript_archive_sessions s ON s.session_id=e.session_id AND s.verified=1 "
+                "JOIN archived_event_receipts r ON r.session_id=e.session_id "
+                "AND r.event_id=e.event_id AND r.cursor=o.cursor "
+                "JOIN transcript_archive_pages p ON p.session_id=e.session_id "
+                "AND p.verified=1 AND o.cursor BETWEEN p.start_cursor AND p.end_cursor "
+                "WHERE e.session_id IN (SELECT session_id FROM redacted_events GROUP BY session_id "
+                "HAVING COUNT(julianday(upper(emitted_at)))=COUNT(*) "
+                "AND MAX(julianday(upper(emitted_at)))<?) LIMIT ?",
+                (cutoff_jd, self.policy.batch_size),
+            ).fetchall()
         if not rows:
             return 0
         self._pruned_sessions.update(row[1] for row in rows)

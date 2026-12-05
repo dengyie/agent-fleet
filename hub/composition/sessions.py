@@ -46,6 +46,12 @@ def build_sessions(config, repositories: dict[str, Any]) -> SessionComponents:
             key=load_encryption_key(config),
         )
         s.transcript_repo.init()
+    # Cold transcript access is an explicit injected adapter. The default
+    # deployment provides no adapter, so no network or MangoDrive credential
+    # is touched during startup.
+    archive_reader = repositories.get("transcript_archive")
+    if archive_reader is not None:
+        s.transcript_repo.archive_reader = archive_reader
     if config.session_search_enabled:
         from hub.application.session_search_service import SessionSearchService
         from hub.infrastructure.session_search_repository import SessionSearchRepository
