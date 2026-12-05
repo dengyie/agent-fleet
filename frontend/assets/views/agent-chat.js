@@ -210,7 +210,13 @@ export function mountAgentChat(target, {sessionId, taskId, machine, store, api, 
     if (mode === 'before') thread.scrollTop = scrollTop + thread.scrollHeight - scrollHeight;
     if (result.error) throw result.error;
   }
-  const reader = createNativeReader({read, onError(error) { authorityVerified = false; readError = errorText(error); olderRequested = false; paint({preserveScroll: true}); }});
+  const reader = createNativeReader({read, onError(error) {
+    authorityVerified = false; readError = errorText(error);
+    // A cold history page is still the user's pending read. Keep its original
+    // before cursor until node recovery succeeds; the reader supplies backoff.
+    if (error?.status !== 503 || error?.code !== 'native_history_pending') olderRequested = false;
+    paint({preserveScroll: true});
+  }});
 
   async function deliverMessage(op) {
     if (disposed || submitting) return;
