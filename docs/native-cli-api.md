@@ -1,5 +1,8 @@
 # `agf` 本机 Agent CLI
 
+开发规划：[AGY 多账号并行终端对话](superpowers/plans/2026-12-05-agy-parallel-terminal-chat.md)
+（2026-12-05，开发中、尚未发布；计划新增 `chat`、直接 `-N`、恢复菜单及有界并发，当前功能以下文为准）。
+
 `agf` 将本机 Agent 接到用户当前终端，复用 Runner 配置、Supervisor 进程所有权、
 RunnerCapture、SessionBridge 和加密 spool。浏览器通过[原生会话 HTTP API](native-session-api.md)
 读取和控制已验证会话；Hub 不执行本地 CLI，节点凭据不替代 operator 授权。

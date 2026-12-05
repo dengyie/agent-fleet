@@ -46,6 +46,7 @@ class RunnerConfig:
     # ``transport`` 是 tools/transport.Transport 实例（对象装配后注入；
     # YAML 只承载 mode 字符串，见 load_config 的 transport: 节）。
     transport: Any = None
+    max_parallel_turns: int = 1
 
     @property
     def managed_enabled(self) -> bool:
@@ -182,6 +183,13 @@ def load_config(path=DEFAULT_CONFIG_PATH):
     if not isinstance(transport_cfg, dict):
         _err("transport 配置必须是 mapping")
 
+    execution = data.get('execution', {})
+    if not isinstance(execution, dict):
+        _err('execution 必须是 mapping')
+    max_parallel_turns = execution.get('max_parallel_turns', 1)
+    if type(max_parallel_turns) is not int or not 1 <= max_parallel_turns <= 8:
+        _err('execution.max_parallel_turns 必须是 1–8 的整数')
+
     return RunnerConfig(
         hub=hub,
         machine=machine,
@@ -198,6 +206,7 @@ def load_config(path=DEFAULT_CONFIG_PATH):
         heartbeat_interval_s=max(1, _to_int(data.get("heartbeat_interval_s"), 30, "heartbeat_interval_s", allow_zero=True)),
         cache_dir=Path(str(data.get("cache_dir") or DEFAULT_CACHE_DIR)).expanduser(),
         transport=_build_transport(transport_cfg),
+        max_parallel_turns=max_parallel_turns,
     )
 
 

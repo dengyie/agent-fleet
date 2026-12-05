@@ -948,6 +948,26 @@ class Supervisor(HandlesMixin, NativeResumeMixin, NativeRequestMixin):
     def cancel_attempt(self, session_id: str) -> str:
         return self.terminate_session(session_id, grace_s=0.1)
 
+    def execution_finished(self, session_id: str, group_id: str) -> bool:
+        """Read-only proof for one exact capacity reservation, across restart.
+
+        A missing manifest, a newer incarnation or an escaped tree cannot free
+        capacity. Recover the existing owner only to check liveness; never send
+        signals, infer success from a dead PID, or resume a provider here.
+        """
+        disk = self._read_disk_manifest(session_id)
+        if disk is None or disk.process_group_id != group_id:
+            return False
+        if disk.state in TERMINAL_STATES:
+            return disk.reason in {'completed', 'terminated', 'terminated_forced',
+                                   'already_finished', 'no_live_process', 'group_remaining'}
+        entry = self._refresh_from_disk(session_id)
+        if entry is None or entry.manifest.process_group_id != group_id:
+            return False
+        with entry.control_lock:
+            handle, code = self._live_handle(session_id, entry)
+            return handle is None and code == 'no_live_process'
+
     def append_user_turn(self, session_id: str, text: str) -> str:
         self.get(session_id)
         entry = self._entries.get(session_id)
