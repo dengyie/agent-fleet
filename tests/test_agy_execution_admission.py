@@ -86,29 +86,31 @@ def test_failed_exec_with_proven_absence_releases_capacity(tmp_path: Path) -> No
 
 def test_cancel_during_create_does_not_prove_capacity_free(tmp_path, monkeypatch):
     import threading
-    from test_supervisor_process import FakeOps
     from tools.supervisor.handles import _ManagedEntry
     from tools.supervisor.model import ManagedSessionManifest
-    ops = FakeOps()
-    supervisor = Supervisor(tmp_path / 'supervisor', 'mac-local', ops=ops)
+    supervisor = Supervisor(tmp_path / 'supervisor', 'mac-local')
     manifest = ManagedSessionManifest('session-a', 'mac-local', 'group-old', agent='agy',
                                       state='terminated', reason='completed')
     entry = _ManagedEntry(manifest)
     supervisor._entries['session-a'] = entry
     supervisor._persist(manifest)
     monkeypatch.setattr(supervisor, '_prepare_user_turn', lambda *args:
-        (entry.manifest, None, ['fixture'], str(tmp_path), {}))
+        (entry.manifest, None, [sys.executable, '-c', 'import time; time.sleep(30)'],
+         str(tmp_path), dict(os.environ)))
     pool = ExecutionCapacity(tmp_path / 'capacity', 1, is_finished=supervisor.execution_finished)
     lease = pool.try_acquire(CapacityKey('mac-local', 'agy', None), 'next')
-    create = ops.create
+    create = supervisor._ops.create
+    handles = []
     started, finish = threading.Event(), threading.Event()
 
     def slow_create(*args):
         started.set()
         assert finish.wait(5)
-        return create(*args)
+        handle = create(*args)
+        handles.append(handle)
+        return handle
 
-    monkeypatch.setattr(ops, 'create', slow_create)
+    monkeypatch.setattr(supervisor._ops, 'create', slow_create)
     thread = threading.Thread(target=supervisor.append_user_turn, args=('session-a', 'next'),
                               kwargs={'capacity_lease': lease, 'execution_id': 'exec-next'})
     thread.start()
@@ -119,7 +121,11 @@ def test_cancel_during_create_does_not_prove_capacity_free(tmp_path, monkeypatch
     finally:
         finish.set()
         thread.join(5)
+        reaped = len(handles) == 1 and supervisor._ops.proc_poll(handles[0]) is not None
+        finished = supervisor.execution_finished('session-a', 'exec-next')
+        supervisor.terminate_session('session-a', grace_s=.1)
     assert not thread.is_alive()
+    assert reaped and finished
     assert lease.release()
 
 

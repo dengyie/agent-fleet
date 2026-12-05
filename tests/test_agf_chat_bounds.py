@@ -76,14 +76,14 @@ def test_two_hundred_turns_keep_bounded_records_and_reclaim_workers(tmp_path, pa
         current, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
+    # A shut down executor still owns synchronization handles until its last
+    # reference is dropped. Measure after the fixture itself has been reclaimed.
+    del executor
     gc.collect()
     after = _handles()
     assert len(set.union(*results)) == 200
     assert set(threading.enumerate()) <= threads
-    # Windows keeps a small runtime handle cache (and the test runner itself
-    # may rotate console/coverage handles); assert a bounded delta rather than
-    # treating that platform bookkeeping as a chat leak.
-    assert after <= before + (8 if os.name == 'nt' else 2)
+    assert after <= before + 2
     assert peak < 8 * 1024 * 1024
     print(json.dumps({'fixture_turns': 200, 'parallel': parallel, 'current_bytes': current,
         'peak_bytes': peak, 'handles_before': before, 'handles_after': after}))

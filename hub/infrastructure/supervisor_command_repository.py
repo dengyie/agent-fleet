@@ -40,7 +40,7 @@ class SupervisorCommandRepository:
                 raise SupervisorCommandRepositoryError("command_private_store")
             path.mkdir(parents=True, exist_ok=True, mode=0o700)
             info = path.stat()
-            if path.is_symlink() or (os.name != "nt" and info.st_uid != os.getuid()):
+            if path.is_symlink() or info.st_uid != os.getuid():
                 raise SupervisorCommandRepositoryError("command_private_store")
             os.chmod(path, 0o700)
             if path.stat().st_mode & 0o077:
@@ -59,7 +59,7 @@ class SupervisorCommandRepository:
                 fd = os.open(self.db_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 os.close(fd)
             info = self.db_path.stat()
-            if not self.db_path.is_file() or (os.name != "nt" and info.st_uid != os.getuid()):
+            if not self.db_path.is_file() or info.st_uid != os.getuid():
                 raise SupervisorCommandRepositoryError("command_private_store")
             os.chmod(self.db_path, 0o600)
             if self.db_path.stat().st_mode & 0o077:
@@ -76,7 +76,7 @@ class SupervisorCommandRepository:
                 continue
             try:
                 info = path.stat()
-                if path.is_symlink() or not path.is_file() or (os.name != "nt" and info.st_uid != os.getuid()):
+                if path.is_symlink() or not path.is_file() or info.st_uid != os.getuid():
                     raise SupervisorCommandRepositoryError("command_private_store")
                 os.chmod(path, 0o600)
                 if path.stat().st_mode & 0o077:

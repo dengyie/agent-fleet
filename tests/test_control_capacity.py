@@ -1,10 +1,14 @@
 """Real signed outbox replay must survive capacity busy without consuming nonce."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import os
 from pathlib import Path
 import time
 
-from fleet_core.control import generate_ed25519_keypair
+import pytest
+
+from fleet_core.control import canonical_json_bytes, generate_ed25519_keypair, sign_payload
 from hub.application.supervisor_service import SupervisorService
 from hub.infrastructure.supervisor_command_repository import SupervisorCommandRepository
 from tools.supervisor.control_client import ControlClient, NonceStore
@@ -13,6 +17,20 @@ from tools.supervisor.model import ManagedSessionManifest
 from tools.supervisor.supervisor import Supervisor
 
 
+def signed_command(private, session: str, action: str, *, number: int = 1, payload=None) -> dict:
+    now = time.time()
+    iso = lambda stamp: datetime.fromtimestamp(stamp, timezone.utc).isoformat().replace('+00:00', 'Z')
+    body = {'command_id': f'cmd_{number:032x}', 'action': action,
+        'target': {'machine_id': 'mac-local', 'session_id': session, 'attempt_id': None},
+        'issued_at': iso(now), 'expires_at': iso(now + 300),
+        'nonce': f'nonce-{number}', 'reason_code': 'operator_requested'}
+    if payload is not None:
+        body['payload'] = payload
+    body['signature'] = sign_payload(private, canonical_json_bytes(body))
+    return body
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Hub outbox requires POSIX private-store ownership')
 def test_busy_continuation_replays_same_wire_then_executes_once(tmp_path: Path) -> None:
     private, public = generate_ed25519_keypair()
     clock = [time.time()]
@@ -63,6 +81,7 @@ def test_busy_continuation_replays_same_wire_then_executes_once(tmp_path: Path) 
     assert pool.snapshot()['active'] == 0
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='Hub outbox requires POSIX private-store ownership')
 def test_full_capacity_still_delivers_control_behind_large_turn_backlog(tmp_path: Path) -> None:
     private, _ = generate_ed25519_keypair()
     repository = SupervisorCommandRepository(tmp_path / 'hub' / 'commands.db')
@@ -78,6 +97,7 @@ def test_full_capacity_still_delivers_control_behind_large_turn_backlog(tmp_path
     assert len(service.poll('mac-local', execution_schema=1, accept_turns=True)) == 20
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='Hub outbox requires POSIX private-store ownership')
 def test_capacity_poll_redelivers_original_command_after_short_backoff(tmp_path):
     private, _ = generate_ed25519_keypair()
     clock = [time.time()]
@@ -96,9 +116,6 @@ def test_capacity_poll_redelivers_original_command_after_short_backoff(tmp_path)
 def test_slow_continuation_does_not_block_control_poll_or_duplicate_nonce(tmp_path, monkeypatch):
     import threading
     private, public = generate_ed25519_keypair()
-    repository = SupervisorCommandRepository(tmp_path / 'hub' / 'commands.db')
-    repository.init()
-    service = SupervisorService(signing_key=private, command_repository=repository, append_user_turn_enabled=True)
     supervisor = Supervisor(tmp_path / 'sessions', 'mac-local')
     for sid in ('runner_slow', 'runner_other'):
         supervisor._persist(ManagedSessionManifest(sid, 'mac-local', sid + '-group', agent='agy',
@@ -128,10 +145,9 @@ def test_slow_continuation_does_not_block_control_poll_or_duplicate_nonce(tmp_pa
     client = ControlClient(hub_url='https://fixture.invalid', machine_id='mac-local', credential='fixture',
         hub_public_key=public, public_supervisor=supervisor, nonce_store=NonceStore(tmp_path / 'nonces'),
         transport=transport, continuation=Continuation(), execution_capacity=pool, async_turns=True)
-    turn = service.enqueue('mac-local', 'runner_slow', None, 'append_user_turn', 'operator', payload={'text': 'next'})
-    cancel = service.enqueue('mac-local', 'runner_other', None, 'cancel_attempt', 'operator')
-    wires = {wire['command_id']: wire for wire in service.poll('mac-local')}
-    batches.extend([[wires[turn['command_id']]], [wires[turn['command_id']], wires[cancel['command_id']]]])
+    turn = signed_command(private, 'runner_slow', 'append_user_turn', payload={'text': 'next'})
+    cancel = signed_command(private, 'runner_other', 'cancel_attempt', number=2)
+    batches.extend([[turn], [turn, cancel]])
     monkeypatch.setattr(client, '_execute', lambda *args: ('succeeded', 'terminated'))
     try:
         assert client.poll_once()['ok']
@@ -150,9 +166,6 @@ def test_slow_continuation_does_not_block_control_poll_or_duplicate_nonce(tmp_pa
 def test_unconfirmed_stop_is_bounded_and_never_reports_success(tmp_path, monkeypatch):
     from tools.supervisor import control_client as module
     private, public = generate_ed25519_keypair()
-    repository = SupervisorCommandRepository(tmp_path / 'hub' / 'commands.db')
-    repository.init()
-    service = SupervisorService(signing_key=private, command_repository=repository)
     supervisor = Supervisor(tmp_path / 'sessions', 'mac-local')
     supervisor._persist(ManagedSessionManifest('runner_unknown', 'mac-local', 'group-original',
         agent='agy', state='launching', execution_id='exec-unconfirmed'))
@@ -166,10 +179,10 @@ def test_unconfirmed_stop_is_bounded_and_never_reports_success(tmp_path, monkeyp
         hub_public_key=public, public_supervisor=supervisor, nonce_store=NonceStore(tmp_path / 'nonces'),
         transport=transport, execution_capacity=ExecutionCapacity(tmp_path / 'capacity', 1))
     monkeypatch.setattr(client, '_execute', lambda *args: ('failed', 'control_pending'))
-    service.enqueue('mac-local', 'runner_unknown', None, 'cancel_attempt', 'operator')
+    cancel = signed_command(private, 'runner_unknown', 'cancel_attempt')
     clock = [100.0]
     monkeypatch.setattr(module.time, 'monotonic', lambda: clock[0])
-    client._handle_command(service.poll('mac-local')[0])
+    client._handle_command(cancel)
     assert not receipts and client.active
     clock[0] += 31
     client.poll_once()
