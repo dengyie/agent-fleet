@@ -1,9 +1,11 @@
 """Host-specific Docker/Nginx hooks, configured outside the public repository."""
 import json
-from pathlib import Path
+import os
 import re
 import subprocess
+import tempfile
 import time
+from pathlib import Path
 
 try:
     from .auto_release import DeployError, deployment_resource_budgets
@@ -62,14 +64,38 @@ class HostHooks:
 
     def write_nginx(self, text):
         previous = self.nginx.read_text()
-        self.nginx.write_text(text)
+        temporary = None
+
+        def replace(contents):
+            nonlocal temporary
+            mode = self.nginx.stat().st_mode & 0o777
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
+                                             dir=self.nginx.parent,
+                                             prefix='.' + self.nginx.name + '.',
+                                             suffix='.tmp', delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(contents)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.chmod(temporary, mode)
+            os.replace(temporary, self.nginx)
+            directory = os.open(self.nginx.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+
         try:
+            replace(text)
             self.run(['nginx', '-t'])
             self.run(['systemctl', 'reload', 'nginx'])
         except BaseException:
-            self.nginx.write_text(previous)
-            self.run(['nginx', '-t'])
-            self.run(['systemctl', 'reload', 'nginx'])
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+            if self.nginx.read_text() != previous:
+                replace(previous)
+                self.run(['nginx', '-t'])
+                self.run(['systemctl', 'reload', 'nginx'])
             raise
 
     def maintenance(self):

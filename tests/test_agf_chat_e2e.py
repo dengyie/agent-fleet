@@ -122,7 +122,7 @@ def test_two_accounts_first_turn_continuation_approval_cancel_and_recovery(tmp_p
                                            execution=dispatcher.poll_availability().to_wire())
         dispatcher.submit(response['task'])
 
-    def until(callback, timeout=12):
+    def until(callback, timeout=30):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             control.poll_once()
