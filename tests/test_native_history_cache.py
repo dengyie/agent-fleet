@@ -332,9 +332,12 @@ def test_signed_node_history_read_unicode_path_without_any_process_manifest(tmp_
     client._handle_command(command)
     assert observed[0][0] == '/api/supervisor/native-history/report'
     assert '你好' in str(observed[0][1])
+    assert [url for url, _ in observed] == [
+        '/api/supervisor/native-history/report', '/api/supervisor/receipts']
     assert observed[-1][1]['status'] == 'succeeded'
     client._handle_command(command)
     assert sum(url.endswith('/report') for url, _ in observed) == 1
+    assert observed[-1][1]['status'] == 'succeeded'
     assert path.read_bytes() == data
 
 

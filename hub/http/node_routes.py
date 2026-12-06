@@ -5,7 +5,7 @@ import base64
 import binascii
 import hashlib
 import re
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from flask import Blueprint, current_app, g, jsonify, request
@@ -506,6 +506,6 @@ def capability_offer() -> Any:
         offer = repository.record_offer(g.platform_node_owner, g.platform_node_id, raw,
             credential_fingerprint=g.platform_node_credential_fingerprint, now=fleet["capability_clock"]())
         receipt: dict[str, str | int] = {"node_id": g.platform_node_id, "offer_revision": offer.offer_revision,
-            "received_at": datetime.fromtimestamp(offer.received_at, UTC).isoformat().replace("+00:00", "Z")}
+            "received_at": datetime.fromtimestamp(offer.received_at, timezone.utc).isoformat().replace("+00:00", "Z")}
         return jsonify({"ok": True, "offer": receipt})
     return _call(_report)
