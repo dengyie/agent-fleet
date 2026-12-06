@@ -648,8 +648,11 @@ PYTHONPATH=. python3 -m pytest tests/test_platform_backup.py \
   tests/test_platform_backup_encrypted.py tests/test_review_store_backup_fsync.py \
   tests/test_auto_deploy.py tests/test_review_rollback.py \
   tests/test_deploy_pidfd.py tests/test_guardian_process_control.py \
+  tests/test_guardian_startup_grace.py \
   tests/test_release_layout.py -q
 ```
+
+`tests/test_guardian_startup_grace.py` 验证发布启动期间仍存活、但尚未通过 health check 的 Hub 不会被 shell guardian 提前杀掉；Linux CI 执行真实 `/proc` 进程场景，非 Linux 仅运行源契约检查。
 
 `publish_durability_unconfirmed` 表示目标已原子出现但父目录 `fsync` 失败；先 inspect 现有目标再决定后续动作。自动部署将数据库版本/领域标记与实际 `sqlite_master` 持久对象一并比较；检测到结构变化才把失败库保留到 `failed-databases/` 并恢复部署前快照。该回滚实现位于独立预装 receiver，应用包不会自动升级宿主 receiver。
 
