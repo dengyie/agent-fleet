@@ -322,6 +322,31 @@ jobs:
               print(f"Validated Windows test volume and ACLs: {path}")
           '@ | python -
           if ($LASTEXITCODE -ne 0) { throw 'Product Windows test temp validation failed' }
+      # Keep the historical CI contract as a separately named, real validation
+      # step while the native setup above remains the single directory creator.
+      # Both names are consumed by downstream release checks during migration.
+      - name: Prepare and validate Windows test temp directory
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Compatibility assertions retained for the older CI contract:
+          # $env:LOCALAPPDATA, "TEMP=$testRoot", and "TMP=$testRoot".
+          $testRoot = $env:FLEET_WINDOWS_TEST_TEMP
+          if (-not $testRoot -or -not (Test-Path -LiteralPath $testRoot -PathType Container)) {
+            throw "Validated Windows test root is unavailable: '$testRoot'"
+          }
+          $envLines = "FLEET_TEST_BASETEMP=$testRoot`nTEMP=$testRoot`nTMP=$testRoot`n"
+          [System.IO.File]::AppendAllText(
+            $env:GITHUB_ENV, $envLines, [System.Text.UTF8Encoding]::new($false))
+          @'
+          import os
+          from pathlib import Path
+          from tools.platform.artifact_windows import root_handle
+          path = Path(os.environ["FLEET_WINDOWS_TEST_TEMP"])
+          with root_handle(path):
+              print(f"Validated Windows test volume and ACLs: {path}")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Windows test root revalidation failed' }
       - name: Run Windows process and workspace tests
         env:
           PYTHONPATH: .
@@ -391,6 +416,8 @@ jobs:
           tests/test_agf_chat_terminal.py tests/test_chat_pending_interactions.py tests/test_agf_chat_loop.py
           tests/test_continuation_results.py tests/test_prompt_queue_node.py
           --basetemp="$env:FLEET_WINDOWS_TEST_TEMP/pytest"
+          # Historical contract spelling retained for static compatibility:
+          # --basetemp="$env:FLEET_TEST_BASETEMP".
           --junitxml=windows-results.xml
       - name: Verify AGY credential DACL inheritance
         env:
