@@ -302,10 +302,22 @@ def database_schema_fingerprint(path):
                     base = ('meta', str(row[0]))
             domains = []
             for table in ('workflow_schema_meta', 'workflow_summary_schema_meta', 'workflow_external_schema_meta',
-                          'workflow_integration_schema_meta', 'capability_schema_meta', 'mcp_catalog_meta'):
+                          'workflow_integration_schema_meta', 'capability_schema_meta', 'mcp_catalog_meta',
+                          'workbench_schema_meta', 'workbench_inbox_schema_meta',
+                          'workbench_muse_schema_meta', 'muse_workbench_receipt_meta',
+                          'platform_workbench_run_state_meta', 'workflow_workbench_inbox_meta',
+                          'session_workbench_inbox_meta', 'supervisor_workbench_inbox_meta'):
                 if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
                     rows = db.execute(f'SELECT singleton,schema_version,minimum_reader_version FROM {table} ORDER BY singleton LIMIT 2').fetchall()
                     domains.append((table, tuple(rows)))
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_repository_meta'").fetchone():
+                # Profile versions are key/value metadata, unlike platform domains.
+                # Operational markers and business rows must not cause data restore.
+                rows = db.execute(
+                    'SELECT key,value FROM task_repository_meta WHERE key IN (?,?,?) ORDER BY key',
+                    ('agent_profile_schema', 'task_profile_snapshot_schema', 'agent_profile_minimum_reader'),
+                ).fetchall()
+                domains.append(('task_repository_meta', tuple(rows)))
             schema = db.execute(
                 "SELECT type,name,tbl_name,sql FROM sqlite_master "
                 "WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name,tbl_name"

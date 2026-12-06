@@ -587,6 +587,7 @@ PYTHONPATH=. .venv/bin/python -m pytest tests/test_full_flow_browser.py -q
 | ACTION-01 | 只读诊断和审批操作 | integration |
 | SCHEDULE-01 | 定时任务和重复触发 | integration |
 | SESSION-01 | CLI会话采集与补丁交付 | integration |
+| PROMPT-QUEUE-01 | 原生会话待发队列、恢复与权限边界 | browser |
 | SSE-01 | 实时重连、分页与撤销 | integration |
 | ADOPT-01 | 会话接管与撤销 | integration |
 | BACKUP-01 | 一致备份、加密和恢复 | integration |
@@ -730,3 +731,19 @@ FLEET_PLAYWRIGHT_MODULE=/path/to/node_modules/playwright python3 -m pytest tests
 测试不会运行原生 Agent、真实 Google OAuth 或模型任务。
 
 `test_agf_multiuser.py` 通过真实临时 HTTP/SQLite/私有凭据文件验证双用户保留、切换、单个/全部登出、撤销隔离、v1→v2 原子迁移与失败保存、损坏记录拒绝及节点在线状态语义；Windows/macOS CI 均执行。
+
+原生会话待发队列专项（[PROMPT-QUEUE-01](./journeys.json)）验证队列能力门控、单一原生会话编辑器、不可变提交 token、只读回执找回、版本冲突、队列 lane、节点回执与回合完成边界、SQLite 加密/分页/并发、失权清理、令牌操作员没有 `account.id` 时的页面内存回退与刷新丢失提示、账号隔离、原生账号不可用时 owner 仍可取消，以及切换到平台主助手后不带入队列写操作。浏览器入口使用现有 Chrome runtime；专项入口包含所有后端队列模块：
+
+```sh
+FLEET_PLAYWRIGHT_MODULE=/path/to/node_modules/playwright FLEET_BROWSER_CHANNEL=chrome \
+PYTHONPATH=. python3 -m pytest \
+  tests/test_prompt_queue_contract.py tests/test_prompt_queue_dispatcher.py \
+  tests/test_prompt_queue_service.py tests/test_prompt_queue_http.py \
+  tests/test_prompt_queue_authority.py \
+  tests/test_prompt_queue_integration.py tests/test_prompt_queue_node.py \
+  tests/test_prompt_queue_lane.py tests/test_prompt_queue_repository.py \
+  tests/test_prompt_queue_telemetry.py \
+  tests/test_prompt_queue_frontend.py -q
+```
+
+发布仍使用上方“一条命令运行完整门禁”，它要求整个矩阵通过；专项运行本身不代表完整发布证据。矩阵中的 `.py` 条目是精确模块 selector，journey gate 会收集该模块的每个测试及参数实例；只运行函数/类子集、未展开的同模块测试类、跳过参数、`xfail` 或 `skip` 都不能生成完整通过证据。`test_queue_token_operator_real_http_memory_scope_and_access_restoration` 使用真实 `/api/operator/session` 的无账号 DTO 响应，禁止把 token、邮箱或页面文本当作持久身份键。

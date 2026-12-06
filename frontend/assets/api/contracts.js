@@ -1,3 +1,4 @@
+import {parseInputCapabilities} from './prompt-queue-contracts.js';
 /* frontend/assets/api/contracts.js — 公开 DTO 契约（Task 13）
  *
  * 只描述浏览器可见的 public DTO 与 SSE public event DTO。所有解析器：
@@ -99,6 +100,12 @@ var SESSION_FIELDS = ['machine_id', 'session_id', 'managed', 'capture_quality',
                       'state_confidence', 'adoption_status', 'allowed_actions',
                       'launch_origin', 'terminal_kind', 'native_identity_state'];
 
+var RUNTIME_INPUT_REASONS = ['native_ack', 'stale_runtime_generation', 'stale_turn',
+  'no_active_turn', 'writer_busy', 'authorization_revoked', 'account_binding_unverified',
+  'unsupported_version', 'source_unavailable', 'native_error', 'native_input_unknown',
+  'interrupted', 'control_unavailable', 'command_pending'];
+var RUNTIME_INPUT_OPERATIONS = ['steer', 'interrupt'];
+
 // 每个 session event 的可见 envelope 字段（公开事件行；payload 有逐 kind 白名单）
 var SESSION_EVENT_FIELDS = ['schema_version', 'event_id', 'stream_id',
                             'machine_id', 'session_id', 'sequence', 'cursor', 'kind',
@@ -179,6 +186,59 @@ function pick(obj, fields) {
     }
   }
   return out;
+}
+
+export function parseRuntimeInputCapabilities(value) {
+  requireObject(value, 'runtime_input');
+  rejectInternalKey(value, 'runtime_input');
+  if (Object.keys(value).some(key => !['available', 'capabilities', 'runtime_generation', 'reason_code'].includes(key)) ||
+      typeof value.available !== 'boolean' || !Array.isArray(value.capabilities) ||
+      value.capabilities.some(item => !RUNTIME_INPUT_OPERATIONS.includes(item)) ||
+      new Set(value.capabilities).size !== value.capabilities.length ||
+      typeof value.reason_code !== 'string' || !RUNTIME_INPUT_REASONS.includes(value.reason_code)) {
+    throw new ContractError('invalid_runtime_input', '原生输入能力无效');
+  }
+  const generation = value.runtime_generation;
+  if (value.available) {
+    if (!value.capabilities.length || typeof generation !== 'string' ||
+        !/^rig_[a-f0-9]{64}$/.test(generation)) {
+      throw new ContractError('invalid_runtime_input', '原生输入能力无效');
+    }
+  } else if (value.capabilities.length || generation !== null) {
+    throw new ContractError('invalid_runtime_input', '不可用能力不得携带运行代次');
+  }
+  return Object.freeze({available: value.available, capabilities: [...value.capabilities],
+    runtime_generation: generation, reason_code: value.reason_code});
+}
+
+export function parseRuntimeInputReceipt(data, expected = {}) {
+  requireObject(data, 'runtime_input_receipt_response');
+  rejectInternalKey(data, 'runtime_input_receipt_response');
+  if (!isObject(data.receipt) || typeof data.request_id !== 'string' ||
+      data.request_id.length < 1 || data.request_id.length > 256 ||
+      Object.keys(data).some(key => !['receipt', 'request_id'].includes(key))) {
+    throw new ContractError('invalid_runtime_input_receipt', '原生输入回执无效');
+  }
+  const row = data.receipt;
+  const allowed = ['request_id', 'command_id', 'session_id', 'operation', 'runtime_generation',
+    'created_s', 'state', 'reason_code', 'writer_blocked', 'replayed', 'completion_observed'];
+  if (Object.keys(row).some(key => !allowed.includes(key)) ||
+      typeof row.request_id !== 'string' || !/^ri_[a-f0-9]{32}$/.test(row.request_id) || typeof row.command_id !== 'string' ||
+      !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(row.command_id) ||
+      typeof row.session_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(row.session_id) ||
+      !RUNTIME_INPUT_OPERATIONS.includes(row.operation) || typeof row.runtime_generation !== 'string' || !/^rig_[a-f0-9]{64}$/.test(row.runtime_generation) ||
+      typeof row.created_s !== 'number' || !Number.isFinite(row.created_s) || row.created_s < 0 || row.created_s >= 2 ** 53 ||
+      !['pending', 'accepted', 'rejected', 'unknown'].includes(row.state) ||
+      !RUNTIME_INPUT_REASONS.includes(row.reason_code) || typeof row.writer_blocked !== 'boolean' ||
+      typeof row.replayed !== 'boolean' || row.completion_observed !== undefined && typeof row.completion_observed !== 'boolean') {
+    throw new ContractError('invalid_runtime_input_receipt', '原生输入回执无效');
+  }
+  for (const [key, expectedValue] of Object.entries(expected)) {
+    if (expectedValue !== undefined && row[key] !== expectedValue) {
+      throw new ContractError('invalid_runtime_input_receipt', '原生输入回执与当前操作不一致');
+    }
+  }
+  return Object.freeze({...row, ...(row.completion_observed === undefined ? {} : {completion_observed: row.completion_observed})});
 }
 
 function boundStr(v, limit) {
@@ -1270,6 +1330,8 @@ function parseSessionRow(row) {
     out.agent_evidence = parseAgentEvidence(row.agent_evidence);
     if (!managed) out.agent_evidence.capture.quality = 'best_effort';
   }
+  if (row.input_capabilities !== undefined) out.input_capabilities = parseInputCapabilities(row.input_capabilities);
+  if (row.runtime_input !== undefined) out.runtime_input = parseRuntimeInputCapabilities(row.runtime_input);
   if (row.message_delivery !== undefined) {
     requireObject(row.message_delivery, 'message_delivery');
     rejectInternalKey(row.message_delivery, 'message_delivery');
@@ -1588,6 +1650,7 @@ var WORKFLOW_VALIDATION_STATES = ['not_requested', 'pending', 'passed', 'failed'
 var WORKFLOW_ACCEPTANCE_STATES = ['not_requested', 'pending', 'accepted', 'rejected'];
 var WORKFLOW_DELIVERY_STATES = ['needs_reconciliation', 'execution_failed', 'cancelled', 'in_progress', 'validation_failed', 'awaiting_validation', 'rejected', 'awaiting_acceptance', 'delivered'];
 var WORKFLOW_SUMMARY_FIELDS = ['workflow_id', 'workspace_id', 'template_id', 'template_revision', 'execution_state', 'validation_state', 'acceptance_state', 'revision', 'reason_code', 'created_at', 'updated_at'];
+var DAG_SUMMARY_FIELDS = ['workflow_definition_version', 'execution_supported', 'operations_supported', 'support_reason_code'];
 function workflowInvalid(label) { throw new ContractError('invalid_workflow_dto', label + ' is invalid'); }
 function workflowObject(value, fields, label, optional) {
   requireObject(value, label); optional = optional || [];
@@ -1621,6 +1684,14 @@ function workflowItems(value, maximum, parse, minimum) {
 function workflowUnique(values, key) { if (new Set(values.map(key)).size !== values.length) workflowInvalid('duplicates'); return values; }
 function workflowEnvelope(data, fields) { workflowObject(data, ['ok'].concat(fields), 'response'); if (data.ok !== true) workflowInvalid('response'); }
 function parseWorkflowSummary(value) {
+  if (isObject(value) && Object.prototype.hasOwnProperty.call(value, 'workflow_definition_version')) {
+    workflowObject(value, WORKFLOW_SUMMARY_FIELDS.concat(DAG_SUMMARY_FIELDS), 'dag_summary');
+    if (value.workflow_definition_version !== 2 || value.execution_supported !== false || value.operations_supported !== false ||
+        value.support_reason_code !== 'dag_dispatch_unsupported') workflowInvalid('dag_support');
+    const base = {}; WORKFLOW_SUMMARY_FIELDS.forEach(key => { base[key] = value[key]; });
+    return Object.assign(parseWorkflowSummary(base), {workflow_definition_version: 2, execution_supported: false,
+      operations_supported: false, support_reason_code: value.support_reason_code});
+  }
   workflowObject(value, WORKFLOW_SUMMARY_FIELDS, 'summary');
   return {workflow_id: workflowText(value.workflow_id, 'workflow_id', 128), workspace_id: workflowText(value.workspace_id, 'workspace_id', 128),
     template_id: workflowText(value.template_id, 'template_id', 128), template_revision: workflowCount(value.template_revision, 'template_revision', 1),
@@ -1687,8 +1758,74 @@ function parseWorkflowBudget(row) {
     settlement: workflowEnum(row.settlement, ['reserved', 'unknown', 'settled']), cost: workflowNullable(row.cost, v => workflowText(v, 'cost', 64)),
     cost_state: workflowEnum(row.cost_state, ['unknown', 'known'])};
 }
+function parseDagStep(step) {
+  const extra = ['position', 'requires', 'isolation_mode'];
+  const fields = ['step_key', 'generation', 'kind', 'execution_state', 'validation_state', 'subject_digest', 'reason_code', 'outputs', 'evidence'];
+  workflowObject(step, fields.concat(extra), 'dag_step');
+  const outputs = workflowUnique(workflowItems(step.outputs, 16, output => Object.assign(
+    parseWorkflowArtifact(output, ['output_key', 'kind']), {output_key: workflowText(output.output_key, 'output_key', 128),
+      kind: workflowEnum(output.kind, ['artifact', 'structured', 'code_publication'])})), item => item.output_key);
+  const base = {}; fields.forEach(key => { base[key] = step[key]; });
+  base.outputs = outputs.map(({kind, ...output}) => output);
+  return Object.assign(parseWorkflowStep(base), {outputs, position: workflowCount(step.position, 'position'),
+    requires: workflowUnique(workflowItems(step.requires, 8, key => workflowText(key, 'dependency', 128)), key => key),
+    isolation_mode: workflowEnum(step.isolation_mode, ['read_only', 'isolated_writer', 'serial_writer'])});
+}
+function parseDagBudget(row) {
+  workflowObject(row, ['step_key', 'generation_count', 'reserved_tokens', 'reserved_requests', 'charged_tokens',
+    'charged_requests', 'settlement', 'cost', 'cost_state'], 'dag_budget');
+  const count = workflowCount(row.generation_count, 'generation_count');
+  if (count > 1024 || row.cost !== null || row.cost_state !== 'unknown') workflowInvalid('dag_budget');
+  const result = {step_key: workflowText(row.step_key, 'step_key', 128), generation_count: count,
+    reserved_tokens: workflowNullable(row.reserved_tokens, workflowAmount), reserved_requests: workflowNullable(row.reserved_requests, workflowAmount),
+    charged_tokens: workflowNullable(row.charged_tokens, workflowAmount), charged_requests: workflowNullable(row.charged_requests, workflowAmount),
+    settlement: workflowEnum(row.settlement, ['unavailable', 'reserved', 'unknown', 'settled']), cost: null, cost_state: 'unknown'};
+  if (!count) {
+    if (result.settlement !== 'unavailable' || ['reserved_tokens', 'reserved_requests', 'charged_tokens', 'charged_requests'].some(key => result[key] !== null)) workflowInvalid('dag_budget');
+  } else if (result.settlement === 'unavailable' || result.reserved_tokens === null || result.reserved_requests === null ||
+      result.settlement === 'settled' && (result.charged_tokens === null || result.charged_requests === null)) workflowInvalid('dag_budget');
+  return result;
+}
+function parseDagDetail(value) {
+  const extra = ['delivery_state', 'delivery_digest', 'steps', 'budget', 'root_budget', 'cancel_requested', 'pause_requested',
+    'admission_mode', 'max_parallel', 'failure_policy', 'event_sequence', 'ready_steps', 'active_steps', 'required_outputs_ready', 'all_steps_succeeded'];
+  workflowObject(value, WORKFLOW_SUMMARY_FIELDS.concat(DAG_SUMMARY_FIELDS, extra), 'dag_detail');
+  const summary = {}; WORKFLOW_SUMMARY_FIELDS.concat(DAG_SUMMARY_FIELDS).forEach(key => { summary[key] = value[key]; });
+  const parsedSummary = parseWorkflowSummary(summary);
+  if (value.delivery_state !== 'unavailable' || value.delivery_digest !== null || value.failure_policy !== 'fail_fast' ||
+      ['cancel_requested', 'pause_requested', 'required_outputs_ready', 'all_steps_succeeded'].some(key => typeof value[key] !== 'boolean')) workflowInvalid('dag_flags');
+  const steps = workflowUnique(workflowItems(value.steps, 32, parseDagStep, 1), step => step.step_key);
+  const preceding = new Set();
+  steps.forEach((step, position) => {
+    if (step.position !== position || step.requires.some(key => !preceding.has(key))) workflowInvalid('dag_graph');
+    preceding.add(step.step_key);
+  });
+  const keys = values => workflowUnique(workflowItems(values, 32, key => workflowText(key, 'step_key', 128)), key => key);
+  const ready = keys(value.ready_steps), active = keys(value.active_steps);
+  if (ready.concat(active).some(key => !preceding.has(key)) || ready.some(key => active.includes(key)) ||
+      ready.some(key => !['pending', 'ready', 'waiting_node'].includes(steps.find(step => step.step_key === key).execution_state)) ||
+      active.some(key => ['pending', 'ready', 'succeeded', 'failed', 'cancelled'].includes(steps.find(step => step.step_key === key).execution_state)) ||
+      value.all_steps_succeeded !== steps.every(step => step.execution_state === 'succeeded')) workflowInvalid('dag_projection');
+  const budget = workflowUnique(workflowItems(value.budget, 32, parseDagBudget, 1), row => row.step_key);
+  if (budget.length !== steps.length || budget.some((row, i) => row.step_key !== steps[i].step_key) ||
+      budget.reduce((sum, row) => sum + row.generation_count, 0) > 1024) workflowInvalid('dag_budget_closure');
+  const root = workflowNullable(value.root_budget, row => {
+    workflowObject(row, ['max_tokens', 'max_requests', 'charged_tokens', 'charged_requests', 'settlement'], 'dag_root_budget');
+    return {max_tokens: workflowAmount(row.max_tokens), max_requests: workflowAmount(row.max_requests),
+      charged_tokens: workflowAmount(row.charged_tokens), charged_requests: workflowAmount(row.charged_requests),
+      settlement: workflowEnum(row.settlement, ['reserved', 'unknown', 'settled'])};
+  });
+  const maxParallel = workflowCount(value.max_parallel, 'max_parallel', 1);
+  if (maxParallel > 4) workflowInvalid('max_parallel');
+  return {ok: true, workflow: Object.assign(parsedSummary, {delivery_state: 'unavailable', delivery_digest: null,
+    steps, budget, root_budget: root, cancel_requested: value.cancel_requested, pause_requested: value.pause_requested,
+    admission_mode: workflowEnum(value.admission_mode, ['open', 'drain', 'frozen']), max_parallel: maxParallel,
+    failure_policy: 'fail_fast', event_sequence: workflowCount(value.event_sequence, 'event_sequence'), ready_steps: ready,
+    active_steps: active, required_outputs_ready: value.required_outputs_ready, all_steps_succeeded: value.all_steps_succeeded})};
+}
 export function parseWorkflowDetail(data) {
   workflowEnvelope(data, ['workflow']); var value = data.workflow;
+  if (isObject(value) && Object.prototype.hasOwnProperty.call(value, 'workflow_definition_version')) return parseDagDetail(value);
   var extra = ['delivery_state', 'delivery_digest', 'steps', 'budget', 'cancel_requested', 'pause_requested', 'admission_mode'];
   workflowObject(value, WORKFLOW_SUMMARY_FIELDS.concat(extra), 'detail');
   var summary = {}; WORKFLOW_SUMMARY_FIELDS.forEach(key => { summary[key] = value[key]; });
@@ -1701,7 +1838,7 @@ export function parseWorkflowDetail(data) {
 }
 var WORKFLOW_EVENT_FIELDS = new Set(['step_key', 'generation', 'reason_code', 'execution_state', 'validation_state', 'state', 'decision',
   'definition_digest', 'resolved_digest', 'subject_digest', 'delivery_digest', 'evidence_key', 'output_keys', 'generations', 'unknown_execution', 'result', 'settlement', 'charged_tokens', 'charged_requests', 'action', 'reason', 'evidence_source']);
-function parseWorkflowEventPayload(payload) {
+function parseWorkflowEventPayload(payload, generationLimit) {
   requireObject(payload, 'payload'); if (Object.keys(payload).some(key => !WORKFLOW_EVENT_FIELDS.has(key)) || JSON.stringify(payload).length > 16384) workflowInvalid('payload');
   var output = {};
   for (const [key, value] of Object.entries(payload)) {
@@ -1710,19 +1847,20 @@ function parseWorkflowEventPayload(payload) {
     else if (key === 'charged_tokens' || key === 'charged_requests') output[key] = workflowNullable(value, workflowAmount);
     else if (key === 'unknown_execution') { if (typeof value !== 'boolean') workflowInvalid(key); output[key] = value; }
     else if (key === 'output_keys') output[key] = workflowItems(value, 16, item => workflowText(item, key, 128));
-    else if (key === 'generations') output[key] = workflowItems(value, 8, item => { if (!Array.isArray(item) || item.length !== 2) workflowInvalid(key); return [workflowText(item[0], key, 128), workflowCount(item[1], key, 1)]; });
+    else if (key === 'generations') output[key] = workflowItems(value, generationLimit, item => { if (!Array.isArray(item) || item.length !== 2) workflowInvalid(key); return [workflowText(item[0], key, 128), workflowCount(item[1], key, 1)]; });
     else if (key.endsWith('_digest')) output[key] = workflowDigest(value);
     else output[key] = workflowNullable(value, v => workflowText(v, key, 128));
   }
   return output;
 }
-export function parseWorkflowEvents(data) {
+export function parseWorkflowEvents(data, workflowDefinitionVersion = 1) {
+  if (workflowDefinitionVersion !== 1 && workflowDefinitionVersion !== 2) workflowInvalid('workflow_definition_version');
   workflowEnvelope(data, ['events', 'next_cursor']);
   var previous = 0;
   var events = workflowItems(data.events, 100, event => {
     workflowObject(event, ['sequence', 'kind', 'payload', 'created_at'], 'event');
     var sequence = workflowCount(event.sequence, 'sequence', 1); if (sequence <= previous) workflowInvalid('sequence'); previous = sequence;
-    return {sequence: sequence, kind: workflowText(event.kind, 'kind', 128), payload: parseWorkflowEventPayload(event.payload), created_at: workflowTime(event.created_at)};
+    return {sequence: sequence, kind: workflowText(event.kind, 'kind', 128), payload: parseWorkflowEventPayload(event.payload, workflowDefinitionVersion === 2 ? 32 : 8), created_at: workflowTime(event.created_at)};
   });
   var cursor = workflowNullable(data.next_cursor, value => workflowCount(value, 'cursor'));
   if (events.length && cursor !== events[events.length - 1].sequence) workflowInvalid('cursor');

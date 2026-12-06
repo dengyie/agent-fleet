@@ -125,7 +125,8 @@ class ControlRouter:
 
     def enqueue_cancel_attempt(self, task_id: str, attempt_id: str | None,
                                operator: str,
-                               reason_code: str = "") -> str | None:
+                               reason_code: str = "", *,
+                               idempotency_key: str | None = None) -> str | None:
         """Enqueue ONE ``cancel_attempt`` command for a managed active attempt.
 
         Returns the signed command ``command_id`` when a managed active attempt
@@ -151,6 +152,14 @@ class ControlRouter:
             self._note("control_failed", task_id=task_id, attempt_id=attempt,
                        operator=_bound(operator), code="task_not_found")
             return None
+        if idempotency_key is not None and (
+                task.get("state") != "cancelled" or task.get("attempt_id") != attempt):
+            # A durable fanout snapshot may outlive an explicit retry or a
+            # terminal update. Re-read the original Task before recovering or
+            # issuing the frozen attempt's command; old sessions are retained.
+            self._note("control_failed", task_id=task_id, attempt_id=attempt,
+                       operator=_bound(operator), code="stale_cancel_attempt")
+            return None
         machine = _bound(task.get("machine"))
         session = self._managed_session(machine, attempt)
         if session is _LOOKUP_FAILED:
@@ -160,13 +169,32 @@ class ControlRouter:
                        code="session_lookup_failed")
             return None
         if session is None:
-            # Unmanaged (or never-started) attempt: byte-identical cancel, no cmd.
             return None
         session_id = _bound(session.get("session_id"))
+        if idempotency_key is not None:
+            try:
+                existing = self._supervisor.find_idempotency(idempotency_key)
+                if existing is not None:
+                    target = existing.get("target") or {}
+                    if (existing.get("action") != _ACTION
+                            or target.get("machine_id") != machine
+                            or target.get("attempt_id") != attempt
+                            or target.get("session_id") != session_id):
+                        raise ControlRouterError("control_idempotency_conflict")
+                    command_id = _bound(existing.get("command_id"), 128)
+                    if not command_id:
+                        raise ControlRouterError("control_idempotency_conflict")
+                    self._track_cancel_attempt(command_id, task_id, attempt, machine,
+                                               session_id, operator)
+                    return command_id
+            except (SupervisorServiceError, ControlRouterError):
+                self._note("control_failed", task_id=task_id, attempt_id=attempt,
+                           machine=machine, code="control_recovery_failed")
+                return None
         reason = _bound(reason_code or _DEFAULT_REASON, _MAX_REASON)
         try:
-            envelope = self._supervisor.enqueue(
-                machine, session_id, attempt, _ACTION, reason)
+            envelope = self._supervisor.enqueue(machine, session_id, attempt, _ACTION, reason,
+                **({"idempotency_key": idempotency_key} if idempotency_key is not None else {}))
         except SupervisorServiceError as exc:
             self._note("control_failed", task_id=task_id, attempt_id=attempt,
                        operator=_bound(operator), code=_bound(exc.code))
@@ -180,6 +208,13 @@ class ControlRouter:
             self._note("control_failed", task_id=task_id, attempt_id=attempt,
                        machine=machine, code="malformed_command")
             return None
+        self._track_cancel_attempt(command_id, task_id, attempt, machine, session_id, operator)
+        self._note("control_pending", command_id=command_id, task_id=task_id,
+                   attempt_id=attempt, machine=machine,
+                   operator=_bound(operator), action=_ACTION)
+        return command_id
+
+    def _track_cancel_attempt(self, command_id, task_id, attempt, machine, session_id, operator):
         self._prune_tracking()
         self._tracked_at.pop(command_id, None)
         self._tracked_at[command_id] = self._clock()
@@ -192,10 +227,6 @@ class ControlRouter:
             "operator": _bound(operator, 128),
             "action": _ACTION,
         }
-        self._note("control_pending", command_id=command_id, task_id=task_id,
-                   attempt_id=attempt, machine=machine,
-                   operator=_bound(operator), action=_ACTION)
-        return command_id
 
     # ------------------------------------------------------------------ #
     # receipt finalization

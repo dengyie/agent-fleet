@@ -1,11 +1,13 @@
+import hashlib
+import json
 from pathlib import Path
-import os
 
 import pytest
 
+from fleet_core.control import generate_ed25519_keypair
+from fleet_core.platform_command import PlatformCommand
 from hub.bootstrap import create_app
 from hub.config import FleetConfig
-from fleet_core.platform_command import PlatformCommand
 from tools.platform.node_executor import (
     BROWSER_TOOLS,
     SERVICE_LOGS_POSTCHECK_ACTION,
@@ -13,14 +15,9 @@ from tools.platform.node_executor import (
     NodeToolExecutor,
 )
 from tools.platform.node_runtime import (
-    NODE_RUNTIME_CAPABILITIES,
     NodeRuntime,
     NodeRuntimeConfig,
 )
-
-
-from fleet_core.control import generate_ed25519_keypair
-
 PRIVATE_KEY, PUBLIC_KEY = generate_ed25519_keypair()
 OWNER = "owner@example.test"
 
@@ -516,6 +513,116 @@ def test_signed_command_cannot_bypass_empty_node_capabilities(tmp_path):
     )
     assert runtime.client.handle(command.signed(PRIVATE_KEY).as_dict())['status'] == 'failed'
     assert not (tmp_path / 'workspace' / 'denied.txt').exists()
+
+
+def _engine_health_config(tmp_path):
+    from tools.platform.node_engine_health import NodeEngineHealthConfig, NodeEngineHealthRegistration
+    identifier = 'pa_' + 'a' * 32
+    owner_digest = hashlib.sha256(b'fixture-owner').hexdigest()
+    root = tmp_path / 'agy-accounts'
+    root.mkdir(mode=0o700)
+    account = root / hashlib.sha256(identifier.encode()).hexdigest()
+    account.mkdir(mode=0o700)
+    metadata = account / 'state.json'
+    metadata.write_text(json.dumps({'schema': 1, 'account_id': identifier, 'owner_digest': owner_digest,
+        'revision': 4, 'generation': 7, 'state': 'ready', 'logged_in': True,
+        'last_operation': 'login', 'last_revision': 4}), encoding='utf-8')
+    metadata.chmod(0o600)
+    registration = NodeEngineHealthRegistration('agy_fixture', identifier, owner_digest, 4, 7, 'boot-fixture')
+    return NodeEngineHealthConfig(root, (registration,), 'boot-fixture')
+
+
+def test_runtime_health_reporting_absent_performs_no_health_io(tmp_path, monkeypatch):
+    from tools.platform.node_engine_health import NodeEngineHealthReportError
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail('disabled health reporting must not construct or observe')
+
+    monkeypatch.setattr('tools.platform.node_runtime.NodeEngineHealthReporter', forbidden)
+    monkeypatch.setattr('tools.platform.node_engine_health.observe_registered_agy_account', forbidden)
+
+    class Transport:
+        def post_json(self, url, body, headers):
+            assert url.endswith('/nodes/poll')
+            return 200, {'ok': True, 'commands': []}
+
+        request_bounded_json = forbidden
+
+    runtime = NodeRuntime(NodeRuntimeConfig(node_id='node-a', credential='node-a:secret',
+        workspace_root=tmp_path / 'workspace', journal_path=tmp_path / 'journal.db',
+        hub_url='https://hub.invalid'), transport=Transport())
+    assert runtime.engine_health_reporter is None
+    assert runtime.poll_once() == {'ok': True, 'commands': 0, 'receipts': 0}
+    with pytest.raises(NodeEngineHealthReportError, match='engine_health_reporting_disabled'):
+        runtime.report_engine_health()
+
+
+def test_runtime_health_transport_failure_does_not_suppress_original_signed_execution(tmp_path):
+    health_config = _engine_health_config(tmp_path)
+    command = PlatformCommand.create(command_id='health-failure-write', target_node='node-a',
+        owner_id=OWNER, action='tool.workspace.write', resource_id='workspace',
+        arguments={'path': 'result.txt', 'content': 'original command'},
+        expires_at=9_999_999_999).signed(PRIVATE_KEY).as_dict()
+
+    class Transport:
+        def __init__(self):
+            self.events = []
+
+        def request_bounded_json(self, method, url, body, headers, **kwargs):
+            self.events.append('health')
+            assert url.endswith('/nodes/engine-health')
+            assert headers['X-Platform-Node-Credential'] == 'node-a:secret'
+            assert kwargs['max_response_bytes'] == 4096
+            raise TimeoutError('private transport detail')
+
+        def post_json(self, url, body, headers):
+            self.events.append('receipt' if url.endswith('/receipts') else 'poll')
+            assert headers['X-Platform-Node-Credential'] == 'node-a:secret'
+            return (200, {'ok': True}) if url.endswith('/receipts') else (200, {'ok': True, 'commands': [command]})
+
+    transport = Transport()
+    runtime = NodeRuntime(NodeRuntimeConfig(node_id='node-a', credential='node-a:secret', public_key=PUBLIC_KEY,
+        workspace_root=tmp_path / 'workspace', workspace_id='workspace', journal_path=tmp_path / 'journal.db',
+        hub_url='https://hub.invalid', capabilities=frozenset({'workspace.write'}),
+        engine_health_config=health_config), transport=transport, clock=lambda: 100)
+    result = runtime.poll_once(limit=1)
+    assert result == {'ok': True, 'commands': 1, 'receipts': 1, 'engine_health_report_error': 'engine_health_transport'}
+    assert transport.events == ['health', 'poll', 'receipt']
+    assert (tmp_path / 'workspace' / 'result.txt').read_text(encoding='utf-8') == 'original command'
+    assert runtime.journal.get('health-failure-write')['state'] == 'succeeded'
+    assert 'private transport detail' not in str(result)
+    assert str(health_config.root) not in str(runtime.manifest())
+
+
+def test_runtime_health_stop_during_report_prevents_original_poll(tmp_path):
+    config = _engine_health_config(tmp_path)
+    runtime = None
+
+    class Transport:
+        def request_bounded_json(self, *args, **kwargs):
+            runtime.request_stop()
+            assert kwargs['should_cancel']()
+            return 200, {'ok': True, 'report': {'node_id': 'node-a', 'family': 'agy',
+                'account_ref': 'agy_fixture', 'revision': '1', 'received_at': '1970-01-01T00:01:40Z'}}
+
+        def post_json(self, *_args, **_kwargs):
+            pytest.fail('stopped runtime must not poll commands')
+
+    runtime = NodeRuntime(NodeRuntimeConfig(node_id='node-a', credential='node-a:secret',
+        workspace_root=tmp_path / 'workspace', journal_path=tmp_path / 'journal.db',
+        hub_url='https://hub.invalid', engine_health_config=config), transport=Transport(), clock=lambda: 100)
+    assert runtime.poll_once() == {'ok': True, 'commands': 0, 'receipts': 0,
+        'engine_health_report_error': 'node_stopped'}
+    assert runtime.poll_once() == {'ok': True, 'commands': 0, 'receipts': 0}
+
+
+@pytest.mark.parametrize('bad', [False, True, {}, 'enabled'])
+def test_runtime_rejects_non_explicit_health_configuration_before_journal_io(tmp_path, bad):
+    with pytest.raises(ValueError, match='engine health'):
+        NodeRuntimeConfig(node_id='node-a', credential='node-a:secret',
+            workspace_root=tmp_path / 'workspace', journal_path=tmp_path / 'journal.db',
+            hub_url='https://hub.invalid', engine_health_config=bad)
+    assert not (tmp_path / 'journal.db').exists()
 
 
 def test_node_runtime_submit_gate_requires_browser_and_default_off(tmp_path):

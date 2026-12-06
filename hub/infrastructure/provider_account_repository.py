@@ -13,8 +13,9 @@ from pathlib import Path
 import secrets
 import sqlite3
 import time
+from types import MappingProxyType
 
-from fleet_core.provider_accounts import AUTH_TTL_S, authorization_url
+from fleet_core.provider_accounts import AUTH_TTL_S, account_id, authorization_url
 from fleet_core.session.crypto import AeadBox
 from hub.infrastructure.sqlite import connect
 
@@ -67,6 +68,38 @@ class ProviderAccountRepository:
 
     def _connect(self):
         return connect(self.db_path, timeout=10)
+
+    def assert_ready_readonly(self, identifier, actor, machine):
+        """Check an account binding using a strict read-only metadata query."""
+        connection = None
+        path = self.db_path
+        try:
+            if path.is_symlink() or not path.is_file():
+                raise ProviderAccountStoreError()
+            connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True,
+                                         isolation_level=None, timeout=1)
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute('BEGIN')
+            marker = connection.execute(
+                "SELECT value FROM supervisor_meta WHERE key='provider_accounts_schema'").fetchone()
+            if marker is None or marker['value'] != '1':
+                raise ProviderAccountStoreError()
+            row = connection.execute(
+                "SELECT account_id,machine,owner_id,state,enabled FROM provider_accounts "
+                "WHERE account_id=? AND owner_id=? LIMIT 1", (identifier, actor)).fetchone()
+            if row is None:
+                raise ProviderAccountStoreError('provider_account_not_found', 404)
+            if row['machine'] != machine:
+                raise ProviderAccountStoreError('provider_account_not_found', 404)
+            if not row['enabled'] or row['state'] != 'ready':
+                raise ProviderAccountStoreError('provider_account_not_ready', 409)
+            return dict(row)
+        except (OSError, ValueError, sqlite3.Error):
+            raise ProviderAccountStoreError() from None
+        finally:
+            if connection is not None:
+                connection.close()
 
     @contextmanager
     def _transaction(self):
@@ -219,7 +252,24 @@ class ProviderAccountRepository:
                 result['state'], result['secret'] = 'ready', None
         return result
 
-    def get(self, identifier, actor):
+    def get(self, identifier, actor, *, connection=None):
+        if connection is not None:
+            # Queue promotion already owns commands.db with BEGIN IMMEDIATE.
+            # Reuse that transaction; opening a second writer here deadlocks
+            # on the same SQLite file and can turn a valid promotion into a
+            # bounded queue_unavailable error.
+            if not isinstance(connection, sqlite3.Connection) or not connection.in_transaction:
+                raise ProviderAccountStoreError()
+            try:
+                database = connection.execute("PRAGMA database_list").fetchall()
+                main = next((row[2] for row in database if row[1] == 'main'), '')
+                same_file = (main and Path(main).resolve(strict=False)
+                             == self.db_path.resolve(strict=False))
+            except (sqlite3.Error, OSError, TypeError):
+                same_file = False
+            if not same_file:
+                raise ProviderAccountStoreError()
+            return dict(self._owned(connection, identifier, actor))
         with self._transaction() as conn:
             self._expire(conn, self.clock())
             return dict(self._owned(conn, identifier, actor))
@@ -256,6 +306,84 @@ class ProviderAccountRepository:
                 if grants[owner]:
                     bindings.append((row['account_id'], owner))
             yield bindings
+
+    @contextmanager
+    def profile_task_delivery(self, machine, authorize=None):
+        """Expose exact ready-operation revisions while holding the same fence.
+
+        Ordinary bindings keep their existing ready-account contract. A W2
+        binding additionally requires the current revision's accepted ready
+        report: that is the operation number applied by the node, not its
+        independent local process generation.
+        """
+        with self._transaction() as conn:
+            grants, bindings, exact = {}, [], []
+            for row in conn.execute("SELECT a.account_id,a.owner_id,a.revision,EXISTS("
+                    "SELECT 1 FROM provider_account_operations o WHERE o.account_id=a.account_id "
+                    "AND o.revision=a.revision AND o.state='ready' "
+                    "AND o.operation IN ('login','submit_login','enable')) AS ready_operation "
+                    "FROM provider_accounts a WHERE a.machine=? AND a.enabled=1 AND a.state='ready'",
+                    (machine,)):
+                owner = row['owner_id']
+                if owner not in grants:
+                    grants[owner] = authorize is None or bool(authorize(owner))
+                if grants[owner]:
+                    bindings.append((row['account_id'], owner))
+                    if row['ready_operation'] and type(row['revision']) is int:
+                        exact.append((row['account_id'], owner, row['revision']))
+            yield bindings, exact
+
+    @contextmanager
+    def task_admission(self, identifier, machine, actor, *, expected_revision, authorize=None):
+        """Fence one exact ready account before acquiring any task DB writer.
+
+        The yielded binding has no connection or credentials. Keep this outer
+        context open until the caller's task transaction commits or rolls back.
+        Errors from the caller are preserved, including profile CAS failures;
+        they must not be relabeled as provider storage errors by _transaction.
+        """
+        try:
+            account_id(identifier)
+        except (ValueError, TypeError):
+            raise ProviderAccountStoreError('invalid_provider_account_id', 400) from None
+        if type(expected_revision) is not int or not 1 <= expected_revision <= 2**53 - 1:
+            raise ProviderAccountStoreError('invalid_provider_account_revision', 400)
+        connection = None
+        try:
+            try:
+                connection = self._connect()
+                connection.execute('BEGIN IMMEDIATE')
+                schema = connection.execute("SELECT value FROM supervisor_meta WHERE key='provider_accounts_schema'").fetchone()
+                if schema is None or schema['value'] != '1':
+                    raise ProviderAccountStoreError('provider_account_schema')
+                self._expire(connection, self.clock())
+                if authorize is not None and not authorize(actor):
+                    raise ProviderAccountStoreError('forbidden', 403)
+                row = self._owned(connection, identifier, actor)
+                if row['machine'] != machine:
+                    raise ProviderAccountStoreError('provider_account_not_found', 404)
+                if type(row['revision']) is not int or row['revision'] != expected_revision:
+                    raise ProviderAccountStoreError('provider_account_revision_conflict', 409)
+                if not row['enabled'] or row['state'] != 'ready':
+                    raise ProviderAccountStoreError('provider_account_not_ready', 409)
+                binding = MappingProxyType({key: row[key] for key in ('account_id', 'owner_id', 'machine', 'revision')})
+            except ProviderAccountStoreError:
+                raise
+            except (sqlite3.Error, OSError, ValueError, TypeError):
+                raise ProviderAccountStoreError() from None
+            # Deliberately outside the storage exception-mapping block.
+            yield binding
+            try:
+                connection.commit()
+            except (sqlite3.Error, OSError, ValueError, TypeError):
+                raise ProviderAccountStoreError() from None
+        finally:
+            if connection is not None:
+                try:
+                    if connection.in_transaction:
+                        connection.rollback()
+                finally:
+                    connection.close()
 
     def submit(self, *, machine, actor, operation, token, enqueue, identifier=None,
                name=None, response=None, login_command_id=None):

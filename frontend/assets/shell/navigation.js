@@ -1,6 +1,6 @@
 import { uiIcon, pagePath, navigatePage } from '../routes.js';
 import {mountMenu} from './menus.js';
-import {listSessions} from '../api/client.js';
+import {getAgentProfileCapabilities, getWorkbenchCapabilities, getWorkbenchMuseCapabilities, getCollaborationCapabilities, listSessions} from '../api/client.js';
 import {nativeChatPath} from '../views/agent-chat/paths.js';
 import {
   getConversations, renameConversation, archiveConversation,
@@ -18,12 +18,15 @@ const labels = {
   session: ['会话', '会话详情', '连接你的执行会话，保留完整工作上下文。', 'SESSION'],
   'session-search': ['会话搜索', '会话搜索', '搜索脱敏会话记录，定位消息与工具结果。', 'SESSION SEARCH'],
   usage: ['用量看板', '用量看板', '按日期、项目、机器、Agent 和模型查看用量与费用来源。', 'USAGE'],
+  workbench: ['Agent 工作台', 'Agent 工作台', '按来源查看会话摘要，打开时重新核对访问权限。', 'AGENT WORKBENCH'],
+  collaboration: ['协作工作台', '协作工作台', '固定模板、版本输入、步骤回执与验收。', 'COLLABORATION WORKBENCH'],
+  'agent-profiles': ['Agent 配置', 'Agent 配置', '保存原生启动偏好，使用明确的项目和账号版本启动任务。', 'AGENT PROFILES'],
   'agent-chat': ['电脑 Agent', '电脑 Agent', '连接电脑上的原生会话。', 'COMPUTER AGENT'],
   sessions: ['电脑会话', '电脑会话', '阅读已同步记录，继续原生会话。', 'COMPUTER SESSIONS'],
 };
 // The single allow-list of pages a non-admin account may open. Click/history
 // navigation and the post-login guard both consult it, so they cannot drift.
-export const ACCOUNT_PAGES = Object.freeze(['assistant', 'settings', 'usage', 'muse']);
+export const ACCOUNT_PAGES = Object.freeze(['assistant', 'settings', 'usage', 'muse', 'workbench', 'collaboration']);
 export function isPageAllowedForAccount(page, account) {
   return !account || account.role === 'admin' || ACCOUNT_PAGES.includes(page);
 }
@@ -41,6 +44,31 @@ export function resolveRoute(location = window.location) {
     try { id = decodeURIComponent(id); } catch (_) { return {page: 'invalid', id: null}; }
   }
   if (page === 'account') return {page: 'settings', id: 'account'};
+  if (page === 'agent-profiles') {
+    return parts.length === 1 && !location.search ? {page, id: null} : {page: 'invalid', id: null};
+  }
+  if (page === 'workbench') {
+    if (parts.length > 1 || location.hash) return {page: 'invalid', id: null};
+    if (query.has('inbox')) {
+      const inbox = query.get('inbox');
+      if (!/^wbi_[a-f0-9]{32}$/.test(inbox) || inbox.length !== 36 ||
+          location.search !== '?inbox=' + inbox) return {page: 'invalid', id: null};
+      return {page: 'workbench', kind: 'platform', ref: null, inbox};
+    }
+    const kinds = query.getAll('kind'), refs = query.getAll('ref');
+    if (kinds.includes('muse')) {
+      if (kinds.length !== 1 || refs.length !== 1 || !/^wb1_[A-Za-z0-9_-]{36,2044}$/.test(refs[0]) ||
+          location.search !== '?kind=muse&ref=' + refs[0]) return {page: 'invalid', id: null};
+      return {page: 'workbench', kind: 'muse', ref: refs[0]};
+    }
+    if (kinds.length > 1 || refs.length > 1 || (kinds.length && !['platform', 'native'].includes(kinds[0])) ||
+        (refs.length && !/^wb1_[A-Za-z0-9_-]{36,2044}$/.test(refs[0]))) return {page: 'invalid', id: null};
+    return {page: 'workbench', kind: kinds[0] || 'platform', ref: refs[0] || null};
+  }
+  if (page === 'collaboration') {
+    if (parts.length > 2 || location.hash || location.search || id && !/^[A-Za-z0-9][A-Za-z0-9._:~-]{0,127}$/.test(id)) return {page: 'invalid', id: null};
+    return {page: 'collaboration', id: id || null};
+  }
   if (page === 'conversation') return {page: 'assistant', id};
   if (page === 'assistant' && query.get('view') === 'sessions') return {page: 'sessions', machine: query.get('machine') || '',
     capability: ['message', 'control', 'read'].includes(query.get('capability')) ? query.get('capability') : ''};
@@ -71,9 +99,21 @@ export function mountNavigation(route, store, account) {
     });
   }
   updateRouteMetadata();
+  const layout = document.querySelector('.console-layout');
   const sidebar = document.getElementById('sidebar');
   const backdrop = document.getElementById('sidebar-backdrop');
   const button = document.getElementById('navigation-toggle');
+  const navigationMotionNodes = [sidebar, document.querySelector('.console-main'), document.querySelector('.console-topbar'), button, button.querySelector('svg'), backdrop];
+  let navigationMotion = 0;
+  function animateNavigation(update) {
+    const motion = ++navigationMotion;
+    layout.classList.add('navigation-animated');
+    update();
+    // getAnimations flushes the changed styles before capturing this action's
+    // transitions. A rapid reversal supersedes the older cleanup generation.
+    Promise.allSettled(navigationMotionNodes.flatMap(node => node.getAnimations().map(animation => animation.finished)))
+      .then(() => { if (motion === navigationMotion) layout.classList.remove('navigation-animated'); });
+  }
   const mobile = window.matchMedia('(max-width: 767px)');
   const search = document.getElementById('conversation-search');
   const searchStatus = document.getElementById('conversation-search-status');
@@ -108,9 +148,11 @@ export function mountNavigation(route, store, account) {
     button.title = label;
   }
   function setCollapsed(value) {
-    collapsed = value;
-    try { localStorage.setItem('fleet-sidebar-collapsed', String(value)); } catch (_) {}
-    applyCollapse();
+    animateNavigation(() => {
+      collapsed = value;
+      try { localStorage.setItem('fleet-sidebar-collapsed', String(value)); } catch (_) {}
+      applyCollapse();
+    });
     button.focus();
   }
   function filterHistory() {
@@ -137,6 +179,10 @@ export function mountNavigation(route, store, account) {
   const onArchiveToggle = () => openHistoryMode(!historyArchived);
   archiveToggle.addEventListener('click', onArchiveToggle);
   function resetDrawer() {
+    // Breakpoint changes reset the drawer in one layout. Animating them can
+    // leave the desktop rail covering a main canvas still moving from zero.
+    navigationMotion++;
+    layout.classList.remove('navigation-animated');
     const restoreFocus = sidebar.contains(document.activeElement);
     document.getElementById('account-menu').hidePopover();
     closeHistoryMenus();
@@ -148,9 +194,11 @@ export function mountNavigation(route, store, account) {
   resetDrawer();
   mobile.addEventListener('change', resetDrawer);
   function toggle(open) {
-    sidebar.classList.toggle('open', open);
-    document.body.classList.toggle('navigation-open', open);
-    applyCollapse();
+    animateNavigation(() => {
+      sidebar.classList.toggle('open', open);
+      document.body.classList.toggle('navigation-open', open);
+      applyCollapse();
+    });
     if (open) sidebar.querySelector('a').focus(); else button.focus();
   }
   const onMenu = () => mobile.matches ? toggle(button.getAttribute('aria-expanded') !== 'true') : setCollapsed(!collapsed);
@@ -195,6 +243,33 @@ export function mountNavigation(route, store, account) {
   }
   document.addEventListener('keydown', onKeydown);
   let disposed = false;
+  const workbenchEntry = document.querySelector('[data-workbench-entry]');
+  const workbenchProbe = new AbortController();
+  const profilesEntry = document.querySelector('[data-agent-profiles-entry]');
+  const collaborationEntry = document.querySelector('[data-collaboration-entry]');
+  if (collaborationEntry) {
+    collaborationEntry.hidden = true;
+    getCollaborationCapabilities({signal: workbenchProbe.signal}).then(value => {
+      if (!disposed) collaborationEntry.hidden = value.capabilities.enabled !== true;
+    }).catch(() => {if (!disposed) collaborationEntry.hidden = true;});
+  }
+  if (profilesEntry) {
+    profilesEntry.hidden = true;
+    if (canAdminister) getAgentProfileCapabilities({signal: workbenchProbe.signal}).then(capabilities => {
+      if (!disposed) profilesEntry.hidden = !capabilities.enabled;
+    }).catch(() => {if (!disposed) profilesEntry.hidden = true;});
+  }
+  if (workbenchEntry) {
+    workbenchEntry.hidden = true;
+    let baseEnabled = false, museEnabled = false;
+    const showWorkbench = () => {if (!disposed) workbenchEntry.hidden = !baseEnabled && !museEnabled;};
+    getWorkbenchCapabilities({signal: workbenchProbe.signal}).then(capabilities => {
+      baseEnabled = capabilities.enabled && capabilities.allowed_source_kinds.length > 0; showWorkbench();
+    }).catch(showWorkbench);
+    getWorkbenchMuseCapabilities({signal: workbenchProbe.signal}).then(capabilities => {
+      museEnabled = capabilities.enabled; showWorkbench();
+    }).catch(showWorkbench);
+  }
   let historyRequest = 0;
   function showHistoryError(error) {
     searchStatus.hidden = false;
@@ -377,6 +452,11 @@ export function mountNavigation(route, store, account) {
   });
   const dispose = () => {
     disposed = true;
+    navigationMotion++;
+    layout.classList.remove('navigation-animated');
+    workbenchProbe.abort();
+    if (workbenchEntry) workbenchEntry.hidden = true;
+    if (profilesEntry) profilesEntry.hidden = true;
     disposeAccountMenu();
     search.removeEventListener('input', filterHistory);
     archiveToggle.removeEventListener('click', onArchiveToggle);

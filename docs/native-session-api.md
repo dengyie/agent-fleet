@@ -55,7 +55,95 @@ failed migration rolls back additions and the version update. Provenance
 ordering uses Hub cursors so replayed older start metadata cannot revoke or
 invent newer evidence. This does not add another command queue or event store.
 
+The P0 durable prompt queue is implemented on the feature branch
+`codex/agent-workbench-prompt-queue` behind `prompt_queue_enabled` and
+`prompt_queue_dispatch_enabled` (both default to false). It shares the
+Supervisor command database and execution lane: saving an item is not a native
+turn, `accepted`/`appended` receipts do not prove completion, and only a
+command-bound v1 completion envelope can release the slot. The implementation
+adds encrypted bodies, CAS mutations, actor-scoped lookup, unknown barriers,
+and legacy direct compatibility for sessions with no queue participation
+record. Its currently verified node family is the explicit-account AGY ACP
+fixture; see the [P0 acceptance record](testing/prompt-queue-acceptance.md).
+There is no production deployment or real vendor pilot evidence for this
+branch.
+
 ## Ordinary message delivery
+
+### Gated current-turn input
+
+The feature branch adds a separate native-input contract at checkpoint
+`31eba45`. It does not change ordinary messages into current-turn steering.
+All native-input and family gates default to false; production composition
+has no original account/workspace binding reader, so the presence of the
+routes cannot enable a real native write. See the
+[native control acceptance boundary](development/agent-workbench/native-control-acceptance.md).
+
+When the native-input service is explicitly assembled, authenticated session
+detail may include `runtime_input` with exactly `available`, `capabilities`,
+`runtime_generation` and `reason_code`. Unavailable capability has an empty
+capability list and null generation. The generation is an opaque
+`rig_` plus 64 lowercase hex characters, not a native turn identifier.
+
+`POST /api/sessions/<session_id>/steering` accepts exactly
+`{client_token, text, expected_runtime_generation}`. Text is bounded to
+1–2000 Unicode characters and 8000 UTF-8 bytes. The independent
+`POST /api/sessions/<session_id>/interrupt` accepts exactly
+`{client_token, expected_runtime_generation}`. Native protocol methods,
+parameters, thread/turn IDs, paths, PIDs and arbitrary actions are rejected.
+Both routes require current operator/source/account authority and return
+HTTP 202 with `{receipt, request_id}`. The top-level request ID identifies
+the HTTP attempt; `receipt.request_id` is the durable `ri_` operation ID.
+
+The receipt contains `request_id`, `command_id`, `session_id`, `operation`,
+`runtime_generation`, `created_s`, `state`, `reason_code`, `writer_blocked`
+and `replayed`. An interrupt outcome also carries `completion_observed`.
+States are `pending`, `accepted`, `rejected` or `unknown`. Accepted proves
+native acknowledgement only. A matching foreground completion, completed
+registered children and verified writer release are separate evidence.
+First outcome is immutable; later uncertainty cannot replace accepted.
+The initial implementation admits at most one unresolved operation per
+session, including interruption, and conservatively fences rejected results.
+
+Recovery uses only
+`POST /api/sessions/<session_id>/runtime-input/operations/lookup` with exactly
+`{client_token}`. This POST is read-only: it queries the original source-owned
+operation without issuing a command or replaying input. Tokens stay out of
+URLs and query strings. All native-control successes, errors and unavailable
+paths use `Cache-Control: no-store`.
+
+The Supervisor uses its separate machine authentication for bounded runtime
+observations, dispatch authorization and outcomes. A dispatch permit binds
+the original signed command, actor-authorized target and generation and
+expires within two seconds and before command expiry. The node verifies it
+again at the original mailbox's native write boundary. This is an explicit
+remote lease window, not an atomic cross-process revocation guarantee.
+Unknown results never automatically replay, queue, switch account or move
+to a replacement runtime. Frontend checkpoints are `79a2f74`/`06b41a2`;
+explicit fallback is `eec27ba`, and owned observation/completion publication
+is `fa39f58`. These local checkpoints do not supply the missing production
+account/workspace binding reader or real-family acceptance.
+
+A user may explicitly convert an original rejected **steer** into one queue
+item using `POST /api/sessions/<session_id>/runtime-input/<request_id>/queue-fallback`,
+with exactly `{client_token}` and a fresh token. The Hub rechecks the original
+actor/session/account/workspace/attempt binding and independent current queue
+authority, decrypts the original authenticated body within seven days, and
+creates the queue item, audit association and exact rejected-lane release in
+one original command-database transaction. Accepted, pending, unknown and
+interrupt operations cannot use this route. A competing fallback token cannot
+create a second item. An unresolved runtime lane also blocks ordinary fresh
+queue submissions; recovering a known queue token remains read-only.
+
+The response is HTTP 202 with `{receipt,queue,replayed,request_id}`. The original
+native receipt stays rejected; the separate queue metadata is exactly
+`{item_id,state,command_id,revision}`. Recovery uses only the dedicated
+`POST .../queue-fallback/lookup` with the original fallback token (HTTP 200),
+without body hydration, current runtime replay, key access or queue service
+maintenance. Missing lookup returns 404; the browser may offer an explicit
+same-token retry, but never sends it automatically. The journal freezes the
+parent native request plus the new token before the business POST and isolates
+them by origin/account/session across tabs.
 
 `POST /api/sessions/<session_id>/messages` accepts an ordinary user turn:
 
@@ -908,3 +996,64 @@ The ordinary-message operation table uses its independent Supervisor `schema_ver
 Before execution, the node atomically replaces a private result draft and persists a direct session-to-command fence; the next turn resolves that exact session's pending draft before it can alter the workspace. Recovery validates original attempt, process group, configured project and retained cwd. A dispatched terminal draft can recover its bounded workspace delta, but reports `execution_state:"unknown"`, `exit_code:-1` because the manifest does not retain the exit code. Prepared, still-live or changed-incarnation drafts report unavailable collection and never cause another Agent invocation, wait or signal. A failed draft write prevents execution admission. Old retained records without a verifiable configured project cannot collect results.
 
 Completed results are atomically retained on the node until the HTTP receipt is confirmed. Replay uploads saved result data only and never starts another Agent process. Each pass reads at most 32 spool entries and continues its iterator across passes, so transient failures cannot indefinitely hide later results. Confirmed uploads become content-free acknowledgement tombstones; deterministic HTTP 400/403/404/409/413/422 rejections and malformed entries are preserved in separate diagnostic directories. Draft completion also leaves a content-free tombstone. This release preserves rejected/damaged evidence and does not add a global spool quota or automatic retention pruning; operators must monitor cache disk capacity.
+
+
+## Saved result review and explicit comment delivery
+
+Checkpoints `fa74be4`/`9f905d3` and `b1ad2e6` add saved-result review behind
+independent `result_review_enabled` and `result_review_migrations_enabled`
+booleans, both false by default. The API gate requires an existing migrated
+Supervisor command store, session/result stores and an explicit encryption key.
+Migration-only mode makes a private original-store backup and checks integrity
+before installing `review_comment_schema=1`; it exposes no review API. API-only
+validation uses read-only inspection and does not create/repair that schema.
+Native review keeps the existing active admin/operator/source boundary; a
+personal platform account cannot read native review by knowing a session ID.
+
+The base path is `/api/sessions/<session_id>/results/<command_id>`:
+
+| Method and suffix | Exact input / result |
+|---|---|
+| `GET /files` | `{result_digest,files,read_only_reason,request_id}` from the immutable saved result |
+| `GET /comments` | `{comments:[up to 50],has_more,request_id}`; latest current revisions |
+| `POST /comments` | `{client_token,result_digest,file_key,hunk_digest,side,start_line,end_line,body}`; HTTP 201 `{comment,replayed,request_id}` |
+| `POST /comments/<comment_id>` | `{client_token,expected_revision,body}`; HTTP 200 `{comment,replayed,request_id}` |
+| `POST /comments/deliver` | `{client_token,comments:[{comment_id,revision}]}`; HTTP 202 `{delivery,queue,replayed,request_id}` |
+| `POST /comments/operations/lookup` | `{client_token}`; metadata-only `{operation,queue?,replayed:true,request_id}` |
+
+All routes reject query parameters, duplicate JSON keys, unknown fields and
+native handles/paths; all success, authorization, error, feature-off 404 and
+method responses on the reserved paths are `no-store`. Tokens appear only in
+POST bodies. Revisions are canonical positive decimal strings below `2^53`;
+line numbers are strict integers. Body is 1–2000 characters / 8000 UTF-8 bytes,
+up to 50 unsent current revisions and 1–50 distinct selected comment IDs per
+delivery. A selection is at most 50 consecutive lines from one trusted side
+of one saved hunk. The complete normalized result, file identity, hunk and
+quoted selection are digest-bound; current disk files and Git are never read.
+Ambiguous paths, malformed/overlapping hunks, binary, partial, truncated and
+redacted evidence are read-only.
+
+A full comment contains `comment_id,owner_id,session_id,command_id,result_digest,
+file_key,hunk_digest,side,start_line,end_line,quoted_text_digest,quoted_text,body,
+revision,state,delivery_item_id,created_s,updated_s,reason_code`. State is `draft`,
+`delivered` or `body_unavailable`; unavailable/expired ciphertext never falls
+back to plaintext. Editing creates a new immutable revision; it cannot change
+a sent revision. Without a verified original queue target, saving is allowed
+with `review_target_unverified`, and later delivery cannot silently bind to a
+new current target.
+
+Delivery freezes the ordered revisions and creates one queue item plus member
+associations in the same original Supervisor transaction. Each `(comment_id,
+revision)` has a global unique association, preventing two fresh delivery
+tokens from sending it twice. Combined feedback must still fit the ordinary
+queue body limits; excess is rejected without truncation. Queue admission,
+capacity, target fences and runtime-input lane remain authoritative. A saved
+comment is not an append command or Workflow acceptance. Result data remains
+in its original session database; the implementation does not claim a
+transaction across the two SQLite stores.
+
+Recovery checks current source access and reads only operation/queue metadata,
+so it survives missing body keys and ciphertext. A lost response never causes
+an automatic create/edit/deliver replay. The result-review frontend and browser
+acceptance are still under implementation; HTTP fixture evidence is not a
+production or real-model acceptance result.

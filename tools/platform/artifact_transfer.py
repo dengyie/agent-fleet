@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -11,7 +11,7 @@ from pathlib import Path
 import stat
 import sys
 import time
-from typing import Any, BinaryIO, ContextManager, Protocol
+from typing import Any, BinaryIO, Protocol
 from urllib.parse import urlsplit
 
 from fleet_core.artifact_receive import (
@@ -33,7 +33,7 @@ class ContentResponse(Protocol):
 
 class ContentTransport(Protocol):
     def get_stream(self, url: str, headers: dict[str, str], *, deadline: float,
-                   should_cancel: Callable[[], bool]) -> ContextManager[ContentResponse]: ...
+                   should_cancel: Callable[[], bool]) -> AbstractContextManager[ContentResponse]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -408,9 +408,29 @@ class ArtifactReceiver:
     @contextmanager
     def open_received(self, receipt: ReceiveReceipt, *, workspace_id: str, workflow_id: str,
                       generation: int, input_digest: str) -> Iterator[BinaryIO]:
-        """Consume only an original signed, ready grant through its pinned descriptor."""
+        """Keep the legacy workflow's fixed test/source grant scope."""
+        with self.open_received_for_step(receipt, workspace_id=workspace_id,
+                workflow_id=workflow_id, step_key="test", generation=generation,
+                ref_key="source", input_digest=input_digest) as source:
+            yield source
+
+    @contextmanager
+    def open_received_for_step(self, receipt: ReceiveReceipt, *, workspace_id: str,
+                               workflow_id: str, step_key: str, generation: int,
+                               ref_key: str, input_digest: str) -> Iterator[BinaryIO]:
+        """Read an original ready grant for exactly one authenticated step/ref.
+
+        The caller supplies the original admission's scope; a receipt alone
+        cannot select a different workflow generation or source reference. This
+        reader preserves the signed journal, pinned descriptor and full digest
+        checks and never materializes or executes the source.
+        """
         if not self.available or type(receipt) is not dict:
             raise ArtifactReceiveError("capability_unavailable")
+        if (any(type(value) is not str for value in (
+                workspace_id, workflow_id, step_key, ref_key, input_digest))
+                or type(generation) is not int):
+            raise ArtifactReceiveError("receive_scope_unavailable")
         record = self.journal.get("receive-" + str(receipt.get("grant_id", "")))
         try:
             command = json.loads(record["command"])
@@ -422,7 +442,7 @@ class ArtifactReceiver:
             if (record["state"] != "ready" or record["command_digest"] != request.command_digest
                     or record["grant_id"] != request.grant_id or command["resource_id"] != workspace_id
                     or tuple(arguments[key] for key in ("workflow_id", "step_key", "generation", "ref_key", "input_digest")) != (
-                        workflow_id, "test", generation, "source", input_digest)):
+                        workflow_id, step_key, generation, ref_key, input_digest)):
                 raise ArtifactReceiveError("receive_scope_unavailable")
             directory = self.inputs.get(request.input_alias)
             if directory is None or request.suffix != ".tar" or request.suffix not in directory.suffixes:

@@ -3,7 +3,7 @@ import { tickMessageRequests } from './assistant/panels.js';
 import { uiIcon, pagePath } from '../routes.js';
 import { createAssistantService } from './assistant/service.js';
 import { createConversationState, mergeConversationPage as mergeConversationState } from './assistant/conversation-state.js';
-import { mountWorkflowPanel } from './assistant/workflow.js';
+import { mountWorkflowPanel, workflowIdFromSearch } from './assistant/workflow.js';
 import { mountNodePanel } from './assistant/nodes.js';
 import { mountInspector } from './assistant/workspace.js';
 import {conversationTargets} from './conversation-target.js';
@@ -15,6 +15,7 @@ export function mountAssistant(target, options) {
   var service = options.service || createAssistantService();
   // The shell supplies its verified identity; legacy operators have no account.
   var canAdminister = !options.account || options.account.role === 'admin';
+  var initialWorkflowId = window.location?.hash ? null : workflowIdFromSearch(window.location?.search);
   var root = el('div', 'assistant-view');
   var heading = el('div', 'assistant-heading'); var title = el('div'); var conversationTitle = el('h1', null, '新对话'); title.appendChild(conversationTitle); title.appendChild(el('p', 'meta', 'Agent Fleet · 主助手')); heading.appendChild(title); var status = el('span', 'assistant-run-status', '准备中'); heading.appendChild(status); root.appendChild(heading);
   var controls = el('div', 'assistant-controls'); var model = document.createElement('select'); var workspace = document.createElement('select'); model.setAttribute('aria-label', '模型'); workspace.setAttribute('aria-label', '工作区'); model.id = 'assistant-model'; workspace.id = 'assistant-workspace'; var modelLabel = el('label', null, '模型'); modelLabel.setAttribute('for', model.id); controls.appendChild(modelLabel); controls.appendChild(model); var workspaceLabel = el('label', null, '工作区'); workspaceLabel.setAttribute('for', workspace.id); controls.appendChild(workspaceLabel); controls.appendChild(workspace); root.appendChild(controls);
@@ -75,6 +76,20 @@ export function mountAssistant(target, options) {
   if (canAdminister) contextSections.push(disclosure(legacySection, '关联任务', false));
   clear(root); root.appendChild(heading); root.appendChild(chat); root.appendChild(inspector); target.appendChild(root);
   var workflowTeardown = null;
+  var workflowLinkSequence = 0;
+  function clearWorkflowPanel() {
+    if (workflowTeardown) workflowTeardown();
+    workflowTeardown = null; clear(workflowHost); inspectorUi.setVisible('workflows', false);
+  }
+  function applyWorkflowDefaults(data) {
+    if (canAdminister && data.workflows && data.workflows.enabled === true && /^[a-f0-9]{64}$/.test(data.workflows.scope)) {
+      inspectorUi.setVisible('workflows', true);
+      if (!workflowTeardown) {
+        workflowTeardown = mountWorkflowPanel(workflowHost, {canAccept: true, scope: data.workflows.scope, service: service, initialWorkflowId: initialWorkflowId});
+        if (initialWorkflowId) inspectorUi.select('workflows', true);
+      }
+    } else clearWorkflowPanel();
+  }
   var nodeSection = el('section', 'workspace-nodes');
   var nodePanel = canAdminister ? mountNodePanel(nodeSection, options.store, {identitySignal: options.identitySignal}) : null;
   var inspectorGroups = [
@@ -682,15 +697,11 @@ export function mountAssistant(target, options) {
     clear(initializationHost); initializationHost.hidden = true;
     catalogReady = false; setStatus('加载中');
     var failureStatus = '平台配置加载失败';
+    var workflowVersion = workflowLinkSequence;
     try {
       var data = await service.getDefaults();
       if (disposed) return;
-      if (canAdminister && data.workflows && data.workflows.enabled === true && typeof data.workflows.scope === 'string') {
-        inspectorUi.setVisible('workflows', true);
-        if (!workflowTeardown) workflowTeardown = mountWorkflowPanel(workflowHost, {canAccept: true, scope: data.workflows.scope, service: service});
-      } else if (workflowTeardown) {
-        workflowTeardown(); workflowTeardown = null; clear(workflowHost); inspectorUi.setVisible('workflows', false);
-      }
+      if (workflowVersion === workflowLinkSequence) applyWorkflowDefaults(data);
       var defaults = data.defaults || {};
       modelCatalog = Array.isArray(data.models) ? data.models : [];
       fill(model, data.models, 'profile_id', 'model');
@@ -769,9 +780,25 @@ export function mountAssistant(target, options) {
     if (disposed || !suspended) return;
     suspended = false;
     if (settingsDirty) refreshSettingsCatalog();
-    if (workflowTeardown) workflowTeardown.resume();
+    var linkedRoute = window.location?.hash ? null : workflowIdFromSearch(window.location?.search);
+    if (workflowTeardown && !linkedRoute && !initialWorkflowId) workflowTeardown.resume();
     if (activeRunId) { poll(); startRequestClock(); }
     if (windowState.window && windowState.window.state !== 'closed' && windowState.window.state !== 'expired') scheduleWindowPoll(0);
+  };
+  teardown.updateRoute = async function () {
+    var linkedRoute = window.location?.hash ? null : workflowIdFromSearch(window.location?.search);
+    if (disposed || suspended || !linkedRoute && !initialWorkflowId) return;
+    initialWorkflowId = linkedRoute;
+    var version = ++workflowLinkSequence;
+    clearWorkflowPanel();
+    if (!canAdminister) return;
+    try {
+      var data = await service.getDefaults();
+      if (disposed || suspended || version !== workflowLinkSequence) return;
+      applyWorkflowDefaults(data);
+    } catch (error) {
+      if (!disposed && version === workflowLinkSequence) showActionError(error);
+    }
   };
   return teardown;
 }

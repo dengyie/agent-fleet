@@ -65,7 +65,17 @@ class WorkflowExternalInputs:
             external_input_references(resolved)
             return build_external_request(resolved, self.texts.collect(resolved), memories=self._memories(resolved), summaries=self._summaries(resolved))
         except Exception as exc:
-            raise WorkflowDispatchError(self._code(exc), uncertain=False) from self._cause(exc)
+            # A durable Memory/summary reference is part of the admitted
+            # execution identity.  If its current authority is malformed or
+            # revoked, keep the reservation fenced for reconciliation instead
+            # of releasing it as though no execution context had existed.
+            has_durable_context = any(
+                named.reference.kind in {"memory", "summary"}
+                for named in resolved.contract.context_refs
+            )
+            raise WorkflowDispatchError(
+                self._code(exc), uncertain=has_durable_context
+            ) from self._cause(exc)
 
     def authorize(self, resolved: ResolvedContract, request: ExternalAgentRequest) -> None:
         try:

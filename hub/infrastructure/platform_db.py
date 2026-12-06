@@ -21,9 +21,11 @@ from hub.infrastructure.platform_db_node_auth import (  # noqa: F401 - re-export
     NODE_AUTH_FAILURE_WINDOW_S, NODE_AUTH_LIMITER_MAX_KEYS, NODE_AUTH_MAX_FAILURES,
     NODE_LAST_USED_WRITE_INTERVAL_S, PlatformNodeAuthMixin, node_credential_is_current,
 )
-from hub.infrastructure.runtime_checkpoint import RuntimeCheckpointMixin
 from hub.infrastructure.platform_db_runs import PlatformRunMixin
+from hub.infrastructure.platform_db_workbench import PlatformWorkbenchMixin
 from hub.infrastructure.platform_db_workers import PlatformWorkerMixin
+from hub.infrastructure.platform_run_inbox import PlatformRunInboxMixin, inspect_platform_run_inbox_schema
+from hub.infrastructure.runtime_checkpoint import RuntimeCheckpointMixin
 from hub.infrastructure.sqlite import connect as sqlite_connect
 from platform_schema import PlatformValidationError  # noqa: F401 - re-exported API
 
@@ -33,7 +35,9 @@ MAX_READER_VERSION = 5
 
 class PlatformRepository(
     PlatformCatalogMixin,
+    PlatformWorkbenchMixin,
     PlatformNodeAuthMixin,
+    PlatformRunInboxMixin,
     PlatformConversationMixin,
     PlatformLegacyTaskMixin,
     PlatformRunMixin,
@@ -55,27 +59,81 @@ class PlatformRepository(
         except sqlite3.Error:
             raise PlatformRepositoryError("platform_store") from None
 
+    @staticmethod
+    def _inspect_reader_schemas(conn) -> None:
+        """Read-only preflight, also repeated while holding the writer lock."""
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone():
+            version = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+            try:
+                stored_version = int(version["value"]) if version else 0
+            except (TypeError, ValueError):
+                raise PlatformRepositoryError("invalid_schema_version") from None
+            if stored_version > MAX_READER_VERSION:
+                raise PlatformRepositoryError("unsupported_schema_version")
+        from hub.domain.mcp_catalog import MCPCatalogError
+        from hub.infrastructure.mcp_catalog_schema import inspect_catalog_schema
+
+        try:
+            inspect_catalog_schema(conn)
+        except MCPCatalogError as exc:
+            raise PlatformRepositoryError(exc.code) from exc
+        inspect_platform_run_inbox_schema(conn, allow_missing=True)
+        from hub.infrastructure.workflow_inbox import inspect_workflow_inbox_schema
+        from hub.infrastructure.workflow_repository import WorkflowRepositoryError
+        try:
+            inspect_workflow_inbox_schema(conn, allow_missing=True)
+        except WorkflowRepositoryError as exc:
+            raise PlatformRepositoryError(exc.code) from None
+        # Optional installed domains are reader obligations even with routes off.
+        from hub.domain.workbench_muse import MuseWorkbenchError
+        from hub.infrastructure.platform_db_workbench_muse import inspect_workbench_muse_schema
+        try:
+            inspect_workbench_muse_schema(conn, allow_missing=True)
+        except MuseWorkbenchError as exc:
+            raise PlatformRepositoryError(exc.code) from None
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name IN "
+                        "('workbench_schema_meta','platform_conversation_directory',"
+                        "'idx_workbench_runs_owner_conversation_activity') LIMIT 1").fetchone():
+            from hub.infrastructure.platform_db_workbench import inspect_workbench_directory
+            inspect_workbench_directory(conn)
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE sql IS NOT NULL AND "
+            "(name GLOB 'workbench_inbox_*' OR name GLOB 'idx_workbench_inbox_*' "
+            "OR tbl_name IN ('workbench_inbox_schema_meta','workbench_inbox_items',"
+            "'workbench_inbox_read_receipts','workbench_inbox_projection_state')) LIMIT 1"
+        ).fetchone():
+            from hub.domain.workbench_inbox import InboxError
+            from hub.infrastructure.workbench_inbox_repository import inspect_inbox_schema
+            try:
+                inspect_inbox_schema(conn)
+            except InboxError as exc:
+                raise PlatformRepositoryError(exc.code) from None
+        # Installed notification storage is an optional reader obligation even
+        # when its API, migration and dispatch gates are all disabled. Missing
+        # tables remain valid; any partial, future, trigger or declaration
+        # drift must fail before baseline/additive DDL can run.
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE "
+            "instr(lower(name),'notification_')>0 OR "
+            "instr(lower(tbl_name),'notification_')>0 LIMIT 1"
+        ).fetchone():
+            from hub.infrastructure.notification_schema import (
+                inspect_schema as inspect_notification_schema,
+            )
+            try:
+                inspect_notification_schema(conn)
+            except (sqlite3.DatabaseError, TypeError, ValueError) as exc:
+                raise PlatformRepositoryError("notification_schema_unsupported") from exc
+
     def init(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = None
         try:
             conn = self._connect()
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone():
-                version = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
-                try:
-                    stored_version = int(version["value"]) if version else 0
-                except (TypeError, ValueError):
-                    raise PlatformRepositoryError("invalid_schema_version") from None
-                if stored_version > MAX_READER_VERSION:
-                    raise PlatformRepositoryError("unsupported_schema_version")
-            from hub.domain.mcp_catalog import MCPCatalogError
-            from hub.infrastructure.mcp_catalog_schema import inspect_catalog_schema
-
-            try:
-                inspect_catalog_schema(conn)
-            except MCPCatalogError as exc:
-                raise PlatformRepositoryError(exc.code) from exc
-            conn.executescript("""
+            self._inspect_reader_schemas(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            self._inspect_reader_schemas(conn)
+            baseline = """
                 CREATE TABLE IF NOT EXISTS meta (
                     key TEXT PRIMARY KEY, value TEXT NOT NULL
                 );
@@ -213,10 +271,17 @@ class PlatformRepository(
                     ON platform_schedules(enabled, next_run_at, owner_id);
                 CREATE INDEX IF NOT EXISTS idx_platform_schedule_triggers_recent
                     ON platform_schedule_triggers(owner_id, schedule_id, scheduled_at DESC);
-            """)
-            # Serialize schema inspection and every additive migration together.
-            # executescript commits implicitly, so acquire this lock afterwards.
-            conn.execute("BEGIN IMMEDIATE")
+            """
+            # executescript would implicitly commit and reopen the race. Keep
+            # every baseline statement in the same validated writer transaction.
+            statement = ""
+            for line in baseline.splitlines(keepends=True):
+                statement += line
+                if sqlite3.complete_statement(statement):
+                    conn.execute(statement)
+                    statement = ""
+            if statement.strip():
+                raise PlatformRepositoryError("platform_schema_statement")
             # Additive columns keep a platform.db created by an early M1 build
             # readable without touching any legacy database.
             for table, column, ddl in (
@@ -313,10 +378,7 @@ class PlatformRepository(
                          "ON runs(owner_id, state, created_at)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_state_updated "
                          "ON runs(state, updated_at)")
-            try:
-                inspect_catalog_schema(conn)
-            except MCPCatalogError as exc:
-                raise PlatformRepositoryError(exc.code) from exc
+            self._inspect_reader_schemas(conn)
             current = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
             version = max(SCHEMA_VERSION, int(current[0]) if current is not None else SCHEMA_VERSION)
             if version > MAX_READER_VERSION:

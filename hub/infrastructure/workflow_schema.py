@@ -4,7 +4,7 @@ from __future__ import annotations
 import sqlite3
 
 SCHEMA_VERSION = 1
-READER_VERSION = 16
+READER_VERSION = 24
 BASE_READER_VERSION = 1
 TABLES = frozenset({
     "workflow_schema_meta", "workflow_runs", "workflow_steps", "workflow_dispatches",
@@ -195,18 +195,119 @@ class WorkflowSchemaError(RuntimeError):
 def inspect_schema(connection: sqlite3.Connection) -> dict[str, int | str] | None:
     """Recognize existing tables even when all runtime gates are disabled."""
     from hub.domain.capability import CapabilityStoreError
-    from .capability_schema import inspect_capability_schema
-    from .workflow_external_schema import inspect_external_schema
-    from .integration_identity_schema import inspect_integration_schema
-    from .workflow_summary_schema import inspect_summary_schema
-    summaries = inspect_summary_schema(connection)
-    integrations = inspect_integration_schema(connection)
-    external = inspect_external_schema(connection)
+
+    from .workflow_schema_catalog import read_schema_catalog
+
+    catalog = read_schema_catalog(connection)
+    if catalog.has_table('workflow_schema_meta'):
+        marker = connection.execute('SELECT minimum_reader_version FROM workflow_schema_meta WHERE singleton=1').fetchone()
+        if marker is not None and type(marker[0]) is int and marker[0] > READER_VERSION:
+            raise WorkflowSchemaError('unsupported_workflow_schema')
+
+    from .workflow_dag_schema import WorkflowDagSchemaError
+    from .workflow_dag_schema import inspect_optional_schema as inspect_dag_schema
+
     try:
-        capabilities = inspect_capability_schema(connection)
+        inspect_dag_schema(connection, _catalog=catalog)
+    except WorkflowDagSchemaError as exc:
+        raise WorkflowSchemaError(exc.code) from exc
+    from .workflow_routing_schema import WorkflowRoutingSchemaError
+    from .workflow_routing_schema import (
+        inspect_optional_schema as inspect_routing_schema,
+    )
+
+    try:
+        routing = inspect_routing_schema(connection, _catalog=catalog)
+    except WorkflowRoutingSchemaError as exc:
+        raise WorkflowSchemaError(exc.code) from exc
+    from .workflow_isolation_schema import WorkflowIsolationSchemaError
+    from .workflow_isolation_schema import (
+        inspect_optional_schema as inspect_isolation_schema,
+    )
+
+    try:
+        isolation = inspect_isolation_schema(connection, _catalog=catalog)
+    except WorkflowIsolationSchemaError as exc:
+        raise WorkflowSchemaError(exc.code) from exc
+    from .workflow_preparation_schema import WorkflowPreparationSchemaError
+    from .workflow_preparation_schema import (
+        inspect_optional_schema as inspect_preparation_schema,
+    )
+    try:
+        preparation = inspect_preparation_schema(connection, _catalog=catalog)
+    except WorkflowPreparationSchemaError as exc:
+        raise WorkflowSchemaError(exc.code) from exc
+
+    fixed_test = False
+    marker_value = row_marker = None
+    if catalog.has_table('workflow_schema_meta'):
+        row_marker = connection.execute(
+            'SELECT minimum_reader_version FROM workflow_schema_meta WHERE singleton=1').fetchone()
+        marker_value = row_marker[0] if row_marker is not None else None
+    if marker_value == 21:
+        from .workflow_fixed_test_schema import WorkflowFixedTestSchemaError
+        from .workflow_fixed_test_schema import inspect_catalog_schema as inspect_fixed_test_schema
+        try:
+            fixed_test = inspect_fixed_test_schema(connection, _catalog=catalog)
+        except WorkflowFixedTestSchemaError as exc:
+            raise WorkflowSchemaError(exc.code) from exc
+    elif marker_value in (22, 23, 24):
+        from .workflow_fixed_test_schema import WorkflowFixedTestSchemaError
+        from .workflow_fixed_test_schema import inspect_closure_catalog_schema
+        try:
+            fixed_test = inspect_closure_catalog_schema(connection, _catalog=catalog)
+        except WorkflowFixedTestSchemaError as exc:
+            raise WorkflowSchemaError(exc.code) from exc
+
+    qualification = False
+    if (marker_value in (23, 24) or catalog.containing('platform_fixed_test_qualification')
+            or catalog.containing('platform_fixed_test_sandbox_registration')):
+        from .workflow_fixed_test_qualification_schema import (
+            WorkflowFixedTestQualificationSchemaError,
+            inspect_optional_schema as inspect_qualification_schema,
+        )
+        try:
+            qualification = inspect_qualification_schema(connection, _catalog=catalog)
+        except WorkflowFixedTestQualificationSchemaError as exc:
+            raise WorkflowSchemaError(exc.code) from exc
+
+    witness = False
+    # A reader-24 marker without any witness objects is an incomplete parent
+    # migration. Let the aggregate marker gate report the stable
+    # ``unsupported_workflow_schema`` error below; invoke the leaf inspector
+    # only when its namespace is actually present so it can classify partial
+    # or malformed witness catalogs precisely.
+    if catalog.containing('platform_fixed_test_execution_witness'):
+        from .workflow_fixed_test_execution_witness_schema import (
+            WorkflowFixedTestExecutionWitnessSchemaError,
+            inspect_optional_schema as inspect_witness_schema,
+        )
+        try:
+            witness = inspect_witness_schema(connection, _catalog=catalog)
+        except WorkflowFixedTestExecutionWitnessSchemaError as exc:
+            raise WorkflowSchemaError(exc.code) from exc
+
+    from .capability_schema import inspect_capability_schema
+    from .engine_health_schema import EngineHealthStoreError
+    from .engine_health_schema import (
+        inspect_optional_schema as inspect_engine_health_schema,
+    )
+    from .integration_identity_schema import inspect_integration_schema
+    from .workflow_external_schema import inspect_external_schema
+    from .workflow_summary_schema import inspect_summary_schema
+    summaries = inspect_summary_schema(connection, _catalog=catalog)
+    integrations = inspect_integration_schema(connection, _catalog=catalog)
+    external = inspect_external_schema(connection, _catalog=catalog)
+    try:
+        capabilities = inspect_capability_schema(connection, _catalog=catalog)
+        health = inspect_engine_health_schema(connection, _catalog=catalog)
+        if health and not capabilities:
+            raise WorkflowSchemaError("engine_health_authority_missing")
     except CapabilityStoreError as exc:
         raise WorkflowSchemaError(exc.code) from exc
-    tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    except EngineHealthStoreError as exc:
+        raise WorkflowSchemaError(exc.code) from exc
+    tables = catalog.table_names()
     if not (TABLES | CONTROL_TABLES).intersection(tables):
         if summaries:
             raise WorkflowSchemaError("incomplete_workflow_schema")
@@ -223,7 +324,14 @@ def inspect_schema(connection: sqlite3.Connection) -> dict[str, int | str] | Non
     ).fetchone()
     if row is None or type(row[0]) is not int or type(row[1]) is not int or row[0] < 1 or row[1] < 1:
         raise WorkflowSchemaError("invalid_workflow_schema")
-    if (row[0] != SCHEMA_VERSION or row[1] > READER_VERSION or (row[1] == 2 and not capabilities)
+    if (row[0] != SCHEMA_VERSION or row[1] > READER_VERSION or (row[1] in (18, 19, 20, 21, 22, 23, 24) and not routing)
+            or (row[1] in (19, 20, 21, 22, 23, 24) and not isolation)
+            or (row[1] in (20, 21, 22, 23, 24) and not preparation)
+            or (row[1] in (21, 22, 23, 24) and (not preparation or not fixed_test))
+            or (row[1] in (23, 24) and not qualification)
+            or (row[1] == 24 and not witness)
+            or (row[1] == 17 and routing)
+            or (row[1] == 2 and not capabilities)
             or (row[1] == 3 and not external) or (row[1] == 4 and not integrations)
             or (row[1] == 5 and external != 2)):
         raise WorkflowSchemaError("unsupported_workflow_schema")

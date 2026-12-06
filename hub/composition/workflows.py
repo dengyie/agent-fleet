@@ -8,7 +8,10 @@ from contextlib import closing
 from functools import partial
 from pathlib import Path
 
-from hub.infrastructure.workflow_repository import WorkflowRepository, WorkflowRepositoryError
+from hub.infrastructure.workflow_repository import (
+    WorkflowRepository,
+    WorkflowRepositoryError,
+)
 from hub.infrastructure.workflow_schema import WorkflowSchemaError, inspect_schema
 
 
@@ -20,8 +23,12 @@ def assert_workflow_visibility(path: Path, *, enabled: bool) -> None:
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
             if inspect_schema(connection) is None:
                 return
-            from hub.infrastructure.workflow_external_repository import ExternalWorkflowRepository
-            from hub.infrastructure.workflow_summary_repository import WorkflowSummaryRepository
+            from hub.infrastructure.workflow_external_repository import (
+                ExternalWorkflowRepository,
+            )
+            from hub.infrastructure.workflow_summary_repository import (
+                WorkflowSummaryRepository,
+            )
 
             ExternalWorkflowRepository.validate_snapshot(connection)
             WorkflowSummaryRepository.validate_snapshot(connection)
@@ -40,34 +47,84 @@ def assert_workflow_visibility(path: Path, *, enabled: bool) -> None:
         raise WorkflowRepositoryError("workflow_visibility_unavailable") from exc
 
 
-def wire_workflows(app, config, dependencies) -> None:
+def wire_workflows(app, config, dependencies) -> dict:
     """Build durable coordination and HTTP use cases without starting threads."""
+    from fleet_core.backends.sandbox import SandboxBackend
     from hub.application.workflow_budget import WorkflowBudgetService
     from hub.application.workflow_coding_delivery import WorkflowCodingDeliveryService
     from hub.application.workflow_control import WorkflowControlService
-    from hub.application.workflow_coordinator import WorkflowCoordinator
+    from hub.application.workflow_coordinator import (
+        RegisteredDagPreparation,
+        WorkflowCoordinator,
+    )
+    from hub.application.workflow_media_inputs import WorkflowMediaInputs
     from hub.application.workflow_operator import WorkflowOperatorService
     from hub.application.workflow_review_execution import WorkflowReviewExecutionService
     from hub.application.workflow_templates import WorkflowTemplateCatalog
-    from hub.application.workflow_text_inputs import WorkflowTextInputs
-    from hub.application.workflow_media_inputs import WorkflowMediaInputs
     from hub.application.workflow_test_execution import WorkflowTestExecutionService
-    from fleet_core.backends.sandbox import SandboxBackend
-    from hub.platform.workflow_validators import FixedTestRunner
+    from hub.application.workflow_text_inputs import WorkflowTextInputs
     from hub.infrastructure.workflow_budget import WorkflowBudgetRepository
     from hub.infrastructure.workflow_control_repository import WorkflowControlRepository
-    from hub.infrastructure.workflow_delivery_repository import WorkflowDeliveryRepository
+    from hub.infrastructure.workflow_delivery_repository import (
+        WorkflowDeliveryRepository,
+    )
     from hub.infrastructure.workflow_input_resolver import WorkflowArtifactInputResolver
     from hub.infrastructure.workflow_inputs import WorkflowArtifactInputAuthorizer
     from hub.infrastructure.workflow_memory_repository import WorkflowMemoryRepository
-    from hub.infrastructure.workflow_native_memory_repository import WorkflowNativeMemoryRepository
-    from hub.infrastructure.workflow_operator_repository import WorkflowOperatorRepository
+    from hub.infrastructure.workflow_native_memory_repository import (
+        WorkflowNativeMemoryRepository,
+    )
+    from hub.infrastructure.workflow_operator_repository import (
+        WorkflowOperatorRepository,
+    )
     from hub.infrastructure.workflow_run_executor import RunStepExecutor
+    from hub.platform.workflow_validators import FixedTestRunner
 
     fleet = app.extensions["fleet"]
     services = fleet["services"]
-    repository = dependencies.get("workflows") or WorkflowRepository(config.platform_db)
+    dag_preparation_enabled = dependencies.get('workflow_dag_preparation_enabled', False)
+    dag_budget_precheck_enabled = dependencies.get('workflow_dag_budget_precheck_enabled', False)
+    dag_preparations = dependencies.get('workflow_dag_preparations', ())
+    from hub.application.workflow_fixed_test_dispatch import WorkflowFixedTestCoordinatorDispatch
+    from hub.infrastructure.workflow_fixed_test_coordinator import WorkflowFixedTestCoordinatorRepository
+
+    fixed_test_dispatch_enabled = dependencies.get('workflow_dag_fixed_test_dispatch_enabled', False)
+    fixed_test_dispatchers = dependencies.get('workflow_dag_fixed_test_dispatchers', ())
+    if (type(fixed_test_dispatch_enabled) is not bool or type(fixed_test_dispatchers) is not tuple
+            or len(fixed_test_dispatchers) > 1024
+            or any(type(item) is not WorkflowFixedTestCoordinatorDispatch
+                   or type(item.store) is not WorkflowFixedTestCoordinatorRepository for item in fixed_test_dispatchers)):
+        raise WorkflowRepositoryError('invalid_dag_fixed_test_dispatch_configuration')
+    # Explicit opt-in requires the original writer and its durable
+    # credential-bound qualification reader. Current authority is rechecked
+    # inside each dispatch transaction, never inferred from supplied DTOs.
+    if fixed_test_dispatch_enabled:
+        if not fixed_test_dispatchers:
+            raise WorkflowRepositoryError('dag_fixed_test_production_authority_unavailable')
+        for participant in fixed_test_dispatchers:
+            participant.validate_configuration()
+            participant.store.validate_durable_configuration(
+                dependencies.get("workflows"), dependencies.get("platform_commands"),
+                getattr(config, "platform_command_signing_raw", None))
+    fixed_test_terminal = None
+    if (type(dag_preparation_enabled) is not bool or type(dag_budget_precheck_enabled) is not bool
+            or type(dag_preparations) is not tuple):
+        raise WorkflowRepositoryError('invalid_dag_preparation_configuration')
+    if any(type(item) is not RegisteredDagPreparation for item in dag_preparations):
+        raise WorkflowRepositoryError('invalid_dag_preparation_configuration')
+    repository = dependencies.get("workflows") or WorkflowRepository(
+        config.platform_db, dag_preparation_enabled=dag_preparation_enabled,
+        dag_budget_precheck_enabled=dag_budget_precheck_enabled)
+    if repository.dag_preparation_enabled is not dag_preparation_enabled:
+        raise WorkflowRepositoryError('dag_preparation_configuration_conflict')
+    if repository.dag_budget_precheck_enabled is not dag_budget_precheck_enabled:
+        raise WorkflowRepositoryError('dag_budget_precheck_configuration_conflict')
     repository.init()
+    if fixed_test_dispatch_enabled:
+        with repository.transaction(write=False) as connection:
+            metadata = inspect_schema(connection)
+            if metadata is None or metadata["minimum_reader_version"] != 24:
+                raise WorkflowRepositoryError("dag_fixed_test_execution_witness_required")
     clock = dependencies.get("workflow_clock", time.time)
     if config.platform_workflow_registration_file is not None:
         from hub.composition.workflow_registration import load_workflow_registration
@@ -77,7 +134,10 @@ def wire_workflows(app, config, dependencies) -> None:
             raise ValueError("workflow_registration_conflict")
         dependencies = {**dependencies, **loaded}
     if config.platform_muse_registration_file is not None:
-        from hub.composition.muse_registration import load_muse_registration, merge_muse_registration
+        from hub.composition.muse_registration import (
+            load_muse_registration,
+            merge_muse_registration,
+        )
 
         dependencies = merge_muse_registration(dependencies,
             load_muse_registration(config.platform_muse_registration_file, fleet["platform_repository"]))
@@ -86,16 +146,24 @@ def wire_workflows(app, config, dependencies) -> None:
 
     summaries = WorkflowSummaryRepository(repository)
     services["workflow_summaries"] = WorkflowSummaryService(summaries, clock=clock)
-    from hub.infrastructure.workflow_summary_generation_repository import WorkflowSummaryGenerationRepository
+    from hub.infrastructure.workflow_summary_generation_repository import (
+        WorkflowSummaryGenerationRepository,
+    )
 
     generations = WorkflowSummaryGenerationRepository(repository)
     fleet["repositories"]["workflow_summary_generations"] = generations
-    from hub.application.workflow_summary_generation import WorkflowSummaryGenerationService
+    from hub.application.workflow_summary_generation import (
+        WorkflowSummaryGenerationService,
+    )
 
     services["workflow_summary_generations"] = WorkflowSummaryGenerationService(generations, summaries, clock=clock)
     if config.platform_fleet_mcp_enabled:
-        from hub.application.integration_identity_admin import IntegrationIdentityAdminService
-        from hub.infrastructure.integration_identity_repository import IntegrationIdentityRepository
+        from hub.application.integration_identity_admin import (
+            IntegrationIdentityAdminService,
+        )
+        from hub.infrastructure.integration_identity_repository import (
+            IntegrationIdentityRepository,
+        )
 
         identities = IntegrationIdentityRepository(repository)
         identities.init()
@@ -104,17 +172,35 @@ def wire_workflows(app, config, dependencies) -> None:
         fleet["repositories"]["integration_identities"] = identities
         services["integration_identity_admin"] = IntegrationIdentityAdminService(identities, clock=clock)
     artifacts = services["platform_artifacts"]
+    if fixed_test_dispatch_enabled and fixed_test_dispatchers:
+        from hub.infrastructure.workflow_fixed_test_delivery import WorkflowFixedTestDelivery
+        from hub.infrastructure.workflow_fixed_test_settlement import WorkflowFixedTestSettlement
+        from hub.infrastructure.workflow_fixed_test_terminal import WorkflowFixedTestTerminal
+        # The terminal consumer is opt-in with the original dispatch gate. It
+        # shares the exact ArtifactStore, WorkflowRepository and command key
+        # owned by the registered writer participant.
+        command_public_key = fixed_test_dispatchers[0].store.writer.command_public_key
+        fixed_test_delivery = WorkflowFixedTestDelivery(repository,
+            artifact_store=artifacts, command_public_key=command_public_key, enabled=True)
+        fixed_test_settlement = WorkflowFixedTestSettlement(repository, enabled=True,
+            delivery=fixed_test_delivery)
+        fixed_test_terminal = WorkflowFixedTestTerminal(repository,
+            delivery=fixed_test_delivery, settlement=fixed_test_settlement,
+            artifact_store=artifacts, clock=clock)
+        for participant in fixed_test_dispatchers:
+            participant.store.configure_terminal(fixed_test_terminal)
     authorizer = WorkflowArtifactInputAuthorizer(repository, artifacts)
     controls = WorkflowControlService(WorkflowControlRepository(repository), clock=clock, input_authorizer=authorizer)
-    catalog = dependencies.get("workflow_templates", WorkflowTemplateCatalog())
-    services["workflows"] = WorkflowOperatorService(
-        WorkflowOperatorRepository(repository, authorizer), controls, catalog, clock=clock,
-        identity=dependencies.get("workflow_identity", lambda: "wf-" + secrets.token_urlsafe(18)),
-    )
     budget = WorkflowBudgetService(WorkflowBudgetRepository(repository), clock=clock)
     services["workflow_budget"] = budget
     delivery_repository = WorkflowDeliveryRepository(repository, dependencies.get("task_repository"))
-    delivery = WorkflowCodingDeliveryService(
+    delivery_type = WorkflowCodingDeliveryService
+    if config.platform_collaboration_enabled:
+        from hub.application.collaboration_coding_delivery import (
+            CollaborationCodingDeliveryService,
+        )
+        delivery_type = CollaborationCodingDeliveryService
+    delivery = delivery_type(
         delivery_repository, artifacts, clock=clock,
         task_repository=dependencies.get("task_repository"),
     )
@@ -127,6 +213,16 @@ def wire_workflows(app, config, dependencies) -> None:
     services["workflow_review_executor"] = WorkflowReviewExecutionService(
         delivery_repository, delivery, clock=clock,
         adapters=dependencies.get("workflow_review_adapters", ()),
+    )
+    from hub.composition.collaboration_execution import expand_collaboration_execution
+    dependencies = expand_collaboration_execution(config, dependencies,
+        repository=repository, artifacts=artifacts, coding_delivery=delivery,
+        test_execution=services["workflow_test_executor"],
+        legacy_control=services.get("supervisor"), clock=clock)
+    catalog = dependencies.get("workflow_templates", WorkflowTemplateCatalog())
+    services["workflows"] = WorkflowOperatorService(
+        WorkflowOperatorRepository(repository, authorizer), controls, catalog, clock=clock,
+        identity=dependencies.get("workflow_identity", lambda: "wf-" + secrets.token_urlsafe(18)),
     )
     text_inputs = WorkflowTextInputs(artifacts)
     media_inputs = WorkflowMediaInputs(artifacts)
@@ -164,7 +260,9 @@ def wire_workflows(app, config, dependencies) -> None:
     from hub.application.workflow_external_execution import ExternalStepExecutor
     from hub.application.workflow_external_inputs import WorkflowExternalInputs
     from hub.application.workflow_external_outputs import WorkflowExternalOutputs
-    from hub.infrastructure.workflow_external_repository import ExternalWorkflowRepository
+    from hub.infrastructure.workflow_external_repository import (
+        ExternalWorkflowRepository,
+    )
 
     memories = WorkflowMemoryRepository(repository)
     external_store = ExternalWorkflowRepository(repository)
@@ -181,11 +279,16 @@ def wire_workflows(app, config, dependencies) -> None:
         dispatch_enabled=config.platform_workflow_dispatch_enabled, budget_service=budget,
         input_resolver=WorkflowArtifactInputResolver(repository, artifacts, memories=memories, summaries=summaries),
         external_agents_enabled=config.platform_external_agents_enabled,
+        dag_preparation_enabled=dag_preparation_enabled,
+        dag_preparations=dag_preparations,
+        dag_budget_precheck_enabled=dag_budget_precheck_enabled,
+        dag_fixed_test_dispatch_enabled=fixed_test_dispatch_enabled,
+        dag_fixed_test_dispatchers=fixed_test_dispatchers,
     )
     fleet["repositories"]["workflows"] = repository
     if config.platform_capability_routing_enabled:
-        from hub.infrastructure.capability_repository import CapabilityRepository
         from hub.infrastructure.capability_dispatch import CapabilityDispatchRepository
+        from hub.infrastructure.capability_repository import CapabilityRepository
 
         capabilities = dependencies.get("capabilities") or CapabilityRepository(repository,
             boot_id="capability-" + secrets.token_hex(16))
@@ -196,8 +299,18 @@ def wire_workflows(app, config, dependencies) -> None:
             capabilities.register_node(policy, now=clock())
         fleet["repositories"]["capabilities"] = capabilities
         fleet["capability_clock"] = clock
+        # Schema-2 fixed-test commands are signed by the same original
+        # platform command key used by CommandDeliveryService.  Pass only its
+        # derived public key into the read-only guard; when command signing is
+        # unavailable this remains None and the guard stays fail-closed.
+        fixed_test_command_public_key = getattr(
+            services["platform_delivery"].repository,
+            "fixed_test_receipt_public_key",
+            None,
+        )
         preparation = CapabilityDispatchRepository(capabilities,
-            actions=dependencies.get("workflow_capability_actions", ()))
+            actions=dependencies.get("workflow_capability_actions", ()),
+            fixed_test_command_public_key=fixed_test_command_public_key)
         services["capability_dispatch"] = preparation
         services["platform_delivery"].capability_dispatch = preparation
         services["platform_delivery"].repository.capability_guard = preparation.guard_command
@@ -205,11 +318,14 @@ def wire_workflows(app, config, dependencies) -> None:
             if isinstance(dispatcher.executor, RunStepExecutor) and dispatcher.executor.capability_dispatch is None:
                 dispatcher.executor.capability_dispatch = preparation
     if getattr(config, "platform_artifact_transfer_enabled", False):
-        from hub.application.artifact_transfer_service import ArtifactTransferService
-        from hub.infrastructure.artifact_transfer_repository import ArtifactTransferRepository
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
         from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+        from hub.application.artifact_transfer_service import ArtifactTransferService
         from hub.domain.artifact_transfer import TransferLimits
+        from hub.infrastructure.artifact_transfer_repository import (
+            ArtifactTransferRepository,
+        )
 
         signing_key = services["platform_delivery"].signing_key
         if not signing_key:
@@ -231,6 +347,8 @@ def wire_workflows(app, config, dependencies) -> None:
         input_repository = ArtifactInputRepository(repository, services["platform_delivery"].repository,
             signing_key=signing_key, public_key=public_key, limits=services["artifact_transfers"].limits)
         services["platform_delivery"].repository.artifact_receive_guard = input_repository.receipt_guard
+        services["platform_delivery"].repository.artifact_receive_preflight = partial(
+            input_repository.artifact_receive_preflight, services["platform_artifacts"])
         services["artifact_inputs"] = ArtifactInputService(input_repository, services["platform_artifacts"],
             targets=dependencies.get("workflow_node_inputs", ()), clock=clock)
         services["workflow_coordinator"].artifact_input_service = services["artifact_inputs"]
@@ -244,9 +362,19 @@ def wire_workflows(app, config, dependencies) -> None:
             inputs=services.get("artifact_inputs"))
         services["workflow_coordinator"].capability_admission = services["capability_admission"]
         if services.get("artifact_inputs") is not None and config.platform_remote_execution_enabled:
-            from hub.application.remote_workflow_test_execution import RemoteWorkflowTestExecutionService
+            from hub.application.remote_workflow_test_execution import (
+                RemoteWorkflowTestExecutionService,
+            )
 
             services["workflow_remote_test_executor"] = RemoteWorkflowTestExecutionService(delivery_repository,
                 delivery, commands=services["platform_delivery"], clock=clock)
             if worker is not None:
                 worker.workflow_remote_test_executor = services["workflow_remote_test_executor"]
+    # Reader-23 qualification is an explicit, default-off service.  Wire it
+    # only after the original WorkflowRepository and ArtifactStore are ready;
+    # the helper performs a read-only schema/catalog check and never migrates.
+    from hub.composition.workflow_fixed_test_qualification import (
+        wire_workflow_fixed_test_qualification,
+    )
+    wire_workflow_fixed_test_qualification(app, config, repository, clock=clock)
+    return dependencies

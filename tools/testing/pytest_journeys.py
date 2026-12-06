@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 
 import pytest
+from tools.testing.journey_selectors import is_module_selector, matches_selector, valid_selector
 
 
 def pytest_addoption(parser):
@@ -34,7 +35,7 @@ def pytest_configure(config):
                 raise ValueError()
             seen.add(row['id'])
             for target in row['tests']:
-                if not isinstance(target, str) or '::test_' not in target or not target.startswith('tests/'):
+                if not valid_selector(target):
                     raise ValueError()
     except (OSError, ValueError, KeyError, TypeError):
         raise pytest.UsageError('Invalid or missing journey matrix: ' + str(matrix_path)) from None
@@ -49,6 +50,8 @@ class JourneyEvidence:
         self.deselected = set()
         self.phases = {}
         self.nonpassing = set()
+        self.collectors = set()
+        self.collected = set()
 
     def pytest_deselected(self, items):
         self.deselected.update(item.nodeid for item in items)
@@ -62,6 +65,11 @@ class JourneyEvidence:
         outcome = yield
         report = outcome.get_result()
         self.selected.update(item.nodeid for item in report.result if isinstance(item, pytest.Item))
+        # Positional function/class selection can leave a sibling class in
+        # the module report without expanding it into Items. Such a module
+        # has not been fully collected and cannot earn whole-module evidence.
+        self.collected.add(report.nodeid)
+        self.collectors.update(item.nodeid for item in report.result if isinstance(item, pytest.Collector))
 
     def pytest_collection_finish(self, session):
         self.selected.update(item.nodeid for item in session.items)
@@ -77,12 +85,15 @@ class JourneyEvidence:
         for journey in self.matrix['journeys']:
             selectors = []
             for selector in journey['tests']:
-                cases = sorted(n for n in self.selected if n == selector or n.startswith(selector + '['))
+                cases = sorted(n for n in self.selected if matches_selector(n, selector))
+                uncollected = sorted(n for n in self.collectors - self.collected
+                                     if is_module_selector(selector) and n.startswith(selector + '::'))
                 passed = [n for n in cases if n not in self.nonpassing and
                           all(self.phases.get(n, {}).get(phase) == 'passed' for phase in ('setup', 'call', 'teardown'))]
                 selectors.append({'selector': selector, 'collected': len(cases), 'passed': len(passed),
-                                  'status': 'passed' if cases and len(passed) == len(cases) else 'incomplete',
-                                  'nonpassing_cases': [n for n in cases if n not in passed]})
+                                  'status': 'passed' if cases and len(passed) == len(cases) and not uncollected else 'incomplete',
+                                  'nonpassing_cases': [n for n in cases if n not in passed],
+                                  'uncollected_collectors': uncollected})
             result.append({'id': journey['id'], 'layer': journey['layer'],
                            'status': 'passed' if all(s['status'] == 'passed' for s in selectors) else 'incomplete',
                            'selectors': selectors})

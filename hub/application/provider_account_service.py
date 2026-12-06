@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import inspect
 import re
 
 from fleet_core.provider_accounts import ACCOUNT_STATES, OPERATIONS, account_id, client_token
@@ -164,11 +165,20 @@ class ProviderAccountService:
             raise ApplicationError('invalid_provider_report', '', 400)
         return {'ok': True, 'accepted': self._call(self.repository.report, machine, data, self.authorize)}
 
-    def assert_ready(self, identifier, machine, actor):
+    def assert_ready(self, identifier, machine, actor, *, connection=None):
         self._identifier(identifier)
         if self.authorize is not None and not self.authorize(actor):
             raise ApplicationError('forbidden', '', 403)
-        row = self._call(self.repository.get, identifier, actor)
+        getter = self.repository.get
+        if connection is not None:
+            try:
+                supports_connection = 'connection' in inspect.signature(getter).parameters
+            except (TypeError, ValueError):
+                supports_connection = False
+            row = (self._call(getter, identifier, actor, connection=connection)
+                   if supports_connection else self._call(getter, identifier, actor))
+        else:
+            row = self._call(getter, identifier, actor)
         if row['machine'] != machine:
             raise ApplicationError('provider_account_not_found', '', 404)
         self._supported(machine)
@@ -176,11 +186,47 @@ class ProviderAccountService:
             raise ApplicationError('provider_account_not_ready', '', 409)
         return self._public_account(row)
 
+    def assert_ready_readonly(self, identifier, machine, actor):
+        """Recheck current account authority without expiry or payload reads."""
+        self._identifier(identifier)
+        if self.authorize is not None and not self.authorize(actor):
+            raise ApplicationError('forbidden', '', 403)
+        self._supported(machine)
+        return self._call(self.repository.assert_ready_readonly, identifier, actor, machine)
+
     @contextmanager
     def task_delivery(self, machine):
         """Keep account admission fenced until the task lease commits."""
         try:
             with self.repository.task_delivery(machine, self.authorize) as bindings:
+                yield bindings
+        except ProviderAccountStoreError as exc:
+            raise ApplicationError(exc.code, '', exc.status) from None
+
+    @contextmanager
+    def task_admission(self, identifier, machine, actor, *, expected_revision):
+        """Hold exact account admission outside the caller's task transaction.
+
+        W2 callers use this instead of a task-transaction provider lookup.
+        Existing assert_ready and task_delivery behavior remains unchanged.
+        """
+        self._identifier(identifier)
+        self._machine(machine)
+        if type(expected_revision) is not int or not 1 <= expected_revision <= 2**53 - 1:
+            raise ApplicationError('invalid_provider_account_revision', '', 400)
+        try:
+            with self.repository.task_admission(identifier, machine, actor,
+                    expected_revision=expected_revision, authorize=self.authorize) as binding:
+                self._supported(machine)
+                yield binding
+        except ProviderAccountStoreError as exc:
+            raise ApplicationError(exc.code, '', exc.status) from None
+
+    @contextmanager
+    def profile_task_delivery(self, machine):
+        """Fence legacy grants and exact ready-operation revisions together."""
+        try:
+            with self.repository.profile_task_delivery(machine, self.authorize) as bindings:
                 yield bindings
         except ProviderAccountStoreError as exc:
             raise ApplicationError(exc.code, '', exc.status) from None

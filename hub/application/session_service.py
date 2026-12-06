@@ -166,6 +166,165 @@ class SessionService:
         self.supervisor = None
         self.adoptions = None
         self.account_admission = None
+        self.readonly_account_admission = None
+        self.prompt_queue = None
+        self.runtime_input = None
+        self.inbox_authorize = lambda actor: False
+
+    @staticmethod
+    def _inbox_page(*, watermark='native:0', warning='source_unavailable'):
+        from hub.domain.workbench_inbox import InboxObservationPage
+        return InboxObservationPage((), (), None, watermark, 'partial', warning)
+
+    def _inbox_operator(self, actor):
+        from hub.domain.workbench_inbox import InboxError, validate_actor
+        validate_actor(actor)
+        try:
+            allowed = self.inbox_authorize(actor)
+        except Exception:
+            raise InboxError('inbox_source_unavailable', 503) from None
+        if allowed is not True:
+            raise InboxError('inbox_item_not_found', 404)
+
+    def _inbox_read_context(self, session_id, actor, connection):
+        """Fresh existing session access, excluding queue/transcript projection."""
+        from hub.domain.workbench_inbox import InboxError
+        self._inbox_operator(actor)
+        try:
+            row = self.session_repo.read_inbox_metadata(connection, session_id)
+            if row is None:
+                raise InboxError('inbox_item_not_found', 404)
+            adoption = self._adoption_rows([session_id], read_only=True).get(session_id)
+            if adoption is not None and adoption.machine_id != row['machine_id']:
+                raise InboxError('inbox_item_not_found', 404)
+            snapshot = None if adoption is None else AdoptionAccess(
+                machine_id=adoption.machine_id, agent_family=adoption.agent_family,
+                status=adoption.status, native_file_path=adoption.native_file_path)
+            dto = project_session_access(row, snapshot, self._available_actions(),
+                                         adoption_available=self.adoptions is not None)
+            if (dto.get('control_capability') != 'available' or row.get('quarantined')
+                    or row.get('native_identity_revoked')):
+                raise InboxError('inbox_item_not_found', 404)
+            if row.get('agent_family') == 'agy':
+                # This callback owns read-only task/account metadata snapshots.
+                # The control callback can hydrate task bodies and negotiate WAL.
+                admission = self.readonly_account_admission
+                if not callable(admission):
+                    raise InboxError('inbox_source_unavailable', 503)
+                binding = admission(row, actor)
+                if (not isinstance(binding, Mapping) or binding.get('owner_id') != actor
+                        or any(binding.get(key) != row.get(key) for key in
+                               ('machine_id', 'session_id', 'attempt_id'))):
+                    raise InboxError('inbox_item_not_found', 404)
+            # Recheck after every authority read so a revoked callback cannot
+            # preserve a grant captured at the start of this request.
+            self._inbox_operator(actor)
+            return row
+        except InboxError:
+            raise
+        except (SessionServiceError, ApplicationError) as exc:
+            if exc.status in {403, 404, 409}:
+                raise InboxError('inbox_item_not_found', 404) from None
+            raise InboxError('inbox_source_unavailable', 503) from None
+        except Exception:
+            raise InboxError('inbox_source_unavailable', 503) from None
+
+    def inbox_read_context(self, session_id, actor):
+        """Internal metadata admission for read-only receipts and inbox links."""
+        from hub.domain.workbench_inbox import InboxError
+        # Receipts are independent of the optional inbox schema, but require
+        # its explicitly installed live operator callback.
+        try:
+            with self.session_repo.inbox_metadata_read() as connection:
+                return self._inbox_read_context(session_id, actor, connection)
+        except InboxError:
+            raise
+        except Exception:
+            raise InboxError('inbox_source_unavailable', 503) from None
+
+    def _inbox_grant(self, actor, candidate, connection):
+        from hub.domain.workbench_inbox import InboxError
+        try:
+            row = self._inbox_read_context(candidate.session_id, actor, connection)
+            return bool(candidate.occurrence.owner_id == actor and all(
+                row.get(key) == getattr(candidate, key) for key in
+                ('session_id', 'machine_id', 'attempt_id', 'process_group_id')))
+        except InboxError as exc:
+            if exc.status == 404:
+                return False
+            raise
+
+    def observe_inbox(self, actor, *, after_cursor=None, limit=32):
+        from hub.domain.workbench_inbox import InboxError, InboxObservationPage, validate_actor
+        validate_actor(actor)
+        if type(limit) is not int or not 1 <= limit <= 32:
+            raise InboxError('invalid_inbox_limit')
+        try:
+            self._inbox_operator(actor)
+            with self.session_repo.inbox_read() as connection:
+                batch = self.session_repo.observe_inbox(actor, after_cursor=after_cursor,
+                                                       limit=limit, connection=connection)
+                occurrences, warning = [], batch.warning_code
+                partial = batch.source_status != 'ok'
+                for candidate in batch.candidates:
+                    if self._inbox_grant(actor, candidate, connection):
+                        occurrences.append(candidate.occurrence)
+                    else:
+                        partial = True
+                        warning = warning or 'authorization_unavailable'
+                self._inbox_operator(actor)
+                return InboxObservationPage(tuple(occurrences), (), batch.next_scan_cursor,
+                    batch.snapshot_watermark, 'partial' if partial else 'ok', warning)
+        except InboxError as exc:
+            if exc.code in {'invalid_inbox_actor', 'invalid_inbox_limit', 'invalid_inbox_cursor'}:
+                raise
+            return self._inbox_page(warning='authorization_unavailable' if exc.status == 404 else 'source_unavailable')
+        except Exception:
+            return self._inbox_page(warning='source_unavailable')
+
+    def authorize_inbox_item(self, actor, occurrence):
+        from hub.domain.workbench_inbox import InboxError
+        try:
+            self._inbox_operator(actor)
+            with self.session_repo.inbox_read() as connection:
+                inspected = self.session_repo.inspect_inbox(actor, occurrence, connection=connection)
+                if inspected.source_status != 'ok':
+                    raise InboxError('inbox_source_unavailable', 503)
+                return bool(inspected.candidate is not None
+                            and self._inbox_grant(actor, inspected.candidate, connection))
+        except InboxError as exc:
+            if exc.status == 404:
+                return False
+            raise
+        except Exception:
+            raise InboxError('inbox_source_unavailable', 503) from None
+
+    def inspect_inbox_occurrence(self, actor, occurrence):
+        from hub.domain.workbench_inbox import InboxError, InboxObservationPage
+        try:
+            self._inbox_operator(actor)
+            with self.session_repo.inbox_read() as connection:
+                inspected = self.session_repo.inspect_inbox(actor, occurrence, connection=connection)
+                if inspected.source_status != 'ok':
+                    return self._inbox_page(watermark=inspected.snapshot_watermark,
+                                            warning=inspected.warning_code or 'evidence_unavailable')
+                if inspected.candidate is None:
+                    return InboxObservationPage((), (), None, inspected.snapshot_watermark, 'ok', None)
+                if not self._inbox_grant(actor, inspected.candidate, connection):
+                    return self._inbox_page(watermark=inspected.snapshot_watermark, warning='authorization_unavailable')
+                resolutions = (inspected.resolution,) if inspected.resolution is not None else ()
+                occurrences = () if resolutions else (inspected.candidate.occurrence,)
+                self._inbox_operator(actor)
+                return InboxObservationPage(occurrences, resolutions, None,
+                                            inspected.snapshot_watermark, 'ok', None)
+        except InboxError as exc:
+            return self._inbox_page(warning='authorization_unavailable' if exc.status == 404 else 'source_unavailable')
+        except Exception:
+            return self._inbox_page(warning='source_unavailable')
+
+    observe = observe_inbox
+    authorize_item = authorize_inbox_item
+    inspect_occurrence = inspect_inbox_occurrence
 
     # -- write use case -----------------------------------------------------
 
@@ -564,12 +723,13 @@ class SessionService:
 
     # -- operator query use cases ----------------------------------------------
 
-    def _adoption_rows(self, session_ids):
+    def _adoption_rows(self, session_ids, *, read_only=False):
         ids = [sid for sid in session_ids if sid.startswith('adopt_')]
         if not ids or self.adoptions is None:
             return {}
         try:
-            return self.adoptions.adoption_repo.get_many(ids)
+            repository = self.adoptions.adoption_repo
+            return (repository.get_access_readonly(ids) if read_only else repository.get_many(ids))
         except AdoptionRepositoryError as exc:
             raise SessionServiceError(exc.code) from exc
 
@@ -577,8 +737,11 @@ class SessionService:
         snapshot = None if adoption is None else AdoptionAccess(
             machine_id=adoption.machine_id, agent_family=adoption.agent_family,
             status=adoption.status, native_file_path=adoption.native_file_path)
-        return project_session_access(row, snapshot, actions,
-                                      adoption_available=self.adoptions is not None)
+        dto = project_session_access(row, snapshot, actions,
+                                     adoption_available=self.adoptions is not None)
+        if self.prompt_queue is not None:
+            dto['input_capabilities'] = {'queue': self.prompt_queue.project_capability(row)}
+        return dto
 
     def _available_actions(self):
         return self.supervisor.available_actions() if self.supervisor is not None else frozenset()
@@ -659,7 +822,7 @@ class SessionService:
                 page["snapshot_cursor"], page["next_before_cursor"], machine, capability)
         return result
 
-    def get_session(self, session_id: str) -> dict:
+    def get_session(self, session_id: str, *, actor=None) -> dict:
         """Return a single bounded session DTO or ``session_not_found``."""
         try:
             row = self.session_repo.get_session(session_id)
@@ -678,7 +841,12 @@ class SessionService:
                 row["capabilities"] = self.session_repo.get_capabilities(session_id)
             except Exception:
                 raise SessionServiceError("session_unavailable") from None
-        return {"session": self._live_session(row, adoption, self._available_actions())}
+        dto = self._live_session(row, adoption, self._available_actions())
+        if self.runtime_input is not None and actor is not None:
+            # This service reads source metadata through inbox_read_context;
+            # it never calls get_session and cannot recurse into projection.
+            dto['runtime_input'] = self.runtime_input.capability(actor, session_id)
+        return {"session": dto}
 
     def _check_control_authority(self, session):
         state = session.get('adoption_status')
@@ -753,13 +921,28 @@ class SessionService:
             session.get('attempt_id'), action, reason_code, **kwargs)
         return {'session_id': session_id, 'command_id': command['command_id'], 'status': 'pending'}
 
-    def _check_personal_account(self, session, actor):
+    def _check_personal_account(self, session, actor, *, connection=None):
         if session.get('agent_family') != 'agy':
             return
         if self.account_admission is None:
             raise SessionServiceError('native_session_unbound')
         try:
-            self.account_admission(session, actor)
+            admission = self.account_admission
+            if connection is not None:
+                try:
+                    return admission(session, actor, connection=connection)
+                except TypeError as exc:
+                    # Legacy injected fixtures still expose the old two-arg
+                    # callback. Inspect before falling back so real callback
+                    # TypeErrors are never hidden.
+                    try:
+                        supports = 'connection' in inspect.signature(admission).parameters
+                    except (TypeError, ValueError):
+                        supports = False
+                    if supports:
+                        raise
+                    return admission(session, actor)
+            return admission(session, actor)
         except ApplicationError as exc:
             # Only the bounded application code crosses this boundary. Never
             # propagate task instructions, account identifiers or store paths.

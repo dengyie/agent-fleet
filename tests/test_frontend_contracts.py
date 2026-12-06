@@ -607,14 +607,14 @@ if (fixture === 'task_reject') {
   const nav = await import(process.env.FLEET_NAVIGATION_URL);
   const user = { id: 'u', role: 'user' };
   const admin = { id: 'a', role: 'admin' };
-  const expected = ['assistant', 'settings', 'usage', 'muse'];
+  const expected = ['assistant', 'settings', 'usage', 'muse', 'workbench', 'collaboration'];
   if (JSON.stringify(Array.from(nav.ACCOUNT_PAGES)) === JSON.stringify(expected) && Object.isFrozen(nav.ACCOUNT_PAGES)) ok('account_pages.list');
   else fail('account_pages.list', JSON.stringify(nav.ACCOUNT_PAGES));
   for (const page of expected) {
     if (nav.isPageAllowedForAccount(page, user)) ok('account_pages.user_allows_' + page);
     else fail('account_pages.user_allows_' + page, 'denied');
   }
-  for (const page of ['fleet', 'monitoring', 'machine', 'task', 'session', 'session-search', 'invalid']) {
+  for (const page of ['fleet', 'monitoring', 'machine', 'task', 'session', 'session-search', 'agent-profiles', 'invalid']) {
     if (!nav.isPageAllowedForAccount(page, user)) ok('account_pages.user_denies_' + page);
     else fail('account_pages.user_denies_' + page, 'allowed');
     if (nav.isPageAllowedForAccount(page, admin) && nav.isPageAllowedForAccount(page, null)) ok('account_pages.admin_allows_' + page);
@@ -1830,8 +1830,18 @@ class FrontendEsModuleSyntaxTests(unittest.TestCase):
                 continue
 
             file_url = path.resolve().as_uri()
+            # Imported views may declare custom elements at module scope. Supply
+            # only that browser registration boundary; mounting still belongs
+            # to real-browser tests and missing DOM APIs must remain visible.
             proc_import = subprocess.run(
-                [self.NODE, '--input-type=module', '-e', f'import("{file_url}");'],
+                [self.NODE, '--input-type=module', '-e',
+                 'const elements = new Map(); '
+                 'globalThis.HTMLElement = class {}; '
+                 'globalThis.customElements = {get: name => elements.get(name), '
+                 'define(name, ctor) { '
+                 'if (elements.has(name)) throw new Error("duplicate custom element: " + name); '
+                 'elements.set(name, ctor); }}; '
+                 f'await import("{file_url}");'],
                 capture_output=True, text=True, timeout=15,
             )
             self.assertEqual(

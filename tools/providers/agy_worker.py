@@ -40,6 +40,8 @@ def main(argv=None):
     parser.add_argument('--account-root')
     parser.add_argument('--account-id')
     parser.add_argument('--account-owner')
+    parser.add_argument('--account-generation', type=int)
+    parser.add_argument('--account-revision', type=int)
     args = parser.parse_args(argv)
     try: command = json.loads(args.vendor_command)
     except (ValueError, RecursionError): return 64
@@ -71,12 +73,18 @@ def main(argv=None):
             'ELECTRON_RUN_AS_NODE': '1',
             'PYTHONUNBUFFERED': '1',
         })
-        if any((args.account_root, args.account_id, args.account_owner)):
+        if any(value is not None for value in (args.account_root, args.account_id,
+                args.account_owner, args.account_generation, args.account_revision)):
             if not all((args.account_root, args.account_id, args.account_owner)):
                 raise ValueError('invalid_provider_account')
             from tools.providers.agy_accounts import AgyAccounts
             accounts = AgyAccounts(Path(args.account_root))
-            lease = owned.enter_context(accounts.runtime(args.account_id, owner_digest=args.account_owner))
+            lease = owned.enter_context(accounts.runtime(args.account_id, owner_digest=args.account_owner,
+                expected_revision=args.account_revision))
+            if (args.account_generation is not None
+                    and (type(args.account_generation) is not int
+                         or args.account_generation != lease.generation)):
+                raise ValueError('provider_account_unavailable')
             command, environment = accounts.launch_spec(args.account_id, command, environment)
             if lease.cancelled():
                 raise ValueError('provider_account_unavailable')

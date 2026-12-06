@@ -54,6 +54,7 @@ def build_control_plane(config, repositories: dict[str, Any], core,
             getattr(config, "append_user_turn_enabled", False)),
         apply_local_profile_enabled=bool(
             getattr(config, "apply_local_profile_enabled", False)),
+        native_input_enabled=config.native_input_enabled,
         command_repository=supervisor_command_repository,
     )
 

@@ -49,6 +49,9 @@
 [可视化架构](docs/visual-architecture.md)。最新浏览器截图覆盖见
 [UI 视觉证据](docs/testing/visual-evidence.md)。
 
+后续 Agent 工作台的产品、架构、消息队列合同、子系统规格与分期验收见
+[Agent 工作台开发文档](docs/development/agent-workbench/README.md)。新增能力均明确标为待实现。
+
 官方插件中心与首个 GitHub CLI 登录管理插件的接入、节点配置和扩展合同见
 [官方插件开发与使用](docs/platform/official-plugins.md)。
 

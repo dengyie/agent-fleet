@@ -27,6 +27,7 @@ from hub.domain.session_ports import SessionError  # compatibility exports
 import json
 import sqlite3
 from collections.abc import Mapping
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -74,12 +75,55 @@ class SessionRepository:
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path)
         self.management_available = False
+        # Installed by composition only with the inbox gate on; construction has no I/O.
+        self.inbox_cursor_key = None
 
     # -- connection / schema ---------------------------------------------------
 
     def _connect(self):
         # 共享 helper 失败时总会关闭半初始化连接（fail closed）。
         return sqlite_connect(self.db_path, timeout=10)
+
+    def migrate_inbox(self, *, enabled=False, backup_root=None):
+        from hub.infrastructure.native_session_inbox import migrate
+        return migrate(self.db_path, enabled=enabled, backup_root=backup_root)
+
+    def inbox_read(self):
+        from hub.infrastructure.native_session_inbox import read
+        return read(self.db_path)
+
+    @contextmanager
+    def inbox_metadata_read(self):
+        """Read metadata without requiring the optional inbox evidence schema."""
+        from hub.infrastructure.native_session_inbox import _connect
+        with closing(_connect(self.db_path, read_only=True)) as connection:
+            connection.execute('BEGIN')
+            try:
+                yield connection
+            finally:
+                if connection.in_transaction:
+                    connection.rollback()
+
+    def read_inbox_metadata(self, connection, session_id: str):
+        from hub.infrastructure.native_session_inbox import session_metadata, validate_connection
+        validate_connection(connection, self.db_path)
+        return session_metadata(connection, session_id)
+
+    def observe_inbox(self, actor, *, after_cursor=None, limit=32, connection=None):
+        from hub.infrastructure.native_session_inbox import observe, validate_connection
+        if connection is None:
+            with self.inbox_read() as snapshot:
+                return observe(snapshot, actor, after_cursor=after_cursor, limit=limit, key=self.inbox_cursor_key)
+        validate_connection(connection, self.db_path)
+        return observe(connection, actor, after_cursor=after_cursor, limit=limit, key=self.inbox_cursor_key)
+
+    def inspect_inbox(self, actor, occurrence, *, connection=None):
+        from hub.infrastructure.native_session_inbox import inspect_occurrence, validate_connection
+        if connection is None:
+            with self.inbox_read() as snapshot:
+                return inspect_occurrence(snapshot, actor, occurrence)
+        validate_connection(connection, self.db_path)
+        return inspect_occurrence(connection, actor, occurrence)
 
     def _migrate_v3(self, conn) -> None:
         """Idempotent v1/v2->v3: add family and lifecycle summary columns.
@@ -242,9 +286,12 @@ class SessionRepository:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = self._connect()
         try:
+            from hub.infrastructure.native_session_inbox import inspect_optional_schema
             self._stored_schema_version(conn)
-            conn.executescript(
-                """
+            inspect_optional_schema(conn)
+            self._stored_schema_version(conn)
+            inspect_optional_schema(conn)
+            baseline_ddl = """
                 CREATE TABLE IF NOT EXISTS meta (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
@@ -282,9 +329,17 @@ class SessionRepository:
                 CREATE INDEX IF NOT EXISTS idx_sessions_machine_attempt
                     ON sessions(machine_id, attempt_id);
                 """
-            )
+            for statement in baseline_ddl.split(';'):
+                if statement.strip():
+                    conn.execute(statement)
+            # Keep the legacy session store durable even when a later
+            # management migration is rejected.  The management tables and
+            # projections are upgraded atomically below, but a migration
+            # failure must not roll back the baseline ``sessions`` table that
+            # existing runners still use.
+            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
             try:
-                conn.execute("BEGIN IMMEDIATE")
                 # Recheck after acquiring the writer lock so an older process
                 # cannot downgrade a schema upgraded by a concurrent process.
                 self._stored_schema_version(conn)
@@ -618,8 +673,7 @@ class SessionRepository:
         try:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT managed,current_state,state_source,state_confidence,state_sequence"
-                " FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+                "SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
             if row is None:
                 conn.rollback()
                 return None
@@ -631,6 +685,9 @@ class SessionRepository:
                     " WHERE session_id=?",
                     (state, source, confidence, sequence, now, session_id),
                 )
+                from hub.infrastructure.native_session_inbox import record_state
+                after = conn.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+                record_state(conn, row, after, sequence, now)
             conn.commit()
             result = conn.execute(
                 "SELECT * FROM sessions WHERE session_id=?", (session_id,)
@@ -646,11 +703,24 @@ class SessionRepository:
         """Only a fresh, managed continuation event can reopen a closed turn."""
         conn = self._connect()
         try:
-            conn.execute("UPDATE sessions SET status='running', finished_at=NULL,"
+            conn.execute('BEGIN IMMEDIATE')
+            before = conn.execute('SELECT * FROM sessions WHERE session_id=?', (session_id,)).fetchone()
+            updated = conn.execute("UPDATE sessions SET status='running', finished_at=NULL,"
                          " current_state='running',state_source='structured_stream',"
                          " state_confidence='medium',state_sequence=?,lifecycle_sequence=? WHERE session_id=?"
                          " AND managed=1 AND lifecycle_sequence<? AND state_sequence<?",
                          (sequence, sequence, session_id, sequence, sequence))
+            if updated.rowcount == 1:
+                from hub.infrastructure.native_session_inbox import record_state, record_terminal
+                after = conn.execute('SELECT * FROM sessions WHERE session_id=?', (session_id,)).fetchone()
+                now = _now_iso()
+                record_state(conn, before, after, sequence, now)
+                # Ordered reopen also replaces a terminal-status authority.
+                record_terminal(conn, before, after, sequence, now)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -666,9 +736,13 @@ class SessionRepository:
             raise SessionError("invalid_session_status")
         if not isinstance(finished_at, str) or not finished_at:
             raise SessionError("invalid_finished_at")
+        if sequence is not None and (type(sequence) is not int or not 1 <= sequence < 2**63):
+            raise SessionError('invalid_event_sequence')
         conn = self._connect()
         try:
-            conn.execute(
+            conn.execute('BEGIN IMMEDIATE')
+            before = conn.execute('SELECT * FROM sessions WHERE session_id=?', (session_id,)).fetchone()
+            updated = conn.execute(
                 "UPDATE sessions SET status = CASE"
                 " WHEN status='failed' THEN 'failed'"
                 " WHEN status='closed' THEN 'closed'"
@@ -682,6 +756,13 @@ class SessionRepository:
                 "SELECT * FROM sessions WHERE session_id=?",
                 (session_id,),
             ).fetchone()
+            if updated.rowcount == 1:
+                from hub.infrastructure.native_session_inbox import record_terminal
+                record_terminal(conn, before, row, sequence, _now_iso())
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
         finally:
             conn.close()
         return self._clean_row(row) if row is not None else None
@@ -806,6 +887,9 @@ class SessionRepository:
                     " state_sequence=?,updated_at=? WHERE session_id=?",
                     (state_sequence, now, session_id),
                 )
+                from hub.infrastructure.native_session_inbox import record_state
+                after = conn.execute('SELECT * FROM sessions WHERE session_id=?', (session_id,)).fetchone()
+                record_state(conn, row, after, state_sequence, now)
             conn.execute(
                 "UPDATE sessions SET status=CASE"
                 " WHEN status='failed' THEN 'failed' ELSE 'closed' END,"
@@ -1083,6 +1167,10 @@ class SessionRepository:
         self._validate_session_id(session_id)
         conn = self._connect()
         try:
+            conn.execute('BEGIN IMMEDIATE')
+            before = None
+            if kind in {'interaction_request', 'interaction_response'}:
+                before = conn.execute('SELECT sequence,status FROM interaction_requests WHERE session_id=? AND request_id=?', (session_id, payload['request_id'])).fetchone()
             if kind == "interaction_request":
                 conn.execute("INSERT INTO interaction_requests"
                     " (session_id,request_id,sequence,payload) VALUES (?,?,?,?)"
@@ -1098,6 +1186,12 @@ class SessionRepository:
             elif kind == "session_close":
                 conn.execute("UPDATE interaction_requests SET status='expired'"
                     " WHERE session_id=? AND status='pending' AND sequence<?", (session_id, sequence))
+            from hub.infrastructure.native_session_inbox import record_interaction
+            record_interaction(conn, session_id, sequence, kind, payload, before, _now_iso())
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 

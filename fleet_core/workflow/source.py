@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import stat
 import tarfile
 import tempfile
 from dataclasses import dataclass
@@ -516,6 +517,201 @@ def extract_source_stream(handle: SourceArchiveStream, destination: Path, *, exp
         raise SourceExportError('source_extract_failed') from exc
 
 
+def extract_source_stream_to_fd(handle: SourceArchiveStream, destination_fd: int, *,
+                                expected: CodeRevisionReference,
+                                should_cancel: Callable[[], bool]) -> tuple[str, ...]:
+    """Extract a verified source archive below a caller-owned directory fd.
+
+    The descriptor must be the exact retained materialization directory owned
+    by the controller.  No path is accepted or reconstructed.  Every
+    directory and file is opened with ``O_NOFOLLOW`` and exclusive creation;
+    controller-owned cache/report entries are reserved and cannot be replaced
+    by archive members.  This function only materializes source bytes.  It
+    does not qualify, seal, execute, close, or release the retained domain.
+    """
+    if type(destination_fd) is not int or destination_fd < 0 or not callable(should_cancel):
+        raise SourceExportError('invalid_materialization_destination')
+    try:
+        info = os.fstat(destination_fd)
+        if not stat.S_ISDIR(info.st_mode):
+            raise SourceExportError('invalid_materialization_destination')
+    except OSError as exc:
+        raise SourceExportError('invalid_materialization_destination') from exc
+    reference_values((NamedReference('source', expected),))
+    if not 1 <= expected.source_bundle.size <= MAX_BYTES:
+        raise SourceExportError('invalid_source_limit')
+    reserved = {'.pytest_cache', '.fleet-workflow-results.xml'}
+    created_files: list[tuple[int, str]] = []
+    created_dirs: list[tuple[int, str]] = []
+
+    def dup_noninheritable(descriptor: int) -> int:
+        duplicate = os.dup(descriptor)
+        try:
+            os.set_inheritable(duplicate, False)
+        except BaseException:
+            try:
+                os.close(duplicate)
+            except OSError:
+                pass
+            raise
+        return duplicate
+
+    def ensure_directory(parts: tuple[str, ...]) -> int:
+        current = dup_noninheritable(destination_fd)
+        try:
+            for part in parts:
+                cleanup_fd = dup_noninheritable(current)
+                try:
+                    os.mkdir(part, 0o700, dir_fd=current)
+                except FileExistsError:
+                    os.close(cleanup_fd)
+                except BaseException:
+                    try:
+                        os.close(cleanup_fd)
+                    except OSError:
+                        pass
+                    raise
+                else:
+                    created_dirs.append((cleanup_fd, part))
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                                  dir_fd=current)
+                try:
+                    os.set_inheritable(next_fd, False)
+                except BaseException:
+                    os.close(next_fd)
+                    raise
+                os.close(current)
+                current = next_fd
+            return current
+        except BaseException:
+            try:
+                os.close(current)
+            except OSError:
+                pass
+            raise
+
+    def cleanup() -> None:
+        for parent_fd, name in reversed(created_files):
+            try:
+                os.unlink(name, dir_fd=parent_fd)
+            except OSError:
+                pass
+        for parent_fd, name in reversed(created_dirs):
+            try:
+                os.rmdir(name, dir_fd=parent_fd)
+            except OSError:
+                pass
+        for parent_fd, _name in created_files + created_dirs:
+            try:
+                os.close(parent_fd)
+            except OSError:
+                pass
+        created_files.clear()
+        created_dirs.clear()
+
+    try:
+        handle.seek(0)
+        with tarfile.open(fileobj=handle, mode='r|') as archive:
+            metadata, entries = _manifest(archive, expected)
+            selected = {item['path']: item for item in entries if item['included']}
+            if len(selected) > MAX_FILES or sum(item['size'] for item in selected.values()) > MAX_BYTES:
+                raise SourceExportError('source_expansion_too_large')
+            seen: set[str] = set()
+            for member in _remaining_members(archive):
+                if should_cancel():
+                    raise SourceExportError('source_cancelled')
+                parts = _parts(member.name)
+                item = selected.get(member.name)
+                if (parts[0] in reserved or member.name in reserved or item is None
+                        or member.name in seen or not member.isfile() or member.issparse()
+                        or member.size != item['size'] or set(member.pax_headers) - {'path'}):
+                    raise SourceExportError('unsupported_source_entry')
+                parent = ensure_directory(parts[:-1])
+                leaf = parts[-1]
+                try:
+                    cleanup_fd = dup_noninheritable(parent)
+                except BaseException:
+                    try:
+                        os.close(parent)
+                    except OSError:
+                        pass
+                    raise
+                try:
+                    output_fd = os.open(leaf, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                                        os.O_CLOEXEC | os.O_NOFOLLOW,
+                                        0o755 if item['mode'] == '100755' else 0o644,
+                                        dir_fd=parent)
+                except OSError as exc:
+                    os.close(cleanup_fd)
+                    os.close(parent)
+                    raise SourceExportError('materialization_target_conflict') from exc
+                created_files.append((cleanup_fd, leaf))
+                try:
+                    content = archive.extractfile(member)
+                except Exception:
+                    os.close(output_fd)
+                    os.close(parent)
+                    raise
+                if content is None:
+                    os.close(output_fd)
+                    os.close(parent)
+                    raise SourceExportError('source_read_failed')
+                digest = hashlib.sha1() if len(metadata['tree_id']) == 40 else hashlib.sha256()
+                digest.update(f'blob {member.size}\x00'.encode('ascii'))
+                remaining = member.size
+                try:
+                    with content:
+                        while remaining:
+                            if should_cancel():
+                                raise SourceExportError('source_cancelled')
+                            chunk = content.read(min(65536, remaining))
+                            if not chunk:
+                                raise SourceExportError('source_read_failed')
+                            digest.update(chunk)
+                            offset = 0
+                            while offset < len(chunk):
+                                written = os.write(output_fd, chunk[offset:])
+                                if written <= 0:
+                                    raise SourceExportError('source_write_failed')
+                                offset += written
+                            remaining -= len(chunk)
+                        os.fchmod(output_fd, 0o755 if item['mode'] == '100755' else 0o644)
+                finally:
+                    os.close(output_fd)
+                    os.close(parent)
+                if digest.hexdigest() != item['oid']:
+                    raise SourceExportError('source_blob_mismatch')
+                seen.add(member.name)
+            if seen != set(selected):
+                raise SourceExportError('source_tree_mismatch')
+            while tail := archive.fileobj.read(65536):
+                if should_cancel():
+                    raise SourceExportError('source_cancelled')
+                if any(tail):
+                    raise SourceExportError('unsupported_source_entry')
+        if should_cancel():
+            raise SourceExportError('source_cancelled')
+        return tuple(sorted(seen))
+    except SourceExportError:
+        cleanup()
+        raise
+    except Exception as exc:
+        cleanup()
+        raise SourceExportError('source_extract_failed') from exc
+    except BaseException:
+        cleanup()
+        raise
+    finally:
+        # Parent fds are retained in the tracking lists only for cleanup.
+        for parent_fd, _name in created_files + created_dirs:
+            try:
+                os.close(parent_fd)
+            except OSError:
+                pass
+        created_files.clear()
+        created_dirs.clear()
+
+
 def _extract_stream_member(archive: tarfile.TarFile, member: tarfile.TarInfo, selected: dict[str, Any],
                            seen: set[str], staging: Path, hash_length: int, should_cancel: Callable[[], bool]) -> None:
     if should_cancel():
@@ -550,4 +746,4 @@ def _extract_stream_member(archive: tarfile.TarFile, member: tarfile.TarInfo, se
 
 
 __all__ = ['SourceArchiveResult', 'SourceExportError', 'SourceExportResult', 'SourceExporter', 'extract_source_bundle',
-           'extract_source_stream', 'verify_source_archive', 'verify_source_stream']
+           'extract_source_stream', 'extract_source_stream_to_fd', 'verify_source_archive', 'verify_source_stream']

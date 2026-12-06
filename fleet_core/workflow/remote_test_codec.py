@@ -30,7 +30,8 @@ def encode_test_result(result: TestValidation, revision: CodeRevisionReference, 
 
 def decode_test_result(value: Mapping[str, Any], *, revision: CodeRevisionReference,
                        subject_digest: str, node_id: str,
-                       recipe: TestRecipe = CODING_DELIVERY_TEST_RECIPE) -> TestValidation:
+                       recipe: TestRecipe = CODING_DELIVERY_TEST_RECIPE,
+                       allow_retained_controller: bool = False) -> TestValidation:
     wire = RemoteTestResult.parse(value)
     if wire.executor_id != remote_test_executor_id(node_id):
         raise RemoteTestError("executor_identity_mismatch")
@@ -41,8 +42,10 @@ def decode_test_result(value: Mapping[str, Any], *, revision: CodeRevisionRefere
         test_report_bytes(result, revision)
         environment = decode_snapshot(wire.environment)
         # The legacy module path is a persisted wire value from existing Nodes.
-        if (environment["backend"] not in {
-                "fleet_core.backends.sandbox.SandboxBackend", "tools.platform.backends.sandbox.SandboxBackend"}
+        backends = {"fleet_core.backends.sandbox.SandboxBackend", "tools.platform.backends.sandbox.SandboxBackend"}
+        if allow_retained_controller is True:
+            backends.add("fleet_core.process.linux_sandbox_controller.LinuxSandboxController")
+        if (environment["backend"] not in backends
                 or environment["launcher_sha256"] is None
                 or not PurePosixPath(wire.recipe_argv[0]).is_absolute()
                 or wire.recipe_argv[1:] != recipe.argv[1:]

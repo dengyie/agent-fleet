@@ -46,6 +46,8 @@
         <a href="/" data-nav="fleet"><span data-icon="monitor"></span>总览</a>
         <a href="/assistant" data-nav="assistant"><span data-icon="sparkles"></span>主助手</a>
         <a href="/assistant?view=sessions" data-nav="sessions" data-native-entry><span data-icon="code"></span>电脑会话</a>
+        <a href="/workbench" data-nav="workbench" data-workbench-entry hidden><span data-icon="layers"></span>Agent 工作台</a>
+        <a href="/collaboration" data-nav="collaboration" data-collaboration-entry hidden><span data-icon="layers"></span>协作工作台</a>
         <a href="/muse" data-nav="muse"><span data-icon="sparkles"></span>Muse</a>
         <a href="/monitoring" data-nav="monitoring"><span data-icon="globe"></span>服务监控</a>
         <a href="/plugins" data-nav="plugins"><span data-icon="layers"></span>插件中心</a>
@@ -60,6 +62,7 @@
         <div class="account-menu-identity"><strong id="account-menu-name">操作员</strong><span id="account-menu-role">工作空间访问</span></div>
         <div role="menu" aria-label="账号操作">
           <a href="/settings/account" role="menuitem" tabindex="-1"><span data-icon="user"></span><span>账号与访问</span></a>
+          <a href="/agent-profiles" data-nav="agent-profiles" data-agent-profiles-entry hidden role="menuitem" tabindex="-1"><span data-icon="sliders"></span><span>Agent 配置</span></a>
           <button type="button" id="operator-logout" aria-label="退出登录" role="menuitem" tabindex="-1"><span data-icon="arrow-right"></span><span>退出登录</span></button>
         </div>
         <p id="account-menu-status" role="status" hidden></p>

@@ -20,6 +20,7 @@ Task 8 新增 transport-only 身份提取原语，供薄 HTTP 适配器复用：
 （403 forbidden / 401 unauthorized、DEV fallback 条件）不变。
 """
 import functools
+import hashlib
 import hmac
 import json
 import logging
@@ -27,7 +28,7 @@ import os
 import re
 from pathlib import Path
 
-from flask import current_app, g, request
+from flask import current_app, g, has_request_context, request
 
 from hub.http.errors import ApplicationError, error_response
 
@@ -263,6 +264,10 @@ def extract_platform_node_identity(req=None) -> tuple[str, str] | None:
     g.platform_node_id = identity["node_id"]
     g.platform_node_owner = identity["owner_id"]
     g.platform_node_credential_fingerprint = identity.get("credential_fingerprint")
+    # Retain only a one-way commitment to the exact bearer header.  The
+    # salted credential fingerprint above identifies the credential row; this
+    # digest binds a receipt to the credential actually used on the request.
+    g.platform_node_credential_digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
     return identity["owner_id"], identity["node_id"]
 
 
@@ -366,6 +371,15 @@ def extract_runner_identity(repo_request=None) -> tuple[str, str] | None:
         return None
     g.runner_machine = machine
     return (machine, secret)
+
+
+def runner_request_context_available() -> bool:
+    """Return whether runner credential extraction has a Flask request context.
+
+    This tiny transport query keeps infrastructure adapters independent from
+    Flask while preserving the existing auth boundary and error semantics.
+    """
+    return has_request_context()
 
 
 def extract_ingest_token(repo_request=None) -> str:

@@ -147,7 +147,9 @@ class ArtifactStore:
 
     def put_file(self, owner_id: str, workspace_id: str, source: Path, *,
                  name: str | None = None, content_type: str | None = None,
-                 artifact_id: str | None = None) -> dict[str, Any]:
+                 artifact_id: str | None = None, barrier_held: bool = False) -> dict[str, Any]:
+        if type(barrier_held) is not bool:
+            raise ArtifactError("invalid_snapshot_barrier")
         try:
             owner_id = validate_owner_id(owner_id)
             workspace_id = validate_id(workspace_id, "workspace_id")
@@ -194,7 +196,7 @@ class ArtifactStore:
         }
         self.root.mkdir(parents=True, exist_ok=True)
         try:
-            with artifact_snapshot_barrier(self.root):
+            with (nullcontext() if barrier_held else artifact_snapshot_barrier(self.root)):
                 if manifest_path.exists() or content_path.exists():
                     prior = self.get(owner_id, workspace_id, artifact_id)
                     if prior is None or (prior["sha256"], prior["size"], prior["name"], prior["content_type"]) != (

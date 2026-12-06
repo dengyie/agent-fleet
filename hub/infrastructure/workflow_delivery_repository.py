@@ -5,18 +5,50 @@ import hashlib
 import sqlite3
 from dataclasses import replace
 
-from hub.application.workflow_templates import coding_delivery_definition, validate_coding_test_contract, validate_coding_validation_contract
-from hub.domain.workflow_contract import parse_contract, parse_definition, parse_resolved
-from hub.domain.workflow_contract_types import ArtifactReference, CodeRevisionReference, WorkContract
-from hub.domain.workflow_delivery import (
-    DeliveryContext, DeliveryOutput, DeliveryReceipt, DeliveryRecord, DeliveryRunLease, DeliveryTaskLease, DeliveryTarget, delivery_operation_token,
+from hub.application.workflow_templates import (
+    coding_delivery_definition,
+    validate_coding_test_contract,
+    validate_coding_validation_contract,
 )
+from hub.domain.collaboration_execution import fixed_collaboration_step
+from hub.domain.collaboration_workbench import (
+    CollaborationWorkbenchError,
+    validate_preset_definition,
+)
+from hub.domain.remote_workflow_test import (
+    REMOTE_TEST_MARKER,
+    RemoteTestError,
+    RemoteTestRequest,
+    validate_remote_test_config,
+)
+from hub.domain.workflow_contract import (
+    parse_contract,
+    parse_definition,
+    parse_resolved,
+)
+from hub.domain.workflow_contract_types import (
+    ArtifactReference,
+    CodeRevisionReference,
+    WorkContract,
+)
+from hub.domain.workflow_delivery import (
+    DeliveryContext,
+    DeliveryOutput,
+    DeliveryReceipt,
+    DeliveryRecord,
+    DeliveryRunLease,
+    DeliveryTarget,
+    DeliveryTaskLease,
+    delivery_operation_token,
+)
+from hub.domain.workflow_errors import WorkflowValidationError
 from hub.domain.workflow_execution import ExecutionBinding
-from hub.domain.workflow_projection import project_workflow
 from hub.domain.workflow_identity import canonical_digest, canonical_json
 from hub.domain.workflow_json import decode_snapshot
+from hub.domain.workflow_projection import project_workflow
 from hub.domain.workflow_review import ReviewAdapterSpec
-from hub.domain.remote_workflow_test import (REMOTE_TEST_MARKER, RemoteTestError, RemoteTestRequest, validate_remote_test_config)
+
+from .workflow_native_memory_repository import saved_native_memory
 from .workflow_repository import WorkflowRepository, WorkflowRepositoryError, _time
 
 
@@ -54,6 +86,7 @@ class WorkflowDeliveryRepository:
             if len(rows) != 1:
                 raise WorkflowRepositoryError("binding_conflict")
             row = rows[0]
+            self.repository._require_v1(connection, row['owner_id'], row['workflow_id'])
             marker = decode_snapshot(row["config_snapshot"].encode()).get("workflow_source")
             dispatch = decode_snapshot(row["config_snapshot"].encode()).get("workflow_dispatch")
             if type(marker) is not dict or set(marker) != {"repository_id", "revision"} or type(marker["revision"]) is not int or (
@@ -80,6 +113,7 @@ class WorkflowDeliveryRepository:
         if lease is None:
             raise WorkflowRepositoryError("invalid_delivery_lease")
         with self.repository.transaction() as connection:
+            self.repository._require_v1(connection, target.binding.owner_id, target.workflow_id)
             prior = connection.execute("SELECT * FROM workflow_source_uploads WHERE owner_id=? AND run_id=? AND attempt_id=?",
                                       (lease.owner_id, lease.run_id, lease.attempt_id)).fetchone()
             if prior is not None:
@@ -97,6 +131,7 @@ class WorkflowDeliveryRepository:
         if lease is None:
             raise WorkflowRepositoryError("invalid_delivery_lease")
         with self.repository.transaction() as connection:
+            self.repository._require_v1(connection, target.binding.owner_id, target.workflow_id)
             previous = connection.execute("SELECT 1 FROM workflow_operations WHERE owner_id=? AND workflow_id=? AND client_token=?",
                 (lease.owner_id, target.workflow_id, delivery_operation_token(target, "source"))).fetchone()
             if previous is not None:
@@ -113,11 +148,13 @@ class WorkflowDeliveryRepository:
 
     def source_completed(self, target: DeliveryTarget) -> bool:
         with self.repository.transaction(write=False) as connection:
+            self.repository._require_v1(connection, target.binding.owner_id, target.workflow_id)
             return connection.execute("SELECT 1 FROM workflow_operations WHERE owner_id=? AND workflow_id=? AND client_token=?",
                 (target.binding.owner_id, target.workflow_id, delivery_operation_token(target, "source"))).fetchone() is not None
 
     @staticmethod
     def _previous(connection: sqlite3.Connection, target: DeliveryTarget, operation: str, request_digest: str) -> DeliveryReceipt | None:
+        WorkflowRepository._require_v1(connection, target.binding.owner_id, target.workflow_id)
         prior = connection.execute("SELECT request_digest,receipt FROM workflow_operations WHERE owner_id=? AND workflow_id=? AND client_token=?",
             (target.binding.owner_id, target.workflow_id, delivery_operation_token(target, operation))).fetchone()
         if prior is None:
@@ -129,6 +166,32 @@ class WorkflowDeliveryRepository:
     def receipt(self, target: DeliveryTarget, operation: str, request_digest: str) -> DeliveryReceipt | None:
         with self.repository.transaction(write=False) as connection:
             return self._previous(connection, target, operation, request_digest)
+
+    def receipt_by_binding(self, binding: ExecutionBinding, operation: str, *, content_sha256: str) -> DeliveryReceipt | None:
+        """Recover one immutable native result, without authorizing publication."""
+        if operation != "collaboration_output" or type(binding) is not ExecutionBinding or binding.kind != "run":
+            raise WorkflowRepositoryError("invalid_delivery_contract")
+        with self.repository.transaction(write=False) as connection:
+            rows = connection.execute("SELECT d.*,w.revision FROM workflow_dispatches d "
+                "JOIN workflow_runs w USING(owner_id,workspace_id,workflow_id) WHERE d.owner_id=? AND d.token=? LIMIT 2",
+                (binding.owner_id, binding.token)).fetchall()
+            if len(rows) != 1:
+                raise WorkflowRepositoryError("binding_conflict")
+            row = rows[0]
+            self.repository._require_v1(connection, row['owner_id'], row['workflow_id'])
+            if (row["workspace_id"], row["target_key"], row["payload_hash"], row["binding_kind"], row["binding_id"], row["binding_run_id"]) != (
+                    binding.workspace_id, binding.target_key, binding.payload_hash, binding.kind, binding.execution_id, binding.run_id):
+                raise WorkflowRepositoryError("binding_conflict")
+            target = DeliveryTarget(row["workflow_id"], row["step_key"], row["generation"], row["revision"], binding)
+            prior = connection.execute("SELECT receipt FROM workflow_operations WHERE owner_id=? AND workflow_id=? AND client_token=?",
+                (binding.owner_id, target.workflow_id, delivery_operation_token(target, operation))).fetchone()
+            if prior is None:
+                return None
+            receipt = _receipt(bytes(prior[0]))
+            expected = "findings" if target.step_key == "investigate" else "plan"
+            if len(receipt.outputs) != 1 or receipt.outputs[0].output_key != expected or receipt.outputs[0].artifact.sha256 != content_sha256:
+                raise WorkflowRepositoryError("idempotency_conflict")
+            return receipt
 
     def recover_source(self, target: DeliveryTarget, request_digest: str, *, now: float) -> DeliveryReceipt | None:
         """Repair only the Task half of an already committed source delivery.
@@ -186,6 +249,7 @@ class WorkflowDeliveryRepository:
             if len(rows) != 1:
                 raise WorkflowRepositoryError("binding_conflict")
             row = rows[0]
+            self.repository._require_v1(connection, row['owner_id'], row['workflow_id'])
             config = decode_snapshot(run["config_snapshot"].encode())
             marker = config.get("workflow_dispatch")
             if operation == "test":
@@ -198,7 +262,10 @@ class WorkflowDeliveryRepository:
             if remote != remote_test:
                 raise WorkflowRepositoryError("binding_conflict")
             if remote:
-                from .capability_dispatch import CapabilityDispatchRepository, pinned_dispatch
+                from .capability_dispatch import (
+                    CapabilityDispatchRepository,
+                    pinned_dispatch,
+                )
 
                 pinned = pinned_dispatch(connection, row["token"])
                 if pinned is None:
@@ -226,12 +293,38 @@ class WorkflowDeliveryRepository:
                 (lease.owner_id, target.workflow_id, delivery_operation_token(target, operation))).fetchone()
             return target if prior is None else replace(target, expected_revision=_receipt(bytes(prior["receipt"])).revision - 1)
 
+    def target_for_completed_run(self, binding: ExecutionBinding, *, now: float) -> tuple[DeliveryTarget, str]:
+        """Bind a fixed native output publication to its succeeded original Run."""
+        if type(binding) is not ExecutionBinding or binding.kind != "run" or binding.run_id is None:
+            raise WorkflowRepositoryError("binding_conflict")
+        now = _time(now)
+        with self.repository.transaction(write=False) as connection:
+            rows = connection.execute(
+                "SELECT d.*,s.state,s.resolved_snapshot,w.revision FROM workflow_dispatches d "
+                "JOIN workflow_steps s USING(owner_id,workspace_id,workflow_id,step_key,generation) "
+                "JOIN workflow_runs w USING(owner_id,workspace_id,workflow_id) "
+                "WHERE d.owner_id=? AND d.binding_run_id=? LIMIT 2", (binding.owner_id, binding.run_id),
+            ).fetchall()
+            if len(rows) != 1:
+                raise WorkflowRepositoryError("binding_conflict")
+            row = rows[0]
+            self.repository._require_v1(connection, row['owner_id'], row['workflow_id'])
+            if (row["token"], row["payload_hash"], row["target_key"], row["binding_kind"], row["binding_id"], row["binding_run_id"]) != (
+                    binding.token, binding.payload_hash, binding.target_key, binding.kind, binding.execution_id, binding.run_id):
+                raise WorkflowRepositoryError("binding_conflict")
+            target = DeliveryTarget(row["workflow_id"], row["step_key"], row["generation"], row["revision"], binding)
+            if row["stage"] not in ("bound", "unknown"):
+                raise WorkflowRepositoryError("binding_conflict")
+            result = self._completed_native_result(connection, target, row, now=now, allow_historical=True)
+            return target, result
+
     def target_for_remote_test(self, lease: DeliveryRunLease, *, now: float) -> DeliveryTarget:
         return self.target_for_run(lease, operation="test", now=now, remote_test=True)
 
     def remote_test_request(self, target: DeliveryTarget, *, source_revision: CodeRevisionReference, subject_digest: str,
                             now: float) -> RemoteTestRequest:
         from hub.domain.artifact_receive import receive_grant_id
+
         from .artifact_input_repository import node_input_receipts_ready
         from .capability_dispatch import pinned_dispatch
 
@@ -273,6 +366,7 @@ class WorkflowDeliveryRepository:
             raise WorkflowRepositoryError("invalid_delivery_lease")
         now = _time(now)
         with self.repository.transaction(write=False) as connection:
+            self.repository._require_v1(connection, target.binding.owner_id, target.workflow_id)
             run = self._run_lease(connection, target.run_lease, now, allow_cancellation=True)
             row = connection.execute("SELECT s.state,s.active_deadline,s.resolved_digest,w.cancel_requested,"
                 "d.stage,d.token,d.payload_hash,d.target_key,d.binding_kind,d.binding_id,d.binding_run_id "
@@ -296,6 +390,19 @@ class WorkflowDeliveryRepository:
     def _test_predecessors(self, connection: sqlite3.Connection, target: DeliveryTarget) -> None:
         snapshot = self.repository._snapshots(connection, (target.workflow_id,))[0]
         definition = parse_definition(snapshot.workflow.definition_snapshot)
+        if (definition.template_id, definition.revision) == ("implementation-test", 1):
+            try:
+                validate_preset_definition(definition)
+            except CollaborationWorkbenchError as exc:
+                raise WorkflowRepositoryError("invalid_test_contract") from exc
+            if tuple(item.step_key for item in snapshot.steps) != ("develop", "test"):
+                raise WorkflowRepositoryError("invalid_test_contract")
+            source, test = snapshot.steps
+            if source.state != "succeeded" or source.subject_digest is None or not {"source", "source_bundle"} <= set(source.output_keys):
+                raise WorkflowRepositoryError("test_predecessor_unavailable")
+            if test.resolved_snapshot is None or not fixed_collaboration_step(parse_resolved(test.resolved_snapshot), "implementation-test", "test"):
+                raise WorkflowRepositoryError("invalid_test_contract")
+            return
         if (definition.template_id, definition.revision) != ("coding-delivery", 1) or tuple(
                 item.step_key for item in snapshot.steps) != ("develop", "review", "test"):
             raise WorkflowRepositoryError("invalid_test_contract")
@@ -323,6 +430,7 @@ class WorkflowDeliveryRepository:
         validate_coding_validation_contract(parse_resolved(review.resolved_snapshot), "review")
 
     def _current(self, connection: sqlite3.Connection, target: DeliveryTarget, *, now: float | None = None) -> sqlite3.Row:
+        self.repository._require_v1(connection, target.binding.owner_id, target.workflow_id)
         row = connection.execute(
             "SELECT s.state,s.subject_digest,s.contract_snapshot,s.resolved_snapshot,s.resolved_digest,w.revision,w.cancel_requested,"
             "w.acceptance_required,s.active_deadline,d.stage,d.token,d.payload_hash,d.target_key,d.binding_kind,d.binding_id,d.binding_run_id "
@@ -351,22 +459,138 @@ class WorkflowDeliveryRepository:
                 self._review_predecessors(connection, target)
             else:
                 raise WorkflowRepositoryError("invalid_delivery_lease")
+        elif target.binding.kind == "run" and self._is_fixed_collaboration_target(connection, target):
+            self._collaboration_predecessors(connection, target)
+            self._completed_native_result(connection, target, row, now=_time(now))
         if target.task_lease is not None:
             lease = target.task_lease
-            run = connection.execute("SELECT r.state,r.cancel_requested,w.enabled FROM runs r JOIN conversations c USING(owner_id,conversation_id) "
+            run = connection.execute("SELECT r.state,r.cancel_requested,r.config_snapshot,w.enabled FROM runs r JOIN conversations c USING(owner_id,conversation_id) "
                 "JOIN workspaces w ON w.owner_id=c.owner_id AND w.workspace_id=c.workspace_id WHERE r.owner_id=? AND r.run_id=?",
                 (lease.owner_id, lease.run_id)).fetchone()
             if run is None or run["state"] not in ("waiting_task", "running", "succeeded") or run["cancel_requested"] or run["enabled"] != 1:
                 raise WorkflowRepositoryError("delivery_execution_unavailable")
             if row["active_deadline"] is None or _time(now) >= row["active_deadline"]:
                 raise WorkflowRepositoryError("source_active_deadline_exceeded")
-            if parse_contract(bytes(row["contract_snapshot"])) != coding_delivery_definition().steps[0].contract:
+            contract = parse_contract(bytes(row["contract_snapshot"]))
+            collaboration_develop = fixed_collaboration_step(parse_resolved(bytes(row["resolved_snapshot"])),
+                "implementation-test", "develop")
+            if contract != coding_delivery_definition().steps[0].contract and not collaboration_develop:
                 raise WorkflowRepositoryError("invalid_source_contract")
+            if collaboration_develop:
+                config = decode_snapshot(run["config_snapshot"].encode())
+                source_marker = config.get("workflow_source")
+                source_reference = parse_resolved(bytes(row["resolved_snapshot"])).contract.input_refs[0].reference
+                if (type(source_marker) is not dict or set(source_marker) != {"repository_id", "revision"}
+                        or source_marker.get("revision") != 1 or source_marker.get("repository_id") != source_reference.repository_id):
+                    raise WorkflowRepositoryError("invalid_source_contract")
         return row
 
     @staticmethod
+    def _is_fixed_collaboration_target(connection: sqlite3.Connection, target: DeliveryTarget) -> bool:
+        WorkflowRepository._require_v1(connection, target.binding.owner_id, target.workflow_id)
+        snapshot = connection.execute("SELECT definition_snapshot FROM workflow_runs WHERE owner_id=? AND workspace_id=? AND workflow_id=?",
+            _scope(target)[:3]).fetchone()
+        if snapshot is None:
+            raise WorkflowRepositoryError("workflow_not_found")
+        definition = parse_definition(bytes(snapshot[0]))
+        if (definition.template_id, definition.revision) != ("investigation-plan", 1):
+            return False
+        try:
+            validate_preset_definition(definition)
+        except CollaborationWorkbenchError as exc:
+            raise WorkflowRepositoryError("invalid_delivery_contract") from exc
+        return target.step_key in ("investigate", "plan")
+
+    def _collaboration_predecessors(self, connection: sqlite3.Connection, target: DeliveryTarget) -> None:
+        snapshot = self.repository._snapshots(connection, (target.workflow_id,))[0]
+        definition = parse_definition(snapshot.workflow.definition_snapshot)
+        try:
+            validate_preset_definition(definition)
+        except CollaborationWorkbenchError as exc:
+            raise WorkflowRepositoryError("invalid_delivery_contract") from exc
+        if (definition.template_id, definition.revision) != ("investigation-plan", 1):
+            raise WorkflowRepositoryError("invalid_delivery_contract")
+        if target.step_key == "investigate":
+            if len(snapshot.steps) != 2 or snapshot.steps[0].step_key != "investigate":
+                raise WorkflowRepositoryError("invalid_delivery_contract")
+            return
+        if target.step_key != "plan" or len(snapshot.steps) != 2:
+            raise WorkflowRepositoryError("invalid_delivery_contract")
+        source, current = snapshot.steps
+        if source.state != "succeeded" or source.subject_digest is None or "findings" not in source.output_keys:
+            raise WorkflowRepositoryError("delivery_predecessor_unavailable")
+        evidence = connection.execute("SELECT evidence_key FROM workflow_evidence WHERE owner_id=? AND workflow_id=? AND step_key='investigate' "
+            "AND generation=? AND is_current=1 AND validator_ref='findings@1' AND result='passed' AND subject_digest=? LIMIT 2",
+            (target.binding.owner_id, target.workflow_id, source.generation, source.subject_digest)).fetchall()
+        if len(evidence) != 1 or current.resolved_snapshot is None or not fixed_collaboration_step(
+                parse_resolved(current.resolved_snapshot), "investigation-plan", "plan"):
+            raise WorkflowRepositoryError("delivery_predecessor_unavailable")
+        reference = parse_resolved(current.resolved_snapshot).contract.input_refs[0].reference
+        expected = connection.execute("SELECT artifact_id,sha256,size FROM workflow_artifact_refs WHERE owner_id=? AND workspace_id=? "
+            "AND workflow_id=? AND step_key='investigate' AND generation=? AND output_key='output:findings' LIMIT 2",
+            (target.binding.owner_id, target.binding.workspace_id, target.workflow_id, source.generation)).fetchall()
+        if len(expected) != 1 or (reference.artifact_id, reference.sha256, reference.size) != tuple(expected[0]):
+            raise WorkflowRepositoryError("delivery_predecessor_unavailable")
+
+    def _completed_native_result(self, connection: sqlite3.Connection, target: DeliveryTarget,
+                                 step: sqlite3.Row, *, now: float, allow_historical: bool = False) -> str:
+        if target.run_lease is not None or target.task_lease is not None or target.binding.kind != "run" or not self._is_fixed_collaboration_target(connection, target):
+            raise WorkflowRepositoryError("invalid_delivery_lease")
+        if not allow_historical and (step["state"] not in ("running", "succeeded") or step["active_deadline"] is None
+                or now >= step["active_deadline"]):
+            raise WorkflowRepositoryError("delivery_execution_unavailable")
+        rows = connection.execute("SELECT r.owner_id,r.run_id,r.state,r.config_snapshot,r.result_text,r.cancel_requested,"
+            "r.trigger_message_id,r.conversation_id,d.token,d.payload_hash,d.stage,d.binding_run_id,s.resolved_snapshot,s.resolved_digest,"
+            "s.kind,s.is_current,f.cancel_requested AS workflow_cancel,meta.admission_mode,w.enabled AS workspace_enabled,"
+            "m.owner_id AS message_owner,m.conversation_id AS message_conversation,m.client_token,m.role,m.content "
+            "FROM workflow_dispatches d JOIN workflow_steps s USING(owner_id,workspace_id,workflow_id,step_key,generation) "
+            "JOIN workflow_runs f USING(owner_id,workspace_id,workflow_id) CROSS JOIN workflow_schema_meta meta "
+            "JOIN runs r ON r.owner_id=d.owner_id AND r.run_id=d.binding_run_id "
+            "JOIN messages m ON m.owner_id=r.owner_id AND m.message_id=r.trigger_message_id "
+            "JOIN conversations c ON c.owner_id=r.owner_id AND c.conversation_id=r.conversation_id "
+            "JOIN workspaces w ON w.owner_id=c.owner_id AND w.workspace_id=c.workspace_id "
+            "WHERE d.owner_id=? AND d.workspace_id=? AND d.workflow_id=? AND d.step_key=? AND d.generation=? AND meta.singleton=1 LIMIT 2",
+            _scope(target)).fetchall()
+        if len(rows) != 1:
+            raise WorkflowRepositoryError("binding_conflict")
+        row = rows[0]
+        try:
+            resolved = parse_resolved(bytes(row["resolved_snapshot"]))
+            config = decode_snapshot(row["config_snapshot"].encode())
+            marker = config.get("workflow_dispatch")
+            memory = saved_native_memory(connection, target.binding.token, resolved=resolved)
+        except (WorkflowValidationError, TypeError, ValueError) as exc:
+            raise WorkflowRepositoryError("invalid_native_memory_run") from exc
+        if (row["owner_id"], row["run_id"], row["state"], row["kind"], row["is_current"], row["resolved_digest"], row["token"], row["payload_hash"],
+                row["stage"], row["binding_run_id"], row["trigger_message_id"], row["conversation_id"], row["message_owner"],
+                row["message_conversation"], row["client_token"], row["role"], row["content"]) != (
+                target.binding.owner_id, target.binding.run_id, "succeeded", "native_run", row["is_current"] if allow_historical else 1,
+                resolved.digest, target.binding.token, target.binding.payload_hash, row["stage"], target.binding.run_id,
+                "wf-msg-" + target.binding.token, row["conversation_id"], target.binding.owner_id, row["conversation_id"],
+                target.binding.token, "user", resolved.snapshot.decode()):
+            raise WorkflowRepositoryError("binding_conflict")
+        if not allow_historical and (row["cancel_requested"] or row["workflow_cancel"] or row["admission_mode"] != "open"
+                or row["workspace_enabled"] != 1 or row["stage"] != "bound"):
+            raise WorkflowRepositoryError("delivery_execution_unavailable")
+        if allow_historical and row["stage"] not in ("bound", "unknown"):
+            raise WorkflowRepositoryError("binding_conflict")
+        if type(marker) is not dict or marker.get("token") != target.binding.token or marker.get("payload_hash") != target.binding.payload_hash:
+            raise WorkflowRepositoryError("binding_conflict")
+        if (config.get("owner_id"), config.get("workspace_id")) != (target.binding.owner_id, target.binding.workspace_id):
+            raise WorkflowRepositoryError("binding_conflict")
+        if memory is None or not memory.texts:
+            raise WorkflowRepositoryError("invalid_native_memory_run")
+        # The immutable preset's output limit bounds storage. The stricter
+        # handoff limit belongs to the validator, so oversized findings still
+        # produce failed evidence instead of an unclassified publication error.
+        if type(row["result_text"]) is not str or len(row["result_text"].encode("utf-8", errors="strict")) > 262144:
+            raise WorkflowRepositoryError("invalid_run_result")
+        return row["result_text"]
+
+    @staticmethod
     def _source(connection: sqlite3.Connection, target: DeliveryTarget) -> tuple[int | None, str | None, tuple[DeliveryOutput, ...], bytes]:
-        source = connection.execute("SELECT generation,subject_digest,contract_snapshot FROM workflow_steps "
+        WorkflowRepository._require_v1(connection, target.binding.owner_id, target.workflow_id)
+        source = connection.execute("SELECT generation,subject_digest,contract_snapshot,step_key FROM workflow_steps "
             "WHERE owner_id=? AND workspace_id=? AND workflow_id=? AND position=0 AND is_current=1", _scope(target)[:3]).fetchone()
         if source is None:
             raise WorkflowRepositoryError("source_unavailable")
@@ -374,9 +598,9 @@ class WorkflowDeliveryRepository:
         value = decode_snapshot(contract.snapshot)
         semantics = canonical_json({"input_refs": value["input_refs"], "context_refs": value["context_refs"]})
         rows = connection.execute("SELECT output_key,artifact_id,sha256,size FROM workflow_artifact_refs "
-            "WHERE owner_id=? AND workspace_id=? AND workflow_id=? AND step_key='develop' AND generation=? "
-            "AND output_key IN ('output:source','output:source_bundle') ORDER BY output_key LIMIT 2",
-            (*_scope(target)[:3], source["generation"])).fetchall()
+            "WHERE owner_id=? AND workspace_id=? AND workflow_id=? AND step_key=? AND generation=? "
+            "AND output_key LIKE 'output:%' ORDER BY output_key LIMIT 16",
+            (*_scope(target)[:3], source["step_key"], source["generation"])).fetchall()
         outputs = tuple(DeliveryOutput(item["output_key"][7:], "code_revision" if item["output_key"] == "output:source" else "artifact",
             ArtifactReference(item["artifact_id"], item["sha256"], item["size"])) for item in rows)
         return source["generation"], source["subject_digest"], outputs, semantics
@@ -390,6 +614,10 @@ class WorkflowDeliveryRepository:
                 raise WorkflowRepositoryError("invalid_resolved_digest")
             reports: tuple[ArtifactReference, ...] = ()
             if target.run_lease is not None and target.step_key == "test":
+                definition = parse_definition(self.repository._snapshots(connection, (target.workflow_id,))[0].workflow.definition_snapshot)
+                if (definition.template_id, definition.revision) == ("implementation-test", 1):
+                    return DeliveryContext(parse_contract(bytes(row["contract_snapshot"])), resolved, generation, subject, outputs,
+                        semantics, row["active_deadline"], ())
                 evidence = connection.execute("SELECT e.report_artifact_id,e.report_hash,e.report_size FROM workflow_evidence e "
                     "JOIN workflow_steps s USING(owner_id,workspace_id,workflow_id,step_key,generation) "
                     "WHERE e.owner_id=? AND e.workflow_id=? AND e.step_key='review' AND e.is_current=1 AND s.is_current=1 "
@@ -400,10 +628,14 @@ class WorkflowDeliveryRepository:
                 reports = tuple(ArtifactReference(item["report_artifact_id"], item["report_hash"], item["report_size"]) for item in evidence)
             return DeliveryContext(parse_contract(bytes(row["contract_snapshot"])), resolved, generation, subject, outputs, semantics, row["active_deadline"], reports)
 
-    def commit(self, target: DeliveryTarget, operation: str, request_digest: str, record: DeliveryRecord, *, now: float) -> DeliveryReceipt:
+    def commit(self, target: DeliveryTarget, operation: str, request_digest: str, record: DeliveryRecord, *, now: float,
+               expected_native_result_sha256: str | None = None) -> DeliveryReceipt:
         lease = target.task_lease
         if lease is None:
-            return self._commit(target, operation, request_digest, record, now=now)
+            return self._commit(target, operation, request_digest, record, now=now,
+                expected_native_result_sha256=expected_native_result_sha256)
+        if expected_native_result_sha256 is not None:
+            raise WorkflowRepositoryError("invalid_delivery_contract")
         if self.task_repository is None:
             raise WorkflowRepositoryError("invalid_delivery_lease")
         with self.task_repository.source_fence(lease.machine, lease.attempt_id, lease.nonce, now=now) as task_fence:
@@ -414,9 +646,11 @@ class WorkflowDeliveryRepository:
                 self._task_source_receipt(target, receipt, task_fence["_connection"], now=now)
             return receipt
 
-    def _commit(self, target: DeliveryTarget, operation: str, request_digest: str, record: DeliveryRecord, *, now: float) -> DeliveryReceipt:
+    def _commit(self, target: DeliveryTarget, operation: str, request_digest: str, record: DeliveryRecord, *, now: float,
+                expected_native_result_sha256: str | None = None) -> DeliveryReceipt:
         now = _time(now)
         with self.repository.transaction() as connection:
+            self.repository._require_v1(connection, target.binding.owner_id, target.workflow_id)
             prior = self._previous(connection, target, operation, request_digest)
             if prior is not None:
                 return prior
@@ -428,6 +662,22 @@ class WorkflowDeliveryRepository:
                     raise WorkflowRepositoryError("executor_identity_mismatch")
             if row["subject_digest"] not in (None, record.subject_digest):
                 raise WorkflowRepositoryError("subject_conflict")
+            if self._is_fixed_collaboration_target(connection, target):
+                validator = ("findings" if target.step_key == "investigate" else "plan") + "@1"
+                if (operation != "collaboration_output" or record.evidence is None or record.evidence.validator_ref != validator
+                        or record.evidence.source != "collaboration:" + canonical_digest({"run_id": target.binding.run_id, "validator": validator})
+                        or tuple(item.output_key for item in record.outputs) != (("findings",) if target.step_key == "investigate" else ("plan",))):
+                    raise WorkflowRepositoryError("invalid_delivery_contract")
+                current_result = self._completed_native_result(connection, target, row, now=now).encode("utf-8", errors="strict")
+                if (expected_native_result_sha256 is None
+                        or hashlib.sha256(current_result).hexdigest() != expected_native_result_sha256
+                        or record.outputs[0].artifact.sha256 != expected_native_result_sha256
+                        or record.outputs[0].artifact.size != len(current_result)):
+                    raise WorkflowRepositoryError("run_result_changed")
+                if target.step_key == "investigate" and record.source_generation is not None:
+                    raise WorkflowRepositoryError("subject_conflict")
+            elif expected_native_result_sha256 is not None:
+                raise WorkflowRepositoryError("invalid_delivery_contract")
             if record.source_generation is not None:
                 source_generation, source_subject, _, _ = self._source(connection, target)
                 if (source_generation, source_subject) != (record.source_generation, record.subject_digest):
@@ -463,6 +713,7 @@ class WorkflowDeliveryRepository:
 
     @staticmethod
     def _evidence(connection: sqlite3.Connection, target: DeliveryTarget, record: DeliveryRecord, contract: WorkContract, now: float) -> str | None:
+        WorkflowRepository._require_v1(connection, target.binding.owner_id, target.workflow_id)
         evidence = record.evidence
         if evidence is None:
             return None

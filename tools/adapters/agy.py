@@ -17,17 +17,20 @@ class AgyAdapter(BaseAdapter):
     # must not override that choice, including on the original default profile.
     env_keys = ('GEMINI_HOME',)
 
-    def bind_account(self, root, identifier, owner_digest):
+    def bind_account(self, root, identifier, owner_digest, *, generation=None, expected_revision=None):
         from fleet_core.provider_accounts import account_id
         try:
             identifier = account_id(identifier)
             root = Path(root)
             if (not root.is_absolute() or not isinstance(owner_digest, str)
-                    or re.fullmatch('[a-f0-9]{64}', owner_digest) is None):
+                    or re.fullmatch('[a-f0-9]{64}', owner_digest) is None
+                    or generation is not None and (type(generation) is not int or generation < 1)
+                    or expected_revision is not None and (type(expected_revision) is not int
+                        or not 1 <= expected_revision <= 2**53 - 1)):
                 raise ValueError('invalid_provider_account')
         except (ValueError, TypeError):
             raise UnsafeInstruction('invalid_provider_account') from None
-        self._account_binding = (str(root.resolve()), identifier, owner_digest)
+        self._account_binding = (str(root.resolve()), identifier, owner_digest, generation, expected_revision)
         return self
 
     def child_env(self):
@@ -78,5 +81,9 @@ class AgyAdapter(BaseAdapter):
         if account:
             config.extend(['--account-root', account[0], '--account-id', account[1],
                            '--account-owner', account[2]])
+            if account[3] is not None:
+                config.extend(['--account-generation', str(account[3])])
+            if account[4] is not None:
+                config.extend(['--account-revision', str(account[4])])
         return [sys.executable, str(worker), '--vendor-command', json.dumps(command, ensure_ascii=False),
                 *config, '--instruction=' + str(instruction)]

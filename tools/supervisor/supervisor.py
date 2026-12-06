@@ -112,6 +112,8 @@ CONTROL_ACTIONS = frozenset({
     "configure_model",
     "answer_native_request",
     "manage_provider_account",
+    "steer_native_turn",
+    "interrupt_native_turn",
 })
 
 # Bounded outcome codes for every control action.  Every persisted
@@ -192,6 +194,19 @@ class Supervisor(HandlesMixin, NativeResumeMixin, NativeRequestMixin):
         # never serialized.  Durable ownership still uses the normal manifest
         # and owner record below.
         self._interactive_terminals: dict[str, Any] = {}
+        self._runtime_input_owners: dict[str, Any] = {}
+
+    def claim_runtime_input(self, cfg, registry, binding, *, enabled=False,
+                            binding_verifier=None, release_verifier=None):
+        """Explicit private worker seam; construction enables no live actions."""
+        from tools.supervisor.runtime_input import claim_runtime_input
+        return claim_runtime_input(self, cfg, registry, binding, enabled=enabled,
+            binding_verifier=binding_verifier, release_verifier=release_verifier)
+
+    def register_runtime_input_owner(self, worker, *, enabled=False):
+        """Register only an already-proven owner; never launch or rediscover it."""
+        from tools.supervisor.runtime_input_control import RuntimeInputOwner
+        return RuntimeInputOwner.register(self, worker, enabled=enabled)
 
     # ---- launch ----------------------------------------------------------- #
 

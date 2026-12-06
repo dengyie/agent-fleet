@@ -11,22 +11,28 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from test_external_agent_outputs import output_setup, source_setup
+from test_external_agent_workflow import held
+from test_workflow_repository import OWNER, WORKSPACE
 
-from hub.application.workflow_dispatch import WorkflowDispatchError, WorkflowDispatchService
+from hub.application.workflow_dispatch import (
+    WorkflowDispatchError,
+    WorkflowDispatchService,
+)
 from hub.application.workflow_external_execution import ExternalStepExecutor
+from hub.composition.workflows import assert_workflow_visibility
 from hub.domain.workflow_contract import parse_definition
 from hub.domain.workflow_control import WorkflowControlRequest
 from hub.domain.workflow_execution import ExecutionObservation
 from hub.domain.workflow_identity import canonical_json
 from hub.infrastructure.platform_backup import BackupError, PlatformBackupService
-from hub.composition.workflows import assert_workflow_visibility
 from hub.infrastructure.workflow_control_repository import WorkflowControlRepository
 from hub.infrastructure.workflow_external_repository import ExternalWorkflowRepository
-from hub.infrastructure.workflow_repository import WorkflowRepository, WorkflowRepositoryError
+from hub.infrastructure.workflow_repository import (
+    WorkflowRepository,
+    WorkflowRepositoryError,
+)
 from hub.infrastructure.workflow_schema import READER_VERSION, inspect_schema
-from test_external_agent_outputs import output_setup, source_setup
-from test_external_agent_workflow import held
-from test_workflow_repository import OWNER, WORKSPACE
 
 
 def saved_state(repository: WorkflowRepository) -> tuple[Any, ...]:
@@ -262,10 +268,10 @@ def _crash_output_commit(db: str, claim: Any, observation: ExecutionObservation,
         ExternalWorkflowRepository.commit_outputs = staticmethod(crash)
     elif window == "after_observation":
         original_event = repository._event
-        def event(connection: Any, owner: str, workflow: str, kind: str, payload: Any, now: float) -> None:
+        def event(connection: Any, owner: str, workflow: str, kind: str, payload: Any, now: float, **kwargs: Any) -> None:
             if kind == "step.observed":
                 os._exit(88)
-            original_event(connection, owner, workflow, kind, payload, now)
+            original_event(connection, owner, workflow, kind, payload, now, **kwargs)
         repository._event = event
     elif window == "before_commit":
         def project(*args: Any, **kwargs: Any) -> None:
@@ -410,13 +416,14 @@ def test_two_process_identical_output_commits_keep_one_revision_event_and_refere
 
 
 def _crash_readonly_export(db: str, artifact_root: str, binding: Any, exported: Any, window: str) -> None:
+    from test_muse_browser_bridge import Transport
+
+    from connectors.external_agents.muse import MuseExternalAgentAdapter
     from hub.application.workflow_external_outputs import WorkflowExternalOutputs
     from hub.domain.external_agent import ExternalAgentStatus
     from hub.domain.workflow_external import parse_external_target
-    from tools.browser_bridge.muse import MuseBridge
     from hub.platform.artifacts import ArtifactStore
-    from connectors.external_agents.muse import MuseExternalAgentAdapter
-    from test_muse_browser_bridge import Transport
+    from tools.browser_bridge.muse import MuseBridge
 
     repository = WorkflowRepository(Path(db))
     with repository.transaction(write=False) as connection:

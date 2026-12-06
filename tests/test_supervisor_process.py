@@ -349,7 +349,7 @@ class SupervisorTests(unittest.TestCase):
             {"pause_session", "resume_session", "terminate_session",
              "quarantine_session", "cancel_attempt", "adopt", "detach",
              "append_user_turn", "apply_local_profile", "configure_model", "answer_native_request",
-             "manage_provider_account"},
+             "manage_provider_account", "steer_native_turn", "interrupt_native_turn"},
         )
 
     def test_append_user_turn_never_spawns_sibling(self):

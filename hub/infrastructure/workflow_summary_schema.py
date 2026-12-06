@@ -53,10 +53,12 @@ GENERATION_STATEMENTS = (
 )
 
 
-def inspect_summary_schema(connection: sqlite3.Connection) -> bool:
+def inspect_summary_schema(connection: sqlite3.Connection, *, _catalog=None) -> bool:
     from .workflow_schema import WorkflowSchemaError
+    from .workflow_schema_catalog import read_schema_catalog
 
-    tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'workflow_summary_*'")}
+    catalog = _catalog if _catalog is not None else read_schema_catalog(connection)
+    tables = catalog.table_names('workflow_summary_*')
     if not tables:
         return False
     columns_by_table = {**TABLE_COLUMNS, **GENERATION_TABLE_COLUMNS} if tables & GENERATION_TABLE_COLUMNS.keys() else TABLE_COLUMNS
@@ -70,7 +72,7 @@ def inspect_summary_schema(connection: sqlite3.Connection) -> bool:
     if (len(rows) != 1 or any(type(value) is not int for value in rows[0])
             or tuple(rows[0]) != ((1, 2, 2) if generated else (1, 1, 1))):
         raise WorkflowSchemaError("unsupported_summary_schema")
-    if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_schema_meta'").fetchone() is None:
+    if not catalog.has_table('workflow_schema_meta'):
         raise WorkflowSchemaError("incomplete_workflow_schema")
     row = connection.execute("SELECT minimum_reader_version FROM workflow_schema_meta WHERE singleton=1").fetchone()
     if row is None or type(row[0]) is not int or row[0] < (16 if generated else 11):

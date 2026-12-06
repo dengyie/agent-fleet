@@ -15,6 +15,11 @@ def configure_app(app, config, platform, sessions, control):
     app.config["TASK_DB"] = str(config.task_db)
     app.config["PLATFORM_ENABLED"] = bool(config.platform_enabled)
     app.config["PLATFORM_WORKFLOWS_ENABLED"] = bool(config.platform_workflows_enabled)
+    app.config["PLATFORM_WORKFLOW_FIXED_TEST_QUALIFICATION_ENABLED"] = config.platform_workflow_fixed_test_qualification_enabled
+    app.config["PLATFORM_COLLABORATION_ENABLED"] = config.platform_collaboration_enabled
+    for _name in ("REPORTING", "MIGRATION", "ROUTING", "EXPLAIN"):
+        app.config[f"PLATFORM_ENGINE_HEALTH_{_name}_ENABLED"] = bool(
+            getattr(config, f"platform_engine_health_{_name.lower()}_enabled", False))
     app.config["PLATFORM_WORKFLOW_DISPATCH_ENABLED"] = bool(config.platform_workflow_dispatch_enabled)
     app.config["PLATFORM_CAPABILITY_ROUTING_ENABLED"] = bool(config.platform_capability_routing_enabled)
     app.config["PLATFORM_EXTERNAL_AGENTS_ENABLED"] = bool(config.platform_external_agents_enabled)
@@ -70,6 +75,27 @@ def configure_app(app, config, platform, sessions, control):
     app.config["TASKS_ENABLED"] = bool(config.tasks_enabled)
     app.config["SERVE_FRONTEND"] = bool(config.serve_frontend)
     app.config["FRONTEND_DIR"] = str(config.frontend_dir)
+    app.config["WORKBENCH_ENABLED"] = False  # Set only after the gated service is wired.
+    app.config["WORKBENCH_MIGRATIONS_ENABLED"] = bool(config.workbench_migrations_enabled)
+    app.config['WORKBENCH_PROFILES_ENABLED'] = False  # enabled only after compatible store assembly
+    app.config['WORKBENCH_PROFILE_MIGRATIONS_ENABLED'] = config.workbench_profile_migrations_enabled
+    app.config['WORKBENCH_INBOX_ENABLED'] = False
+    app.config['WORKBENCH_INBOX_MIGRATIONS_ENABLED'] = config.workbench_inbox_migrations_enabled
+    app.config['WORKBENCH_NOTIFICATIONS_ENABLED'] = False
+    app.config['WORKBENCH_NOTIFICATIONS_MIGRATIONS_ENABLED'] = config.workbench_notifications_migrations_enabled
+    app.config['WORKBENCH_NOTIFICATIONS_DISPATCH_ENABLED'] = False
+    app.config['WORKBENCH_MUSE_ENABLED'] = False
+    app.config['WORKBENCH_MUSE_MIGRATIONS_ENABLED'] = config.workbench_muse_migrations_enabled
+    app.config['NATIVE_INPUT_ENABLED'] = False  # Effective only after verified assembly.
+    app.config['NATIVE_INPUT_MIGRATIONS_ENABLED'] = config.native_input_migrations_enabled
+    app.config['CODEX_APP_SERVER_INPUT_ENABLED'] = config.codex_app_server_input_enabled
+    app.config['CLAUDE_STREAM_INPUT_ENABLED'] = config.claude_stream_input_enabled
+    app.config['PI_RPC_INPUT_ENABLED'] = config.pi_rpc_input_enabled
+    app.config['AGY_ACP_INPUT_ENABLED'] = config.agy_acp_input_enabled
+    app.config["PROMPT_QUEUE_ENABLED"] = bool(config.prompt_queue_enabled)
+    app.config['RESULT_REVIEW_ENABLED'] = False
+    app.config['RESULT_REVIEW_MIGRATIONS_ENABLED'] = config.result_review_migrations_enabled
+    app.config["PROMPT_QUEUE_DISPATCH_ENABLED"] = bool(config.prompt_queue_dispatch_enabled)
     app.config["SUPERVISOR_ENABLED"] = bool(config.supervisor_enabled)
     app.config["SUPERVISOR_TTL_S"] = float(config.supervisor_ttl_s or 3600.0)
     app.config["APPEND_USER_TURN_ENABLED"] = bool(
