@@ -148,7 +148,7 @@ jobs:
           fi
           chmod -R u+rwX,go-rwx "$portable_prefix"
           PYTHONHOME="$portable_prefix" PYTHONPATH="$GITHUB_WORKSPACE" \
-            "$portable_python" -c 'import os, pathlib, sys; prefix=pathlib.Path(sys.prefix).resolve(); base=pathlib.Path(sys.base_prefix).resolve(); assert prefix == base and str(prefix).startswith(os.environ["PYTHONHOME"] + os.sep); print(f"portable-python={sys.executable} prefix={prefix} base_prefix={base}")'
+            "$portable_python" -c 'import os, pathlib, sys; prefix=pathlib.Path(sys.prefix).resolve(); base=pathlib.Path(sys.base_prefix).resolve(); assert prefix == base == pathlib.Path(os.environ["PYTHONHOME"]).resolve(); assert pathlib.Path(sys.executable).resolve().is_relative_to(prefix); print(f"portable-python={sys.executable} prefix={prefix} base_prefix={base}")'
           PYTHONHOME="$portable_prefix" PYTHONPATH="$GITHUB_WORKSPACE" \
             "$portable_python" -m pip --version
           {
