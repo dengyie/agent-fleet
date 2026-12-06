@@ -124,17 +124,52 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y bubblewrap libseccomp2
+      - name: Prepare private portable Python runtime
+        run: |
+          set -euo pipefail
+          source_prefix="$(python -c 'import sys; print(sys.prefix)')"
+          portable_prefix="$RUNNER_TEMP/fleet-python"
+          portable_python="$portable_prefix/bin/python3"
+          # setup-python lives below /opt/hostedtoolcache.  The retained
+          # controller rejects that broad prefix, so copy the complete
+          # interpreter prefix into the owner-only runner temp tree.  -L
+          # removes setup-python's internal symlink aliases; the controller
+          # will inventory the resulting regular files and exact dependencies.
+          if [ ! -d "$source_prefix" ] || [ -e "$portable_prefix" ]; then
+            echo "invalid portable runtime source or reused destination" >&2
+            exit 1
+          fi
+          mkdir -m 700 "$portable_prefix"
+          cp -aL "$source_prefix"/. "$portable_prefix"/
+          test -x "$portable_python"
+          if find "$portable_prefix" -type l -print -quit | grep -q .; then
+            echo "portable runtime still contains a symlink" >&2
+            exit 1
+          fi
+          chmod -R u+rwX,go-rwx "$portable_prefix"
+          PYTHONHOME="$portable_prefix" PYTHONPATH="$GITHUB_WORKSPACE" \
+            "$portable_python" -c 'import os, pathlib, sys; prefix=pathlib.Path(sys.prefix).resolve(); base=pathlib.Path(sys.base_prefix).resolve(); assert prefix == base and str(prefix).startswith(os.environ["PYTHONHOME"] + os.sep); print(f"portable-python={sys.executable} prefix={prefix} base_prefix={base}")'
+          PYTHONHOME="$portable_prefix" PYTHONPATH="$GITHUB_WORKSPACE" \
+            "$portable_python" -m pip --version
+          {
+            echo "FLEET_LINUX_PYTHON=$portable_python"
+            echo "FLEET_LINUX_PYTHONHOME=$portable_prefix"
+            echo "FLEET_LINUX_PYTHONPATH=$GITHUB_WORKSPACE"
+          } >> "$GITHUB_ENV"
       - name: Run delegated retained Linux qualification
-        env:
-          PYTHONPATH: .
         run: |
           set +e
-          python_bin="$(python -c 'import sys; print(sys.executable)')"
+          python_bin="$FLEET_LINUX_PYTHON"
+          python_home="$FLEET_LINUX_PYTHONHOME"
+          python_path="$FLEET_LINUX_PYTHONPATH"
+          PYTHONHOME="$python_home" PYTHONPATH="$python_path" \
+            "$python_bin" -c 'import pathlib, sys; assert pathlib.Path(sys.prefix).resolve() == pathlib.Path(sys.base_prefix).resolve(); print(sys.executable, sys.prefix, sys.base_prefix)'
           sudo systemd-run --wait --pipe --collect \
             --unit="agent-fleet-linux-live-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             --property=Delegate=yes --property=Type=exec \
             --working-directory="$GITHUB_WORKSPACE" \
-            --setenv=PYTHONPATH=. \
+            --setenv=PYTHONHOME="$python_home" \
+            --setenv=PYTHONPATH="$python_path" \
             --setenv=PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
             "$python_bin" tools/testing/linux_live_acceptance.py run \
               --evidence "$RUNNER_TEMP/fleet-linux-live" \
