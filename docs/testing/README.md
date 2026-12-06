@@ -3,7 +3,8 @@
 ## Transcript 数据库深度审查与性能回归
 
 契约：[索引与保留](../native-session-api.md#indexed-transcript-initialization-and-retention)；
-[审查计划与测量](../superpowers/plans/2026-12-05-transcript-database-review.md)。
+[审查计划与测量](../superpowers/plans/2026-12-05-transcript-database-review.md)；
+[生产验收与后端交接](../superpowers/plans/2026-12-05-transcript-production-rollout.md#2026-12-07-backend-handoff)。
 
 ```sh
 python3 -m pytest -q tests/test_transcript_database_performance.py tests/test_transcript_repository.py \

@@ -26,12 +26,55 @@ full snapshot preparation, receiver configuration and production acceptance.
   and a measured finite job budget; validate atomically and preserve old root config.
 - [x] Run fresh related tests, diff/encoding/architecture checks and all three CI
   jobs. Rebase latest public main, publish exact public ancestry, merge via GitHub.
-- [ ] Follow main CI through packaging/deployment. Verify same-run backend/frontend
+- [x] Follow main CI through packaging/deployment. Verify same-run backend/frontend
   files, runtime SHA, database indexes/versions, HTTP auth and representative session
   tail/before/after reads. Check disk/WAL and service health after maintenance.
-- [ ] Update API/testing/operations records and report actual deployment status.
+- [x] Update API/testing/operations records and report actual deployment status.
 
 ## Verified evidence and remaining gates
+
+### 2026-12-07 backend handoff
+
+- Backend storage/cache work is already merged in PR188; deployment budget and
+  capacity protections are merged in PR192/193; guardian cold-start recovery is
+  merged in PR194. PR191 includes the native AGY CLI and background history sync.
+  The verified deployed baseline is
+  `e3a31313d0be4338f836f7f82f315aada8e80127`, CI run `47678578460`.
+- The same-run production receipt reports `deployed/succeeded`, with no pending
+  transaction or maintenance marker. Its complete eight-database snapshot and
+  integrity/FK checks passed before cutover. Subsequent read-only acceptance
+  matched 1,517 backend files and 117 public resources, checked seven smaller
+  databases, and preserved 50 transcript event body hashes and Hub cursors.
+  Directory paging, four Agent families' tail/before/after reads and revoked
+  operator authentication were checked. This does not claim another full live
+  transcript integrity scan or a physical database compaction.
+- Local cleanup removed four independently recoverable SQLite copies, one
+  interrupted gzip file and two temporary archive credential files, one exact
+  target at a time after ownership and open-handle checks. The removed files
+  total 63,527,456,902 logical bytes (59.16 GiB). The project cache decreased from
+  about 64 GiB to 4.8 GiB; filesystem available space increased from about
+  173 GiB to 216 GiB. Logical file sizes and filesystem space deltas differ;
+  neither is a measurement of production disk savings.
+- The 995-chunk and 1,254-chunk MangoDrive archives and their manifests remain.
+  Their source SHA-256, full readback and independent SQLite integrity/FK
+  reports were checked before removing local copies. The older compressed SQL
+  recovery source, test receipts, private projection evidence and production
+  rollback anchors remain. Cleanup did not delete live session data or compact
+  a serving database.
+- This backend worktree was rebased onto the public `main` baseline. Its two
+  guardian commits were already represented by PR194; the newer upstream
+  migration guide retained its sanitized path description. No runtime changes
+  remain to publish from this worktree.
+- Other work remains separate: PR195 owns the Tarobird/workbench release and is
+  still under CI repair in another active chat; it is not a verified deployed
+  release. Older open PRs and other worktrees' uncommitted edits must be compared
+  against current `main` before any later integration. Do not merge them solely
+  because their local commit IDs differ from squash-merged public commits.
+- Detailed local acceptance evidence remains in the existing verification
+  cache under `agy-native-release-47678578460`,
+  `deploy-storage-recovery-20261206`, `transcript-thin-cache-20261205` and
+  `native-history-review-20261128`. These private evidence files and archive
+  credentials are not repository deliverables.
 
 ### 2026-12-05 production preparation
 
