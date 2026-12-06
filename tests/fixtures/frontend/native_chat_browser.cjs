@@ -466,12 +466,27 @@ const [origin, scenario, sid, taskId] = process.argv.slice(2);
             await retained.waitFor();
           } else if (scenario === 'agf-history-recovery') {
             const older = page.getByRole('button',{name:'加载更早记录',exact:true});
-            await older.waitFor(); metadataFailing = true;
+            await older.waitFor();
+            // Let initial directory/focus wakeups finish before injecting the
+            // history outage; their onError handler cancels queued history work.
+            await page.waitForLoadState('networkidle');
+            metadataFailing = true;
+            const isHistoryResponse = response => {
+              const url = new URL(response.url());
+              return url.pathname.endsWith('/sessions/' + sid + '/events') && url.searchParams.has('before_cursor');
+            };
+            // A concurrent live read can report its error before the queued
+            // historical read completes. Keep the outage until that page arrives.
+            const failedHistory = page.waitForResponse(isHistoryResponse);
             await older.click();
+            await (await failedHistory).finished();
             await page.locator('.native-chat-notice .err').waitFor();
             assert.equal(await older.isVisible(),true,'unverified filtered history cannot exhaust the terminal history');
+            const recoveredHistory = page.waitForResponse(isHistoryResponse);
             metadataFailing = false; await older.click();
+            await (await recoveredHistory).finished();
             await page.locator('.native-terminal-record').filter({hasText:'HISTORY_RECORD_020'}).waitFor();
+            assert.equal(historyCursors.length,2,'both failed and recovered history pages must be observed');
             assert.equal(historyCursors[0],historyCursors[1],'history recovery must reread the original trusted boundary');
             await older.click();
             await page.locator('.native-terminal-record').filter({hasText:'HISTORY_RECORD_000'}).waitFor();

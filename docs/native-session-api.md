@@ -429,6 +429,15 @@ normal ingestion/replay; no full-history migration scan is performed. Per-family
 source details, enum/provenance meanings, corruption handling and protocol upgrade
 criteria are specified by [Agent observation contract](agent-observability.md).
 
+## Policy-signal diagnostics
+
+`GET /api/sessions/<id>/policy-signals` returns the latest **1,000** signals
+in chronological order (`emitted_at`, insertion order for ties). Its response
+keeps `signals` and declares `"scope":"latest","limit":1000`; this is a
+bounded diagnostic window, not the complete policy-signal history. No stored
+signals are deleted by this read bound. The route uses the operator identity
+described above.
+
 ## Event history
 
 `POST /api/session-events` and `POST /api/runner-session-events` retain the

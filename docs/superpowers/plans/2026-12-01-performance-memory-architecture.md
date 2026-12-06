@@ -218,3 +218,83 @@ to select the already-running retention policy.
   Diff, UTF-8 without BOM, and focused test lint checks passed.
 - [x] Apply only this follow-up onto the latest main (`51bbda5`) before
   publishing; no release-gate implementation commits are replayed.
+
+## Deferred diagnostic window completion (PR #175, 2026-12-02)
+
+**Goal:** Finish the previously staged read bounds as a minimal candidate based
+on current main, retaining the full-snapshot release prerequisite.
+
+**Files:** `hub/infrastructure/transcript_repository.py` owns bounded SQL reads;
+`hub/domain/session_ports.py` declares the optional repository limit;
+`hub/application/session_service.py` publishes the window metadata.
+`tests/test_transcript_repository.py`, `tests/test_application_boundaries.py`,
+`tests/test_session_query_api.py`, and `tests/test_performance_bounds.py` cover
+the implementation and public contract. `docs/native-session-api.md` and
+`docs/testing/README.md` document the behavior and test entry points.
+
+**Interfaces:** `read_audit(*, limit=1000)` and
+`read_policy_signals(session_id, *, limit=1000)` accept strict integers 1–1000.
+They select the newest limited rows in SQL and return the selected window in
+ascending audit ID or `(emitted_at, insertion order)` respectively. Public
+policy responses preserve `signals` and add `scope="latest", limit=1000`.
+There are no schema, retention, ordinary-message, native-control, frontend,
+AGY login, or deployment implementation changes.
+
+- [x] Reconcile PR ancestry against main `b532003`: the sole unique change was
+  `f721bc4`; replay only that commit, preserving all later main fixes.
+- [x] Prove three regressions against main's reader: no keyword limit, 1,005
+  audit rows rather than 1,000, and 1,010 policy rows rather than 1,000. Restore
+  the candidate and rerun successfully.
+- [x] Assert latest windows using real 30,000-row SQLite histories under a
+  50,000 VM-instruction budget; confirm reads preserve all stored rows,
+  `quick_check=ok`, and no foreign-key failures. Reject invalid limits before
+  any connection; lock the public response metadata through Flask.
+- [ ] Pass exact-head Linux, Windows, and macOS CI after updating draft #175
+  to current main and confirming its diff excludes the already-merged work.
+- [ ] Prove that existing storage can hold the complete transcript snapshot,
+  isolated restore drill, WAL growth, and the existing rollback set. The user
+  rejected additional disks and cloud cost; cold archives use existing
+  MangoDrive. Do not delete business data or retained rollbacks.
+- [ ] Create a complete consistent SQLite backup, verify integrity/FKs/hash,
+  restore into an isolated location, and confirm old/current readers can read
+  that copy without changing online data. Record timing against receiver's
+  existing 600-second transaction budget before permitting deployment.
+- [ ] Move transcript from the host receiver's compatibility list to its full
+  snapshot list using the existing SOP; preserve and verify the installed
+  receiver source. Merge only after snapshot and recovery gates are satisfied,
+  then follow the existing main CI/package/deploy path and read-only acceptance.
+
+The production read-only preflight at `2026-12-02T12:11:52Z` found one 60-GiB
+root volume, filesystem available bytes `14564528128`, and transcript file bytes
+`19314077696`. SQLite reports 4,715,351 pages of 4,096 bytes, including 312,191
+reusable pages; free pages are already part of the database and are not space
+for a separate backup. The receiver's full-snapshot list has seven databases;
+transcript remains its sole compatibility database. There is no pending
+deployment and last success remains `b532003` / run `46867327579`.
+
+The earlier paid 80-GB Lightsail disk proposal is superseded by the user's
+existing-storage constraint. No new resource or cloud cost is authorized.
+Maintenance archived 32 immutable items to existing MangoDrive with complete
+remote readback and retained the current and two prior rollback anchors locally.
+At its acceptance point, available space was 21,127,561,216 bytes. A subsequent
+normal release consumed part of that headroom; the fresh 2026-12-03 preflight
+found 20,001,746,944 available bytes and the same 19,314,077,696-byte transcript.
+These measurements do not establish room for the transcript snapshot, the
+seven other snapshots, an isolated restore, and growth. Cloud archives are cold
+recovery objects, not live SQLite destinations. Keep the unchanged receiver's
+600-second transaction budget and full-snapshot requirement for this candidate.
+
+## Diagnostic candidate verification refresh (2026-12-03)
+
+- Rebase the candidate onto main `83e2c02`; preserve the existing three-file
+  application/domain/repository implementation and all newer main changes.
+- The previous automatic PR run `46887376205` had one browser history-recovery
+  failure; separate exact-head dispatch `46887419988` passed. Keep both outcomes
+  in the evidence. The recovery fixture must observe the actual failed and
+  recovered `before_cursor` responses before comparing their cursors; an error
+  notice from a concurrent live read is not that historical response boundary.
+- Re-run diagnostic SQL budgets, strict limits, public DTOs, authentication,
+  database failures, and adjacent session/control/retention tests. No frontend
+  product, schema, deletion, Agent/OAuth/model, or receiver change is included.
+- Keep PR175 draft until fresh CI and the full production capacity/recovery
+  prerequisites pass. Rebase again if main advances before any eventual merge.
