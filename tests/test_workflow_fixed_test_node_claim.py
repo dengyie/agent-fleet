@@ -866,7 +866,8 @@ def test_two_process_bootstrap_shares_one_identity_and_anchor(tmp_path):
     assert len(list(tmp_path.glob(".journal-identity-*.json"))) == 1
 
 
-@pytest.mark.parametrize("error_code", [sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED])
+# SQLite result-code names were added to Python's sqlite3 module in 3.11.
+@pytest.mark.parametrize("error_code", [5, 6], ids=["busy", "locked"])
 def test_wal_bootstrap_retries_only_busy_or_locked(monkeypatch, error_code):
     statements, sleeps = [], []
 
@@ -884,7 +885,42 @@ def test_wal_bootstrap_retries_only_busy_or_locked(monkeypatch, error_code):
     assert sleeps == [0.01, 0.02]
 
 
-@pytest.mark.parametrize("error_code,attempts", [(sqlite3.SQLITE_BUSY, 6), (sqlite3.SQLITE_IOERR, 1)])
+@pytest.mark.parametrize("message", [
+    "database is locked", "database table is locked", "database schema is locked",
+])
+def test_wal_bootstrap_retries_python310_lock_messages(monkeypatch, message):
+    statements, sleeps = [], []
+
+    class Connection:
+        def execute(self, statement):
+            statements.append(statement)
+            if len(statements) == 1:
+                raise sqlite3.OperationalError(message)
+
+    monkeypatch.setattr("tools.platform.journal.time.sleep", sleeps.append)
+    _enable_wal(Connection())
+    assert statements == ["PRAGMA journal_mode=WAL"] * 2
+    assert sleeps == [0.01]
+
+
+def test_wal_bootstrap_does_not_retry_unknown_python310_operational_error(monkeypatch):
+    error = sqlite3.OperationalError("database busy-ish")
+    statements, sleeps = [], []
+
+    class Connection:
+        def execute(self, statement):
+            statements.append(statement)
+            raise error
+
+    monkeypatch.setattr("tools.platform.journal.time.sleep", sleeps.append)
+    with pytest.raises(sqlite3.OperationalError) as caught:
+        _enable_wal(Connection())
+    assert caught.value is error
+    assert statements == ["PRAGMA journal_mode=WAL"]
+    assert sleeps == []
+
+
+@pytest.mark.parametrize("error_code,attempts", [(5, 6), (10, 1)], ids=["busy", "ioerr"])
 def test_wal_bootstrap_retry_is_bounded_and_other_errors_are_not_retried(monkeypatch, error_code, attempts):
     statements, sleeps = [], []
     error = sqlite3.OperationalError("cannot bootstrap")

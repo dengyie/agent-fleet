@@ -696,6 +696,7 @@ class ControlClient:
                 except Exception:
                     status, reason = 'failed', 'history_read_failed'
             self._receipt(cid, status, reason)
+            return
         # Native payloads have their own guarded owner route. They must never
         # reach the continuation/profile fallback below.
         if action in ctrl.RUNTIME_INPUT_ACTIONS:

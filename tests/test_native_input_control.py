@@ -5,7 +5,7 @@ import hashlib
 import time
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from threading import Event, Thread
 from types import SimpleNamespace
 
@@ -25,7 +25,7 @@ from tools.supervisor.control_client import ControlClient, NonceStore
 
 
 def stamp(value):
-    return datetime.fromtimestamp(value, UTC).isoformat().replace('+00:00', 'Z')
+    return datetime.fromtimestamp(value, timezone.utc).isoformat().replace('+00:00', 'Z')
 
 
 @pytest.fixture

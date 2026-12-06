@@ -14,7 +14,7 @@ from threading import Event, Thread
 import sys
 import time
 from types import MethodType, SimpleNamespace
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -75,7 +75,7 @@ def _codex_runtime(runtime, tmp_path, mode="completion"):
 
 
 def _stamp(value):
-    return datetime.fromtimestamp(value, UTC).isoformat().replace("+00:00", "Z")
+    return datetime.fromtimestamp(value, timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _client(runtime, tmp_path, transport, *, enabled=True):

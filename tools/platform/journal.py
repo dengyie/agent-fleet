@@ -63,6 +63,16 @@ class JournalError(RuntimeError):
         super().__init__(code)
 
 
+# SQLite's stable primary result codes; sqlite3 exposes these names only from
+# Python 3.11, while the journal also supports Python 3.10.
+_SQLITE_CONTENTION_CODES = frozenset({5, 6})  # SQLITE_BUSY, SQLITE_LOCKED
+_SQLITE_CONTENTION_MESSAGES = frozenset({
+    "database is locked",
+    "database table is locked",
+    "database schema is locked",
+})
+
+
 def _enable_wal(conn: sqlite3.Connection) -> None:
     # Simultaneous bootstrap can make journal_mode return SQLITE_BUSY without
     # invoking SQLite's busy handler. Retry only that bounded startup race;
@@ -73,8 +83,9 @@ def _enable_wal(conn: sqlite3.Connection) -> None:
             return
         except sqlite3.OperationalError as exc:
             code = getattr(exc, "sqlite_errorcode", None)
-            if (code is None or code & 0xff not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
-                    or attempt == 5):
+            retryable = (code & 0xff in _SQLITE_CONTENTION_CODES if code is not None
+                         else str(exc).strip().casefold() in _SQLITE_CONTENTION_MESSAGES)
+            if not retryable or attempt == 5:
                 raise
             time.sleep(0.01 * 2 ** attempt)
 
