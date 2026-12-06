@@ -1,10 +1,11 @@
 // Each native continuation owns an immutable, command-bound result.
 import {el, button, errorText} from './dom.js';
+import {mountResultReview} from './result-review.js';
 
-export function mountTurnResults(root, service) {
+export function mountTurnResults(root, service, reviewOptions = {}) {
   let sessionId = '', version = 0, controller, disposed = false, suspended = false;
   let cursor, hasMore = false;
-  const details = new Map();
+  const details = new Map(), reviews = new Map();
   const load = button('查看续聊成果', () => refresh());
   const older = button('加载更早成果', () => refresh(true)); older.hidden = true;
   const status = el('p', 'meta'); status.setAttribute('role', 'status');
@@ -17,6 +18,7 @@ export function mountTurnResults(root, service) {
     for (const request of details.values()) { request.controller.abort(); request.action.disabled = false; }
     details.clear();
   }
+  function clearReviews() {for (const review of reviews.values()) review.dispose(); reviews.clear();}
   function block(parent, title, text) {
     const detail = el('details', 'native-result-detail');
     detail.append(el('summary', null, title), el('pre', null, text)); parent.append(detail);
@@ -30,6 +32,7 @@ export function mountTurnResults(root, service) {
     try {
       const result = await service.readContinuationResult(id, row.command_id, request.controller.signal);
       if (disposed || suspended || version !== epoch || sessionId !== id || details.get(row.command_id) !== request) return;
+      reviews.get(row.command_id)?.dispose(); reviews.delete(row.command_id);
       content.replaceChildren();
       if (result.collection_state === 'unavailable') content.append(el('p', 'meta', '本轮成果未能采集，执行状态与采集状态分别记录。'));
       if (result.diff_patch) block(content, '本轮 diff' + (result.diff_truncated ? '（已截断）' : ''), result.diff_patch);
@@ -40,6 +43,8 @@ export function mountTurnResults(root, service) {
         content.append(el('p', 'meta', [summary.framework, ...['passed', 'failed', 'skipped', 'errors'].filter(key => key in summary).map(key => key + ': ' + summary[key])].filter(Boolean).join(' · ')));
         if (summary.failed_names?.length) block(content, '失败测试', summary.failed_names.join('\n'));
       } else content.append(el('p', 'meta', '本轮未生成新的结构化测试摘要。'));
+      const reviewHost = el('div'); content.append(reviewHost);
+      reviews.set(row.command_id, mountResultReview(reviewHost, {sessionId:id, commandId:row.command_id, service, ...reviewOptions}));
     } catch (error) {
       if (!disposed && !suspended && version === epoch) content.replaceChildren(el('p', 'err', '成果读取失败：' + errorText(error)));
     } finally {
@@ -48,7 +53,7 @@ export function mountTurnResults(root, service) {
   }
   async function refresh(before = false) {
     if (!sessionId || disposed || suspended || before && !hasMore) return;
-    if (!before) { cancel(); body.replaceChildren(); }
+    if (!before) { cancel(); clearReviews(); body.replaceChildren(); }
     if (!controller) controller = new AbortController();
     const epoch = version, id = sessionId;
     load.disabled = true; older.disabled = true; status.textContent = '正在读取续聊成果…';
@@ -72,8 +77,8 @@ export function mountTurnResults(root, service) {
     } finally { if (version === epoch) { load.disabled = false; older.disabled = false; } }
   }
   return {
-    update(id) { if (id === sessionId) return; cancel(); sessionId = id || ''; cursor = undefined; hasMore = false; older.hidden = true; body.replaceChildren(); load.hidden = !sessionId; load.textContent = '查看续聊成果'; status.textContent = sessionId ? '按需读取每轮续聊成果。' : ''; },
-    suspend() { suspended = true; cancel(); }, resume() { suspended = false; },
-    dispose() { disposed = true; cancel(); body.replaceChildren(); },
+    update(id) { if (id === sessionId) return; cancel(); clearReviews(); sessionId = id || ''; cursor = undefined; hasMore = false; older.hidden = true; body.replaceChildren(); load.hidden = !sessionId; load.textContent = '查看续聊成果'; status.textContent = sessionId ? '按需读取每轮续聊成果。' : ''; },
+    suspend() { suspended = true; cancel(); for (const review of reviews.values()) review.suspend(); }, resume() { suspended = false; for (const review of reviews.values()) review.resume(); },
+    dispose() { disposed = true; cancel(); clearReviews(); body.replaceChildren(); },
   };
 }

@@ -11,6 +11,7 @@ from hub.domain.request_metadata import TERMINAL_STATES
 from hub.infrastructure.platform_db_base import (
     PlatformRepositoryError, _json, freeze_run_request_summary,
 )
+from hub.infrastructure.platform_run_inbox import record_run_transition_in_transaction
 from platform_schema import PlatformValidationError, validate_id, validate_owner_id
 
 
@@ -83,6 +84,7 @@ class PlatformLegacyTaskMixin:
                 "UPDATE runs SET state='waiting_task',updated_at=? WHERE owner_id=? AND run_id=? AND state='queued'",
                 (timestamp, owner_id, run_id),
             )
+            record_run_transition_in_transaction(conn, owner_id, run_id, run['state'], now=timestamp)
             next_sequence = conn.execute(
                 "SELECT COALESCE(MAX(sequence),0)+1 AS next_sequence FROM run_events WHERE run_id=?",
                 (run_id,),
@@ -252,6 +254,7 @@ class PlatformLegacyTaskMixin:
             run_state = {"linked": "waiting_task", "succeeded": "succeeded", "failed": "failed", "cancelled": "cancelled"}[bridge_state]
             if run and run["state"] not in {"succeeded", "failed", "unknown", "cancelled", "cancelling"}:
                 conn.execute("UPDATE runs SET state=?,result_text=?,updated_at=? WHERE owner_id=? AND run_id=?", (run_state, str(projection.get("summary") or "")[:32768], timestamp, owner_id, run_id))
+                record_run_transition_in_transaction(conn, owner_id, run_id, run['state'], now=timestamp)
                 if run_state in TERMINAL_STATES:
                     freeze_run_request_summary(conn, run_id, run_state)
             next_sequence = conn.execute("SELECT COALESCE(MAX(sequence),0)+1 AS next_sequence FROM run_events WHERE run_id=?", (run_id,)).fetchone()["next_sequence"]

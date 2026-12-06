@@ -9,6 +9,7 @@ Transport only: supervisor credential auth (machine-bound) → JSON parse →
 authenticated ``g.supervisor_machine``, never a field from the Agent payload.
 No raw exception/path/token ever leaves this module.
 """
+from fleet_core.prompt_queue import QueueError
 from flask import Blueprint, current_app, g, jsonify
 
 from hub.application.supervisor_service import (
@@ -70,6 +71,9 @@ def poll():
                     or type(execution['accept_turns']) is not bool):
                 raise SupervisorServiceError('invalid_execution_admission', '', 400)
             options = {'execution_schema': 1, 'accept_turns': execution['accept_turns']}
+        queue = current_app.extensions['fleet']['services'].get('prompt_queue')
+        if queue is not None and 'queue_observations' in data:
+            queue.ingest_observations(machine, data['queue_observations'])
         if "adoption_recovery_after" in data:
             after = data["adoption_recovery_after"]
             if (not isinstance(after, str) or len(after) > 160
@@ -81,6 +85,8 @@ def poll():
         # Wait for the client to acknowledge all bindings before leasing
         # controls. A bridge failure must not consume a queued pause/stop.
         commands = [] if recovery and recovery["commands"] else _supervisor().poll(machine, **options)
+    except QueueError as exc:
+        return error_response(ApplicationError(exc.code, '', exc.status))
     except AdoptionRepositoryError:
         return error_response(ApplicationError("adoption_store", "", 503))
     except SupervisorServiceError as exc:

@@ -7,18 +7,19 @@ configured owner/model window.
 """
 from __future__ import annotations
 
-import secrets
-import sqlite3
+import hashlib
 import json
 import math
+import secrets
+import sqlite3
+from collections.abc import Generator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Generator, Mapping
+from typing import Any
 
-from platform_schema import validate_id, validate_owner_id
 from fleet_core.request_metadata import decimal_amount, normalized_tokens, request_cost
 from hub.infrastructure.sqlite import connect as sqlite_connect
-
+from platform_schema import PlatformValidationError, validate_id, validate_owner_id
 
 MAX_COUNTER = 10_000_000
 MAX_RUN_COUNTER = 1_000_000_000
@@ -81,6 +82,198 @@ def normalize_usage(value: Mapping[str, Any] | None) -> dict[str, int]:
         "output_tokens": output_tokens,
         "total_tokens": total_tokens,
     }
+
+
+def _fixed_test_provider_denied(connection: sqlite3.Connection, owner: str, run_id: str) -> bool:
+    """Refuse provider admission for fixed-test origins; never settle usage.
+
+    Marker keys are categorical and checked before Workflow classification so
+    even malformed markers cannot expose the provider path. If markers were
+    stripped, the original immutable Workflow/step registration still
+    classifies known fixed-test steps. All database reads are bounded and run
+    under the original Usage writer lock before either idempotent replay.
+    """
+    from hub.domain.workflow_errors import WorkflowValidationError
+    from hub.domain.workflow_json import decode_snapshot
+
+    tables = {row[0] for row in connection.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+        "('runs','workflow_budget_reservations','workflow_dispatches','workflow_steps','workflow_runs','messages',"
+        "'legacy_task_links')")}
+    run = connection.execute(
+        "SELECT owner_id,conversation_id,trigger_message_id,config_snapshot FROM runs WHERE run_id=? LIMIT 1", (run_id,),
+    ).fetchone() if "runs" in tables else None
+    config: dict[str, Any] = {}
+    if run is not None:
+        try:
+            raw_config = run["config_snapshot"]
+            config = decode_snapshot(raw_config.encode("utf-8")) if isinstance(raw_config, str) else {}
+        except (WorkflowValidationError, AttributeError, UnicodeError, TypeError):
+            config = {}
+        if any(key in config for key in ("workflow_test", "workflow_remote_test")):
+            return True
+
+    budget_rows = connection.execute(
+        "SELECT owner_id,workspace_id,workflow_id,step_key,generation FROM workflow_budget_reservations "
+        "WHERE child_request_id=? LIMIT 2", (run_id,),
+    ).fetchall() if "workflow_budget_reservations" in tables else []
+    token = run_id[7:] if run_id.startswith("wf-run-") else ""
+    dispatches = connection.execute(
+        "SELECT owner_id,workspace_id,workflow_id,step_key,generation,token,payload_hash,binding_run_id,target_key "
+        "FROM workflow_dispatches WHERE (binding_run_id=? AND owner_id=?) OR token=? LIMIT 2",
+        (run_id, owner, token),
+    ).fetchall() if "workflow_dispatches" in tables else []
+    if not budget_rows and not dispatches:
+        return False
+    if (run is None or run["owner_id"] != owner or len(budget_rows) != 1 or len(dispatches) != 1
+            or "workflow_steps" not in tables):
+        return True
+    budget, dispatch = budget_rows[0], dispatches[0]
+    identity = tuple(budget)
+    if (identity != tuple(dispatch)[:5] or identity[0] != owner
+            or dispatch["binding_run_id"] != run_id or run_id != "wf-run-" + dispatch["token"]):
+        return True
+    step = connection.execute(
+        "SELECT contract_snapshot,resolved_snapshot,resolved_digest,is_current FROM workflow_steps "
+        "WHERE owner_id=? AND workspace_id=? AND workflow_id=? AND step_key=? AND generation=? LIMIT 1", identity,
+    ).fetchone()
+    workflow = connection.execute(
+        "SELECT owner_id,workspace_id,definition_snapshot,definition_digest FROM workflow_runs "
+        "WHERE workflow_id=? LIMIT 1", (identity[2],),
+    ).fetchone()
+    if (step is None or workflow is None or workflow["owner_id"] != identity[0]
+            or workflow["workspace_id"] != identity[1]):
+        return True
+    from hub.application.workflow_templates import validate_coding_test_contract
+    from hub.domain.collaboration_execution import fixed_collaboration_step
+    from hub.domain.workflow_contract import (
+        parse_contract,
+        parse_definition,
+        parse_resolved,
+    )
+    from hub.domain.workflow_contract_types import WorkflowDefinition
+    from hub.domain.workflow_identity import canonical_digest
+    from hub.domain.workflow_json import decode_snapshot as decode_workflow_snapshot
+
+    try:
+        definition_raw = bytes(workflow["definition_snapshot"])
+        if hashlib.sha256(definition_raw).hexdigest() != workflow["definition_digest"]:
+            return True
+        definition = parse_definition(definition_raw)
+        if type(definition) is not WorkflowDefinition or definition.snapshot != definition_raw:
+            return True
+        declared_step = next((item for item in definition.steps if item.step_key == identity[3]), None)
+        if declared_step is None:
+            return True
+        declared_contract = parse_contract(bytes(step["contract_snapshot"]))
+        if declared_contract.snapshot != bytes(step["contract_snapshot"]):
+            return True
+        if declared_contract != declared_step.contract:
+            return True
+        # A trusted fixed template/step identity remains a no-provider origin
+        # even if later Run, resolved snapshot, command or marker facts were
+        # damaged. Do not downgrade it into an ordinary provider route.
+        if (definition.template_id, identity[3]) in {
+            ("coding-delivery", "test"), ("implementation-test", "test"),
+        }:
+            return True
+        resolved_raw = bytes(step["resolved_snapshot"])
+        resolved = parse_resolved(resolved_raw)
+        if (resolved.snapshot != resolved_raw or resolved.owner_id != identity[0]
+                or resolved.workspace_id != identity[1] or resolved.step_key != identity[3]
+                or resolved.digest != step["resolved_digest"] or resolved.digest != dispatch["payload_hash"]):
+            return True
+        actual, declared = decode_workflow_snapshot(resolved.contract.snapshot), decode_workflow_snapshot(declared_contract.snapshot)
+        actual["input_refs"], actual["context_refs"] = declared["input_refs"], declared["context_refs"]
+        if actual != declared:
+            return True
+
+        fixed = fixed_collaboration_step(resolved, "implementation-test", "test")
+        try:
+            validate_coding_test_contract(resolved)
+        except WorkflowValidationError:
+            pass
+        else:
+            fixed = True
+        if fixed:
+            return True
+
+        # Verify the normal Workflow identity closure before allowing the
+        # existing provider-backed route. The marker's config digest binds the
+        # durable target/config and the original message binds the resolved
+        # bytes and token; these are classification checks, not positive
+        # authorization for fixed-test execution.
+        marker = config.get("workflow_dispatch")
+        if (type(marker) is not dict or set(marker) != {"token", "payload_hash", "config_digest"}
+                or marker["token"] != dispatch["token"] or marker["payload_hash"] != resolved.digest):
+            return True
+        without_dispatch = dict(config)
+        without_dispatch.pop("workflow_dispatch", None)
+        legacy_rows = connection.execute(
+            "SELECT request FROM legacy_task_links WHERE owner_id=? AND run_id=? LIMIT 2",
+            (owner, run_id),
+        ).fetchall() if "legacy_task_links" in tables else []
+        if len(legacy_rows) > 1:
+            return True
+        legacy_request = (decode_workflow_snapshot(legacy_rows[0]["request"].encode("utf-8"))
+                          if legacy_rows else None)
+        expected_config_digest = canonical_digest({
+            "target_key": dispatch["target_key"],
+            "adapter_ref": decode_workflow_snapshot(resolved.snapshot)["adapter_ref"],
+            "conversation_id": run["conversation_id"],
+            "config": without_dispatch,
+            "legacy_request": legacy_request,
+        })
+        if marker["config_digest"] != expected_config_digest:
+            return True
+        if "messages" not in tables:
+            return True
+        message = connection.execute(
+            "SELECT owner_id,conversation_id,content,client_token FROM messages WHERE message_id=? LIMIT 1",
+            (run["trigger_message_id"],),
+        ).fetchone()
+        # An exact ordinary model-backed Workflow child retains its existing
+        # admission and replay behavior.
+        return message is None or tuple(message) != (
+            owner, run["conversation_id"], resolved.snapshot.decode("utf-8"), dispatch["token"])
+    except (WorkflowValidationError, TypeError, ValueError, KeyError, AttributeError):
+        # Linked-but-malformed workflow facts cannot be safely reclassified as
+        # ordinary provider work.
+        return True
+
+
+def _fixed_test_command_provider_denied(connection: sqlite3.Connection, command_id: str | None) -> bool:
+    """Classify a supplied command origin for denial, never authorization.
+
+    DAG fixed tests have no provider Run. Their reserved command namespace is
+    categorical even when its suffix, source row or schema is missing/damaged.
+    A stored fixed-test action under a different ID is also a no-provider
+    origin. Ordinary callers retain their existing Run-based admission; this
+    optional source does not authenticate a command or permit DAG execution.
+    All reads use the original Usage writer lock before idempotent replay.
+    """
+    if command_id is None:
+        return False
+    if type(command_id) is not str or command_id.startswith("workflow-test-"):
+        return True
+    try:
+        validate_id(command_id, "command_id")
+    except ValueError:
+        return True
+    if connection.execute(
+        "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='platform_commands'"
+    ).fetchone() is None:
+        return False
+    from fleet_core.remote_workflow_test import REMOTE_TEST_ACTION
+
+    # Project a scalar classification rather than decoding arguments or
+    # returning an unbounded stored action. Ownership/config corruption cannot
+    # turn a known fixed-test action into ordinary provider work.
+    row = connection.execute(
+        "SELECT CASE WHEN action=? THEN 1 ELSE 0 END FROM platform_commands "
+        "WHERE command_id=? LIMIT 1", (REMOTE_TEST_ACTION, command_id),
+    ).fetchone()
+    return row is not None and row[0] == 1
 
 
 class UsageRepository:
@@ -194,7 +387,7 @@ class UsageRepository:
         # Model keys are catalog identifiers or the worker's bounded fallback.
         try:
             return validate_id(value, "model_key")
-        except Exception:
+        except PlatformValidationError:
             if value == "default":
                 return value
             raise UsageRepositoryError("invalid_model_key") from None
@@ -290,19 +483,24 @@ class UsageRepository:
                 conn.close()
 
     def admit(self, owner_id: str, model_key: str, run_id: str, attempt: int, step: int,
-              *, now: float, estimated_tokens: int = 0) -> UsageReservation:
+              *, now: float, estimated_tokens: int = 0,
+              command_id: str | None = None) -> UsageReservation:
         owner_id, model_key, run_id, attempt, step = self._key(owner_id, model_key, run_id, attempt, step)
         estimated_tokens = _counter(estimated_tokens, maximum=MAX_RUN_COUNTER)
         try:
             now = float(now)
         except (TypeError, ValueError):
             raise UsageRepositoryError("invalid_usage_clock") from None
-        if now != now:
+        if math.isnan(now):
             raise UsageRepositoryError("invalid_usage_clock")
         conn = None
         try:
             conn = self._connect()
             conn.execute("BEGIN IMMEDIATE")
+            if _fixed_test_provider_denied(conn, owner_id, run_id):
+                raise UsageLimitExceeded("usage")
+            if _fixed_test_command_provider_denied(conn, command_id):
+                raise UsageLimitExceeded("usage")
             existing = conn.execute(
                 "SELECT e.*, r.created_at, r.expires_at, r.estimated_tokens FROM platform_usage_events e "
                 "LEFT JOIN platform_usage_reservations r ON r.reservation_id=e.reservation_id "
@@ -335,8 +533,9 @@ class UsageRepository:
                     int(pending["estimated_tokens"]), float(pending["created_at"]),
                     float(pending["expires_at"]), False,
                 )
-            from .workflow_budget import check_request_budget
             from hub.domain.workflow_errors import WorkflowPersistenceError
+
+            from .workflow_budget import check_request_budget
 
             try:
                 exceeded = check_request_budget(conn, owner_id, run_id, estimated_tokens, now)
@@ -396,7 +595,8 @@ class UsageRepository:
             # Another worker inserted the same key between our read and write;
             # retrying the read is safe and keeps the public operation idempotent.
             return self.admit(owner_id, model_key, run_id, attempt, step,
-                              now=now, estimated_tokens=estimated_tokens)
+                              now=now, estimated_tokens=estimated_tokens,
+                              command_id=command_id)
         except sqlite3.Error:
             if conn is not None:
                 try:

@@ -1,5 +1,7 @@
 # Agent Fleet 深度优化开发入口
 
+2026-12-01 后续设计入口：[Agent 工作台开发文档](../../development/agent-workbench/README.md)，包含现有线性 Workflow 的协作界面与 schema 2 并行流程规格。两者均为待实现增量，当前 schema 1 的最多 8 步线性合同及既有验收边界保持有效。
+
 本轮[生产发布审查](../../reviews/2026-11-13-production-release.md)已修复七项实际问题；完整同版CI、宿主receiver同步及main部署/真实验收分别留证。用户已授权发布。
 
 模型摘要生成功能正在按[独立规格](../../superpowers/specs/2026-11-13-model-summary-generation.md)和[实施计划](../../superpowers/plans/2026-11-13-model-summary-generation.md)推进，复用原Run队列及摘要权威；未完成或发布的部分不由既有operator摘要/视频CI代填。
@@ -57,7 +59,7 @@ Windows 导出冻结源码的 Linux 全仓 **5785 passed、197 passing subtests�
 
 原 launcher 的测试专用 Linux bubblewrap user/mount/PID/network namespace 及 libseccomp 已补齐，源码/控制/运行时只读，写路径精确限制，缺依赖失败关闭。内核状态断言、无隔离对照、独立评审与完整 Cookie HTTP 链均在 Linux 执行；三模块 Linux **50 passed / 0 skip**，macOS Python 3.10.21 与 3.13.15 各 **50 passed / 0 skip**。WF-01 新增 3 selectors / 4 cases，原 verifier 保持零 skip 规则。Windows、真实两机、真实 CLI/模型、生产配置和 MCP/Muse 外部验收继续开放。
 
-完整持久证据：`/Users/mango/.cache/agent-fleet/verification/linux-20261028-cm40i40b/sandbox-full-20261030-nzb5qq22/`。51 个证据文件与远端逐字节摘要一致，本地原 verifier 复核也退出 0；来源记录包含开发 HEAD 与独立测试 revision 的关系。Chromium 156 缓存已按用户授权恢复，301 个文件与官方归档一致，153 使用独立目录。实现与验证清单见[Linux沙箱实施计划](../../superpowers/plans/2026-10-29-linux-workflow-sandbox.md)。
+完整持久证据：`<private-evidence-root>/linux-20261028-cm40i40b/sandbox-full-20261030-nzb5qq22/`。51 个证据文件与远端逐字节摘要一致，本地原 verifier 复核也退出 0；来源记录包含开发 HEAD 与独立测试 revision 的关系。Chromium 156 缓存已按用户授权恢复，301 个文件与官方归档一致，153 使用独立目录。实现与验证清单见[Linux沙箱实施计划](../../superpowers/plans/2026-10-29-linux-workflow-sandbox.md)。
 
 ## 2026-11-02 独立远程固定测试能力
 

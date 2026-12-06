@@ -20,6 +20,8 @@
 
 2026-12-06 本机预览：AGY 普通入口改为原生终端，AGF 负责10个固定账号位、独立启动环境和旁路历史同步；每轮交互与模型请求由 `agy` 完成。旧 ACP 工作流需显式选择。用法与当前验收边界见 [CLI 操作说明](docs/native-cli-api.md#登录账号和使用) 和 [原生终端计划](docs/superpowers/plans/2026-12-06-agy-native-terminal.md)。
 
+2026-12-02：原生会话待发队列在明确受管能力下支持持久保存、编辑、暂停、恢复、取消和重排；刷新或丢失回执后按原操作只读找回，未知结果不会自动重放或换账号。补充账号代际、身份切换清理、限流退避和脱敏运行摘要；W1–W5 工作台、原生输入/中断的安全恢复、明确拒绝后的手动转队列已在功能分支形成默认关闭的本地实现；不可变结果审查的坐标、版本化批注和原子队列回送后端已接通，审查界面与后续工作包按独立 gate 继续开发。生产账号绑定、真实引擎和发布验收仍待完成。完整历史见 [Release Notes](docs/releases/release-notes.md)。
+
 ## Why Agent Fleet?
 
 When running autonomous AI coding agents (such as Claude Code, Codex CLI, Hermes, and ZCode) across heterogeneous development workstations, edge nodes, and cloud servers, engineers face three major challenges:
@@ -179,6 +181,7 @@ The **Muse** workspace (`/muse`) connects native Muse sessions directly without 
 
 ## Advanced Documentation
 
+- [Agent Workbench Development Specification](docs/development/agent-workbench/README.md) — tarobird-informed architecture, prompt queue contracts, subsystem roadmap and acceptance plan; proposed capabilities are marked as pending implementation.
 - [ZCode desktop conversation bridge](integrations/zcode/README.md) — send to an existing desktop session and observe its original command receipt.
 
 - [Agent Capability Layers & Extension Guide](docs/agent-capability-architecture.md)

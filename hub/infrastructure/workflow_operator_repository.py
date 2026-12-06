@@ -7,20 +7,46 @@ import sqlite3
 from typing import cast, overload
 
 from hub.application.workflow_operator import (
-    WorkflowAcceptanceDTO, WorkflowBudgetDTO, WorkflowDetailDTO, WorkflowEvidenceDTO, WorkflowEventsDTO,
-    WorkflowOutputDTO, WorkflowPageDTO, WorkflowStepDTO, WorkflowSummaryDTO, utc_timestamp,
+    WorkflowAcceptanceDTO,
+    WorkflowBudgetDTO,
+    WorkflowDetailDTO,
+    WorkflowEventsDTO,
+    WorkflowEvidenceDTO,
+    WorkflowOperatorDetailDTO,
+    WorkflowOutputDTO,
+    WorkflowPageDTO,
+    WorkflowStepDTO,
+    WorkflowSummaryDTO,
+    utc_timestamp,
+)
+from hub.domain.integration_identity import (
+    IntegrationIdentity,
+    IntegrationIdentityError,
 )
 from hub.domain.workflow_contract import parse_definition
-from hub.domain.workflow_evidence import delivery_state
+from hub.domain.workflow_contract_types import WorkflowDefinition
 from hub.domain.workflow_identity import canonical_digest, canonical_json
 from hub.domain.workflow_json import decode_snapshot
-from hub.domain.workflow_operator import WorkflowAcceptanceRequest, WorkflowCreateRequest
-from hub.domain.workflow_contract_types import WorkflowDefinition
-from hub.domain.integration_identity import IntegrationIdentity, IntegrationIdentityError
-from hub.domain.workflow_projection import project_workflow
-from .workflow_repository import WorkflowRepository, WorkflowRepositoryError, _id, _integer, _time
-from .workflow_inputs import WorkflowArtifactInputAuthorizer
+from hub.domain.workflow_operator import (
+    WorkflowAcceptanceRequest,
+    WorkflowCreateRequest,
+)
+from hub.domain.workflow_projection import (
+    project_workflow,
+    workflow_delivery_digest,
+    workflow_delivery_projection,
+)
+
 from .integration_identity_repository import IntegrationIdentityRepository
+from .workflow_dag_operator import dag_detail, dag_event, dag_summary
+from .workflow_inputs import WorkflowArtifactInputAuthorizer
+from .workflow_repository import (
+    WorkflowRepository,
+    WorkflowRepositoryError,
+    _id,
+    _integer,
+    _time,
+)
 
 _SUMMARY = ("workflow_id,workspace_id,json_extract(definition_snapshot,'$.template_id') AS template_id,"
             "json_extract(definition_snapshot,'$.revision') AS template_revision,execution_state,validation_state,acceptance_state,"
@@ -101,6 +127,7 @@ class WorkflowOperatorRepository:
 
     def create(self, request: WorkflowCreateRequest, definition: WorkflowDefinition, *, workflow_id: str, now: float,
                integration: IntegrationIdentity | None = None) -> WorkflowSummaryDTO:
+        self.repository._definition(definition)
         # A lost response remains queryable after input revocation. This read
         # performs the repository's same-payload check without new admission.
         with self.repository.transaction(write=False) as connection:
@@ -133,10 +160,15 @@ class WorkflowOperatorRepository:
         clause = " AND workflow_id<?" if before is not None else ""
         parameters = (owner, before, limit) if before is not None else (owner, limit)
         with self.repository.transaction(write=False) as connection:
+            candidates = connection.execute("SELECT workflow_id FROM workflow_runs WHERE owner_id=?" + clause + " ORDER BY workflow_id DESC LIMIT ?", parameters).fetchall()
+            versions = {candidate[0]: self.repository._schema_version(connection, owner, candidate[0])
+                        for candidate in candidates}
             rows = connection.execute(f"SELECT {_SUMMARY} FROM workflow_runs WHERE owner_id=?{clause} ORDER BY workflow_id DESC LIMIT ?", parameters).fetchall()
-            return {"workflows": [_summary(row) for row in rows], "next_cursor": _encode_cursor(owner, rows[-1]["workflow_id"]) if len(rows) == limit else None}
+            return {"workflows": [dag_summary(_summary(row)) if versions[row["workflow_id"]] == 2 else _summary(row)
+                                  for row in rows], "next_cursor": _encode_cursor(owner, rows[-1]["workflow_id"]) if len(rows) == limit else None}
 
     def _detail(self, connection: sqlite3.Connection, owner: str, workflow: str) -> WorkflowDetailDTO:
+        self.repository._require_v1(connection, owner, workflow)
         row = connection.execute(f"SELECT {_SUMMARY},delivery_digest FROM workflow_runs WHERE owner_id=? AND workflow_id=?", (owner, workflow)).fetchone()
         if row is None:
             raise WorkflowRepositoryError("workflow_not_found")
@@ -174,19 +206,15 @@ class WorkflowOperatorRepository:
                   "validation_state": verdict, "subject_digest": step.subject_digest, "reason_code": step.reason_code,
                   "outputs": by_step[step.step_key], "evidence": evidence_by_step.get((step.step_key, step.generation), [])}
                  for step, verdict in zip(snapshot.steps, projection.step_validations)]
-        digest = canonical_digest({"definition": snapshot.workflow.definition_digest, "steps": [
+        digest = workflow_delivery_digest(snapshot.workflow.definition_digest, tuple(
             {"step_key": step.step_key, "generation": step.generation, "resolved_digest": step.resolved_digest,
-             "subject_digest": step.subject_digest, "outputs": canonical_digest(by_step[step.step_key]),
-             "evidence": canonical_digest(sorted([[item["evidence_key"], item["validator_ref"], item["subject_digest"], item["source"], item["result"],
-                                                     item["report"]["artifact_id"], item["report"]["sha256"], item["report"]["size"], item["report"]["content_digest"]]
-                                                    for item in evidence_by_step.get((step.step_key, step.generation), [])]))}
-            for step in snapshot.steps]})
-        accepted = snapshot.workflow.acceptance_state
-        if accepted in ("accepted", "rejected") and row["delivery_digest"] != digest:
-            accepted = "pending" if definition.acceptance_required else "not_requested"
-        delivery = delivery_state(projection.execution_state, projection.validation_state, accepted,
-                                  validation_required=any(step.contract.validator_refs for step in definition.steps),
-                                  acceptance_required=definition.acceptance_required, required_outputs_ready=projection.required_outputs_ready)
+             "subject_digest": step.subject_digest, "outputs": by_step[step.step_key],
+             "evidence": evidence_by_step.get((step.step_key, step.generation), [])}
+            for step in snapshot.steps))
+        accepted, delivery = workflow_delivery_projection(projection,
+            acceptance_state=snapshot.workflow.acceptance_state, stored_digest=row["delivery_digest"], current_digest=digest,
+            validation_required=any(step.contract.validator_refs for step in definition.steps),
+            acceptance_required=definition.acceptance_required)
         budget_rows = connection.execute(
             "SELECT step_key,sum(reserved_tokens),sum(reserved_requests),sum(charged_tokens),sum(charged_requests),"
             "sum(CASE WHEN settlement!='settled' THEN 1 ELSE 0 END) FROM workflow_budget_reservations WHERE owner_id=? AND workflow_id=? GROUP BY step_key LIMIT 8",
@@ -201,10 +229,12 @@ class WorkflowOperatorRepository:
                 "cancel_requested": snapshot.workflow.cancel_requested, "pause_requested": snapshot.workflow.pause_requested,
                 "admission_mode": snapshot.admission_mode}
 
-    def detail(self, owner: str, workflow: str) -> WorkflowDetailDTO:
+    def detail(self, owner: str, workflow: str) -> WorkflowOperatorDetailDTO:
         _id(owner)
         _id(workflow)
         with self.repository.transaction(write=False) as connection:
+            if self.repository._schema_version(connection, owner, workflow) == 2:
+                return dag_detail(self.repository, connection, owner, workflow)
             return self._detail(connection, owner, workflow)
 
     def integration_detail(self, identity: IntegrationIdentity, workflow: str, *, scope: str) -> WorkflowDetailDTO:
@@ -220,10 +250,13 @@ class WorkflowOperatorRepository:
             if (row is None or not row["client_token"].startswith(identity.token_namespace)
                     or row["workspace_id"] not in identity.workspace_ids or row["template_id"] not in identity.template_ids):
                 raise WorkflowRepositoryError("workflow_forbidden")
+            self.repository._require_v1(connection, owner, workflow)
             return self._detail(connection, owner, workflow)
 
     def events(self, owner: str, workflow: str, *, after: int = 0, limit: int = 100) -> WorkflowEventsDTO:
         page = self.repository.events(owner, workflow, after=after, limit=limit)
+        if page.workflow_definition_version == 2:
+            return {"events": [dag_event(event) for event in page.events], "next_cursor": page.next_cursor}
         return {"events": [{"sequence": event.sequence, "kind": event.kind, "payload": _event_payload(event.payload),
                             "created_at": utc_timestamp(event.created_at)} for event in page.events], "next_cursor": page.next_cursor}
 
@@ -232,6 +265,7 @@ class WorkflowOperatorRepository:
         digest = canonical_digest({"action": "acceptance", "revision": request.expected_revision,
                                    "decision": request.decision, "delivery_digest": request.delivery_digest})
         with self.repository.transaction() as connection:
+            self.repository._require_v1(connection, request.owner_id, request.workflow_id)
             detail = self._detail(connection, request.owner_id, request.workflow_id)
             prior = connection.execute("SELECT request_digest,receipt FROM workflow_operations WHERE owner_id=? AND workflow_id=? AND client_token=?",
                                        (request.owner_id, request.workflow_id, request.client_token)).fetchone()

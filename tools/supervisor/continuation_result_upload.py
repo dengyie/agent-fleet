@@ -51,6 +51,8 @@ class ContinuationResultUpload:
                     stream.flush()
                     os.fsync(stream.fileno())
                 os.replace(name, path)
+                from tools.runner_source import _sync_directory
+                _sync_directory(path.parent)
             finally:
                 # Only this call's own known temporary file can be cleaned up.
                 if os.path.exists(name):

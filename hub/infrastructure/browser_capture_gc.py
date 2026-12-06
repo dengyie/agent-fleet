@@ -18,11 +18,11 @@ GC_BATCH_LIMIT = 128
 # JSON columns that can embed {"artifact_id": ...} references. Rows are only
 # parsed when they contain the literal key, which every writer emits verbatim.
 JSON_REFERENCE_SURFACES = {
-    "execution_window_events": "payload",
-    "run_events": "payload",
-    "platform_commands": "result",
-    "workflow_runs": "definition_snapshot",
-    "workflow_steps": "resolved_snapshot",
+    "execution_window_events": ("payload",),
+    "run_events": ("payload",),
+    "platform_commands": ("result",),
+    "workflow_runs": ("definition_snapshot",),
+    "workflow_steps": ("contract_snapshot", "resolved_snapshot"),
 }
 _GC_OWN_TABLES = frozenset({"browser_artifact_tickets", "browser_capture_gc", "browser_capture_gc_done"})
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -259,12 +259,10 @@ class BrowserCaptureGcRepository:
             direct_column = "report_artifact_id" if table == "workflow_evidence" else "artifact_id"
             if direct_column in columns and table not in _GC_OWN_TABLES:
                 direct.append((table, direct_column))
-            column = JSON_REFERENCE_SURFACES.get(table)
-            if column is None:
-                continue
-            if column not in columns:
-                raise BrowserCaptureGcError("capture_gc_reference_surface_unknown")
-            json_surfaces.append((table, column))
+            for column in JSON_REFERENCE_SURFACES.get(table, ()):
+                if column not in columns:
+                    raise BrowserCaptureGcError("capture_gc_reference_surface_unknown")
+                json_surfaces.append((table, column))
         return direct, json_surfaces
 
     @staticmethod

@@ -1,28 +1,38 @@
 """Fixed, bounded executor for commands received by an execution Node."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+import hashlib
 import json
+from collections.abc import Mapping
 from typing import Any
 
+from fleet_core.artifact_export import EXPORT_ACTION, ArtifactExportError
+from fleet_core.artifact_receive import RECEIVE_ACTION, ArtifactReceiveError
 from fleet_core.backends.base import ToolReceipt
 from fleet_core.browser_policy import BROWSER_TOOLS, BrowserBackendError
-from fleet_core.web_agent_contract import WEB_AGENT_TOOLS, MuseBridgeError
-from fleet_core.artifact_receive import ArtifactReceiveError, RECEIVE_ACTION
-from fleet_core.artifact_export import ArtifactExportError, EXPORT_ACTION
 from fleet_core.capability import CapabilityError
 from fleet_core.capability_execution import CAPABILITY_ARGUMENT
+from fleet_core.node_action_contract import (
+    BROWSER_SESSION_CAPABILITY,
+    NODE_TOOLS,
+    POSTCHECK_ACTION,
+    POSTCHECK_ACTIONS,
+    SERVICE_COMMAND_ACTIONS,
+    SERVICE_LOG_ACTION,
+    SERVICE_LOGS_POSTCHECK_ACTION,
+    SERVICE_NODE_ACTIONS,
+    SERVICE_POSTCHECK_ACTION,
+)
+from fleet_core.platform_command import MAX_COMMAND_RESULT_BYTES, canonical_command_bytes
 from fleet_core.remote_workflow_test import REMOTE_TEST_ACTION, RemoteTestError
-from fleet_core.platform_command import MAX_COMMAND_RESULT_BYTES
+from fleet_core.workflow.dag_fixed_test_codec import parse_dag_fixed_test_request
+from fleet_core.workflow.dag_fixed_test_stopped import parse_dag_fixed_test_outcome
+from fleet_core.workflow.errors import WorkflowValidationError
+from fleet_core.workflow.identity import canonical_json
+from fleet_core.web_agent_contract import WEB_AGENT_TOOLS, MuseBridgeError
+
 from .browser_backend import BrowserExecutionError
 from .services.logs import ServiceLogReaderError
-
-
-from fleet_core.node_action_contract import (
-    BROWSER_SESSION_CAPABILITY, NODE_TOOLS, POSTCHECK_ACTION,
-    SERVICE_POSTCHECK_ACTION, SERVICE_LOGS_POSTCHECK_ACTION, POSTCHECK_ACTIONS,
-    SERVICE_COMMAND_ACTIONS, SERVICE_LOG_ACTION, SERVICE_NODE_ACTIONS,
-)
 
 
 class NodeToolExecutor:
@@ -114,10 +124,34 @@ class NodeToolExecutor:
                 return NodeToolExecutor._bound_receipt(wire, field)
         return wire
 
-    def execute_controlled(self, command: Mapping[str, Any], *, should_cancel):
-        return self(command, should_cancel=should_cancel)
+    def execute_controlled(self, command: Mapping[str, Any], *, should_cancel,
+                           fixed_test_claim=None):
+        return self(command, should_cancel=should_cancel, fixed_test_claim=fixed_test_claim)
 
-    def __call__(self, command: Mapping[str, Any], *, should_cancel=None) -> dict[str, Any]:
+    @staticmethod
+    def _dag_test_candidate(command: Mapping[str, Any], arguments: object) -> bool:
+        """Route schema-2/unknown DAG markers to its validating consumer.
+
+        A run-id-less fixed-test command is only valid under schema 2. Treat it
+        as a candidate even when malformed so it cannot reach the v1 parser.
+        """
+        if command.get("action") != REMOTE_TEST_ACTION:
+            return False
+        if command.get("run_id") is None:
+            return True
+        if not isinstance(arguments, Mapping):
+            return False
+        return (
+            "protocol" in arguments
+            or ("schema_version" in arguments and (
+                type(arguments["schema_version"]) is not int or arguments["schema_version"] != 1
+            ))
+            or "context_digest" in arguments
+            or "qualification_digest" in arguments
+        )
+
+    def __call__(self, command: Mapping[str, Any], *, should_cancel=None,
+                 fixed_test_claim=None) -> dict[str, Any]:
         if not isinstance(command, Mapping):
             return {"state": "failed", "result": {}, "error_code": "invalid_command"}
         command_id = command.get("command_id")
@@ -138,11 +172,34 @@ class NodeToolExecutor:
             except CapabilityError as exc:
                 return {"state": "failed", "result": {}, "error_code": exc.code, "command_id": command_id}
         if action == REMOTE_TEST_ACTION:
-            if self.workflow_test_executor is None or not self.workflow_test_executor.available:
+            if self.workflow_test_executor is None:
+                return {"state": "failed", "result": {}, "error_code": "capability_unavailable", "command_id": command_id}
+            dag_candidate = self._dag_test_candidate(signed_command, arguments)
+            if not dag_candidate and not self.workflow_test_executor.available:
                 return {"state": "failed", "result": {}, "error_code": "capability_unavailable", "command_id": command_id}
             try:
-                result = self.workflow_test_executor.execute(signed_command, **(
-                    {'should_cancel': should_cancel} if should_cancel is not None else {}))
+                execute_kwargs = ({'should_cancel': should_cancel} if should_cancel is not None else {})
+                if dag_candidate and fixed_test_claim is not None:
+                    execute_kwargs['fixed_test_claim'] = fixed_test_claim
+                result = self.workflow_test_executor.execute(signed_command, **execute_kwargs)
+                if dag_candidate:
+                    # Check the result independently against the original
+                    # signed request, including the complete command digest.
+                    if not isinstance(result, Mapping) or result.get("protocol") not in {"dag-fixed-test", "dag-fixed-test-stopped"}:
+                        return {"state": "failed", "result": {},
+                            "error_code": "dag_fixed_test_execution_unavailable", "command_id": command_id}
+                    try:
+                        payload = dict(signed_command["arguments"])
+                        payload.pop(CAPABILITY_ARGUMENT)
+                        request = parse_dag_fixed_test_request(canonical_json(payload))
+                        checked = parse_dag_fixed_test_outcome(canonical_json(dict(result)), request=request)
+                        if (checked.terminal_proof.command_digest, checked.terminal_proof.args_hash) != (
+                                hashlib.sha256(canonical_command_bytes(signed_command)).hexdigest(),
+                                signed_command["args_hash"]):
+                            raise RemoteTestError("dag_fixed_test_result_command_conflict", uncertain=True)
+                        result = checked.payload()
+                    except (WorkflowValidationError, TypeError, ValueError, KeyError) as exc:
+                        raise RemoteTestError("invalid_dag_fixed_test_result", uncertain=True) from exc
                 return {"state": "succeeded", "result": result, "command_id": command_id}
             except RemoteTestError as exc:
                 return {"state": "unknown" if exc.uncertain else "failed", "result": {},
@@ -188,6 +245,7 @@ class NodeToolExecutor:
             if not isinstance(receipt, ToolReceipt):
                 return {"state": "failed", "result": {}, "error_code": "invalid_backend_receipt", "command_id": command_id}
             return self._wire(command_id, receipt)
+
         if action in SERVICE_COMMAND_ACTIONS and (
                 action not in self.allowed_service_actions or self.service_executor is None):
             return {"state": "failed", "result": {},
@@ -352,6 +410,12 @@ class NodeToolExecutor:
             # effect occurred.  Let NodeClient journal it as ``unknown`` so a
             # later reconcile step, rather than an automatic retry, decides.
             raise
+
+
+    def execute_claimed(self, command: Mapping[str, Any], *, claim,
+                        should_cancel=None) -> dict[str, Any]:
+        """Execute a schema-2 command only with its opaque journal claim."""
+        return self(command, should_cancel=should_cancel, fixed_test_claim=claim)
 
 
 __all__ = [

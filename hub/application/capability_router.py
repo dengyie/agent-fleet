@@ -3,11 +3,21 @@ from __future__ import annotations
 
 import hashlib
 import heapq
+from dataclasses import dataclass
 
 from hub.domain.capability import (
-    MAX_CANDIDATES, MAX_DEFINITIONS, AuthorizedNode, BoundCapability, CandidateExclusion,
-    CapabilityDefinition, CapabilityError, SelectionRequirements, SelectionResult, TargetBinding,
-    identifier, timestamp,
+    MAX_CANDIDATES,
+    MAX_DEFINITIONS,
+    AuthorizedNode,
+    BoundCapability,
+    CandidateExclusion,
+    CapabilityDefinition,
+    CapabilityError,
+    SelectionRequirements,
+    SelectionResult,
+    TargetBinding,
+    identifier,
+    timestamp,
 )
 from hub.domain.workflow_contract_types import CatalogRef
 
@@ -101,10 +111,17 @@ def _evaluate(requirements: SelectionRequirements, candidate: AuthorizedNode, de
     return None, capabilities
 
 
-def select_target(requirements: SelectionRequirements, authorized_nodes: tuple[AuthorizedNode, ...],
+@dataclass(frozen=True, slots=True)
+class QualifiedCapabilityTarget:
+    candidate: AuthorizedNode
+    binding: TargetBinding | None
+    reason_code: str | None
+
+
+def qualify_targets(requirements: SelectionRequirements, authorized_nodes: tuple[AuthorizedNode, ...],
                   definitions: tuple[CapabilityDefinition, ...], *, now: float, boot_id: str,
-                  freshness_seconds: float = 120) -> SelectionResult:
-    """One candidate pass; O(n + report entries), plus bounded revision matching.
+                  freshness_seconds: float = 120) -> tuple[QualifiedCapabilityTarget, ...]:
+    """Apply original authority to every candidate before any enrichment.
 
     Definitions and observations are facts, never authority. Only the trusted
     owner/node/workspace/template policy can allow a candidate. The result is
@@ -125,9 +142,7 @@ def select_target(requirements: SelectionRequirements, authorized_nodes: tuple[A
     if len(by_revision) != len(definitions):
         raise CapabilityError("duplicate_definition")
     seen: set[tuple[str, str]] = set()
-    exclusions: list[CandidateExclusion] = []
-    best: tuple[int, int, str] | None = None
-    binding: TargetBinding | None = None
+    qualified: list[QualifiedCapabilityTarget] = []
     requirements_digest = hashlib.sha256(requirements.snapshot).hexdigest()
     for candidate in authorized_nodes:
         if type(candidate) is not AuthorizedNode:
@@ -138,15 +153,28 @@ def select_target(requirements: SelectionRequirements, authorized_nodes: tuple[A
         seen.add(identity)
         reason, capabilities = _evaluate(requirements, candidate, by_revision, now=now, boot_id=boot_id, freshness_seconds=freshness_seconds)
         if reason:
-            exclusions.append(CandidateExclusion(candidate.policy.node_id if identity[0] == requirements.owner_id else None, reason))
+            qualified.append(QualifiedCapabilityTarget(candidate, None, reason))
             continue
-        key = (candidate.policy.priority, candidate.held_slots, candidate.policy.node_id)
-        if best is None or key < best:
-            best = key
-            binding = TargetBinding(candidate.policy.node_id, candidate.offer.offer_revision, candidate.offer.config_digest,
-                hashlib.sha256(candidate.policy.snapshot).hexdigest(), capabilities, requirements.input_digest,
-                requirements_digest, requirements.memory_bytes, requirements.disk_bytes)
+        binding = TargetBinding(candidate.policy.node_id, candidate.offer.offer_revision, candidate.offer.config_digest,
+            hashlib.sha256(candidate.policy.snapshot).hexdigest(), capabilities, requirements.input_digest,
+            requirements_digest, requirements.memory_bytes, requirements.disk_bytes)
+        qualified.append(QualifiedCapabilityTarget(candidate, binding, None))
+    return tuple(qualified)
+
+
+def select_target(requirements: SelectionRequirements, authorized_nodes: tuple[AuthorizedNode, ...],
+                  definitions: tuple[CapabilityDefinition, ...], *, now: float, boot_id: str,
+                  freshness_seconds: float = 120) -> SelectionResult:
+    qualified = qualify_targets(requirements, authorized_nodes, definitions, now=now,
+        boot_id=boot_id, freshness_seconds=freshness_seconds)
+    eligible = (item for item in qualified if item.binding is not None)
+    chosen = min(eligible, key=lambda item: (item.candidate.policy.priority,
+        item.candidate.held_slots, item.candidate.policy.node_id), default=None)
+    binding = chosen.binding if chosen is not None else None
     if binding is not None:
         return SelectionResult(binding)
+    exclusions = [CandidateExclusion(item.candidate.policy.node_id
+        if item.candidate.policy.owner_id == requirements.owner_id else None, item.reason_code)
+        for item in qualified]
     bounded = heapq.nsmallest(32, exclusions, key=lambda item: (item.node_id or "", item.reason_code))
     return SelectionResult(None, tuple(bounded), len(exclusions))

@@ -1,24 +1,37 @@
 """Explicit local capability facts, preflight and bounded machine reporting."""
 from __future__ import annotations
 
+import platform
+import shutil
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-import platform
-import shutil
-import time
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from fleet_core.capability import (
-    MAX_OFFER_CAPABILITIES, CapabilityDefinition, CapabilityError, NodeOffer,
-    identifier, integer, timestamp, freeze,
+    MAX_OFFER_CAPABILITIES,
+    CapabilityDefinition,
+    CapabilityError,
+    NodeOffer,
+    freeze,
+    identifier,
+    integer,
+    timestamp,
 )
-from fleet_core.capability_execution import CAPABILITY_ARGUMENT, CapabilityExecutionContext
-from fleet_core.workflow.contract_types import CatalogRef
-from .node_executor import NODE_TOOLS, POSTCHECK_ACTIONS
+from fleet_core.capability_execution import (
+    CAPABILITY_ARGUMENT,
+    CapabilityExecutionContext,
+)
 from fleet_core.remote_workflow_test import REMOTE_TEST_ACTION
+from fleet_core.workflow.contract_types import CatalogRef
+from fleet_core.workflow.dag_fixed_test_codec import parse_dag_fixed_test_request
+from fleet_core.workflow.errors import WorkflowValidationError
+from fleet_core.workflow.identity import canonical_json
+
+from .node_executor import NODE_TOOLS, POSTCHECK_ACTIONS
 
 CAPABILITY_ACTIONS = frozenset({"tool." + name for name in NODE_TOOLS} | POSTCHECK_ACTIONS | {REMOTE_TEST_ACTION})
 
@@ -125,8 +138,10 @@ class NodeCapabilityService:
     def prepare(self, command: Mapping[str, Any], *, now: float) -> dict[str, Any]:
         context = CapabilityExecutionContext.from_command(command)
         binding = context.binding
-        identifier(command.get("run_id"))
-        identifier(command.get("action"))
+        action = identifier(command.get("action"))
+        run_id = command.get("run_id")
+        if not self._is_schema2_dispatch(command, context):
+            identifier(run_id)
         if command.get("target_node") != self.node_id or binding.node_id != self.node_id:
             raise CapabilityError("invalid_capability_command")
         observed = self.offer(now=now)
@@ -137,11 +152,33 @@ class NodeCapabilityService:
         permitted = set(observed.capabilities) & set(observed.local_allowed_capabilities)
         definitions = self._bound_definitions(context, permitted)
         selected = definitions[context.capability_id]
-        if command.get("action") not in selected.action_set or command.get("retry_class") != selected.definition.retry_class:
+        if action not in selected.action_set or command.get("retry_class") != selected.definition.retry_class:
             raise CapabilityError("capability_changed")
         arguments = dict(command["arguments"])
         arguments.pop(CAPABILITY_ARGUMENT)
         return {**command, "arguments": arguments}
+
+    @staticmethod
+    def _is_schema2_dispatch(command: Mapping[str, Any], context: CapabilityExecutionContext) -> bool:
+        """Allow only the exact DAG request to use the run-id-less v2 envelope.
+
+        All other actions and the legacy schema-1 fixed-test command retain the
+        original required ``run_id`` validation. A malformed v2 marker cannot
+        be promoted to the v1 path because it fails this exact parser gate.
+        """
+        if (command.get("action") != REMOTE_TEST_ACTION or command.get("run_id") is not None
+                or context.capability_id != "coding.test" or context.adapter_id != "fixed-tests"):
+            return False
+        arguments = command.get("arguments")
+        if not isinstance(arguments, Mapping) or CAPABILITY_ARGUMENT not in arguments:
+            return False
+        payload = dict(arguments)
+        payload.pop(CAPABILITY_ARGUMENT)
+        try:
+            parse_dag_fixed_test_request(canonical_json(payload))
+        except (WorkflowValidationError, CapabilityError, TypeError, ValueError, KeyError, UnicodeError):
+            return False
+        return True
 
     def _bound_definitions(self, context: CapabilityExecutionContext, permitted: set[CatalogRef]) -> dict[str, LocalCapability]:
         definitions: dict[str, LocalCapability] = {}

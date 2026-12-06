@@ -5,23 +5,62 @@ import asyncio
 import hashlib
 import math
 import threading
-from dataclasses import dataclass
-from typing import Callable, Protocol
-from hub.platform.async_io import run_owned_io, wait_owned
+from collections.abc import Callable
+from dataclasses import dataclass, fields
+from typing import Protocol
 
-from hub.domain.workflow_contract import parse_contract, parse_definition, parse_resolved
-from hub.domain.workflow_contract_types import CatalogRef, PriorOutputReference, ResolvedContract
+from fleet_core.remote_workflow_test import remote_test_command_id
+from fleet_core.workflow.dag_resolver import DagResolvedContract
+from hub.domain.artifact_receive import ArtifactReceiveError
+from hub.domain.capability_routing import RegisteredCapabilityRoute
+from hub.domain.workflow_contract import (
+    parse_contract,
+    parse_definition,
+    parse_resolved,
+)
+from hub.domain.workflow_contract_types import (
+    CatalogRef,
+    PriorOutputReference,
+    ResolvedContract,
+)
+from hub.domain.workflow_control import (
+    WorkflowReconciliationRequest,
+    WorkflowStopRequest,
+)
+from hub.domain.workflow_dag_budget import DagBudgetDecision
+from hub.domain.workflow_dag_execution_facts import (
+    DagExecutionFacts,
+    project_execution_facts,
+    validate_execution_facts,
+)
+from hub.domain.workflow_dag_preparation import (
+    DagPreparationCandidate,
+    DagPreparationResult,
+    build_preparation_candidate,
+)
 from hub.domain.workflow_errors import WorkflowPersistenceError, WorkflowValidationError
-from hub.domain.workflow_control import WorkflowReconciliationRequest, WorkflowStopRequest
 from hub.domain.workflow_execution import DispatchRecord, ExecutionObservation
 from hub.domain.workflow_external import RegisteredExternalTarget
 from hub.domain.workflow_identity import validate_reference
 from hub.domain.workflow_json import decode_snapshot
 from hub.domain.workflow_projection import TERMINAL_STATES, project_workflow
-from hub.domain.workflow_records import CoordinatorClaim, DispatchIntent, WorkflowRecord, WorkflowSnapshot, WorkflowStepRecord
-from hub.domain.capability_routing import RegisteredCapabilityRoute
-from .workflow_dispatch import DispatchStore, StepExecutor, WorkflowDispatchDeferred, WorkflowDispatchService
+from hub.domain.workflow_records import (
+    CoordinatorClaim,
+    DispatchIntent,
+    WorkflowRecord,
+    WorkflowSnapshot,
+    WorkflowStepRecord,
+)
+from hub.platform.async_io import run_owned_io, wait_owned
+
 from .workflow_budget import WorkflowBudgetError, WorkflowBudgetService
+from .workflow_dispatch import (
+    DispatchStore,
+    StepExecutor,
+    WorkflowDispatchDeferred,
+    WorkflowDispatchService,
+)
+from .workflow_fixed_test_dispatch import WorkflowFixedTestCoordinatorDispatch
 
 
 class WorkflowCoordinatorError(RuntimeError):
@@ -100,13 +139,59 @@ class RegisteredWorkflowPlan:
                 raise WorkflowValidationError("invalid_admission_configuration")
 
 
+@dataclass(frozen=True, slots=True)
+class RegisteredDagPreparation:
+    """Trusted input registration without execution or admission authority."""
+
+    owner_id: str
+    workspace_id: str
+    definition_digest: str
+    step_key: str
+    adapter_ref: CatalogRef
+    policy_ref: CatalogRef
+    input_target: str | None
+
+    def __post_init__(self) -> None:
+        for value in (self.owner_id, self.workspace_id, self.step_key):
+            validate_reference(value)
+        if (type(self.definition_digest) is not str or len(self.definition_digest) != 64
+                or any(char not in '0123456789abcdef' for char in self.definition_digest)):
+            raise WorkflowValidationError('invalid_definition_digest')
+        for reference in (self.adapter_ref, self.policy_ref):
+            if (type(reference) is not CatalogRef or not hasattr(reference, 'id')
+                    or not hasattr(reference, 'revision')):
+                raise WorkflowValidationError('invalid_catalog_reference')
+            validate_reference(reference.id)
+            if type(reference.revision) is not int or not 1 <= reference.revision <= 9007199254740991:
+                raise WorkflowValidationError('invalid_catalog_reference')
+        if self.input_target is not None:
+            validate_reference(self.input_target)
+
+
+CoordinatorSnapshot = WorkflowSnapshot | DagExecutionFacts
+_DAG_DEFER_REASONS = frozenset({
+    'input_receipt_required', 'input_alias_unregistered', 'receive_node_unavailable',
+    'capability_unavailable', 'executor_unavailable', 'step_registration_missing',
+    'registration_conflict', 'input_resolution_required', 'context_resolution_required',
+    'source_unavailable', 'output_unavailable', 'reference_forbidden',
+})
+
+
 class WorkflowInputResolver(Protocol):
     async def resolve(self, snapshot: WorkflowSnapshot, step_key: str, adapter_ref: CatalogRef) -> ResolvedContract: ...
+
+    async def resolve_dag(self, facts: DagExecutionFacts, step_key: str, adapter_ref: CatalogRef) -> DagResolvedContract: ...
+
+    async def resolve_dag_with_materials(self, facts: DagExecutionFacts, step_key: str,
+                                          adapter_ref: CatalogRef, *, barrier_held: bool = False): ...
 
 
 class WorkflowArtifactInputs(Protocol):
     def prepare(self, claim: CoordinatorClaim, *, expected_revision: int, resolved: ResolvedContract,
                 generation: int, target_key: str) -> bool | None: ...
+
+    def prepare_dag(self, claim: CoordinatorClaim, *, expected_revision: int,
+                    candidate: DagPreparationCandidate) -> DagPreparationResult: ...
 
 
 class WorkflowCapabilityAdmission(Protocol):
@@ -129,10 +214,22 @@ class CoordinatorStore(DispatchStore, Protocol):
 
     def snapshots(self, claims: tuple[CoordinatorClaim, ...], *, now: float) -> tuple[WorkflowSnapshot, ...]: ...
 
+    def coordinator_snapshots(self, claims: tuple[CoordinatorClaim, ...], *, now: float) -> tuple[CoordinatorSnapshot, ...]: ...
+
     def requires_node_inputs(self, resolved: ResolvedContract, *, kind: str, target_key: str) -> bool: ...
 
     def freeze_inputs(self, claim: CoordinatorClaim, *, step_key: str, generation: int, resolved: ResolvedContract,
-                      expected_revision: int, now: float, input_target: str | None = None) -> WorkflowRecord: ...
+                      expected_revision: int, now: float, input_target: str | None = None,
+                      dag_candidate: DagPreparationCandidate | None = None) -> WorkflowRecord: ...
+
+    def mark_dag_inputs_ready(self, claim: CoordinatorClaim, *, step_key: str, generation: int,
+                              expected_revision: int, now: float) -> DagPreparationResult: ...
+
+    def defer_dag_preparation(self, claim: CoordinatorClaim, *, step_key: str, generation: int,
+                              expected_revision: int, reason_code: str, now: float) -> WorkflowRecord: ...
+
+    def expire_dag_preparation_wait(self, claim: CoordinatorClaim, *, step_key: str, generation: int,
+                                    expected_revision: int, now: float) -> bool: ...
 
     def admit_step(self, claim: CoordinatorClaim, *, step_key: str, generation: int, expected_revision: int, target_key: str, capacity: int, reserve_tokens: int, reserve_requests: int, now: float,
                    external_target: RegisteredExternalTarget | None = None) -> DispatchIntent: ...
@@ -158,6 +255,9 @@ class CoordinatorStore(DispatchStore, Protocol):
 
     def expire_waiting(self, claim: CoordinatorClaim, *, expected_revision: int, now: float) -> bool: ...
 
+    def precheck_dag_budget(self, claim: CoordinatorClaim, *, step_key: str, generation: int,
+                            expected_revision: int, now: float) -> DagBudgetDecision: ...
+
 
 @dataclass(frozen=True, slots=True)
 class TickSummary:
@@ -166,6 +266,25 @@ class TickSummary:
     action_budget_used: int
     deferred: int
     failures: tuple[WorkflowCoordinatorError, ...] = ()
+    dag_budget_prechecks: tuple[DagBudgetPrecheckObservation, ...] = ()
+    dag_dispatch_recoveries: tuple[ExecutionObservation, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class DagBudgetPrecheckObservation:
+    """A scoped budget observation; it never grants execution authority."""
+
+    owner_id: str
+    workspace_id: str
+    workflow_id: str
+    workflow_revision: int
+    step_key: str
+    generation: int
+    decision: DagBudgetDecision
+
+    @property
+    def execution_authorized(self) -> bool:
+        return False
 
 
 class WorkflowCoordinator:
@@ -180,10 +299,26 @@ class WorkflowCoordinator:
         artifact_input_service: WorkflowArtifactInputs | None = None,
         capability_admission: WorkflowCapabilityAdmission | None = None,
         external_agents_enabled: bool = False,
+        dag_preparation_enabled: bool = False,
+        dag_preparations: tuple[RegisteredDagPreparation, ...] = (),
+        dag_budget_precheck_enabled: bool = False,
+        dag_fixed_test_dispatch_enabled: bool = False,
+        dag_fixed_test_dispatchers: tuple[WorkflowFixedTestCoordinatorDispatch, ...] = (),
     ) -> None:
         validate_reference(worker_id)
         if type(dispatch_enabled) is not bool or type(external_agents_enabled) is not bool or type(workflow_limit) is not int or not 1 <= workflow_limit <= 32 or type(action_limit) is not int or not 1 <= action_limit <= 64:
             raise WorkflowCoordinatorError("invalid_coordinator_configuration")
+        if (type(dag_preparation_enabled) is not bool or type(dag_preparations) is not tuple
+                or len(dag_preparations) > 1024 or type(dag_budget_precheck_enabled) is not bool
+                or type(dag_fixed_test_dispatch_enabled) is not bool
+                or type(dag_fixed_test_dispatchers) is not tuple or len(dag_fixed_test_dispatchers) > 1024
+                or any(type(item) is not WorkflowFixedTestCoordinatorDispatch for item in dag_fixed_test_dispatchers)):
+            raise WorkflowCoordinatorError('invalid_coordinator_configuration')
+        for item in dag_preparations:
+            if (type(item) is not RegisteredDagPreparation
+                    or any(not hasattr(item, field.name) for field in fields(RegisteredDagPreparation))):
+                raise WorkflowValidationError('invalid_step_registration')
+            item.__post_init__()
         if budget_service is not None and action_limit < 2:
             raise WorkflowCoordinatorError("invalid_coordinator_configuration")
         self.repository = repository
@@ -191,6 +326,29 @@ class WorkflowCoordinator:
         self.clock = clock
         self.dispatch_enabled = dispatch_enabled
         self.external_agents_enabled = external_agents_enabled
+        self.dag_preparation_enabled = dag_preparation_enabled
+        self.dag_budget_precheck_enabled = dag_budget_precheck_enabled
+        self.dag_preparations = {(item.owner_id, item.workspace_id, item.definition_digest, item.step_key): item
+                                 for item in dag_preparations}
+        if len(self.dag_preparations) != len(dag_preparations):
+            raise WorkflowCoordinatorError('duplicate_workflow_registration')
+        self.dag_fixed_test_dispatch_enabled = dag_fixed_test_dispatch_enabled
+        self.dag_fixed_test_dispatchers = {}
+        for participant in dag_fixed_test_dispatchers:
+            participant.validate_configuration()
+            registration = participant.registration
+            if participant.repository is not repository:
+                raise WorkflowCoordinatorError('dag_fixed_test_registration_conflict')
+            for step_key in registration.step_keys:
+                key = (registration.owner_id, registration.workspace_id, registration.definition_digest, step_key)
+                preparation = self.dag_preparations.get(key)
+                if (preparation is None or preparation.adapter_ref != registration.adapter_ref
+                        or preparation.policy_ref != registration.policy_ref
+                        or preparation.input_target != participant.target_key):
+                    raise WorkflowCoordinatorError('dag_fixed_test_registration_conflict')
+                if key in self.dag_fixed_test_dispatchers:
+                    raise WorkflowCoordinatorError('duplicate_workflow_registration')
+                self.dag_fixed_test_dispatchers[key] = participant
         self.budget_service = budget_service
         self.input_resolver = input_resolver
         self.artifact_input_service = artifact_input_service
@@ -213,14 +371,30 @@ class WorkflowCoordinator:
             if self.budget_service is not None and self.action_limit >= 2:
                 budget = await self.budget_service.tick(limit=min(8, self.action_limit // 2))
                 budget_actions = budget.examined
-            claims = await asyncio.to_thread(self.repository.claim_fair_due, worker_id=self.worker_id, now=now,
-                                             limit=self.workflow_limit, lease_seconds=self.lease_seconds)
-            snapshots = await asyncio.to_thread(self.repository.snapshots, claims, now=self.clock())
+
+            def claim_batch():
+                nonlocal claims
+                claims = self.repository.claim_fair_due(worker_id=self.worker_id, now=now,
+                    limit=self.workflow_limit, lease_seconds=self.lease_seconds)
+                return claims
+
+            claims = await run_owned_io(claim_batch)
+            snapshot_reader = getattr(self.repository, 'coordinator_snapshots', None)
+            if snapshot_reader is None:
+                if self.dag_preparation_enabled:
+                    raise WorkflowCoordinatorError('dag_preparation_store_required')
+                snapshot_reader = self.repository.snapshots
+            snapshots = await run_owned_io(snapshot_reader, claims, now=self.clock())
+            if (type(snapshots) is not tuple or len(snapshots) != len(claims)
+                    or any(type(item) not in (WorkflowSnapshot, DagExecutionFacts) for item in snapshots)):
+                raise WorkflowCoordinatorError('invalid_workflow_snapshot')
             by_id = {item.workflow.workflow_id: item for item in snapshots}
+            if set(by_id) != {claim.workflow_id for claim in claims}:
+                raise WorkflowCoordinatorError('invalid_workflow_snapshot')
             existing = tuple(claim for claim in claims if self._active(by_id[claim.workflow_id]) is not None)
             new = tuple(claim for claim in claims if self._active(by_id[claim.workflow_id]) is None)
             actions = budget_actions
-            pending: list[tuple[CoordinatorClaim, WorkflowSnapshot]] = []
+            pending: list[tuple[CoordinatorClaim, CoordinatorSnapshot]] = []
             for claim in existing + new:
                 snapshot = by_id[claim.workflow_id]
                 cost = self._cost(snapshot, now)
@@ -229,15 +403,27 @@ class WorkflowCoordinator:
                 actions += cost
                 pending.append((claim, snapshot))
             failures: list[WorkflowCoordinatorError] = []
+            dag_budget_prechecks: list[DagBudgetPrecheckObservation] = []
+            dag_dispatch_recoveries: list[ExecutionObservation] = []
+            budget_candidate = self._budget_precheck_workflow(pending) if self.dag_budget_precheck_enabled else None
             for active_phase in (True, False):
                 batch = tuple((claim, snapshot) for claim, snapshot in pending if (self._active(snapshot) is not None) == active_phase)
-                outcomes = await asyncio.gather(*(self._advance(claim, snapshot) for claim, snapshot in batch), return_exceptions=True)
+                outcomes = await asyncio.gather(*(
+                    self._advance(claim, snapshot,
+                                  allow_budget_precheck=(claim.owner_id, claim.workspace_id, claim.workflow_id)
+                                  == budget_candidate)
+                    for claim, snapshot in batch), return_exceptions=True)
                 for (claim, _), result in zip(batch, outcomes):
                     if isinstance(result, BaseException) and not isinstance(result, Exception):
                         raise result
                     if isinstance(result, Exception):
                         failures.append(self._error(result, claim.workflow_id))
-            return TickSummary(len(claims), len(pending), actions, len(claims) - len(pending), tuple(failures))
+                    elif isinstance(result, DagBudgetPrecheckObservation):
+                        dag_budget_prechecks.append(result)
+                    elif isinstance(result, ExecutionObservation):
+                        dag_dispatch_recoveries.append(result)
+            return TickSummary(len(claims), len(pending), actions, len(claims) - len(pending),
+                               tuple(failures), tuple(dag_budget_prechecks), tuple(dag_dispatch_recoveries))
         except (WorkflowPersistenceError, WorkflowValidationError, WorkflowBudgetError) as exc:
             raise self._error(exc) from exc
         finally:
@@ -252,12 +438,38 @@ class WorkflowCoordinator:
         return error
 
     @staticmethod
-    def _active(snapshot: WorkflowSnapshot) -> WorkflowStepRecord | None:
+    def _active(snapshot: CoordinatorSnapshot) -> WorkflowStepRecord | None:
+        if type(snapshot) is DagExecutionFacts:
+            return next((step for step in snapshot.steps if step.dispatch_stage is not None
+                         and step.state not in {'succeeded', 'failed', 'cancelled'}), None)
         if snapshot.workflow.reason_code == "reconciliation_requested":
             return next((step for step in snapshot.steps if step.state == "unknown"), None)
         return next((step for step in snapshot.steps if step.dispatch_stage is not None and step.state not in TERMINAL_STATES), None)
 
-    def _cost(self, snapshot: WorkflowSnapshot, now: float) -> int:
+    @staticmethod
+    def _budget_precheck_workflow(
+        pending: list[tuple[CoordinatorClaim, CoordinatorSnapshot]],
+    ) -> tuple[str, str, str] | None:
+        """Choose at most one graph-ready prepared workflow for this tick."""
+        candidates: list[tuple[str, str, str]] = []
+        for claim, snapshot in pending:
+            if type(snapshot) is not DagExecutionFacts or snapshot.admission_mode != 'open' \
+                    or snapshot.workflow.cancel_requested or snapshot.workflow.pause_requested:
+                continue
+            if any(item.state == 'waiting_node' and item.resolved_snapshot is not None for item in snapshot.steps):
+                return None
+            ready = set(project_execution_facts(snapshot).ready_steps)
+            if any(item.step_key in ready and item.resolved_snapshot is None
+                   and item.state in {'pending', 'waiting_node'} for item in snapshot.steps):
+                return None
+            if any(item.step_key in ready and item.resolved_snapshot is not None
+                   and item.state == 'ready' and item.dispatch_stage is None for item in snapshot.steps):
+                candidates.append((claim.owner_id, claim.workspace_id, claim.workflow_id))
+        return candidates[0] if candidates else None
+
+    def _cost(self, snapshot: CoordinatorSnapshot, now: float) -> int:
+        if type(snapshot) is DagExecutionFacts:
+            return 1
         if snapshot.workflow.reason_code == "reconciliation_requested":
             return 2
         active = self._active(snapshot)
@@ -269,7 +481,12 @@ class WorkflowCoordinator:
             return 3 if active.state == "dispatching" else 1
         return 2 if any(step.state in ("ready", "waiting_node") and step.resolved_snapshot is not None for step in snapshot.steps) else 1
 
-    async def _advance(self, claim: CoordinatorClaim, snapshot: WorkflowSnapshot) -> None:
+    async def _advance(self, claim: CoordinatorClaim, snapshot: CoordinatorSnapshot, *,
+                       allow_budget_precheck: bool = True) -> None:
+        if type(snapshot) is DagExecutionFacts:
+            return await self._advance_dag(claim, snapshot, allow_budget_precheck=allow_budget_precheck)
+        if type(snapshot) is not WorkflowSnapshot or snapshot.workflow.workflow_definition_version != 1:
+            raise WorkflowValidationError('workflow_schema_unsupported')
         definition = parse_definition(snapshot.workflow.definition_snapshot)
         if hashlib.sha256(definition.snapshot).hexdigest() != snapshot.workflow.definition_digest:
             raise WorkflowValidationError("invalid_definition_digest")
@@ -388,6 +605,192 @@ class WorkflowCoordinator:
             await asyncio.to_thread(self.repository.defer_admission, claim, expected_revision=snapshot.workflow.revision,
                                    reason_code=exc.code, step_key=step.step_key if exc.code == "capacity_exhausted" else None, now=self.clock())
 
+    async def _advance_dag(self, claim: CoordinatorClaim, facts: DagExecutionFacts, *,
+                           allow_budget_precheck: bool = True) -> DagBudgetPrecheckObservation | ExecutionObservation | None:
+        facts = validate_execution_facts(facts)
+        if (claim.owner_id, claim.workspace_id, claim.workflow_id) != (
+                facts.scope.owner_id, facts.scope.workspace_id, facts.scope.workflow_id):
+            raise WorkflowValidationError('dag_generation_conflict')
+        # Existing intent recovery precedes all new-admission flags. A lost
+        # lookup can only surface as unknown; it must never fall into creation.
+        # Only fixed-test registrations or their original Command bindings
+        # belong to this consumer. Other DAG history still participates in
+        # the existing read-only budget/preparation projections.
+        bindings = {item.step_key: item.binding for item in facts.dispatches}
+        active = next((item for item in facts.steps
+            if item.dispatch_stage is not None and item.state not in {'succeeded', 'failed', 'cancelled'}
+            and ((claim.owner_id, claim.workspace_id, facts.scope.definition_digest, item.step_key)
+                 in self.dag_fixed_test_dispatchers
+                 or (bindings.get(item.step_key) is not None
+                     and bindings[item.step_key].kind == 'external'
+                     and bindings[item.step_key].execution_id
+                         == remote_test_command_id(bindings[item.step_key].token)))), None)
+        if active is not None:
+            participant = self.dag_fixed_test_dispatchers.get((claim.owner_id, claim.workspace_id,
+                facts.scope.definition_digest, active.step_key))
+            if participant is None:
+                raise WorkflowPersistenceError('dag_fixed_test_recovery_registration_missing')
+            if self.dag_fixed_test_dispatch_enabled is True:
+                try:
+                    if await participant.terminalize(claim, step_key=active.step_key,
+                            generation=active.generation, expected_revision=facts.scope.workflow_revision,
+                            now=self.clock()):
+                        return
+                except WorkflowPersistenceError:
+                    # A missing, stale, conflicting or incomplete terminal
+                    # envelope remains occupied and is handled by recovery.
+                    pass
+            return await participant.recover_existing(claim, step_key=active.step_key,
+                generation=active.generation, expected_revision=facts.scope.workflow_revision,
+                now=self.clock())
+        if (self.dag_preparation_enabled is not True or facts.admission_mode != 'open'
+                or facts.workflow.cancel_requested or facts.workflow.pause_requested):
+            return
+        # One exact waiting generation is reconciled before preparing new work.
+        waiting = next((item for item in facts.steps if item.state == 'waiting_node'
+                        and item.resolved_snapshot is not None), None)
+        now = self.clock()
+        if waiting is not None:
+            if waiting.wait_deadline is not None and waiting.wait_deadline <= now:
+                await run_owned_io(self.repository.expire_dag_preparation_wait, claim,
+                    step_key=waiting.step_key, generation=waiting.generation,
+                    expected_revision=facts.scope.workflow_revision, now=now)
+            else:
+                try:
+                    code_materials = ()
+                    prepare_materials = getattr(self.input_resolver, 'prepare_dag_materials', None)
+                    if prepare_materials is not None:
+                        code_materials = await prepare_materials(facts, waiting.step_key)
+                    # Material/publication reads may hold the artifact barrier and
+                    # cross either the preparation deadline or this claim's
+                    # lease. Re-fence with the post-read clock value; using the
+                    # pre-read value could promote an already-expired wait to
+                    # ready or let a stale claim write after its lease ended.
+                    ready_now = self.clock()
+                    if waiting.wait_deadline is not None and waiting.wait_deadline <= ready_now:
+                        await run_owned_io(self.repository.expire_dag_preparation_wait, claim,
+                            step_key=waiting.step_key, generation=waiting.generation,
+                            expected_revision=facts.scope.workflow_revision, now=ready_now)
+                        return
+                    await run_owned_io(self.repository.mark_dag_inputs_ready, claim,
+                        step_key=waiting.step_key, generation=waiting.generation,
+                        expected_revision=facts.scope.workflow_revision, now=ready_now,
+                        code_materials=code_materials)
+                except WorkflowPersistenceError as exc:
+                    if exc.code != 'input_receipt_required':
+                        raise
+            return
+        ready = set(project_execution_facts(facts).ready_steps)
+        step = next((item for item in facts.steps if item.step_key in ready
+                     and item.resolved_snapshot is None and item.state in {'pending', 'waiting_node'}), None)
+        if step is None:
+            if self.dag_fixed_test_dispatch_enabled is True and self.dispatch_enabled is True:
+                prepared = next((item for item in facts.steps if item.step_key in ready
+                                 and item.resolved_snapshot is not None and item.state == 'ready'
+                                 and item.dispatch_stage is None
+                                 and (claim.owner_id, claim.workspace_id, facts.scope.definition_digest,
+                                      item.step_key) in self.dag_fixed_test_dispatchers), None)
+                if prepared is not None:
+                    participant = self.dag_fixed_test_dispatchers[(claim.owner_id, claim.workspace_id,
+                        facts.scope.definition_digest, prepared.step_key)]
+                    await participant.dispatch_prepared(claim, step_key=prepared.step_key,
+                        generation=prepared.generation, expected_revision=facts.scope.workflow_revision,
+                        now=self.clock())
+                    return
+            if self.dag_budget_precheck_enabled is True and allow_budget_precheck:
+                prepared = next((item for item in facts.steps if item.step_key in ready
+                                 and item.resolved_snapshot is not None and item.state == 'ready'
+                                 and item.dispatch_stage is None), None)
+                if prepared is not None:
+                    precheck = getattr(self.repository, 'precheck_dag_budget', None)
+                    if precheck is None:
+                        return
+                    try:
+                        decision = await run_owned_io(
+                            precheck, claim,
+                            step_key=prepared.step_key, generation=prepared.generation,
+                            expected_revision=facts.scope.workflow_revision, now=self.clock())
+                    except WorkflowPersistenceError:
+                        return
+                    return DagBudgetPrecheckObservation(
+                        facts.scope.owner_id, facts.scope.workspace_id, facts.scope.workflow_id,
+                        facts.scope.workflow_revision, prepared.step_key, prepared.generation, decision)
+            return
+        if step.wait_deadline is not None and step.wait_deadline <= now:
+            await run_owned_io(self.repository.expire_dag_preparation_wait, claim,
+                step_key=step.step_key, generation=step.generation,
+                expected_revision=facts.scope.workflow_revision, now=now)
+            return
+        registration = self.dag_preparations.get((claim.owner_id, claim.workspace_id,
+            facts.scope.definition_digest, step.step_key))
+        reason = None
+        if registration is None:
+            reason = 'step_registration_missing'
+        elif parse_contract(step.contract_snapshot).policy_ref != registration.policy_ref:
+            reason = 'registration_conflict'
+        elif self.input_resolver is None:
+            reason = 'input_resolution_required'
+        elif registration.input_target is not None and self.artifact_input_service is None:
+            reason = 'input_receipt_required'
+        if reason is not None:
+            await self._defer_dag(claim, facts, step, reason)
+            return
+        try:
+            snapshot = getattr(self.input_resolver, 'dag_preparation_snapshot', None)
+            resolve_materials = getattr(self.input_resolver, 'resolve_dag_materials', None)
+            if snapshot is not None and resolve_materials is not None:
+                # Acquire the blocking cross-process barrier in an owned
+                # worker. Keep pre-read and original writer in that worker so
+                # concurrent coroutines cannot block the event loop on flock.
+                await run_owned_io(self._prepare_dag_snapshot, claim, facts, step, registration)
+            else:
+                resolve_with_materials = getattr(self.input_resolver, 'resolve_dag_with_materials', None)
+                if resolve_with_materials is not None:
+                    resolution, code_materials = await resolve_with_materials(
+                        facts, step.step_key, registration.adapter_ref)
+                else:
+                    resolution = await self.input_resolver.resolve_dag(facts, step.step_key, registration.adapter_ref)
+                    code_materials = ()
+                candidate = build_preparation_candidate(facts, step_key=step.step_key,
+                    resolution=resolution, input_target=registration.input_target,
+                    code_materials=code_materials,
+                    allow_root_budget=self.dag_fixed_test_dispatch_enabled)
+                if registration.input_target is None:
+                    await run_owned_io(self.repository.freeze_inputs, claim, step_key=step.step_key,
+                        generation=step.generation, resolved=resolution.resolved,
+                        expected_revision=facts.scope.workflow_revision, now=self.clock(), dag_candidate=candidate,
+                        code_materials=code_materials)
+                else:
+                    await run_owned_io(self.artifact_input_service.prepare_dag, claim,
+                        expected_revision=facts.scope.workflow_revision, candidate=candidate)
+        except (WorkflowPersistenceError, ArtifactReceiveError) as exc:
+            reason = 'input_receipt_required' if exc.code == 'receive_not_found' else exc.code
+            if reason not in _DAG_DEFER_REASONS:
+                raise
+            await self._defer_dag(claim, facts, step, reason)
+
+    def _prepare_dag_snapshot(self, claim, facts, step, registration):
+        """Own one artifact fence through the original preparation commit."""
+        with self.input_resolver.dag_preparation_snapshot():
+            resolution, code_materials = self.input_resolver.resolve_dag_materials(
+                facts, step.step_key, registration.adapter_ref, barrier_held=True)
+            candidate = build_preparation_candidate(facts, step_key=step.step_key,
+                resolution=resolution, input_target=registration.input_target,
+                code_materials=code_materials,
+                allow_root_budget=self.dag_fixed_test_dispatch_enabled)
+            if registration.input_target is None:
+                return self.repository.freeze_inputs(claim, step_key=step.step_key,
+                    generation=step.generation, resolved=resolution.resolved,
+                    expected_revision=facts.scope.workflow_revision, now=self.clock(), dag_candidate=candidate,
+                    code_materials=code_materials)
+            return self.artifact_input_service.prepare_dag(claim,
+                expected_revision=facts.scope.workflow_revision, candidate=candidate)
+
+    async def _defer_dag(self, claim, facts, step, reason):
+        await run_owned_io(self.repository.defer_dag_preparation, claim,
+            step_key=step.step_key, generation=step.generation,
+            expected_revision=facts.scope.workflow_revision, reason_code=reason, now=self.clock())
+
     async def _admit_capability(self, claim: CoordinatorClaim, snapshot: WorkflowSnapshot, step: WorkflowStepRecord,
                                 resolved: ResolvedContract, registration: RegisteredCapabilityRoute) -> None:
         try:
@@ -396,7 +799,8 @@ class WorkflowCoordinator:
         except WorkflowPersistenceError as exc:
             if exc.code not in {"capability_unavailable", "executor_unavailable", "input_alias_unregistered",
                     "input_receipt_required", "registration_conflict", "capacity_exhausted", "budget_exhausted",
-                    "unsupported_capability_target"}:
+                    "unsupported_capability_target", "engine_health_registration_missing",
+                    "engine_health_proposal_changed", "engine_account_changed", "engine_account_unavailable"}:
                 raise
             await asyncio.to_thread(self.repository.defer_admission, claim, expected_revision=snapshot.workflow.revision,
                 reason_code=exc.code, step_key=step.step_key if exc.code in {"capability_unavailable", "capacity_exhausted",

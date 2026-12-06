@@ -52,9 +52,42 @@ def index(entity=None):
     return _file('index.html')
 
 
+@bp.route('/collaboration')
+@bp.route('/collaboration/<entity>')
+def collaboration(entity=None):
+    if not current_app.config.get('PLATFORM_COLLABORATION_ENABLED', False):
+        abort(404)
+    return _file('index.html')
+
+
+@bp.route('/workbench')
+def workbench():
+    # Keep the page surface behind the same gate as the typed workbench API.
+    # A disabled build must not advertise a route that can never load its
+    # capability contract.
+    if not current_app.config.get('WORKBENCH_ENABLED', False):
+        abort(404)
+    return _file('index.html')
+
+
+@bp.route('/agent-profiles')
+def agent_profiles():
+    if not current_app.config.get('WORKBENCH_PROFILES_ENABLED', False):
+        abort(404)
+    return _file('index.html')
+
+
 @bp.route('/config.js')
 def configuration():
     return _file('config.js')
+
+
+@bp.route('/workbench-notification-sw.js')
+def workbench_notification_worker():
+    response = _file('workbench-notification-sw.js')
+    response.mimetype = 'text/javascript'
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    return response
 
 
 @bp.route('/assets/<path:filename>')

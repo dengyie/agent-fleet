@@ -7,13 +7,13 @@ import {mountNativeResults} from './results.js';
 import {mountHandoffPanel} from '../session-handoff.js';
 import {sessionProvenance} from '../../ui/session-capabilities.js';
 
-export function mountNativeInspector(root, heading, {api, onControl, service}) {
+export function mountNativeInspector(root, heading, {api, onControl, service, apiOrigin, accountId, identitySignal}) {
   const inspector = el('dialog', 'assistant-inspector'); inspector.setAttribute('aria-label', '电脑会话工作面板');
   const context = el('section', 'native-context'), receipts = el('section', 'native-receipts');
   const operationsHost = el('section', 'native-operations'), handoffHost = el('section', 'native-handoff');
   const operationsPanel = mountNativeOperations(operationsHost, {api, onControl, dialogHost: root});
   let handoff, handoffId = '';
-  const results = el('section', 'native-results'), resultUI = mountNativeResults(results, service);
+  const results = el('section', 'native-results'), resultUI = mountNativeResults(results, service, {apiOrigin, accountId, identitySignal});
   root.append(inspector);
   const ui = mountInspector(root, heading, inspector, [
     {id: 'native-context', title: '会话', sections: [context]},

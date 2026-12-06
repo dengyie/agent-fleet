@@ -61,8 +61,8 @@ def poll():
     if err:
         return err
     try:
-        options = ({'provider_accounts_schema': data['provider_accounts_schema']}
-                   if 'provider_accounts_schema' in data else {})
+        options = {name: data[name] for name in
+                   ('provider_accounts_schema', 'profile_binding_schema') if name in data}
         if 'execution' in data:
             if not isinstance(data['execution'], dict):
                 raise ApplicationError('invalid_execution_admission', '', 400)

@@ -10,9 +10,10 @@ import json
 import os
 import secrets
 import shlex
+import stat
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from fleet_core.locking import LockBusy, OwnedLock
@@ -126,16 +127,210 @@ def _write(path: Path, value: dict) -> None:
             pass
 
 
+def _decode_state_metadata(raw: bytes, identifier: str) -> dict:
+    """Validate one bounded state document without consulting or changing storage."""
+    if type(raw) is not bytes or len(raw) > 8192:
+        _fail('provider_account_store')
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                _fail('provider_account_store')
+            result[key] = value
+        return result
+
+    try:
+        value = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_object)
+    except (UnicodeError, json.JSONDecodeError, TypeError):
+        _fail('provider_account_store')
+    if (type(value) is not dict or set(value) != {
+            'schema', 'account_id', 'owner_digest', 'revision', 'generation',
+            'state', 'logged_in', 'last_operation', 'last_revision'}
+            or type(value['schema']) is not int or value['schema'] != _SCHEMA
+            or value['account_id'] != identifier
+            or type(value['revision']) is not int or not 1 <= value['revision'] <= 2**53
+            or type(value['generation']) is not int or not 1 <= value['generation'] <= 2**53
+            or value['state'] not in _STATES or type(value['logged_in']) is not bool
+            or not isinstance(value['owner_digest'], str) or len(value['owner_digest']) != 64
+            or any(c not in '0123456789abcdef' for c in value['owner_digest'])
+            or value['last_operation'] not in {'create', 'login', 'submit_login', 'cancel_login', 'enable', 'disable', 'logout'}
+            or type(value['last_revision']) is not int or value['last_revision'] != value['revision']):
+        _fail('provider_account_store')
+    return value
+
+
+def _private_windows_state_handle(handle: int) -> None:
+    """Require private read permissions in addition to artifact writer safety."""
+    import ctypes as C
+    from tools.platform.artifact_windows import _native, HANDLE, _ACLSize
+    native = _native()
+    owner, acl, security = HANDLE(), HANDLE(), HANDLE()
+    error = native.security.GetSecurityInfo(handle, 1, 5, C.byref(owner), None,
+        C.byref(acl), None, C.byref(security))
+    if error:
+        _fail('provider_account_store')
+    try:
+        if not acl.value:
+            _fail('provider_account_store')
+        trusted = {native.current_user(), 'S-1-5-18', 'S-1-5-32-544', 'S-1-3-4'}
+        size = _ACLSize()
+        native.checked(native.security.GetAclInformation(acl, C.byref(size), C.sizeof(size), 2))
+        if size.AceCount > 256:
+            _fail('provider_account_store')
+        for index in range(size.AceCount):
+            kind, _flags, mask, sid = native._validate_ace(acl.value, index, trusted)
+            if kind == 0 and mask and sid not in trusted:
+                _fail('provider_account_store')
+    finally:
+        native.kernel.LocalFree(security)
+
+
+def read_agy_state_readonly(root, identifier: str, *, should_cancel=None) -> dict:
+    """Read an explicitly registered AGY state through pinned, read-only handles.
+
+    This intentionally does not instantiate ``AgyAccounts``: construction and
+    its legacy ``read`` method may create or chmod directories. Directory
+    components are opened one at a time without following links; only the
+    configured store root and hashed account directory must be private.
+    """
+    def check():
+        if should_cancel is not None and should_cancel():
+            _fail('provider_account_observation_cancelled')
+
+    check()
+    try:
+        account_id(identifier)
+    except ValueError:
+        _fail('provider_account_store')
+    hashed = hashlib.sha256(identifier.encode('ascii')).hexdigest()
+    root = Path(root).expanduser()
+    if not root.is_absolute():
+        root = Path.cwd() / root
+    if len(root.parts) > 128 or any(part in {'.', '..'} for part in root.parts):
+        _fail('provider_account_store')
+
+    try:
+        if os.name == 'nt':
+            from tools.platform.artifact_windows import (
+                _native, _handle, root_handle, source_handle, source_identity,
+            )
+            # Keep the outer root/account handles open as the existing source
+            # helper opens its own fully pinned path. No handle permits delete
+            # sharing, so neither parent can be swapped between these checks.
+            with root_handle(root) as root_fd, ExitStack() as handles:
+                check()
+                native = _native()
+                root_native = _handle(root_fd)
+                _private_windows_state_handle(root_native)
+                account_native = native.child(root_native, hashed, access=0x81, directory=True)
+                handles.callback(native.close, account_native)
+                native.validate_acl(account_native)
+                _private_windows_state_handle(account_native)
+                check()
+                with source_handle(root, hashed + '/state.json') as (stream, identity):
+                    check()
+                    if not 0 <= int(identity.get('size', '-1')) <= 8192 or identity.get('nlink') != '1':
+                        _fail('provider_account_store')
+                    _private_windows_state_handle(_handle(stream.fileno()))
+                    raw = stream.read(8193)
+                    check()
+                    current = source_identity(stream.fileno())
+                    if any(current.get(key) != value for key, value in identity.items() if key in current):
+                        _fail('provider_account_store')
+        else:
+            if not hasattr(os, 'O_NOFOLLOW') or not hasattr(os, 'O_DIRECTORY'):
+                _fail('provider_account_store')
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            if hasattr(os, 'O_CLOEXEC'):
+                flags |= os.O_CLOEXEC
+            with ExitStack() as handles:
+                directory_fd = os.open('/', flags)
+                handles.callback(os.close, directory_fd)
+                parts = root.parts[1:]
+                for index, part in enumerate(parts):
+                    check()
+                    next_fd = os.open(part, flags, dir_fd=directory_fd)
+                    handles.callback(os.close, next_fd)
+                    directory_fd = next_fd
+                    info = os.fstat(directory_fd)
+                    if not stat.S_ISDIR(info.st_mode):
+                        _fail('provider_account_store')
+                    if index == len(parts) - 1 and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+                        _fail('provider_account_store')
+                if not parts:
+                    _fail('provider_account_store')
+                check()
+                account_fd = os.open(hashed, flags, dir_fd=directory_fd)
+                try:
+                    account_info = os.fstat(account_fd)
+                    if (not stat.S_ISDIR(account_info.st_mode) or account_info.st_uid != os.getuid()
+                            or account_info.st_mode & 0o077):
+                        _fail('provider_account_store')
+                    check()
+                    file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                    if hasattr(os, 'O_CLOEXEC'):
+                        file_flags |= os.O_CLOEXEC
+                    state_fd = os.open('state.json', file_flags, dir_fd=account_fd)
+                    try:
+                        before = os.fstat(state_fd)
+                        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                                or before.st_mode & 0o077 or before.st_nlink != 1 or before.st_size > 8192):
+                            _fail('provider_account_store')
+                        chunks = bytearray()
+                        while len(chunks) <= 8192:
+                            check()
+                            chunk = os.read(state_fd, min(4096, 8193 - len(chunks)))
+                            if not chunk:
+                                break
+                            chunks.extend(chunk)
+                        after = os.fstat(state_fd)
+                        check()
+                        if (len(chunks) > 8192 or (before.st_dev, before.st_ino, before.st_size,
+                                before.st_mtime_ns, before.st_ctime_ns, before.st_mode, before.st_uid,
+                                before.st_nlink) != (after.st_dev, after.st_ino, after.st_size,
+                                after.st_mtime_ns, after.st_ctime_ns, after.st_mode, after.st_uid,
+                                after.st_nlink)):
+                            _fail('provider_account_store')
+                        for parent_fd in (directory_fd, account_fd):
+                            parent_info = os.fstat(parent_fd)
+                            if parent_info.st_uid != os.getuid() or parent_info.st_mode & 0o077:
+                                _fail('provider_account_store')
+                        raw = bytes(chunks)
+                    finally:
+                        os.close(state_fd)
+                finally:
+                    os.close(account_fd)
+        if len(raw) > 8192:
+            _fail('provider_account_store')
+        check()
+        return _decode_state_metadata(raw, identifier)
+    except ValueError as exc:
+        if str(exc) in {'provider_account_store', 'provider_account_unavailable',
+                       'provider_account_observation_cancelled'}:
+            raise
+        _fail('provider_account_store')
+    except FileNotFoundError:
+        _fail('provider_account_unavailable')
+    except Exception as exc:
+        if isinstance(exc.__cause__, FileNotFoundError):
+            _fail('provider_account_unavailable')
+        _fail('provider_account_store')
+
+
 class AgyRuntimeLease:
-    def __init__(self, accounts: 'AgyAccounts', identifier: str, owner: str | None, generation: int, lock: OwnedLock):
+    def __init__(self, accounts: AgyAccounts, identifier: str, owner: str | None, generation: int,
+                 lock: OwnedLock, expected_revision=None):
         self._accounts, self.account_id, self.owner_digest = accounts, identifier, owner
         self.generation, self._lock = generation, lock
+        self.expected_revision = expected_revision
 
     def cancelled(self) -> bool:
         try:
             state = self._accounts.read(self.account_id)
             return (state['generation'] != self.generation or state['state'] != 'ready'
-                    or self.owner_digest is not None and state['owner_digest'] != self.owner_digest)
+                    or self.owner_digest is not None and state['owner_digest'] != self.owner_digest
+                    or self.expected_revision is not None and state['revision'] != self.expected_revision)
         except (OSError, ValueError, KeyError):
             return True
 
@@ -199,20 +394,7 @@ class AgyAccounts:
                 _fail('provider_account_store')
             if (os.name != 'nt' and path.stat().st_mode & 0o077) or path.stat().st_size > 8192:
                 _fail('provider_account_store')
-            value = json.loads(path.read_text(encoding='utf-8'))
-            if (not isinstance(value, dict) or set(value) != {
-                    'schema', 'account_id', 'owner_digest', 'revision', 'generation',
-                    'state', 'logged_in', 'last_operation', 'last_revision'}
-                    or value['schema'] != _SCHEMA or value['account_id'] != identifier
-                    or type(value['revision']) is not int or value['revision'] < 1
-                    or type(value['generation']) is not int or value['generation'] < 1
-                    or value['state'] not in _STATES or type(value['logged_in']) is not bool
-                    or not isinstance(value['owner_digest'], str) or len(value['owner_digest']) != 64
-                    or any(c not in '0123456789abcdef' for c in value['owner_digest'])
-                    or value['last_operation'] not in {'create', 'login', 'submit_login', 'cancel_login', 'enable', 'disable', 'logout'}
-                    or type(value['last_revision']) is not int or value['last_revision'] != value['revision']):
-                _fail('provider_account_store')
-            return value
+            return _decode_state_metadata(path.read_bytes(), identifier)
         except ValueError as exc:
             if str(exc) in {'provider_account_store', 'provider_account_unavailable'}:
                 raise
@@ -449,9 +631,12 @@ class AgyAccounts:
             lock.release()
 
     @contextmanager
-    def runtime(self, identifier, owner_digest=None):
+    def runtime(self, identifier, owner_digest=None, *, expected_revision=None):
         """Register a process lease atomically with admission; cancellation is generation-based."""
         account_id(identifier)
+        if expected_revision is not None and (type(expected_revision) is not int
+                or not 1 <= expected_revision <= 2**53 - 1):
+            _fail('provider_account_stale_operation')
         directory = self._directory(identifier) / 'leases'
         _directory(directory)
         admission = self._admission_lock(identifier)
@@ -464,12 +649,18 @@ class AgyAccounts:
             state = self.read(identifier)
             if owner_digest is not None and state['owner_digest'] != owner_digest:
                 _fail('provider_account_owner_mismatch')
+            # revision is copied from a verified signed provider operation in
+            # apply(); generation is a separate node-local process fence.
+            # Both references are frozen, never translated into each other.
+            if expected_revision is not None and state['revision'] != expected_revision:
+                _fail('provider_account_stale_operation')
             if state['state'] != 'ready' or not state['logged_in']:
                 _fail('provider_account_not_ready')
             name = f'{os.getpid()}-{secrets.token_hex(12)}.lease'
             lease_lock = OwnedLock(directory / name, purpose='agy-account-runtime')
             lease_lock.acquire(timeout=0)
-            lease = AgyRuntimeLease(self, identifier, owner_digest, state['generation'], lease_lock)
+            lease = AgyRuntimeLease(self, identifier, owner_digest, state['generation'], lease_lock,
+                                    expected_revision=expected_revision)
         finally:
             admission.release()
         try:

@@ -8,9 +8,10 @@ import re
 import stat
 import sys
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from fleet_core.workflow.contract import reference_values
 from fleet_core.workflow.contract_types import CodeRevisionReference, NamedReference
@@ -24,6 +25,7 @@ from fleet_core.backends.sandbox import SandboxBackend
 from fleet_core.process.bounded_process import ProcessStopUnconfirmed
 
 MAX_REPORT_BYTES = 65536
+MAX_CAPTURE_OUTPUT_BYTES = 8 * 1024
 _JUNIT_PATH = '.fleet-workflow-results.xml'
 _DIGEST = re.compile(r'[0-9a-f]{64}')
 
@@ -134,6 +136,34 @@ class TestValidation:
     environment_snapshot: bytes
 
 
+@dataclass(frozen=True, slots=True)
+class FixedTestCapture:
+    """Bounded bytes captured by the retained fixed-test controller.
+
+    This value is a plumbing input to :meth:`FixedTestRunner.validate_captured`.
+    It carries no admission, process, stop, or settlement authority.  The
+    provider that owns the retained controller must construct it only after
+    that controller's single execution has returned.  In particular, this
+    DTO contains no executable argv and no path from which a report can be
+    reopened.
+    """
+
+    returncode: int
+    stdout: bytes
+    stderr: bytes
+    junit: bytes
+
+    def __post_init__(self) -> None:
+        if (type(self.returncode) is not int
+                or not -(1 << 31) <= self.returncode <= (1 << 31) - 1):
+            raise WorkflowValidatorError('invalid_captured_test_result')
+        for value in (self.stdout, self.stderr):
+            if type(value) is not bytes or len(value) > MAX_CAPTURE_OUTPUT_BYTES:
+                raise WorkflowValidatorError('captured_test_output_too_large')
+        if type(self.junit) is not bytes or not 1 <= len(self.junit) <= MAX_REPORT_BYTES:
+            raise WorkflowValidatorError('invalid_captured_junit')
+
+
 def _environment(backend: ExecutionBackend, recipe: TestRecipe) -> bytes:
     return canonical_json({"scope": "adapter_host", "os": platform.system(), "architecture": platform.machine(),
         "python_version": platform.python_version(), "backend": type(backend).__module__ + "." + type(backend).__qualname__,
@@ -198,6 +228,61 @@ class FixedTestRunner:
         if len(self.recipes) > 32 or any(type(value) is not TestRecipe or key != value.recipe_id for key, value in self.recipes.items()):
             raise WorkflowValidatorError('invalid_recipe_catalog')
         self.backend_factory = backend_factory
+
+    def validate_captured(self, source_revision: CodeRevisionReference, subject_digest: str,
+                          capture: FixedTestCapture, *, recipe_id: str, executor_id: str,
+                          environment_snapshot: bytes, timed_out: bool = False,
+                          error_code: str | None = None,
+                          output_truncated: bool = False) -> TestValidation:
+        """Validate one result returned by an already retained controller.
+
+        The controller is the only component allowed to execute the fixed
+        recipe.  This method deliberately accepts captured bytes and a
+        caller-supplied environment snapshot, never a work directory, report
+        path, or executable argv.  It performs the same recipe, source,
+        subject, environment and JUnit checks as :meth:`run`, then constructs
+        the same canonical ``TestValidation`` value.  Calling it cannot start
+        a process and does not establish physical closure or settlement
+        authority.
+        """
+        _digest(subject_digest)
+        revision = revision_payload(source_revision)
+        validate_reference(executor_id)
+        recipe = self.recipes.get(recipe_id)
+        if recipe is None:
+            raise WorkflowValidatorError('recipe_not_registered')
+        if type(capture) is not FixedTestCapture:
+            raise WorkflowValidatorError('invalid_captured_test_result')
+        try:
+            capture.__post_init__()
+        except WorkflowValidatorError:
+            raise
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise WorkflowValidatorError('invalid_captured_test_result') from exc
+        if type(environment_snapshot) is not bytes or len(environment_snapshot) > 4096:
+            raise WorkflowValidatorError('invalid_test_environment')
+        environment = _environment_value(environment_snapshot)
+        if environment['recipe_argv_sha256'] != canonical_digest(list(recipe.argv)):
+            raise WorkflowValidatorError('invalid_test_environment')
+        if type(timed_out) is not bool or type(output_truncated) is not bool:
+            raise WorkflowValidatorError('invalid_test_receipt')
+        if error_code is not None:
+            try:
+                validate_reference(error_code)
+            except WorkflowValidationError as exc:
+                raise WorkflowValidatorError('invalid_test_receipt') from exc
+        junit_passed = _junit_passed(capture.junit)
+        passed = capture.returncode == 0 and not timed_out and error_code is None and junit_passed
+        raw = canonical_json({'schema_version': 1, 'source_revision': revision, 'subject_digest': subject_digest,
+            'recipe': {'id': recipe.recipe_id, 'revision': recipe.revision}, 'executor_id': executor_id,
+            'exit_code': capture.returncode, 'timed_out': timed_out, 'passed': passed,
+            'junit_sha256': hashlib.sha256(capture.junit).hexdigest(), 'error_code': error_code,
+            'output_truncated': output_truncated, 'environment': environment})
+        result = TestValidation(canonical_digest(revision), subject_digest, recipe.recipe_id, recipe.revision,
+                                capture.returncode, timed_out, passed, raw, capture.junit,
+                                hashlib.sha256(raw).hexdigest(), executor_id, environment_snapshot)
+        test_report_bytes(result, source_revision)
+        return result
 
     async def run(self, source_revision: CodeRevisionReference, subject_digest: str, workdir: Path, *, recipe_id: str,
                   executor_id: str, should_cancel: Callable[[], bool] | None = None) -> TestValidation:
@@ -292,5 +377,5 @@ def test_report_bytes(result: TestValidation, source_revision: CodeRevisionRefer
 
 
 test_report_bytes.__test__ = False
-__all__ = ['CODING_DELIVERY_TEST_RECIPE', 'FixedTestRunner', 'TestRecipe', 'TestValidation', 'ReviewIdentity',
+__all__ = ['CODING_DELIVERY_TEST_RECIPE', 'FixedTestCapture', 'FixedTestRunner', 'TestRecipe', 'TestValidation', 'ReviewIdentity',
            'ReviewValidation', 'WorkflowValidatorError', 'revision_payload', 'test_report_bytes', 'validate_review_report']

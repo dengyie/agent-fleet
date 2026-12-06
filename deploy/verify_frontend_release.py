@@ -19,6 +19,11 @@ def verify_release(release: Path, origin: str, version: str) -> dict:
     resources = [('/', 'index.html'), ('/manifest.json', 'manifest.json')]
     resources.extend(('/' + quote(name, safe='/') + '?v=' + quote(version, safe=''), name)
                      for name in manifest['files'])
+    worker = 'workbench-notification-sw.js'
+    if worker in manifest['files']:
+        # ServiceWorkerContainer.register() uses this exact unversioned URL.
+        # A working ?v= asset does not prove the edge avoids its SPA fallback.
+        resources.append(('/' + worker, worker))
 
     def verify(resource):
         url_path, name = resource
@@ -28,6 +33,14 @@ def verify_release(release: Path, origin: str, version: str) -> dict:
                                    'Accept': '*/*'})
         with urlopen(request, timeout=15) as response:
             actual = response.read(len(expected) + 1)
+            if url_path == '/' + worker:
+                cache = {part.strip().split('=', 1)[0].lower()
+                         for part in response.headers.get('Cache-Control', '').split(',')}
+                if (response.geturl() != request.full_url
+                        or response.headers.get_content_type() not in ('text/javascript', 'application/javascript')
+                        or not cache.intersection({'no-cache', 'no-store'})
+                        or response.headers.get('X-Content-Type-Options', '').lower() != 'nosniff'):
+                    raise ValueError('public_notification_worker_headers')
         if actual != expected:
             raise ValueError(
                 f'public_frontend_mismatch:{url_path} '

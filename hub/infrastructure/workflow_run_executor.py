@@ -9,6 +9,7 @@ from hub.domain.task import DomainError, TaskStopObservation
 
 from hub.application.task_service import ApplicationError
 from hub.application.workflow_dispatch import WorkflowDispatchError
+from hub.domain.collaboration_execution import fixed_collaboration_step
 from hub.domain.task import validate_task_input
 from hub.domain.capability import CapabilityStoreError, TargetBinding
 from hub.domain.workflow_contract import parse_resolved
@@ -279,8 +280,15 @@ class RunStepExecutor:
                 or (target.target_key, config.get("execution_node_id")) != (binding.node_id, binding.node_id)):
             raise WorkflowDispatchError("unsupported_capability_target", uncertain=False)
 
+    def _guard_workflow_token(self, token: str) -> None:
+        with self.repository.transaction(write=False) as connection:
+            row = connection.execute("SELECT owner_id,workflow_id FROM workflow_dispatches WHERE token=?", (token,)).fetchone()
+            if row is not None:
+                self.repository._require_v1(connection, row[0], row[1])
+
     def _validate(self, token: str, payload_hash: str, resolved: ResolvedContract, *, target: RegisteredRunTarget | None = None) -> None:
         target = self.target if target is None else target
+        self._guard_workflow_token(token)
         if type(resolved) is not ResolvedContract or parse_resolved(resolved.snapshot) != resolved or resolved.digest != payload_hash:
             raise WorkflowDispatchError("dispatch_conflict", uncertain=False)
         codes = code_revision_inputs(resolved)
@@ -304,7 +312,9 @@ class RunStepExecutor:
                     or target.review_adapter is not None or target.source_repository_id is not None
                     or config.get("execution_node_id") not in (None, "", "local", "hub", "host")
                     or "memory_context" in config or type(config.get("provider_snapshot")) is not dict
-                    or resolved.contract.capability_requirements):
+                    or (resolved.contract.capability_requirements and not (
+                        target.inline_text_inputs and config.get("tool_policy") == "acceptance_read_only"
+                        and fixed_collaboration_step(resolved, "investigation-plan")))):
                 raise WorkflowDispatchError("context_resolution_required", uncertain=False)
             try:
                 validate_context_selection(tuple(named.reference for named in resolved.contract.context_refs))
@@ -343,13 +353,16 @@ class RunStepExecutor:
         if target.source_repository_id is not None:
             from hub.application.workflow_templates import coding_delivery_definition
 
-            if resolved.step_key != "develop" or resolved.contract != coding_delivery_definition().steps[0].contract:
+            implementation = fixed_collaboration_step(resolved, "implementation-test", "develop")
+            if (resolved.step_key != "develop" or (resolved.contract != coding_delivery_definition().steps[0].contract and not implementation)
+                    or (implementation and resolved.contract.input_refs[0].reference.repository_id != target.source_repository_id)):
                 raise WorkflowDispatchError("invalid_source_contract", uncertain=False)
         if target.test_recipe is not None:
             from hub.application.workflow_templates import validate_coding_test_contract
 
             try:
-                validate_coding_test_contract(resolved)
+                if not fixed_collaboration_step(resolved, "implementation-test", "test"):
+                    validate_coding_test_contract(resolved)
             except WorkflowValidationError as exc:
                 raise WorkflowDispatchError(exc.code, uncertain=False) from exc
         if target.review_adapter is not None:
@@ -486,7 +499,7 @@ class RunStepExecutor:
                     return existing
                 intent = connection.execute(
                     "SELECT d.owner_id,d.workspace_id,d.target_key,d.payload_hash,d.stage,d.binding_run_id,"
-                    "s.kind,s.is_current,s.active_deadline,r.cancel_requested,r.pause_requested,m.admission_mode "
+                    "s.kind,s.state AS step_state,s.is_current,s.active_deadline,r.cancel_requested,r.pause_requested,m.admission_mode "
                     "FROM workflow_dispatches d JOIN workflow_steps s USING(owner_id,workspace_id,workflow_id,step_key,generation) "
                     "JOIN workflow_runs r USING(owner_id,workspace_id,workflow_id) CROSS JOIN workflow_schema_meta m "
                     "WHERE d.token=? AND m.singleton=1", (token,),
@@ -495,7 +508,8 @@ class RunStepExecutor:
                     resolved.owner_id, resolved.workspace_id, target.target_key, payload_hash,
                 ):
                     raise WorkflowDispatchError("dispatch_conflict", uncertain=False)
-                if intent["stage"] != "sending" or intent["is_current"] != 1 or intent["admission_mode"] != "open" or intent["cancel_requested"] or intent["pause_requested"]:
+                if (intent["stage"] != "sending" or intent["step_state"] != "dispatching" or intent["is_current"] != 1
+                        or intent["admission_mode"] != "open" or intent["cancel_requested"] or intent["pause_requested"]):
                     raise WorkflowDispatchError("admission_closed", uncertain=False)
                 if (text_required or code_required or media_required) and (intent["active_deadline"] is None or intent["active_deadline"] <= now):
                     raise WorkflowDispatchError("admission_closed", uncertain=False)
@@ -603,7 +617,10 @@ class RunStepExecutor:
             raise WorkflowDispatchError("reference_forbidden", uncertain=False)
 
     def _inspect(self, binding: ExecutionBinding) -> ExecutionObservation:
-        if type(binding) is not ExecutionBinding or binding != self._binding(binding.token, binding.payload_hash):
+        if type(binding) is not ExecutionBinding:
+            raise WorkflowDispatchError("dispatch_conflict", uncertain=False)
+        self._guard_workflow_token(binding.token)
+        if binding != self._binding(binding.token, binding.payload_hash):
             raise WorkflowDispatchError("dispatch_conflict", uncertain=False)
         try:
             with self.repository.transaction(write=False) as connection:

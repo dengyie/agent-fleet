@@ -108,7 +108,10 @@ def test_platform_init_rolls_back_additive_columns_when_later_migration_fails(tm
     with original_connect(database) as connection:
         assert "request_summary" not in {row[1] for row in connection.execute("PRAGMA table_info(runs)")}
         assert "fast_digest" not in {row[1] for row in connection.execute("PRAGMA table_info(node_credentials)")}
-        assert connection.execute("SELECT COUNT(*) FROM meta").fetchone()[0] == 0
+        # Baseline DDL now shares writer admission with additive migrations;
+        # failure must leave no partially initialized baseline schema either.
+        assert connection.execute(
+            "SELECT name FROM sqlite_master WHERE name='meta'").fetchone() is None
     monkeypatch.setattr(sqlite3, "connect", original_connect)
     PlatformRepository(database).init()
     assert PlatformRepository(database).schema_version() == 3

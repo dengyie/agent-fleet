@@ -51,6 +51,8 @@ CONTROL_ACTIONS = frozenset({
     "answer_native_request",
     "manage_provider_account",
     "read_native_history",
+    "steer_native_turn",
+    "interrupt_native_turn",
 })
 
 #: Operator source-control tokens that require a bounded signed payload.
@@ -61,7 +63,13 @@ PAYLOAD_ACTIONS = frozenset({
     "answer_native_request",
     "manage_provider_account",
     "read_native_history",
+    "steer_native_turn",
+    "interrupt_native_turn",
 })
+
+#: Fixed native-input syntax. Hub issuance and node dispatch each require their
+#: own default-off gates and original runtime proof; membership grants neither.
+RUNTIME_INPUT_ACTIONS = frozenset({"steer_native_turn", "interrupt_native_turn"})
 
 _MAX_TURN_TEXT = 2000
 _MAX_PROFILE_ID = 128
@@ -309,8 +317,15 @@ def validated_control_payload(action: str, payload: Any) -> dict:
     ``apply_local_profile`` may carry only ``profile_id``; ``configure_model``
     carries mode, authenticated owner and catalog profile/digest. Extra keys
     (cwd / family / api_key / argv / pid) are refused, never copied or
-    stripped.  Raises ``ValueError`` with a bounded code.
+    stripped. Reserved runtime-input actions have syntax validators here but
+    remain unsupported by command issuance and validation until gated
+    integration. Raises ``ValueError`` with a bounded code.
     """
+    if action in RUNTIME_INPUT_ACTIONS:
+        from fleet_core.runtime_input import validate_interrupt_payload, validate_steering_payload
+        validator = (validate_steering_payload if action == 'steer_native_turn'
+                     else validate_interrupt_payload)
+        return validator(payload)
     if action not in PAYLOAD_ACTIONS:
         raise ValueError("unsupported_action")
     if not isinstance(payload, Mapping):
@@ -465,6 +480,7 @@ __all__ = [
     "CONTROL_STATES",
     "FORBIDDEN_ACTIONS",
     "PAYLOAD_ACTIONS",
+    "RUNTIME_INPUT_ACTIONS",
     "RECEIPT_STATUSES",
     "ControlCommand",
     "ControlTarget",

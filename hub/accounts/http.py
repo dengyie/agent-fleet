@@ -11,6 +11,8 @@ from hub.accounts.captcha import verify_hcaptcha, verify_turnstile
 from hub.http.errors import ApplicationError, error_response
 from hub.http._common import request_json
 from hub.auth import is_machine_auth_view
+from hub.domain.workbench import WorkbenchError
+from hub.domain.workbench_inbox import InboxError
 
 bp = Blueprint('accounts', __name__, url_prefix='/api/accounts')
 def cookie_name():
@@ -21,6 +23,15 @@ PUBLIC = {'accounts.options', 'accounts.code', 'accounts.register', 'accounts.lo
 MACHINE_BLUEPRINTS = {'commands', 'platform_nodes'}
 # Only audited owner-scoped surfaces are available to ordinary accounts.
 USER_BLUEPRINTS = {'accounts', 'operator', 'platform_conversations', 'platform_artifacts', 'platform_muse', 'cli_accounts'}
+WORKBENCH_MUSE_USER_GET = frozenset({
+    'workbench_muse.capabilities', 'workbench_muse.accounts', 'workbench_muse.catalog',
+    'workbench_muse.open_session', 'workbench_muse.history', 'workbench_muse.approvals',
+    'workbench_muse.receipt',
+})
+WORKBENCH_MUSE_USER_POST = frozenset({
+    'workbench_muse.refresh_catalog', 'workbench_muse.messages',
+    'workbench_muse.cancel', 'workbench_muse.decisions',
+})
 
 
 def store():
@@ -148,10 +159,51 @@ def init_accounts(app, config):
             g.operator = user['id']
             user_catalog = request.blueprint == 'platform' and request.method == 'GET' and request.path in (
                 '/api/platform/v1/defaults', '/api/platform/v1/models', '/api/platform/v1/workspaces')
-            if user['role'] != 'admin' and request.blueprint not in USER_BLUEPRINTS and not user_catalog:
+            # Workbench is deliberately NOT a blanket USER_BLUEPRINT. Only
+            # audited GET platform surfaces are owner-scoped for ordinary
+            # users; native/workflow permissions remain the existing boundary.
+            workbench_surface = False
+            if request.blueprint == 'workbench' and request.method == 'GET':
+                workbench = current_app.extensions.get('fleet', {}).get('services', {}).get('workbench')
+                if workbench is not None:
+                    allowed = workbench.allowed_source_kinds(user['id'])
+                    workbench_surface = (request.endpoint == 'workbench.capabilities' or
+                        (request.endpoint in {'workbench.list_sessions', 'workbench.open_session'}
+                         and request.args.get('kind', 'platform') == 'platform' and 'platform' in allowed))
+            if request.blueprint == 'workbench_inbox' and (
+                    (request.method == 'GET' and request.endpoint in {
+                        'workbench_inbox.capabilities', 'workbench_inbox.list_inbox', 'workbench_inbox.open_item'})
+                    or request.method == 'POST' and request.endpoint == 'workbench_inbox.mark_read'):
+                inbox = current_app.extensions.get('fleet', {}).get('services', {}).get('workbench_inbox')
+                workbench_surface = inbox is not None and 'platform' in inbox.allowed_source_kinds(user['id'])
+            if request.blueprint == 'workbench_muse':
+                muse_workbench = current_app.extensions.get('fleet', {}).get('services', {}).get('workbench_muse')
+                allowed_endpoints = (WORKBENCH_MUSE_USER_GET if request.method == 'GET'
+                                     else WORKBENCH_MUSE_USER_POST if request.method == 'POST' else frozenset())
+                if muse_workbench is not None and request.endpoint in allowed_endpoints:
+                    try:
+                        workbench_surface = muse_workbench.actor_authorized(user['id']) is True
+                    except Exception:
+                        workbench_surface = False
+            if request.blueprint == 'workbench_notifications':
+                allowed = (request.method == 'GET' and request.endpoint in {
+                    'workbench_notifications.capabilities', 'workbench_notifications.get_preferences',
+                    'workbench_notifications.get_devices', 'workbench_notifications.lookup_operation'}) or (
+                    request.method == 'POST' and request.endpoint in {
+                    'workbench_notifications.save_preferences', 'workbench_notifications.bind_device',
+                    'workbench_notifications.revoke_device'})
+                inbox = current_app.extensions.get('fleet', {}).get('services', {}).get('workbench_inbox')
+                workbench_surface = bool(allowed and inbox is not None
+                    and 'platform' in inbox.allowed_source_kinds(user['id']))
+            if (request.blueprint == 'workbench_receipts' and request.method == 'GET'
+                    and request.endpoint == 'workbench_receipts.receipt'
+                    and request.args.get('kind') == 'platform'
+                    and request.args.get('protocol') == 'platform_turn'):
+                workbench_surface = 'workbench_receipts' in current_app.extensions.get('fleet', {}).get('services', {})
+            if user['role'] != 'admin' and request.blueprint not in USER_BLUEPRINTS and not user_catalog and not workbench_surface:
                 fail('forbidden', '此功能需要管理员权限', 403)
-        except ApplicationError as exc:
-            return error_response(exc)
+        except (ApplicationError, WorkbenchError, InboxError) as exc:
+            return error_response(ApplicationError(exc.code, getattr(exc, 'detail', ''), exc.status))
 
     @app.after_request
     def private_response(response):

@@ -5,19 +5,26 @@ import json
 import math
 import sqlite3
 import time
-from pathlib import Path
-from typing import Any, Callable
+from collections.abc import Callable
 from contextlib import closing, contextmanager
+from pathlib import Path
+from typing import Any
 
+from fleet_core.command_timing import MAX_COMMAND_LIFETIME_S, CommandTiming
 from fleet_core.platform_command import (
-    MAX_COMMAND_RESULT_BYTES, RECEIPT_STATES, PlatformCommand, TERMINAL_COMMAND_STATES, args_hash,
+    MAX_COMMAND_RESULT_BYTES,
+    RECEIPT_STATES,
+    TERMINAL_COMMAND_STATES,
+    PlatformCommand,
+    args_hash,
 )
-from fleet_core.command_timing import CommandTiming, MAX_COMMAND_LIFETIME_S
+from hub.domain.artifact_receive import ArtifactReceiveError
 from hub.domain.capability import CapabilityStoreError
 from hub.domain.capability_execution import CAPABILITY_ARGUMENT
-from hub.infrastructure.sqlite import connect as sqlite_connect
+from hub.domain.workflow_dag_preparation import DagPreparedCodeMaterial
+from hub.domain.workflow_errors import WorkflowPersistenceError
 from hub.infrastructure.platform_db_node_auth import node_credential_is_current
-
+from hub.infrastructure.sqlite import connect as sqlite_connect
 
 _TERMINAL_POSTCHECK_STATES = frozenset({'matched', 'mismatch', 'remains_unknown', 'failed'})
 _POSTCHECK_COLUMNS = 'owner_id,command_id,kind,check_command_id,state,result,evidence_id,created_at,updated_at'
@@ -42,8 +49,16 @@ class CommandRepository:
         self.db_path = Path(db_path)
         self.clock = clock
         self.artifact_receive_guard = None
+        # Optional read-only callback.  It runs before the receipt writer and
+        # returns only immutable material DTOs; this repository never owns an
+        # ArtifactStore or performs envelope I/O itself.
+        self.artifact_receive_preflight: Callable[..., tuple] | None = None
         self.artifact_export_guard = None
         self.capability_guard: Callable[[sqlite3.Connection, dict[str, Any], float], None] | None = None
+        # Set by CommandDeliveryService from the configured signer. Provenance
+        # capture remains unavailable when fixed-test commands cannot be
+        # checked against the exact Hub signing key.
+        self.fixed_test_receipt_public_key: bytes | None = None
 
     def _connect(self):
         return sqlite_connect(self.db_path, timeout=10)
@@ -182,17 +197,78 @@ class CommandRepository:
                 require_signature: bool = False,
                 prepare: Callable[[sqlite3.Connection, PlatformCommand], PlatformCommand] | None = None,
                 timing: CommandTiming | None = None,
+                fixed_test_authority_guard: Callable[[sqlite3.Connection, dict[str, Any], float, bool], None] | None = None,
                 connection: sqlite3.Connection | None = None) -> dict[str, Any]:
-        """Persist command/outbox and any admission preparation in one transaction."""
+        """Persist command/outbox and any admission preparation in one transaction.
+
+        ``fixed_test_authority_guard`` is a narrowly scoped schema-2 seam. It
+        cannot be used as a general capability override: this method accepts
+        it only for a caller-owned transaction, signature-required fixed-test
+        request with no Run or grant binding. The generic capability guard
+        and disabled-command policy remain unchanged for every other call.
+        """
         now = float(self.clock())
         if CAPABILITY_ARGUMENT in command.arguments:
             raise CommandRepositoryError("invalid_capability_command")
+        fixed_test_initial_scope = None
+
+        def fixed_test_scope(pending: PlatformCommand, *, prepared: bool) -> None:
+            nonlocal fixed_test_initial_scope
+            from fleet_core.workflow.dag_fixed_test_codec import (
+                parse_dag_fixed_test_request,
+            )
+            from fleet_core.workflow.errors import WorkflowValidationError
+            from fleet_core.workflow.identity import canonical_json
+
+            if (type(pending) is not PlatformCommand or connection is None or require_signature is not True
+                    or pending.action != "tool.workflow.test" or pending.retry_class != "manual_only"
+                    or pending.run_id is not None or pending.grant_id is not None
+                    or type(pending.arguments) is not dict or type(pending.owner_id) is not str
+                    or not pending.owner_id or type(pending.expires_at) not in (int, float)
+                    or not math.isfinite(pending.expires_at)
+                    or pending.expires_at <= now or pending.expires_at - now > MAX_COMMAND_LIFETIME_S):
+                raise CommandRepositoryError("fixed_test_authority_scope_invalid")
+            if (not prepared and pending.signature is not None) or (
+                    prepared and (type(pending.signature) is not str or not pending.signature)):
+                raise CommandRepositoryError("fixed_test_authority_scope_invalid")
+            payload = dict(pending.arguments)
+            if prepared:
+                if CAPABILITY_ARGUMENT not in payload:
+                    raise CommandRepositoryError("fixed_test_authority_scope_invalid")
+                payload.pop(CAPABILITY_ARGUMENT)
+            try:
+                request = parse_dag_fixed_test_request(canonical_json(payload))
+            except (WorkflowValidationError, TypeError, ValueError, AttributeError) as exc:
+                raise CommandRepositoryError("fixed_test_authority_scope_invalid") from exc
+            if (request.command_id != pending.command_id or request.dispatch_token != idempotency_key
+                    or request.node_id != pending.target_node):
+                raise CommandRepositoryError("fixed_test_authority_scope_invalid")
+            scope = (pending.command_id, pending.owner_id, pending.target_node, pending.resource_id,
+                pending.action, pending.retry_class, pending.run_id, pending.grant_id,
+                pending.expires_at, request.canonical_bytes)
+            if prepared:
+                if scope != fixed_test_initial_scope:
+                    raise CommandRepositoryError("fixed_test_authority_scope_invalid")
+            else:
+                fixed_test_initial_scope = scope
+
+        if fixed_test_authority_guard is not None:
+            if not callable(fixed_test_authority_guard):
+                raise CommandRepositoryError("fixed_test_authority_scope_invalid")
+            fixed_test_scope(command, prepared=False)
         if require_signature and prepare is None and not command.signature:
             raise CommandRepositoryError("command_signature_required")
         try:
             with self._enqueue_connection(connection) as conn:
+                if fixed_test_authority_guard is not None:
+                    # Scope guard runs before idempotency lookup: a prior
+                    # Command can never bypass the schema-2 authority check
+                    # via the repository's generic replay return.
+                    fixed_test_authority_guard(conn, command.as_dict(), now, False)
                 prior = conn.execute("SELECT * FROM platform_commands WHERE idempotency_key=? LIMIT 1", (idempotency_key,)).fetchone() if idempotency_key else None
                 if prior is not None:
+                    if fixed_test_authority_guard is not None:
+                        raise CommandRepositoryError("fixed_test_dispatch_replay_conflict")
                     existing = self._decode(prior)
                     expected_digest = existing["args_hash"]
                     if CAPABILITY_ARGUMENT in existing["arguments"]:
@@ -220,14 +296,17 @@ class CommandRepository:
                         or command.expires_at - now > MAX_COMMAND_LIFETIME_S):
                     raise CommandRepositoryError("invalid_command_timing")
                 from .capability_dispatch import reject_disabled_command
-                if self.capability_guard is None:
+                if fixed_test_authority_guard is None and self.capability_guard is None:
                     reject_disabled_command(conn, command.as_dict())
                 original_expiry = command.expires_at
                 if prepare is not None:
                     command = prepare(conn, command)
                 if timing is not None and command.expires_at < original_expiry:
                     timing = timing.bounded_deadline(now=now, deadline=command.expires_at)
-                if self.capability_guard is not None:
+                if fixed_test_authority_guard is not None:
+                    fixed_test_scope(command, prepared=True)
+                    fixed_test_authority_guard(conn, command.as_dict(), now, True)
+                elif self.capability_guard is not None:
                     self.capability_guard(conn, command.as_dict(), now)
                 if timing is not None and (type(timing) is not CommandTiming
                         or not math.isclose(timing.hard_deadline, command.expires_at, rel_tol=0, abs_tol=1e-6)
@@ -387,11 +466,62 @@ class CommandRepository:
                                (result, now, command["command_id"]))
             return False
 
-    def record_receipt(self, command_id: str, status: str, *, result: dict[str, Any] | None = None, worker_id: str | None = None, owner_id: str | None = None, node_id: str | None = None, credential_fingerprint: str | None = None) -> dict[str, Any]:
+    def record_receipt(self, command_id: str, status: str, *, result: dict[str, Any] | None = None, worker_id: str | None = None, owner_id: str | None = None, node_id: str | None = None, credential_fingerprint: str | None = None, credential_digest: str | None = None, journal_receipt: dict[str, Any] | None = None, execution_witness_bytes: bytes | None = None, execution_witness_digest: str | None = None, execution_witness_size: int | None = None, execution_witness_receipt_digest: str | None = None, closure_bytes: bytes | None = None, closure_digest: str | None = None, closure_size: int | None = None, source_receipt_digest: str | None = None, publication_state: str = "published") -> dict[str, Any]:
         if status not in RECEIPT_STATES:
             raise CommandRepositoryError("invalid_command_state")
         conn = None
+        code_materials = ()
         try:
+            # Artifact receive preparation is deliberately outside the writer
+            # transaction.  A short read transaction checks the command scope
+            # first, then closes before the callback can access ArtifactStore.
+            if self.artifact_receive_preflight is not None:
+                preflight = self._connect()
+                try:
+                    preflight.execute('BEGIN')
+                    preflight_row = preflight.execute(
+                        'SELECT * FROM platform_commands WHERE command_id=?', (command_id,)).fetchone()
+                    if preflight_row is None:
+                        raise CommandRepositoryError('command_not_found')
+                    if owner_id is not None and preflight_row['owner_id'] != owner_id:
+                        raise CommandRepositoryError('owner_mismatch')
+                    if node_id is not None and preflight_row['target_node'] != node_id:
+                        raise CommandRepositoryError('node_mismatch')
+                    if (preflight_row['action'] == 'artifact.receive'
+                            and preflight_row['status'] not in TERMINAL_COMMAND_STATES
+                            and not node_credential_is_current(
+                                preflight, owner=preflight_row['owner_id'], node=preflight_row['target_node'],
+                                fingerprint=credential_fingerprint)):
+                        raise CommandRepositoryError('receive_credential_revoked')
+                    preflight.rollback()
+                finally:
+                    preflight.close()
+                if (preflight_row['action'] == 'artifact.receive'
+                        and preflight_row['status'] not in TERMINAL_COMMAND_STATES):
+                    try:
+                        code_materials = self.artifact_receive_preflight(
+                            command=self._decode(preflight_row), status=status, result=result or {},
+                            worker=worker_id, now=float(self.clock()),
+                            credential_fingerprint=credential_fingerprint)
+                    except (ArtifactReceiveError, WorkflowPersistenceError) as exc:
+                        # The command may settle while the external artifact
+                        # read is in flight. Re-check the durable authority;
+                        # terminal replay must retain its original no-I/O
+                        # semantics even when the preflight saw an older row.
+                        current = self._connect()
+                        try:
+                            settled = current.execute(
+                                'SELECT status FROM platform_commands WHERE command_id=?',
+                                (command_id,),
+                            ).fetchone()
+                        finally:
+                            current.close()
+                        if settled is None or settled['status'] not in TERMINAL_COMMAND_STATES:
+                            raise CommandRepositoryError(exc.code) from exc
+                        code_materials = ()
+                    if (type(code_materials) is not tuple
+                            or any(type(item) is not DagPreparedCodeMaterial for item in code_materials)):
+                        raise CommandRepositoryError('artifact_receive_preflight_invalid')
             conn = self._connect()
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM platform_commands WHERE command_id=?", (command_id,)).fetchone()
@@ -404,13 +534,59 @@ class CommandRepository:
             if node_id is not None and row["target_node"] != node_id:
                 conn.execute("ROLLBACK")
                 raise CommandRepositoryError("node_mismatch")
+            from .workflow_fixed_test_receipt import is_schema2_fixed_test
+
+            fixed_test_command = is_schema2_fixed_test(self._decode(row))
+            witness_supplied = any(value is not None for value in (
+                execution_witness_bytes, execution_witness_digest,
+                execution_witness_size, execution_witness_receipt_digest))
+            if witness_supplied and (not fixed_test_command or status != "succeeded"):
+                conn.execute("ROLLBACK")
+                raise CommandRepositoryError("workflow_fixed_test_execution_witness_unavailable")
+            witness_schema = False
+            if fixed_test_command:
+                from .workflow_fixed_test_receipt import _execution_witness_schema
+                witness_schema = _execution_witness_schema(conn)
+            if fixed_test_command and witness_schema and status == "succeeded" and journal_receipt is not None and not witness_supplied:
+                conn.execute("ROLLBACK")
+                raise CommandRepositoryError("workflow_fixed_test_execution_witness_missing")
+            closure_supplied = (
+                closure_bytes is not None
+                or closure_digest is not None
+                or closure_size is not None
+                or source_receipt_digest is not None
+                or publication_state != "published"
+            )
+            closure_required = False
+            if fixed_test_command and status == "succeeded":
+                from .workflow_fixed_test_receipt import (
+                    _schema as inspect_fixed_test_receipt_schema,
+                )
+
+                closure_required = inspect_fixed_test_receipt_schema(conn, require_closure=True)
+            if closure_supplied and (
+                    not fixed_test_command or status not in TERMINAL_COMMAND_STATES
+                    or status != "succeeded"):
+                conn.execute("ROLLBACK")
+                raise CommandRepositoryError("workflow_fixed_test_closure_unavailable")
+            if closure_required and (
+                    journal_receipt is None or closure_bytes is None
+                    or closure_digest is None or closure_size is None):
+                conn.execute("ROLLBACK")
+                raise CommandRepositoryError("workflow_fixed_test_closure_missing")
+            if closure_supplied and journal_receipt is None:
+                conn.execute("ROLLBACK")
+                raise CommandRepositoryError("workflow_fixed_test_closure_unavailable")
             if row["action"] == "artifact.receive":
                 if self.artifact_receive_guard is None:
                     raise CommandRepositoryError("artifact_receive_disabled")
-                from hub.domain.artifact_receive import ArtifactReceiveError
                 try:
-                    self.artifact_receive_guard(conn, self._decode(row), status, result or {}, worker_id,
-                                                float(self.clock()), credential_fingerprint)
+                    guard_args = (conn, self._decode(row), status, result or {}, worker_id,
+                                  float(self.clock()), credential_fingerprint)
+                    if self.artifact_receive_preflight is None:
+                        self.artifact_receive_guard(*guard_args)
+                    else:
+                        self.artifact_receive_guard(*guard_args, code_materials=code_materials)
                 except ArtifactReceiveError as exc:
                     raise CommandRepositoryError(exc.code) from exc
             if row["action"] == "artifact.export":
@@ -435,6 +611,28 @@ class CommandRepository:
                 conn.execute("ROLLBACK")
                 raise CommandRepositoryError("lease_mismatch")
             if current in TERMINAL_COMMAND_STATES:
+                if journal_receipt is not None:
+                    from .workflow_fixed_test_receipt import (
+                        WorkflowFixedTestReceiptError,
+                        record_authenticated_fixed_test_receipt,
+                    )
+                    try:
+                        record_authenticated_fixed_test_receipt(
+                            conn, command=self._decode(row), status=status, result=result or {},
+                            worker_id=worker_id, owner_id=owner_id, node_id=node_id,
+                            credential_fingerprint=credential_fingerprint,
+                            credential_digest=credential_digest,
+                            public_key=self.fixed_test_receipt_public_key,
+                            journal_receipt=journal_receipt, now=float(self.clock()), replay=True,
+                            execution_witness_bytes=execution_witness_bytes,
+                            execution_witness_digest=execution_witness_digest,
+                            execution_witness_size=execution_witness_size,
+                            execution_witness_receipt_digest=execution_witness_receipt_digest,
+                            closure_bytes=closure_bytes, closure_digest=closure_digest,
+                            closure_size=closure_size, source_receipt_digest=source_receipt_digest,
+                            publication_state=publication_state)
+                    except WorkflowFixedTestReceiptError as exc:
+                        raise CommandRepositoryError(exc.code) from exc
                 conn.execute("COMMIT")
                 return self._decode(row)
             now = float(self.clock())
@@ -456,6 +654,28 @@ class CommandRepository:
                 conn.execute("ROLLBACK")
                 raise CommandRepositoryError("result_too_large")
             if status in TERMINAL_COMMAND_STATES:
+                if journal_receipt is not None:
+                    from .workflow_fixed_test_receipt import (
+                        WorkflowFixedTestReceiptError,
+                        record_authenticated_fixed_test_receipt,
+                    )
+                    try:
+                        record_authenticated_fixed_test_receipt(
+                            conn, command=self._decode(row), status=status, result=result or {},
+                            worker_id=worker_id, owner_id=owner_id, node_id=node_id,
+                            credential_fingerprint=credential_fingerprint,
+                            credential_digest=credential_digest,
+                            public_key=self.fixed_test_receipt_public_key, journal_receipt=journal_receipt,
+                            now=now, replay=False, closure_bytes=closure_bytes,
+                            execution_witness_bytes=execution_witness_bytes,
+                            execution_witness_digest=execution_witness_digest,
+                            execution_witness_size=execution_witness_size,
+                            execution_witness_receipt_digest=execution_witness_receipt_digest,
+                            closure_digest=closure_digest, closure_size=closure_size,
+                            source_receipt_digest=source_receipt_digest,
+                            publication_state=publication_state)
+                    except WorkflowFixedTestReceiptError as exc:
+                        raise CommandRepositoryError(exc.code) from exc
                 conn.execute("UPDATE platform_commands SET status=?,result=?,lease_owner=NULL,lease_until=NULL,updated_at=? WHERE command_id=?", (status, encoded, now, command_id))
             else:
                 # Intermediate receipts keep the lease so the same worker can

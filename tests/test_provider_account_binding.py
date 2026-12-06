@@ -264,7 +264,7 @@ def test_only_managed_runner_declares_account_lease_capability(tmp_path, monkeyp
         supervisor_manifest_dir=tmp_path / 'supervisor', max_parallel_turns=1)
     assert not runner.poll_once(cfg)
     assert sent == [('/api/commands/poll', {'runner_id': 'fixture', **(
-        {'provider_accounts_schema': 1, 'execution': {'schema': 1, 'limit': 1, 'active': 0,
+        {'provider_accounts_schema': 1, 'profile_binding_schema': 1, 'execution': {'schema': 1, 'limit': 1, 'active': 0,
             'busy_accounts': [], 'native_default_busy': False, 'exclusive_busy': False}} if managed else {})})]
 
 

@@ -49,11 +49,14 @@ class ViewXssProtectionTests(unittest.TestCase):
         # rather than requiring every caller to duplicate document.createElement.
         if "from './agent-chat/dom.js'" in source:
             source += (VIEWS_DIR / 'agent-chat/dom.js').read_text(encoding='utf-8')
+        if "from './settings/forms.js'" in source:
+            source += (VIEWS_DIR / 'settings/forms.js').read_text(encoding='utf-8')
         return source
 
     def test_views_never_write_dynamic_markup(self):
         sources = self._view_sources()
         for name, source in sources.items():
+            source = self._render_source(source)
             self.assertNotIn('innerHTML', source, name)
             self.assertNotIn('insertAdjacentHTML', source, name)
             self.assertNotIn('outerHTML', source, name)

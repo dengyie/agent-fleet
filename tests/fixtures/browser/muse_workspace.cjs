@@ -230,6 +230,10 @@ const origin = process.argv[2];
     await page.waitForFunction(()=>document.querySelector('.console-sidebar').getBoundingClientRect().right<=1);
     await page.screenshot({path:'/tmp/fleet-muse-workspace-mobile.png',fullPage:true});
     assert(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1));
+    // The actions use a short opacity transition.  Viewport restoration can
+    // finish before that transition, so wait for the settled visual state
+    // before asserting the mobile action affordance.
+    await page.waitForFunction(()=>getComputedStyle(document.querySelector('.muse-message-actions')).opacity==='1');
     assert.equal(await page.locator('.muse-message-actions').first().evaluate(node=>getComputedStyle(node).opacity),'1');
     await page.setViewportSize({width:1500,height:1000});
     await page.waitForFunction(()=>document.querySelector('.console-sidebar').getBoundingClientRect().right>1);

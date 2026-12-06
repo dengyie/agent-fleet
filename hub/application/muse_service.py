@@ -1,18 +1,24 @@
 """Native Muse sessions and bounded, auditable permission decisions."""
+import base64
 import hashlib
 import logging
 import re
 import threading
 import time
 import uuid
-import base64
-from contextlib import contextmanager
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from datetime import datetime, timezone
 from urllib.parse import unquote
 
-from hub.integrations.muse.client import MuseClient, MuseError, normalize_login
 from hub.diagnostics import log_failure
-
+from hub.domain.workbench_muse import (
+    MAX_SAFE_INTEGER,
+    MuseWorkbenchError,
+    display_title,
+    validate_identifier,
+    validate_timestamp,
+)
+from hub.integrations.muse.client import MuseClient, MuseError, normalize_login
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +123,269 @@ class MuseService:
         with self._lease(owner, account_id, expected_revision) as (_, client):
             return client.request('GET', '/api/session/list', {'include_peer_sidechats': True})
 
+    @staticmethod
+    def _workbench_warning(page, code):
+        if code not in page['warning_codes']:
+            page['warning_codes'].append(code)
+            page['warning_codes'].sort()
+
+    def _workbench_owner(self, owner):
+        try:
+            allowed = self.owner_enabled(owner)
+        except Exception:  # noqa: BLE001 - injected authorization failures must fail closed
+            raise MuseError('muse_authorization_unavailable', '当前账号授权暂时无法核实。', 503) from None
+        if allowed is not True:
+            raise MuseError('forbidden', '当前账号已无法访问 Muse 工作台。', 403)
+
+    @staticmethod
+    def _workbench_source_error(page, error):
+        warning = ('upstream_response_bounded' if error.code == 'muse_response_bounded'
+                   else 'upstream_item_invalid' if error.code == 'muse_protocol'
+                   else 'upstream_unavailable')
+        page['source_status'] = 'unavailable'
+        MuseService._workbench_warning(page, warning)
+
+    @staticmethod
+    def _workbench_revision(account_id, expected_revision):
+        try:
+            account_id = validate_identifier(account_id)
+        except MuseWorkbenchError:
+            raise MuseError('invalid_muse_account', 'Muse 账号或连接版本不合法。', 400) from None
+        if (not isinstance(expected_revision, str) or not expected_revision.isascii()
+                or not expected_revision.isdigit() or expected_revision.startswith('0')
+                or len(expected_revision) > 16 or int(expected_revision) > MAX_SAFE_INTEGER):
+            raise MuseError('invalid_muse_account', 'Muse 账号或连接版本不合法。', 400)
+        return account_id, expected_revision
+
+    def _workbench_request(self, owner, account_id, expected_revision, path, *, params=None,
+                           max_response_bytes, service=0):
+        """Return a single live response or a fixed availability warning."""
+        self._workbench_owner(owner)
+        error = None
+        result = None
+        try:
+            with self._lease(owner, account_id, expected_revision) as (_, client):
+                options = {'max_response_bytes': max_response_bytes}
+                if service:
+                    options['service'] = service
+                result = client.request('GET', path, params, **options)
+                self._workbench_owner(owner)
+        except MuseError as exc:
+            if exc.code in ('muse_connection_changed', 'muse_disconnected', 'invalid_muse_id',
+                            'invalid_muse_account', 'invalid_cursor', 'muse_account_busy', 'forbidden',
+                            'muse_authorization_unavailable'):
+                raise
+            error = exc
+        except Exception:  # noqa: BLE001 - source exceptions may contain credential URLs
+            error = MuseError('muse_transport', 'Muse 来源暂时不可用。')
+        self._workbench_owner(owner)
+        return result, error
+
+    def workbench_catalog_page(self, owner, account_id, expected_revision):
+        """Read one metadata-only source page; upstream completeness is unknown."""
+        account_id, expected_revision = self._workbench_revision(account_id, expected_revision)
+        page = {'items': [], 'source_status': 'unavailable', 'warning_codes': [],
+                'observed_at': None, 'complete': False}
+        result, error = self._workbench_request(owner, account_id, expected_revision, '/api/session/list',
+            params={'include_peer_sidechats': True}, max_response_bytes=256 * 1024)
+        if error is not None:
+            self._workbench_source_error(page, error)
+            return page
+        if not isinstance(result, dict) or not isinstance(result.get('sessions'), list):
+            self._workbench_warning(page, 'upstream_item_invalid')
+            return page
+        rows = result['sessions']
+        if len(rows) > 200:
+            rows = rows[:200]
+            self._workbench_warning(page, 'upstream_items_bounded')
+        seen = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                self._workbench_warning(page, 'upstream_item_invalid')
+                continue
+            session_id = row.get('session_id')
+            try:
+                session_id = validate_identifier(session_id)
+            except MuseWorkbenchError:
+                self._workbench_warning(page, 'upstream_item_invalid')
+                continue
+            if session_id in seen:
+                self._workbench_warning(page, 'upstream_item_invalid')
+                continue
+            seen.add(session_id)
+            activity_at = None
+            stamp = row.get('activity_at', row.get('updated_at'))
+            if stamp is not None:
+                try:
+                    activity_at = validate_timestamp(stamp)
+                except MuseWorkbenchError:
+                    self._workbench_warning(page, 'upstream_item_invalid')
+            activity_state = row.get('activity_state')
+            if activity_state not in ('running', 'idle'):
+                activity_state = 'unknown'
+            page['items'].append({'upstream_session_id': session_id,
+                'display_name': display_title(row.get('title')),
+                'activity_at': activity_at, 'activity_state': activity_state})
+        self._workbench_warning(page, 'upstream_pagination_unverified')
+        page['source_status'] = 'partial'
+        page['observed_at'] = datetime.now(timezone.utc).isoformat(timespec='microseconds').replace('+00:00', 'Z')  # noqa: UP017 - Python 3.10
+        self._workbench_owner(owner)
+        return page
+
+    @staticmethod
+    def _workbench_sequence(value):
+        if type(value) is int:
+            return value if 0 <= value <= MAX_SAFE_INTEGER else None
+        if (isinstance(value, str) and value.isascii() and value.isdigit()
+                and len(value) <= 16 and (value == '0' or not value.startswith('0'))):
+            sequence = int(value)
+            return sequence if sequence <= MAX_SAFE_INTEGER else None
+        return None
+
+    @staticmethod
+    def _workbench_scope(item):
+        """Return only unambiguous explicit session/thread scope evidence."""
+        found = []
+        try:
+            scopes = [item]
+            if 'scope' in item:
+                if not isinstance(item['scope'], dict):
+                    return None
+                scopes.append(item['scope'])
+                if 'runtime_request_trace' in item['scope']:
+                    if not isinstance(item['scope']['runtime_request_trace'], dict):
+                        return None
+                    scopes.append(item['scope']['runtime_request_trace'])
+            if 'runtime_request_trace' in item:
+                if not isinstance(item['runtime_request_trace'], dict):
+                    return None
+                scopes.append(item['runtime_request_trace'])
+            for scope in scopes:
+                for key in ('session_id', 'thread_id'):
+                    if key in scope:
+                        found.append(validate_identifier(scope[key]))
+        except MuseWorkbenchError:
+            return None
+        if not found or any(value != found[0] for value in found):
+            return None
+        return found[0]
+
+    def workbench_history_page(self, owner, session_id, before, account_id, expected_revision):
+        account_id, expected_revision = self._workbench_revision(account_id, expected_revision)
+        try:
+            session_id = validate_identifier(session_id)
+        except MuseWorkbenchError:
+            raise MuseError('invalid_muse_id', 'Muse 会话标识不合法。', 400) from None
+        if before is not None and (type(before) is not int or not 1 <= before <= MAX_SAFE_INTEGER):
+            raise MuseError('invalid_cursor', '历史游标不合法。', 400)
+        page = {'chat_events': [], 'has_more_before': False, 'before_seq': None,
+                'source_status': 'unavailable', 'warning_codes': []}
+        params = {'limit': 60, 'session_id': session_id, 'transcript_mode': 'messages'}
+        if before is not None:
+            params['before_seq'] = before
+        result, error = self._workbench_request(owner, account_id, expected_revision, '/chat/history',
+            params=params, max_response_bytes=512 * 1024)
+        if error is not None:
+            self._workbench_source_error(page, error)
+            return page
+        if not isinstance(result, dict) or not isinstance(result.get('chat_events'), list) or type(result.get('has_more', False)) is not bool:
+            self._workbench_warning(page, 'upstream_item_invalid')
+            return page
+        events = result['chat_events']
+        if len(events) > 60:
+            events = events[:60]
+            self._workbench_warning(page, 'upstream_items_bounded')
+        seen = set()
+        for event in events:
+            if not isinstance(event, dict):
+                self._workbench_warning(page, 'upstream_item_invalid')
+                continue
+            if (any(key in event for key in ('session_id', 'thread_id', 'scope', 'runtime_request_trace'))
+                    and self._workbench_scope(event) != session_id):
+                self._workbench_warning(page, 'upstream_item_invalid')
+                continue
+            sequence = self._workbench_sequence(event.get('seq'))
+            if sequence is None or sequence in seen or before is not None and sequence >= before:
+                self._workbench_warning(page, 'upstream_item_invalid')
+                continue
+            seen.add(sequence)
+            page['chat_events'].append(event)
+        page['has_more_before'] = result.get('has_more', False)
+        if page['has_more_before'] and page['chat_events']:
+            page['before_seq'] = min(seen)
+            if page['before_seq'] == 0:
+                page['has_more_before'] = False
+        elif page['has_more_before']:
+            page['has_more_before'] = False
+            self._workbench_warning(page, 'upstream_item_invalid')
+        if 'upstream_item_invalid' in page['warning_codes'] or 'upstream_items_bounded' in page['warning_codes']:
+            page['source_status'] = 'partial'
+        else:
+            page['source_status'] = 'ok'
+        self._workbench_owner(owner)
+        return page
+
+    def workbench_approvals_page(self, owner, session_id, account_id, expected_revision):
+        account_id, expected_revision = self._workbench_revision(account_id, expected_revision)
+        try:
+            session_id = validate_identifier(session_id)
+        except MuseWorkbenchError:
+            raise MuseError('invalid_muse_id', 'Muse 会话标识不合法。', 400) from None
+        page = {'pending_approvals': [], 'source_status': 'unavailable', 'warning_codes': []}
+        result, error = self._workbench_request(owner, account_id, expected_revision, '/approvals',
+            max_response_bytes=256 * 1024, service=1)
+        if error is not None:
+            self._workbench_source_error(page, error)
+            return page
+        page = self._workbench_parse_approvals(result, session_id)
+        self._workbench_owner(owner)
+        return page
+
+    @staticmethod
+    def _workbench_parse_approvals(result, session_id):
+        """Normalize bounded evidence without acquiring a second account lease."""
+        page = {'pending_approvals': [], 'source_status': 'unavailable', 'warning_codes': []}
+        if not isinstance(result, dict):
+            MuseService._workbench_warning(page, 'upstream_item_invalid')
+            return page
+        rows = result.get('pending_approvals', result.get('pending'))
+        if not isinstance(rows, list):
+            MuseService._workbench_warning(page, 'upstream_item_invalid')
+            return page
+        if len(rows) > 100:
+            rows = rows[:100]
+            MuseService._workbench_warning(page, 'upstream_items_bounded')
+        candidates, counts = [], {}
+        for row in rows:
+            if not isinstance(row, dict):
+                MuseService._workbench_warning(page, 'upstream_item_invalid')
+                continue
+            try:
+                approval_id = validate_identifier(row.get('approval_id'))
+            except MuseWorkbenchError:
+                MuseService._workbench_warning(page, 'upstream_item_invalid')
+                continue
+            # Any duplicate native approval identity is ambiguous, even if
+            # another copy claims a different session, status or revision.
+            counts[approval_id] = counts.get(approval_id, 0) + 1
+            if (row.get('status') != 'pending' or type(row.get('message_revision')) is not int
+                    or not 0 <= row['message_revision'] <= MAX_SAFE_INTEGER):
+                MuseService._workbench_warning(page, 'upstream_item_invalid')
+                continue
+            scope = MuseService._workbench_scope(row)
+            if scope is None or scope != session_id:
+                MuseService._workbench_warning(page, 'upstream_item_invalid')
+                continue
+            candidates.append({'approval_id': approval_id, 'message_revision': row['message_revision'],
+                               'session_id': scope, 'status': 'pending'})
+        for row in candidates:
+            if counts[row['approval_id']] == 1:
+                page['pending_approvals'].append(row)
+            else:
+                MuseService._workbench_warning(page, 'upstream_item_invalid')
+        page['source_status'] = 'partial' if page['warning_codes'] else 'ok'
+        return page
+
     def history(self, owner, session_id, before=None, account_id=None, expected_revision=None, after=None, continuation=None):
         params = {'limit': 60, 'session_id': identifier(session_id), 'transcript_mode': 'messages'}
         if before is not None:
@@ -171,10 +440,14 @@ class MuseService:
             return result
 
     def _mutate(self, owner, request_id, action, values, operation, account_id=None, expected_revision=None,
-                required_auto_session=None, expected_settings_revision=None, required_auto_approve_all=False):
+                required_auto_session=None, expected_settings_revision=None, required_auto_approve_all=False,
+                *, workbench_receipt_binding=None):
         request_id = identifier(request_id)
+        options = ({'workbench_receipt_binding': workbench_receipt_binding}
+                   if workbench_receipt_binding is not None else {})
         previous = self.repository.claim(owner, request_id, action, values, account_id, expected_revision,
-                                         required_auto_session, expected_settings_revision, required_auto_approve_all)
+                                         required_auto_session, expected_settings_revision, required_auto_approve_all,
+                                         **options)
         if previous is not None:
             return previous
         try:
@@ -193,7 +466,8 @@ class MuseService:
                                           account_id, expected_revision)
         return self.repository.finish(owner, request_id, 'confirmed', result or {}, account_id, expected_revision)
 
-    def send(self, owner, session_id, text, request_id, reply_to=None, account_id=None, expected_revision=None):
+    @staticmethod
+    def _send_values(session_id, text, reply_to=None):
         identifier(session_id)
         if not isinstance(text, str) or not text.strip() or len(text) > 30000:
             raise MuseError('invalid_message', '消息长度需在 1 到 30000 字符之间。', 400)
@@ -201,18 +475,60 @@ class MuseService:
                   'capabilities': ['chat_cancel', 'delta_stream']}
         if reply_to:
             values['reply_to_message_id'] = identifier(reply_to)
-        with self._lease(owner, account_id, expected_revision) as (account, client):
-            account_id = account['account_id']
-            values['node_id'] = str(uuid.uuid5(uuid.NAMESPACE_URL, 'agent-fleet:muse:' + owner + ':' + account_id))
-            return self._mutate(owner, request_id, 'send', values,
-                                lambda: client.request('POST', '/chat/stream', values, subscription=True), account_id, account['revision'])
+        return values
 
-    def cancel(self, owner, session_id, request_id, account_id=None, expected_revision=None):
+    def _leased_send(self, owner, request_id, values, account, client, *, workbench_receipt_binding=None):
+        account_id = account['account_id']
+        values['node_id'] = str(uuid.uuid5(uuid.NAMESPACE_URL, 'agent-fleet:muse:' + owner + ':' + account_id))
+        return self._mutate(owner, request_id, 'send', values,
+            lambda: client.request('POST', '/chat/stream', values, subscription=True), account_id, account['revision'],
+            workbench_receipt_binding=workbench_receipt_binding)
+
+    def send(self, owner, session_id, text, request_id, reply_to=None, account_id=None, expected_revision=None,
+             *, workbench_receipt_binding=None):
+        values = self._send_values(session_id, text, reply_to)
+        with self._lease(owner, account_id, expected_revision) as (account, client):
+            return self._leased_send(owner, request_id, values, account, client,
+                                     workbench_receipt_binding=workbench_receipt_binding)
+
+    def _leased_cancel(self, owner, request_id, values, account, client, *, workbench_receipt_binding=None):
+        return self._mutate(owner, request_id, 'cancel', values,
+            lambda: client.request('POST', '/chat/cancel', values), account['account_id'], account['revision'],
+            workbench_receipt_binding=workbench_receipt_binding)
+
+    def cancel(self, owner, session_id, request_id, account_id=None, expected_revision=None,
+               *, workbench_receipt_binding=None):
         values = {'session_id': identifier(session_id)}
         with self._lease(owner, account_id, expected_revision) as (account, client):
-            account_id = account['account_id']
-            return self._mutate(owner, request_id, 'cancel', values,
-                                lambda: client.request('POST', '/chat/cancel', values), account_id, account['revision'])
+            return self._leased_cancel(owner, request_id, values, account, client,
+                                       workbench_receipt_binding=workbench_receipt_binding)
+
+    @contextmanager
+    def _workbench_write_lease(self, owner, account_id, expected_revision, proof, recheck, protocol):
+        from hub.infrastructure.muse_workbench_receipts import MuseReceiptBinding
+        if type(proof) is not MuseReceiptBinding or proof.protocol != protocol or not callable(recheck):
+            raise MuseError('invalid_muse_proof', 'Muse 操作凭证不合法。', 400)
+        with self.owner_operation(owner) as allowed:
+            if allowed is not True:
+                raise MuseError('forbidden', '当前账号已无法访问 Muse 工作台。', 403)
+            with self._lease(owner, account_id, expected_revision) as leased:
+                self._workbench_owner(owner)
+                recheck()
+                yield leased
+
+    def workbench_send(self, owner, session_id, text, request_id, account_id, expected_revision, proof, recheck):
+        account_id, expected_revision = self._workbench_revision(account_id, expected_revision)
+        values = self._send_values(session_id, text)
+        with self._workbench_write_lease(owner, account_id, expected_revision, proof, recheck,
+                                         'muse_send_v1') as (account, client):
+            return self._leased_send(owner, request_id, values, account, client, workbench_receipt_binding=proof)
+
+    def workbench_cancel(self, owner, session_id, request_id, account_id, expected_revision, proof, recheck):
+        account_id, expected_revision = self._workbench_revision(account_id, expected_revision)
+        values = {'session_id': identifier(session_id)}
+        with self._workbench_write_lease(owner, account_id, expected_revision, proof, recheck,
+                                         'muse_cancel_v1') as (account, client):
+            return self._leased_cancel(owner, request_id, values, account, client, workbench_receipt_binding=proof)
 
     def approvals(self, owner, account_id=None, expected_revision=None):
         with self._lease(owner, account_id, expected_revision) as (_, client):
@@ -258,8 +574,8 @@ class MuseService:
                 raise MuseError('muse_resource', 'Muse 文件读取没有继续推进。')
         raise MuseError('muse_resource_large', '当前支持查看和下载 8 MB 以内的文件。', 413)
 
-    def decide(self, owner, approval_id, decision, revision, *, automatic=False, account_id=None, expected_revision=None,
-               required_auto_session=None, expected_settings_revision=None, required_auto_approve_all=False):
+    @staticmethod
+    def _decision_values(approval_id, decision, revision, automatic=False):
         identifier(approval_id)
         if decision not in ('allow_once', 'deny') or type(revision) is not int or revision < 0:
             raise MuseError('invalid_decision', '审批决定或版本不合法。', 400)
@@ -267,20 +583,64 @@ class MuseService:
         request_id = 'approval:' + approval_id + ':' + str(revision)
         values = {'decision': decision, 'expected_message_revision': revision,
                   'notification_channel': 'ui', 'reason': 'Agent Fleet 自动审批' if automatic else 'Agent Fleet 手动审批'}
+        return request_id, values
+
+    def _leased_decide(self, owner, approval_id, request_id, values, account, client, *, automatic=False,
+                       required_auto_session=None, expected_settings_revision=None, required_auto_approve_all=False,
+                       workbench_receipt_binding=None):
+        return self._mutate(
+            owner, request_id, 'auto_approve' if automatic else 'approval', values,
+            lambda: client.request('POST', '/approvals/' + approval_id + '/decide', values, service=1),
+            account['account_id'], account['revision'], required_auto_session, expected_settings_revision,
+            required_auto_approve_all, workbench_receipt_binding=workbench_receipt_binding)
+
+    def decide(self, owner, approval_id, decision, revision, *, automatic=False, account_id=None, expected_revision=None,
+               required_auto_session=None, expected_settings_revision=None, required_auto_approve_all=False,
+               workbench_receipt_binding=None):
+        request_id, values = self._decision_values(approval_id, decision, revision, automatic)
         with self._lease(owner, account_id, expected_revision) as (account, client):
-            account_id = account['account_id']
             def dispatch():
-                return self._mutate(
-                    owner, request_id, 'auto_approve' if automatic else 'approval', values,
-                    lambda: client.request('POST', '/approvals/' + approval_id + '/decide', values, service=1),
-                    account_id, account['revision'], required_auto_session, expected_settings_revision,
-                    required_auto_approve_all)
+                return self._leased_decide(owner, approval_id, request_id, values, account, client,
+                    automatic=automatic, required_auto_session=required_auto_session,
+                    expected_settings_revision=expected_settings_revision,
+                    required_auto_approve_all=required_auto_approve_all,
+                    workbench_receipt_binding=workbench_receipt_binding)
             if automatic:
                 with self.owner_operation(owner) as allowed:
                     if allowed:
                         return dispatch()
                 return None
             return dispatch()
+
+    def workbench_decide(self, owner, session_id, approval_id, decision, revision,
+                         account_id, expected_revision, proof, recheck):
+        account_id, expected_revision = self._workbench_revision(account_id, expected_revision)
+        identifier(session_id)
+        request_id, values = self._decision_values(approval_id, decision, revision)
+        if revision > MAX_SAFE_INTEGER:
+            raise MuseError('invalid_decision', '审批决定或版本不合法。', 400)
+        with self._workbench_write_lease(owner, account_id, expected_revision, proof, recheck,
+                                         'muse_decision_v1') as (account, client):
+            try:
+                result = client.request('GET', '/approvals', service=1, max_response_bytes=256 * 1024)
+            except MuseError as exc:
+                if exc.code in ('muse_connection_changed', 'muse_disconnected', 'invalid_muse_id',
+                                'invalid_muse_account', 'muse_account_busy', 'forbidden',
+                                'muse_authorization_unavailable'):
+                    raise
+                raise MuseError('muse_source_unavailable', '当前 Muse 审批来源暂时无法核实。', 503) from None
+            except Exception:  # noqa: BLE001 - source exceptions may contain credential URLs
+                raise MuseError('muse_source_unavailable', '当前 Muse 审批来源暂时无法核实。', 503) from None
+            self._workbench_owner(owner)
+            recheck()
+            page = self._workbench_parse_approvals(result, session_id)
+            if page['source_status'] == 'unavailable' or 'upstream_items_bounded' in page['warning_codes']:
+                raise MuseError('muse_source_unavailable', '当前 Muse 审批来源暂时无法核实。', 503)
+            if not any(item['approval_id'] == approval_id and item['message_revision'] == revision
+                       for item in page['pending_approvals']):
+                raise MuseError('muse_approval_changed', '当前 Muse 审批已变化，请重新加载。', 409)
+            return self._leased_decide(owner, approval_id, request_id, values, account, client,
+                                       workbench_receipt_binding=proof)
 
     def settings(self, owner, sessions=None, account_id=None, expected_revision=None, expected_connection_revision=None,
                 session_id=None, enabled=None, auto_approve_all=None):

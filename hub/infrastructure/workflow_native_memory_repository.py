@@ -8,6 +8,7 @@ from typing import Any, Callable, Iterator
 from hub.application.workflow_text_inputs import WorkflowTextInputs
 from hub.application.workflow_code_inputs import WorkflowCodeInputs
 from hub.application.workflow_media_inputs import WorkflowMediaInputs
+from hub.domain.collaboration_execution import fixed_collaboration_step
 from hub.domain.workflow_contract import parse_resolved
 from hub.domain.workflow_contract_types import CodeRevisionReference, ResolvedContract
 from hub.domain.workflow_errors import WorkflowPersistenceError, WorkflowValidationError
@@ -201,7 +202,9 @@ def _saved(row: dict[str, Any], expected: ResolvedContract | None = None) -> Nat
         raise WorkflowValidationError("native_memory_mismatch")
     if (config.get("execution_node_id") not in (None, "", "local", "hub", "host")
             or {"memory_context", "workflow_test", "workflow_source", "workflow_review", "workflow_capability"} & config.keys()
-            or resolved.contract.capability_requirements):
+            or (resolved.contract.capability_requirements and not (
+                text_required and config.get("tool_policy") == "acceptance_read_only"
+                and fixed_collaboration_step(resolved, "investigation-plan")))):
         raise WorkflowValidationError("unsupported_native_memory_target")
     marker = config.pop("workflow_dispatch", None)
     adapter_ref = decode_snapshot(resolved.snapshot)["adapter_ref"]

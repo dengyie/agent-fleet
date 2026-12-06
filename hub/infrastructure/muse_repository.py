@@ -12,9 +12,10 @@ from contextlib import closing, contextmanager
 
 from cryptography.fernet import Fernet
 from hub.integrations.muse.client import MuseError
+from hub.infrastructure.muse_workbench_receipts import MuseWorkbenchReceiptStore, inspect_muse_workbench_receipts
 
 
-class MuseRepository:
+class MuseRepository(MuseWorkbenchReceiptStore):
     # A first request can perform two bounded auth calls plus one gateway call
     # (20 seconds each). Competing callers wait for that receipt; stale claims
     # become unknown after the full upstream bound and are never replayed.
@@ -79,7 +80,9 @@ class MuseRepository:
 
     @staticmethod
     def _init_schema(conn):
+        inspect_muse_workbench_receipts(conn, allow_missing=True)
         conn.execute('BEGIN IMMEDIATE')
+        inspect_muse_workbench_receipts(conn, allow_missing=True)
         account_columns = {row[1] for row in conn.execute('PRAGMA table_info(accounts)')}
         if account_columns and 'account_id' not in account_columns:
             conn.execute('''
@@ -396,7 +399,8 @@ class MuseRepository:
                     settings.get('auto_approve_sessions')]
 
     def claim(self, owner, request_id, action, data, account_id=None, expected_connection_revision=None,
-              required_auto_session=None, expected_settings_revision=None, required_auto_approve_all=False):
+              required_auto_session=None, expected_settings_revision=None, required_auto_approve_all=False,
+              *, workbench_receipt_binding=None):
         fingerprint = hashlib.sha256(json.dumps([action, data], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         wait_key = None
         with self._connect() as conn:
@@ -419,6 +423,10 @@ class MuseRepository:
                     raise MuseError('muse_approval_revoked', '自动审批设置已更改，请重新加载权限请求。', 409)
             connection_revision = row['revision']
             self._prune_receipts(conn, owner, account_id)
+            if workbench_receipt_binding is not None:
+                from hub.infrastructure.muse_workbench_receipts import claim_workbench_proof
+                claim_workbench_proof(conn, owner, account_id, connection_revision, request_id,
+                                      action, fingerprint, workbench_receipt_binding)
             row = conn.execute('SELECT * FROM receipts WHERE owner=? AND account_id=? AND request_id=?', (owner, account_id, request_id)).fetchone()
             if row is None:
                 row = conn.execute('SELECT * FROM receipt_tombstones WHERE owner=? AND account_id=? AND request_id=?',

@@ -11,16 +11,24 @@ import platform as _platform_mod
 import queue
 import select
 import signal
+import stat
 import subprocess
 import threading
 import time
 from collections import deque
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
 
+from fleet_core.identity import ProcessIdentity
 from fleet_core.process.local_process import popen as popen_local
 from fleet_core.process.local_process import run as run_local
-from fleet_core.process.process_group import (posix_group_alive, posix_group_only_zombies,
-                                              process_start_identity, windows_pid_alive)
+from fleet_core.process.process_group import (
+    posix_group_alive,
+    posix_group_only_zombies,
+    process_start_identity,
+    windows_pid_alive,
+)
 from tools.supervisor.handles import _AttachedHandle, _Bound
 from tools.supervisor.model import GROUP_CAPABILITY_CGROUP, GROUP_CAPABILITY_PGROUP
 
@@ -46,6 +54,64 @@ class GroupError(RuntimeError):
         super().__init__(code)
 
 
+class _RpcBound(_Bound):
+    """Freshly spawned private RPC group; stdout is never a pump stream."""
+
+    __repr__ = object.__repr__
+
+
+@dataclass(repr=False)
+class _RpcRecord:
+    handle: _RpcBound
+    owner: ProcessIdentity
+    child: ProcessIdentity
+    process: Any
+    stdin: Any
+    stdout: Any
+    stdin_identity: tuple
+    stdout_identity: tuple
+    group_identity: dict
+    claimed: bool = False
+    token: object | None = None
+    closed: bool = False
+    close_lock: Any = None
+
+
+@dataclass(frozen=True, repr=False)
+class _RpcLease:
+    """One process-local claim targeting only its exact owned group."""
+
+    process: Any
+    stdin: Any
+    stdout: Any
+    terminate: Any
+    close: Any
+
+
+def _rpc_pipe_identity(stream, *, writable: bool) -> tuple:
+    try:
+        descriptor = stream.fileno()
+        info = os.fstat(descriptor)
+        if (stream.closed or not stat.S_ISFIFO(info.st_mode) or
+                (not stream.writable() if writable else not stream.readable())):
+            raise ValueError
+        return (descriptor, info.st_dev, info.st_ino, info.st_mode)
+    except (AttributeError, OSError, TypeError, ValueError):
+        raise GroupError("invalid_rpc_owner") from None
+
+
+def _rpc_spawn_arguments(argv, cwd, env):
+    if (isinstance(argv, (str, bytes)) or not isinstance(argv, Sequence) or
+            not argv or len(argv) > 128 or
+            any(not isinstance(arg, str) or not arg or len(arg) > 32768 or "\x00" in arg for arg in argv) or
+            not isinstance(cwd, str) or not cwd or "\x00" in cwd or not os.path.isabs(cwd) or
+            not isinstance(env, Mapping) or len(env) > 512 or
+            any(not isinstance(key, str) or not key or "=" in key or "\x00" in key or
+                not isinstance(value, str) or "\x00" in value or len(value) > 32768 for key, value in env.items())):
+        raise GroupError("invalid_rpc_spawn")
+    return list(argv), cwd, _bounded_spawn_env(env)
+
+
 # --------------------------------------------------------------------------- #
 # GroupOps — smallest possible platform abstraction over a process group.
 # --------------------------------------------------------------------------- #
@@ -55,6 +121,8 @@ class GroupOps:
 
     def __init__(self, platform: str | None = None):
         self._platform = (platform or _platform_mod.system()).lower()
+        self._rpc_lock = threading.Lock()
+        self._rpc_records: dict[int, _RpcRecord] = {}
 
     # ---- capability --------------------------------------------------------
 
@@ -77,6 +145,122 @@ class GroupOps:
     # ---- spawn / query ----------------------------------------------------- #
     def create(self, argv: Sequence[str], cwd: str, env: Mapping[str, str]):
         raise NotImplementedError
+
+    def create_rpc(self, argv: Sequence[str], cwd: str, env: Mapping[str, str]):
+        """Create a dedicated owned binary pipe pair, with no output pump."""
+        raise GroupError("rpc_unsupported")
+
+    def _register_rpc(self, handle):
+        try:
+            owner, child = ProcessIdentity.current(), ProcessIdentity.of(handle.proc.pid)
+            if not owner.start_marker or owner.alive() is not True or child is None or child.alive() is not True:
+                raise GroupError("invalid_rpc_owner")
+            group_identity = self.owner_identity(handle)
+            if (group_identity is None or group_identity.get("pid") != child.pid or
+                    group_identity.get("pgid") != child.pid or group_identity.get("start") != child.start_marker):
+                raise GroupError("invalid_rpc_owner")
+            record = _RpcRecord(handle, owner, child, handle.proc, handle.proc.stdin, handle.proc.stdout,
+                                _rpc_pipe_identity(handle.proc.stdin, writable=True),
+                                _rpc_pipe_identity(handle.proc.stdout, writable=False), group_identity,
+                                close_lock=threading.Lock())
+            with self._rpc_lock:
+                if len(self._rpc_records) >= 128:
+                    raise GroupError("rpc_owner_limit")
+                self._rpc_records[id(handle)] = record
+            return handle
+        except (AttributeError, OSError, TypeError, ValueError, GroupError):
+            self.group_kill(handle, _SIGKILL)
+            self.proc_wait(handle, timeout=.5)
+            for pipe in (handle.proc.stdin, handle.proc.stdout):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+            self._rpc_finish_handle(handle)
+            raise GroupError("invalid_rpc_owner") from None
+
+    def _rpc_record(self, handle, *, pipes=True):
+        record = self._rpc_records.get(id(handle))
+        if (type(handle) is not _RpcBound or record is None or record.handle is not handle or
+                record.closed or record.owner != ProcessIdentity.current() or record.owner.alive() is not True or
+                handle.proc is not record.process or record.process.pid != record.child.pid):
+            raise GroupError("invalid_rpc_owner")
+        if pipes and (record.process.poll() is not None or ProcessIdentity.of(record.child.pid) != record.child or
+                      record.child.alive() is not True or handle.proc.stdin is not record.stdin or
+                      handle.proc.stdout is not record.stdout or handle._reader_started or
+                      self.owner_identity(handle) != record.group_identity or
+                      _rpc_pipe_identity(record.stdin, writable=True) != record.stdin_identity or
+                      _rpc_pipe_identity(record.stdout, writable=False) != record.stdout_identity):
+            raise GroupError("invalid_rpc_owner")
+        return record
+
+    def claim_rpc(self, handle):
+        """Atomically lend the original pipes once, only to their creating process."""
+        with self._rpc_lock:
+            record = self._rpc_record(handle)
+            if record.claimed:
+                raise GroupError("invalid_rpc_owner")
+            token = object()
+            record.claimed, record.token = True, token
+        return _RpcLease(record.process, record.stdin, record.stdout,
+                         lambda: self._terminate_rpc(handle, token),
+                         lambda timeout: self.close_rpc(handle, timeout=timeout, _token=token))
+
+    def _terminate_rpc(self, handle, token):
+        with self._rpc_lock:
+            record = self._rpc_record(handle, pipes=False)
+            if record.token is not token:
+                raise GroupError("invalid_rpc_owner")
+            current = ProcessIdentity.of(record.child.pid)
+            if current is not None and current != record.child:
+                raise GroupError("invalid_rpc_owner")
+        return self.group_kill(handle, _SIGKILL)
+
+    def _rpc_finish_handle(self, handle):
+        """Release platform bookkeeping after the exact group is proven empty."""
+
+    def close_rpc(self, handle, *, timeout=.5, _token=None):
+        """Dispose the exact owned group without reading protocol stdout."""
+        if isinstance(timeout, bool) or not isinstance(timeout, (float, int)) or not 0 <= timeout <= 60:
+            raise GroupError("invalid_rpc_timeout")
+        with self._rpc_lock:
+            record = self._rpc_records.get(id(handle))
+            if (type(handle) is _RpcBound and getattr(handle, "_rpc_disposed_by", None) is self and
+                    getattr(handle, "_rpc_disposed_owner", None) == ProcessIdentity.current()):
+                return True
+            record = self._rpc_record(handle, pipes=False)
+            if _token is not None and record.token is not _token:
+                raise GroupError("invalid_rpc_owner")
+        deadline = time.monotonic() + timeout
+        if not record.close_lock.acquire(timeout=max(0, deadline - time.monotonic())):
+            return False
+        try:
+            if record.closed:
+                return True
+            current = ProcessIdentity.of(record.child.pid)
+            if current is not None and current != record.child:
+                raise GroupError("invalid_rpc_owner")
+            self.group_kill(handle, _SIGKILL)
+            self.proc_wait(handle, timeout=max(0, deadline - time.monotonic()))
+            # Do not use legacy group_reap: it may extend a caller's budget.
+            while self.group_alive(handle) and time.monotonic() < deadline:
+                time.sleep(min(.01, max(0, deadline - time.monotonic())))
+            if record.process.poll() is None or self.group_alive(handle):
+                return False  # Keep exact owner evidence for a later close.
+            for pipe in (record.stdin, record.stdout):
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+            self._rpc_finish_handle(handle)
+            with self._rpc_lock:
+                record.closed = True
+                handle._rpc_disposed_by, handle._rpc_disposed_owner = self, record.owner
+                self._rpc_records.pop(id(handle), None)
+            return True
+        finally:
+            record.close_lock.release()
 
     def attach(self, pid: int, started_at: str, exe_path: str):
         """Create the private handle for an EXISTING local process group."""
@@ -169,6 +353,16 @@ class POSIXGroupOps(GroupOps):
             raise GroupError("spawn_failed", process_absent=True) from exc
         return _Bound(proc=proc)
 
+    def create_rpc(self, argv, cwd, env):
+        argv, cwd, env = _rpc_spawn_arguments(argv, cwd, env)
+        try:
+            proc = popen_local(argv, cwd=cwd, env=env,
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               start_new_session=True, close_fds=True, restore_signals=True, bufsize=0)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise GroupError("spawn_failed") from None
+        return self._register_rpc(_RpcBound(proc=proc))
+
     def proc_poll(self, handle):
         if self._attached(handle):
             return None  # not our child; liveness lives on the group
@@ -256,6 +450,9 @@ class POSIXGroupOps(GroupOps):
         return {"pid": pid, "pgid": int(pgid), "start": start}
 
     def close(self, handle):
+        if isinstance(handle, _RpcBound):
+            self.close_rpc(handle)
+            return
         if self._attached(handle):
             return  # metadata close only; an attached handle owns no pipe
         try:
@@ -299,6 +496,8 @@ class POSIXGroupOps(GroupOps):
         cannot stall ``Supervisor.wait_session``.  ``select`` + ``os.read``
         fills the byte buffer; complete lines are handed to ``on_line``.
         """
+        if isinstance(handle, _RpcBound):
+            raise GroupError("rpc_pipe_owned")
         if handle is None or handle.proc is None:
             return "eof"
         fds = handle.proc.stdout
@@ -445,6 +644,37 @@ class WindowsGroupOps(GroupOps):
                 self._close_job_quietly(job)
                 raise GroupError("spawn_failed")
         return _Bound(proc=proc, _job=job)
+
+    def create_rpc(self, argv, cwd, env):
+        argv, cwd, env = _rpc_spawn_arguments(argv, cwd, env)
+        job = self._new_job()
+        if job is None:
+            raise GroupError("rpc_job_unavailable")
+        flags = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)) | 0x00000004
+        try:
+            proc = popen_local(argv, cwd=cwd, env=env,
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               creationflags=flags, close_fds=True, bufsize=0)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self._close_job_quietly(job)
+            raise GroupError("spawn_failed") from None
+        try:
+            job.start(int(proc._handle))
+        except (AttributeError, OSError, TypeError, ValueError):
+            try:
+                proc.kill()
+                proc.wait(timeout=.5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            self._close_job_quietly(job)
+            for pipe in (proc.stdin, proc.stdout):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+            raise GroupError("spawn_failed") from None
+        return self._register_rpc(_RpcBound(proc=proc, _job=job))
 
     @staticmethod
     def _close_job_quietly(job) -> None:
@@ -629,6 +859,9 @@ class WindowsGroupOps(GroupOps):
         return {"pid": pid, "pgid": pid, "start": start}
 
     def close(self, handle):
+        if isinstance(handle, _RpcBound):
+            self.close_rpc(handle)
+            return
         if self._attached(handle):
             return
         handle._reader_closed = True
@@ -639,6 +872,10 @@ class WindowsGroupOps(GroupOps):
             pass
         # Keep the job handle while members live so a later kill can still
         # use TerminateJobObject; release it once the tree is gone.
+        self._job_release_if_empty(handle)
+
+    def _rpc_finish_handle(self, handle):
+        handle._reader_closed = True
         self._job_release_if_empty(handle)
 
     # ---- Windows process tree ---------------------------------------------
@@ -835,6 +1072,8 @@ class WindowsGroupOps(GroupOps):
     # ---- deadline-safe output reading -------------------------------------
 
     def _ensure_reader(self, handle):
+        if isinstance(handle, _RpcBound):
+            raise GroupError("rpc_pipe_owned")
         if getattr(handle, "_reader_started", False):
             return
         handle._reader_started = True
@@ -868,6 +1107,8 @@ class WindowsGroupOps(GroupOps):
         handle._reader_thread.start()
 
     def pump(self, handle, timeout, on_line=None, should_abort=None):
+        if isinstance(handle, _RpcBound):
+            raise GroupError("rpc_pipe_owned")
         if handle is None or getattr(handle, "proc", None) is None:
             return "eof"
         self._ensure_reader(handle)

@@ -1,7 +1,7 @@
 """Real SQLite admission, redelivery and terminal-state fencing."""
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event
-import sqlite3
 
 import pytest
 
@@ -129,7 +129,7 @@ def test_independent_commands_do_not_hold_database_lock_during_execution(tmp_pat
         assert future.result(timeout=5)["status"] == "succeeded"
 
 
-def test_crashed_submit_keeps_signed_approval_attribution_without_dispatch(tmp_path):
+def test_legacy_running_submit_does_not_inherit_new_wire_approval_attribution(tmp_path):
     journal = journal_at(tmp_path / "node.db")
     journal.begin("cmd-once", now=100)
     private, public = generate_ed25519_keypair()
@@ -142,6 +142,28 @@ def test_crashed_submit_keeps_signed_approval_attribution_without_dispatch(tmp_p
     client = NodeClient(journal, executor=lambda cmd: calls.append(cmd) or {}, clock=lambda: 101,
                         node_id="node-a", public_key=public, require_signature=True)
     receipt = client.handle(submit.as_dict())
+    assert calls == []
+    assert receipt["status"] == "unknown"
+    assert "approval_id" not in receipt["result"]
+    assert "approval_id" not in journal.get("cmd-once")["result"]
+
+
+def test_bound_crashed_submit_keeps_its_original_signed_approval_attribution(tmp_path):
+    journal = journal_at(tmp_path / "node.db")
+    private, public = generate_ed25519_keypair()
+    submit = PlatformCommand.create(
+        command_id="cmd-once", target_node="node-a", action="tool.browser.submit",
+        resource_id="workspace-a", arguments={"session_id": "session-aaaaaaaaaa", "selector": "#go",
+                                                "approval_id": "approval-aaaaaaaaaa"},
+        retry_class="manual_only", expires_at=1000, run_id="run-a",
+    ).signed(private).as_dict()
+    attribution = {"approval_id": "approval-aaaaaaaaaa"}
+    journal.begin("cmd-once", command=submit, metadata=attribution, now=100, worker_id="worker-a")
+    calls = []
+    client = NodeClient(journal, executor=lambda cmd: calls.append(cmd) or {}, clock=lambda: 101,
+                        node_id="node-a", public_key=public, require_signature=True,
+                        worker_id="worker-a")
+    receipt = client.handle(submit)
     assert calls == []
     assert receipt["status"] == "unknown"
     assert receipt["result"]["approval_id"] == "approval-aaaaaaaaaa"
