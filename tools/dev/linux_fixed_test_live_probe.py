@@ -27,15 +27,14 @@ import ctypes.util
 import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree
-
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 # When invoked as ``python tools/dev/linux_fixed_test_live_probe.py`` Python
@@ -45,8 +44,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from fleet_core.process.linux_cgroup_controller import _is_cgroup2 as _controller_is_cgroup2
-
+from fleet_core.process import local_process
+from fleet_core.process.linux_cgroup_controller import (
+    _is_cgroup2 as _controller_is_cgroup2,
+)
 
 LIVE_TEST = REPO_ROOT / "tests/test_workflow_dag_fixed_test_linux.py"
 LAUNCHER = REPO_ROOT / "fleet_core/workflow/linux_launcher.py"
@@ -275,7 +276,7 @@ def inspect_host(*, delegated_fd: int, bwrap: str | None, evidence: str | None,
     if not python_path.is_file() or not os.access(python_path, os.X_OK):
         raise LiveProbeConfigurationError("python_runtime_invalid")
     try:
-        pytest_check = subprocess.run(
+        pytest_check = local_process.run(
             (str(python_path), "-m", "pytest", "--version"),
             cwd=REPO_ROOT, check=False, capture_output=True, text=True,
             env=_pytest_environment(),
@@ -326,7 +327,7 @@ def _run(args: argparse.Namespace, report: dict[str, Any], delegated_fd: int, ev
     report["probe_scope"] = "selected_subset" if selectors else "complete_fixed_probe_module"
     report["execution_authorized"] = False
     try:
-        completed = subprocess.run(command, cwd=REPO_ROOT, env=environment,
+        completed = local_process.run(command, cwd=REPO_ROOT, env=environment,
                                    pass_fds=(delegated_fd,), check=False,
                                    timeout=args.timeout)
     except subprocess.TimeoutExpired:
