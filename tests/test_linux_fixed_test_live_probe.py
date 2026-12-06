@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import stat
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -80,7 +80,7 @@ def test_run_does_not_inherit_pytest_options_or_plugins(monkeypatch, tmp_path):
             encoding="utf-8")
         return SimpleNamespace(returncode=0)
 
-    monkeypatch.setattr(probe.subprocess, "run", fake_run)
+    monkeypatch.setattr(probe.local_process, "run", fake_run)
     monkeypatch.setenv("PYTEST_ADDOPTS", "--maxfail=1")
     monkeypatch.setenv("PYTEST_PLUGINS", "host_plugin")
     monkeypatch.setenv("PYTEST_CURRENT_TEST", "host::test")
