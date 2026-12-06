@@ -189,10 +189,9 @@ class SessionService:
     def _inbox_read_context(self, session_id, actor, connection):
         """Fresh existing session access, excluding queue/transcript projection."""
         from hub.domain.workbench_inbox import InboxError
-        from hub.infrastructure.native_session_inbox import session_metadata
         self._inbox_operator(actor)
         try:
-            row = session_metadata(connection, session_id)
+            row = self.session_repo.read_inbox_metadata(connection, session_id)
             if row is None:
                 raise InboxError('inbox_item_not_found', 404)
             adoption = self._adoption_rows([session_id], read_only=True).get(session_id)
@@ -232,19 +231,12 @@ class SessionService:
 
     def inbox_read_context(self, session_id, actor):
         """Internal metadata admission for read-only receipts and inbox links."""
-        from contextlib import closing
         from hub.domain.workbench_inbox import InboxError
-        from hub.infrastructure.native_session_inbox import _connect
         # Receipts are independent of the optional inbox schema, but require
         # its explicitly installed live operator callback.
         try:
-            with closing(_connect(self.session_repo.db_path, read_only=True)) as connection:
-                connection.execute('BEGIN')
-                try:
-                    return self._inbox_read_context(session_id, actor, connection)
-                finally:
-                    if connection.in_transaction:
-                        connection.rollback()
+            with self.session_repo.inbox_metadata_read() as connection:
+                return self._inbox_read_context(session_id, actor, connection)
         except InboxError:
             raise
         except Exception:
