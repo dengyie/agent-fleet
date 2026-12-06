@@ -27,6 +27,7 @@ from hub.domain.session_ports import SessionError  # compatibility exports
 import json
 import sqlite3
 from collections.abc import Mapping
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -90,6 +91,23 @@ class SessionRepository:
     def inbox_read(self):
         from hub.infrastructure.native_session_inbox import read
         return read(self.db_path)
+
+    @contextmanager
+    def inbox_metadata_read(self):
+        """Read metadata without requiring the optional inbox evidence schema."""
+        from hub.infrastructure.native_session_inbox import _connect
+        with closing(_connect(self.db_path, read_only=True)) as connection:
+            connection.execute('BEGIN')
+            try:
+                yield connection
+            finally:
+                if connection.in_transaction:
+                    connection.rollback()
+
+    def read_inbox_metadata(self, connection, session_id: str):
+        from hub.infrastructure.native_session_inbox import session_metadata, validate_connection
+        validate_connection(connection, self.db_path)
+        return session_metadata(connection, session_id)
 
     def observe_inbox(self, actor, *, after_cursor=None, limit=32, connection=None):
         from hub.infrastructure.native_session_inbox import observe, validate_connection
