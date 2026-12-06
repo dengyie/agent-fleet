@@ -24,6 +24,11 @@ report_interval=${AGENT_FLEET_REPORT_INTERVAL:-120}
 health_check_interval=${AGENT_FLEET_HEALTH_CHECK_INTERVAL:-20}
 failure_threshold=${AGENT_FLEET_FAILURE_THRESHOLD:-3}
 max_restart_failures=${AGENT_FLEET_MAX_RESTART_FAILURES:-5}
+startup_grace_seconds=${AGENT_FLEET_STARTUP_GRACE_SECONDS:-900}
+if ! [[ "$startup_grace_seconds" =~ ^(0|[1-9][0-9]{0,3})$ ]] || \
+  (( startup_grace_seconds > 1800 )); then
+  startup_grace_seconds=900
+fi
 web_port=${AGENT_FLEET_WEB_PORT:-8790}
 web_host=${AGENT_FLEET_WEB_HOST:-0.0.0.0}
 machine_name=${AGENT_FLEET_MACHINE_NAME:-hub-host}
@@ -194,11 +199,13 @@ restart_web() {
 
 # Main loop
 log INFO "Self-report loop with guardian started (PID $$)"
-log INFO "Config: health_check_interval=${health_check_interval}s, failure_threshold=${failure_threshold}, max_restart_failures=${max_restart_failures}"
+log INFO "Config: health_check_interval=${health_check_interval}s, failure_threshold=${failure_threshold}, max_restart_failures=${max_restart_failures}, startup_grace_seconds=${startup_grace_seconds}"
 
 last_report=0
 failure_count=0
 restart_failure_count=0
+startup_candidate_pid=""
+startup_deadline=0
 
 while true; do
   current_time=$(date +%s)
@@ -210,8 +217,36 @@ while true; do
       log INFO "Service recovered, health=$status"
     fi
     failure_count=0
+    startup_candidate_pid=""
+    startup_deadline=0
   else
-    failure_count=$((failure_count + 1))
+    candidate_pid=""
+    if [[ -s "$web_pid_file" ]]; then
+      candidate_pid=$(cat "$web_pid_file" 2>/dev/null || true)
+    fi
+
+    # A new Hub can spend several minutes opening and validating the large
+    # transcript database. Do not let the guardian kill a still-live process
+    # during that cold start. A missing, stale, or unrelated PID keeps the
+    # normal fast recovery path.
+    if [[ "$candidate_pid" =~ ^[0-9]+$ ]] && \
+      web_process_matches "$candidate_pid" "$repo_root" allow_existing; then
+      if [[ "$candidate_pid" != "$startup_candidate_pid" ]]; then
+        startup_candidate_pid="$candidate_pid"
+        startup_deadline=$((current_time + startup_grace_seconds))
+      fi
+      if (( current_time < startup_deadline )); then
+        remaining=$((startup_deadline - current_time))
+        log WARN "startup grace active for Hub PID $candidate_pid (health=$status, ${remaining}s remaining)"
+        failure_count=0
+      else
+        failure_count=$((failure_count + 1))
+      fi
+    else
+      startup_candidate_pid=""
+      startup_deadline=0
+      failure_count=$((failure_count + 1))
+    fi
     log WARN "Health check failed: $status (failure_count=$failure_count/$failure_threshold)"
 
     if (( failure_count >= failure_threshold )); then

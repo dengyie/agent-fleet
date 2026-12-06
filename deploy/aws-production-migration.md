@@ -11,8 +11,8 @@ signing material, account sessions and client identities were preserved.
   copy of these databases.
 - The existing runtime image is reused; the messaging gateway on the former host
   remains an independent service. Do not start that gateway again on AWS.
-- Runtime paths retain their original absolute locations, including
-  `/home/mango/agent-fleet`, the Hermes context, Pi runtime and workspaces.
+- Runtime paths remain under the Hub owner's home alongside the Hermes
+  context, Pi runtime and workspaces.
 - The Hub publishes only `127.0.0.1:8790`. Nginx listens on loopback and mesh port
   `18090`; the dedicated Cloudflare Tunnel forwards the public hostname there.
   Existing services on ports 80 and 443 are unaffected.
