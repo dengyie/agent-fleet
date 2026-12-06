@@ -276,3 +276,156 @@ def test_default_identity_rejects_symlink_chain(tmp_path):
     indirect.symlink_to(target)
     (directory / 'cli.log').symlink_to('log/other.log')
     assert identity.native_default(tmp_path) is None
+
+
+def test_native_profile_identity_is_separate_from_acp_and_owner_bound(local_account):
+    row, kwargs, directory, _ = local_account
+    native = directory / 'profile' / 'native-home' / '.gemini' / 'antigravity-cli'
+    logs = native / 'log'
+    logs.mkdir(parents=True)
+    (directory / 'profile').chmod(0o700)
+    (directory / 'profile' / 'native-home').chmod(0o700)
+    log = logs / 'cli-20261206_120000.log'
+    log.write_text('I1206 12:00:00.000000 322 server_oauth.go:226] '
+                   'OAuth: authenticated successfully as native@example.test\n', encoding='utf-8')
+    log.rename(native / 'cli.log')
+    value = identity.enrich([row], **kwargs)[0]
+    assert value['native_profile_state'] == 'last_authenticated'
+    assert value['native_google_identity'] == {
+        'email': 'native@example.test', 'source': 'native_login_log',
+        'state': 'last_authenticated'}
+    # ACP's historical login evidence remains a distinct field.
+    assert value['google_identity']['email'] == 'actual@example.test'
+    assert identity.native_google_identity(directory.parent, row, 'wrong-owner') is None
+
+
+def test_native_profile_reports_uninitialized_without_creating_or_reading_tokens(local_account):
+    row, kwargs, directory, _ = local_account
+    (directory / 'profile').chmod(0o700)
+    before = {p: p.read_bytes() for p in directory.rglob('*') if p.is_file()}
+    value = identity.enrich([row], **kwargs)[0]
+    assert value['native_profile_state'] == 'uninitialized'
+    assert 'native_google_identity' not in value
+    assert {p: p.read_bytes() for p in directory.rglob('*') if p.is_file()} == before
+
+
+@pytest.fixture
+def native_account(local_account):
+    row, kwargs, directory, _ = local_account
+    profile = directory / 'profile'
+    home = profile / 'native-home'
+    native = home / '.gemini' / 'antigravity-cli'
+    native.mkdir(parents=True)
+    profile.chmod(0o700)
+    home.chmod(0o700)
+    log = native / 'cli.log'
+    log.write_text('I1206 12:00:00.000000 322 server_oauth.go:226] '
+                   'OAuth: authenticated successfully as native@example.test\n', encoding='utf-8')
+    return row, kwargs, directory, log
+
+
+@pytest.mark.parametrize('acp_state', ['signed_out', 'failed', 'disabled', 'waiting'])
+def test_native_identity_does_not_depend_on_acp_ready(native_account, acp_state):
+    row, kwargs, directory, _ = native_account
+    row['state'] = acp_state
+    state = json.loads((directory / 'state.json').read_text(encoding='utf-8'))
+    state.update(state=acp_state, logged_in=False)
+    (directory / 'state.json').write_text(json.dumps(state), encoding='utf-8')
+    value = identity.enrich([row], **kwargs)[0]
+    assert 'google_identity' not in value
+    assert value['native_profile_state'] == 'last_authenticated'
+    assert value['native_google_identity']['email'] == 'native@example.test'
+    assert value['state'] == acp_state
+
+
+def test_native_identity_reads_only_state_and_allowlisted_log(native_account, monkeypatch):
+    row, kwargs, directory, log = native_account
+    token = log.parent / 'oauth_creds.json'
+    token.write_text('TOKEN_MUST_NOT_BE_READ', encoding='utf-8')
+    token.chmod(0o600)
+    opened = []
+    original = identity._open_bounded
+
+    @contextmanager
+    def observed(path, limit, **options):
+        opened.append(path)
+        assert path.name not in {'oauth_creds.json', 'credentials.json'}
+        with original(path, limit, **options) as data:
+            yield data
+
+    monkeypatch.setattr(identity, '_open_bounded', observed)
+    result = identity._native_profile(directory.parent, row, kwargs['owner_id'])
+    assert set(opened) == {directory / 'state.json', log}
+    assert result['native_google_identity']['email'] == 'native@example.test'
+    assert 'TOKEN' not in json.dumps(result)
+
+
+def test_native_identity_owner_change_during_log_read_invalidates_result(native_account, monkeypatch):
+    row, kwargs, directory, _ = native_account
+    original = identity.native_default
+
+    def changing_owner(root):
+        found = original(root)
+        state = json.loads((directory / 'state.json').read_text(encoding='utf-8'))
+        state['owner_digest'] = 'f' * 64
+        (directory / 'state.json').write_text(json.dumps(state), encoding='utf-8')
+        return found
+
+    monkeypatch.setattr(identity, 'native_default', changing_owner)
+    value = identity.enrich([row], **kwargs)[0]
+    assert 'native_google_identity' not in value
+    assert 'native_profile_state' not in value
+
+
+@pytest.mark.parametrize('relative', ['profile', 'profile/native-home',
+                                     'profile/native-home/.gemini',
+                                     'profile/native-home/.gemini/antigravity-cli'])
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX symlink fixture')
+def test_native_identity_rejects_aliased_profile_components(native_account, relative):
+    row, kwargs, directory, _ = native_account
+    path = directory / relative
+    moved = path.with_name(path.name + '-moved')
+    path.rename(moved)
+    path.symlink_to(moved, target_is_directory=True)
+    value = identity.enrich([row], **kwargs)[0]
+    assert 'native_google_identity' not in value
+    assert 'native_profile_state' not in value
+
+
+@pytest.mark.parametrize('content', ['', 'account: fake@example.test\n',
+    'I1206 12:00:00.000000 322 server_oauth.go:226] OAuth: authenticated successfully as first@example.test\n'
+    'I1206 12:01:00.000000 322 server_oauth.go:226] OAuth: authenticated successfully as second@example.test\n',
+    'x' * 1_048_577])
+def test_native_profile_without_unique_log_identity_stays_unconfirmed(native_account, content):
+    row, kwargs, _, log = native_account
+    log.write_text(content, encoding='utf-8')
+    value = identity.enrich([row], **kwargs)[0]
+    assert value['native_profile_state'] == 'identity_unconfirmed'
+    assert 'native_google_identity' not in value
+
+
+def test_native_identity_rejects_oversized_owner_state(native_account):
+    row, kwargs, directory, _ = native_account
+    (directory / 'state.json').write_text('x' * 16385, encoding='utf-8')
+    value = identity.enrich([row], **kwargs)[0]
+    assert 'native_google_identity' not in value
+    assert 'native_profile_state' not in value
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX permissions fixture')
+@pytest.mark.parametrize('relative', ['', 'profile', 'profile/native-home'])
+def test_native_identity_rejects_nonprivate_account_roots(native_account, relative):
+    row, kwargs, directory, _ = native_account
+    (directory / relative).chmod(0o755)
+    value = identity.enrich([row], **kwargs)[0]
+    assert 'native_google_identity' not in value
+    assert 'native_profile_state' not in value
+
+
+def test_native_identity_discards_forged_upstream_fields_for_wrong_scope(native_account):
+    row, kwargs, _, _ = native_account
+    row.update(native_profile_state='last_authenticated',
+               native_google_identity={'email': 'fake@example.test'})
+    value = identity.enrich([row], **{**kwargs, 'machine': 'other'})[0]
+    assert 'native_google_identity' not in value
+    assert 'native_profile_state' not in value

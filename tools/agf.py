@@ -84,6 +84,8 @@ class _Parser(argparse.ArgumentParser):
         if family not in PROFILES or not PROFILES[family].executable:
             raise CliError('unknown_agent_family')
         parsed.family = family
+        if parsed.acp and (family != 'agy' or parsed.action not in {'login', 'cancel-login'}):
+            raise CliError('invalid_arguments')
         if parsed.account_number is not None and (
                 family != 'agy' or parsed.action not in (None, 'chat', 'login') or parsed.profile is not None
                 or parsed.account is not None or parsed.native_default or parsed.client_token is not None):
@@ -116,9 +118,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest='command', required=True)
     for name, family in [('run', None), *_ALIASES.items()]:
         command = sub.add_parser(name, help='启动 Agent；查看信息或管理登录',
-                                 epilog='AGY 持续对话：agf agy -1 / -2；恢复：agf agy resume。'
-                                        '重登：agf agy login -1；一次任务：agf agy use -- "任务"。'
-                                        'Agent 参数或 AGY 一次任务内容放在 -- 后。')
+                                 epilog='原生 AGY：agf agy -1 / -2；继续原生会话：agf agy -1 -- --continue。'
+                                        '登录：agf agy login -1 … -10（空位新增，已有账号重登）；一次任务：agf agy use -- "任务"。'
+                                        'Agent 参数或 AGY 一次任务内容放在 -- 后；旧 Fleet 对话入口：agf agy chat / resume。')
         if family is None:
             command.add_argument('family')
         else:
@@ -136,6 +138,8 @@ def build_parser() -> argparse.ArgumentParser:
                              help=argparse.SUPPRESS)
         command.add_argument('--native-default', action='store_true',
                              help='显式使用目标节点 AGY 原生默认登录；与 --profile / --account 互斥')
+        command.add_argument('--acp', action='store_true',
+                             help='显式使用旧 Fleet ACP 登录流程（AGY 原生登录默认不走 ACP）')
         command.add_argument('--hub', help='Fleet HTTPS 地址；默认读取本机 runner.yaml 的 hub')
         command.add_argument('--machine', help='目标节点；默认读取本机 runner.yaml 的 machine')
         command.add_argument('--operator', help='校验已登录 Fleet 邮箱；请先执行 agf login')

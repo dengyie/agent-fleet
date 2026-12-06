@@ -95,6 +95,11 @@ class NativeArchiveSync:
         self._archive_paths = None
         self._desktop_visits = {}
         self._desktop_visit = 0
+        self._registered_agy = None
+        if sources is default_sources:
+            from tools.interactive.agy_sync import RegisteredAgySync
+            self._registered_agy = RegisteredAgySync(self.cfg, send=send,
+                stopping=self.stopping)
 
     def start(self):
         self.thread = threading.Thread(target=self._run, name='native-session-sync', daemon=True)
@@ -108,6 +113,10 @@ class NativeArchiveSync:
             self.thread.join(timeout=1)
 
     def scan_once(self):
+        # Account archives require their owner/origin scope on every source
+        # read and POST.  Keep them out of the generic unscoped archive path.
+        if self._registered_agy is not None:
+            self._registered_agy.scan_once()
         desktop = None
         bindings = {}
         if self.cfg.managed_enabled:
@@ -115,6 +124,14 @@ class NativeArchiveSync:
             desktop = DesktopControl(self.cfg)
             bindings = desktop.bindings()
         sources = list(self.sources())
+        if self._registered_agy is not None:
+            # Even a disabled/mismatched account registration must not fall
+            # back to ambient discovery (for example inherited GEMINI_HOME).
+            protected = (Path(self.cfg.supervisor_manifest_dir) / 'provider-accounts').resolve() \
+                if self.cfg.supervisor_manifest_dir is not None else None
+            sources = [(family, root) for family, root in sources
+                       if family != 'agy' or protected is None
+                       or not root.resolve().is_relative_to(protected)]
         # The desktop Host knows sessions even when no CLI rollout exists.
         # Bind and query those before scanning potentially large CLI archives.
         if desktop is not None:
@@ -230,12 +247,16 @@ class NativeArchiveSync:
                 log.warning('Native session sync failed: family=%s code=sync_failed', family)
 
     def _run(self):
-        while not self.stopping.is_set():
-            try:
-                self.scan_once()
-            except Exception:
-                log.warning('Native session discovery failed: code=source_unavailable')
-            self.stopping.wait(self.interval)
+        try:
+            while not self.stopping.is_set():
+                try:
+                    self.scan_once()
+                except Exception:
+                    log.warning('Native session discovery failed: code=source_unavailable')
+                self.stopping.wait(self.interval)
+        finally:
+            if self._registered_agy is not None:
+                self._registered_agy.close()
 
 
 def post(cfg, path, body, *, budget_s=None):

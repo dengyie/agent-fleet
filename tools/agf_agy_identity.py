@@ -153,6 +153,106 @@ def native_default(root):
         return None
 
 
+def _native_profile_paths(root, identifier):
+    """Return the exact private native profile paths for one Fleet account.
+
+    Ordinary AGY is launched with a private HOME under the account directory.
+    Keep this resolver deliberately separate from the ACP profile resolver:
+    reading ACP logs must never make a native profile look initialized, and a
+    caller cannot substitute an arbitrary path for an account id.
+    """
+    identifier = account_id(identifier)
+    root = Path(root)
+    if not root.is_absolute():
+        raise ValueError()
+    directory = root / hashlib.sha256(identifier.encode('ascii')).hexdigest()
+    profile = directory / 'profile'
+    native_home = profile / 'native-home'
+    gemini = native_home / '.gemini'
+    return directory, profile, native_home, gemini, gemini / 'antigravity-cli'
+
+
+def _native_profile(root, row, owner_id):
+    """Read historical native identity and state, without auth/token access.
+
+    ``last_authenticated`` means only that a unique success line was found in
+    the account's native CLI log.  It does not claim a usable current session;
+    the launcher still owns authentication and may require an interactive
+    login flow. Owner/state checks prevent another local account
+    or an old owner from lending its native identity to this row.
+    """
+    identifier = account_id(row.get('account_id'))
+    directory, profile, native_home, gemini, native_cli = _native_profile_paths(root, identifier)
+    root = Path(root)
+    directory_identities = {}
+
+    def check_directory(path, *, private=False):
+        info = path.lstat()
+        if (not stat.S_ISDIR(info.st_mode)
+                or getattr(info, 'st_file_attributes', 0) & 0x400
+                or os.name != 'nt' and (info.st_uid != os.getuid()
+                                        or private and info.st_mode & 0o077)):
+            raise ValueError()
+        directory_identities[path] = (info.st_dev, info.st_ino)
+
+    for path in (root, directory):
+        check_directory(path, private=True)
+    state = _json(directory / 'state.json')
+    owner = hashlib.sha256(owner_id.encode('utf-8')).hexdigest()
+    if (type(state.get('schema')) is not int or state['schema'] != 1
+            or type(state.get('generation')) is not int or state['generation'] < 1
+            or type(state.get('revision')) is not int or state['revision'] < 1
+            or state.get('account_id') != identifier
+            or state.get('owner_digest') != owner):
+        raise ValueError()
+    result = {'native_profile_state': 'uninitialized'}
+    # A missing profile or private HOME is a valid, owner-bound first-use
+    # state. The private outer directories protect vendor-created inner dirs,
+    # which may use ordinary 0755 modes. Never create any while displaying.
+    for path in (profile, native_home, gemini, native_cli):
+        try:
+            check_directory(path, private=path in (profile, native_home))
+        except FileNotFoundError:
+            break
+    else:
+        value = native_default(gemini)
+        result = ({'native_google_identity': value,
+                   'native_profile_state': 'last_authenticated'} if value else
+                  {'native_profile_state': 'identity_unconfirmed'})
+    # Owner and directory identity are read again after log IO. A rename or
+    # concurrent account update cannot lend its predecessor's email to a row.
+    if _json(directory / 'state.json') != state:
+        raise ValueError()
+    for path, previous in tuple(directory_identities.items()):
+        check_directory(path, private=path in (root, directory, profile, native_home))
+        if directory_identities[path] != previous:
+            raise ValueError()
+    return result
+
+
+def native_profile_state(root, row, owner_id):
+    """Return the native profile observation state for one owned account.
+
+    The result is deliberately a small display state, never an authorization
+    decision: ``last_authenticated`` only describes the last matching local
+    log line and does not mean AGY can make a request without interactive auth.
+    Invalid or unavailable local state is reported as ``identity_unconfirmed``
+    to callers that already know the account/profile exists.
+    """
+    try:
+        return _native_profile(root, row, owner_id)['native_profile_state']
+    except (OSError, ValueError, TypeError, RecursionError):
+        return 'identity_unconfirmed'
+
+
+def native_google_identity(root, row, owner_id):
+    """Return only the historical native Google identity, if uniquely proven."""
+    try:
+        return _native_profile(root, row, owner_id).get('native_google_identity')
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None
+
+
 def _local_root(config_path, origin, machine):
     import yaml
 
@@ -232,7 +332,9 @@ def _identity(root, row, owner_id):
 def enrich(rows, *, config_path, origin, machine, owner_id):
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
         raise ValueError()
-    result = [{key: value for key, value in row.items() if key not in {'google_identity', 'execution_state'}} for row in rows]
+    result = [{key: value for key, value in row.items() if key not in {
+        'google_identity', 'native_google_identity', 'native_profile_state',
+        'execution_state'}} for row in rows]
     try:
         root = _local_root(config_path, origin, machine)
     except (OSError, ValueError, TypeError, RecursionError):
@@ -241,7 +343,16 @@ def enrich(rows, *, config_path, origin, machine, owner_id):
     for row in result:
         if busy is not None and row.get('machine') == machine:
             row['execution_state'] = 'busy' if row.get('account_id') in busy else 'idle'
-        if row.get('machine') != machine or row.get('state') != 'ready':
+        if row.get('machine') != machine:
+            continue
+        # Native profile state is independent of the ACP account lifecycle.
+        # It is intentionally best-effort and never turns into a login grant.
+        try:
+            native = _native_profile(root, row, owner_id)
+            row.update(native)
+        except (OSError, ValueError, TypeError, RecursionError):
+            pass
+        if row.get('state') != 'ready':
             continue
         try:
             row['google_identity'] = _identity(root, row, owner_id)

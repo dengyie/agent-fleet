@@ -18,7 +18,7 @@
 
 ## 最新更新
 
-2026-12-03：AGY 独立账号支持 `agf agy login -1`、`-2` 直接重新登录对应编号，编号与 `agf agy accounts` 一致。重新登录会显示选中的账号，并提供可复制的恢复命令。见 [CLI 操作说明](docs/native-cli-api.md#登录账号和使用)；完整历史见 [Release Notes](docs/releases/release-notes.md)。
+2026-12-06 本机预览：AGY 普通入口改为原生终端，AGF 负责10个固定账号位、独立启动环境和旁路历史同步；每轮交互与模型请求由 `agy` 完成。旧 ACP 工作流需显式选择。用法与当前验收边界见 [CLI 操作说明](docs/native-cli-api.md#登录账号和使用) 和 [原生终端计划](docs/superpowers/plans/2026-12-06-agy-native-terminal.md)。
 
 ## Why Agent Fleet?
 
@@ -146,8 +146,8 @@ web stdin injection. Exact native continuation remains subject to current
 Supervisor and operator authorization.
 
 Install the wrappers and configure the user PATH explicitly using the
-[macOS/Windows CLI SOP](docs/native-cli-api.md). `agf agy login --profile second` uses the same isolated account as the website;
-`agf agy use` submits an account-bound ACP task. Status and version commands do not
+[macOS/Windows CLI SOP](docs/native-cli-api.md). `agf agy -N` launches native AGY in an isolated local account environment;
+`agf agy login --profile second` opens native login. The explicit `agf agy use` command retains ACP task submission. Status and version commands do not
 start login. Real OAuth/model acceptance remains an explicit operator action.
 
 ## Web & API Reference

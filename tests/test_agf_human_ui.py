@@ -167,6 +167,17 @@ def test_agy_human_receipt_and_events_never_dump_wire_json(capsys):
     assert '{' not in output.out + output.err and '\x1b' not in output.err and 'SECRET' not in output.err
 
 
+def test_native_verification_banner_explains_required_action(capsys):
+    agf_ui.event({'kind': 'assistant_message', 'payload': {'text': '\n⚠ Verification Required\n'}})
+    output = capsys.readouterr().err
+    assert 'Verification Required' in output
+    assert 'Google 账号验证' in output and '重新登录' in output
+
+
+def test_ready_account_only_claims_login_not_model_access():
+    assert agf_ui.agy_account_state({'state': 'ready', 'enabled': True}) == '已登录'
+
+
 def test_human_errors_and_fleet_identity_escape_terminal_text(capsys):
     agf_ui.display({'ok': True, 'user': {'name': '名字\u202e\x1b[2J', 'email': 'a@test', 'role': 'admin'},
                     'hub': 'https://fleet.example.test'})
@@ -177,16 +188,23 @@ def test_human_errors_and_fleet_identity_escape_terminal_text(capsys):
 
 
 def test_google_account_label_prioritizes_proven_email_and_keeps_name_as_remark(capsys):
-    row = {'name': '2', 'state': 'ready', 'enabled': True,
+    row = {'account_id': 'pa_' + 'a' * 32, 'name': '2', 'state': 'ready', 'enabled': True,
            'google_identity': {'email': 'actual@example.test', 'source': 'native_login_log',
                                'state': 'last_authenticated'}}
     agf_agy._print_accounts([row], 'local', stream=agf.sys.stdout)
     output = capsys.readouterr().out
     assert '[1] actual@example.test（上次 Google 认证）' in output
-    assert '名称：2' in output and '可用' in output
+    assert '名称：2' in output and 'Fleet ID：pa_' + 'a' * 32 in output and '已登录' in output
     for identity in [None, {'email': 'forged@example.test'},
                      {'email': 'secret\x1b[2J@example.test', 'source': 'native_login_log',
                       'state': 'last_authenticated'}]:
         row['google_identity'] = identity
         label = agf_ui.google_account_label(row)
         assert label.startswith('Google 身份未确认') and '\x1b' not in label
+
+
+def test_google_account_label_uses_fleet_id_when_email_is_unconfirmed():
+    label = agf_ui.google_account_label({'account_id': 'pa_' + 'b' * 32, 'name': 'second'})
+    assert 'Google 身份未确认' in label
+    assert '名称：second' in label
+    assert 'Fleet ID：pa_' + 'b' * 32 in label

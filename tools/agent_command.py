@@ -92,8 +92,6 @@ def resolve_interactive_command(family, entry, environment, *, platform=None):
     profile = PROFILES.get(family)
     if profile is None or not profile.executable:
         raise InteractiveCommandError('unknown_agent_family')
-    if family == 'agy':
-        raise InteractiveCommandError('agy_acp_terminal_required')
     if not profile.interactive_terminal:
         raise InteractiveCommandError('terminal_unsupported')
     if not isinstance(entry, dict):

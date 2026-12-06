@@ -94,7 +94,11 @@ PROFILES: dict[str, Profile] = {
         interactive_value_options=("--model",)),
     "agy": Profile("agy", ("agy", "acp"),
         basenames=("agy",), native_resume=True, runner_resume_only=True,
-        native_session_root="~/.gemini/antigravity-cli/conversations", native_session_depth=1),
+        native_session_root="~/.gemini/antigravity-cli/conversations", native_session_depth=1,
+        interactive_terminal=True, interactive_command=("agy",),
+        interactive_value_options=("--model", "--effort", "--mode", "--agent",
+                                   "--conversation", "--resume", "-r"),
+        interactive_switches=("--continue", "-c", "--remote-control")),
     "generic": Profile(
         "generic", None, executable=False,
         pattern="claude|codex|astrbot|openclaw|opencode|aider",

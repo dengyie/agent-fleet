@@ -96,6 +96,10 @@ def _account(row, machine):
         result['error'] = row['error']
     if isinstance(row.get('google_identity'), dict):
         result['google_identity'] = row['google_identity']
+    if isinstance(row.get('native_google_identity'), dict):
+        result['native_google_identity'] = row['native_google_identity']
+    if row.get('native_profile_state') in {'uninitialized', 'identity_unconfirmed', 'last_authenticated'}:
+        result['native_profile_state'] = row['native_profile_state']
     return result
 
 
@@ -199,8 +203,12 @@ def collect(ns):
             if not isinstance(rows, list) or len(rows) > 64:
                 raise ValueError()
             from tools.agf_agy_identity import enrich
+            from tools.agf_agy_slots import AccountSlots
+            for row in rows:
+                _account(row, machine)
             rows = enrich(rows, config_path=ns.config, origin=origin, machine=machine, owner_id=selected_id)
-            result['provider_accounts'] = [_account(row, machine) for row in rows]
+            result['provider_accounts'] = AccountSlots(origin, selected_id, machine).bind_rows(
+                [_account(row, machine) for row in rows])
             result['provider_accounts_state'] = 'available'
         except (AccountCliError, ValueError, TypeError):
             result['provider_accounts_state'] = 'unavailable'
@@ -258,6 +266,8 @@ def display(value):
     for family, account in value['agent_accounts'].items():
         name = value['agent_clients'].get(family, {}).get('name', _DISPLAY_NAMES.get(family, family))
         if family == 'agy':
+            from tools.agf_agy import _native_label, _native_state
+
             print('   ' + name + ' 账号（' + (account.get('machine') or '节点未配置') + '）: '
                   + _LABELS.get(account['state'], '未能确认'))
             native = account.get('native_default', {})
@@ -266,7 +276,11 @@ def display(value):
                       + ' · 登录态未核验')
             print('      Fleet 独立账号：')
             for index, row in enumerate(account['accounts'], 1):
-                print(f'      [{index}] ' + ui.google_account_label(row) + ' · ' + ui.agy_account_state(row))
+                number = row.get('account_number', index)
+                identifier = ui.text(row.get('account_id', ''), limit=80)
+                print(f'      [{number if number is not None else "未编号"}] '
+                      + _native_label(row) + ' · Fleet ID：' + identifier + ' · ' + _native_state(row))
+                print('          ACP 管理状态（与原生登录分开）：' + ui.agy_account_state(row))
             if account['state'] == 'available' and not account['accounts']:
                 print('      尚未创建受管账号')
             if native.get('discovered') is True and native.get('matches_target') is not True:

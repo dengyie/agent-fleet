@@ -46,12 +46,18 @@ ERRORS = {
     'fleet_connection_required': ('尚未配置 Fleet 连接。', '检查 runner.yaml 的 Hub 和节点配置。'),
     'managed_config_unavailable': ('本机受管配置不可用。', '运行 agf doctor 检查配置。'),
     'project_unregistered': ('当前目录尚未登记为项目。', '进入已登记项目目录，或指定 --project。'),
-    'project_unregistered_or_ambiguous': ('当前目录未匹配唯一项目。', '指定 --project <项目名> 后重试。'),
+    'project_unregistered_or_ambiguous': ('当前目录未匹配唯一项目。', '指定 --project <项目名>，或在终端运行 agf agy 从菜单选择。'),
     'project_ambiguous': ('当前目录匹配多个项目。', '指定 --project <项目名> 后重试。'),
     'provider_account_not_ready': ('账号尚不可用。', '运行 agf agy login 选择账号并登录。'),
     'profile_not_found_run_login': ('未找到该 AGY 账号。', '运行 agf agy login 添加账号。'),
     'profile_ambiguous_use_account_id': ('存在同名账号。', '运行 agf agy，通过编号选择具体账号。'),
-    'account_number_not_found': ('没有这个编号的 AGY 独立账号。', '运行 agf agy accounts 查看编号；重登第 1 个用 agf agy login -1，第 2 个用 -2。'),
+    'account_number_not_found': ('这个编号尚未添加 AGY 账号。', '运行 agf agy accounts 查看编号；先用 agf agy login -N 登录对应编号，默认支持 -1 到 -10。'),
+    'account_slots_full': ('AGY 默认最多添加 10 个独立账号。', '运行 agf agy accounts 查看账号；用 agf agy login -1 到 -10 重登已有编号。'),
+    'account_slot_unavailable': ('该编号绑定的账号暂不在当前目录中。', '检查 Fleet 登录身份和节点，或运行 agf agy accounts；不会把编号自动换绑到其他账号。'),
+    'account_creation_pending': ('有账号创建回执尚未确认。', '请先重新运行原来的 agf agy login -N，恢复该编号的创建，再添加其他账号。'),
+    'account_slots_busy': ('另一个终端正在更新账号编号。', '稍后用原命令重试。'),
+    'account_slots_store_invalid': ('本机账号编号记录损坏或不匹配。', '保留记录并检查 CLI 私有目录；可用 --account 指定已有账号 ID。'),
+    'account_slots_store_unsafe': ('本机账号编号目录权限或路径不安全。', '检查 CLI 私有目录的所有者、权限和符号链接。'),
     'interactive_input_required': ('此操作需要终端输入。', '在终端运行，或显式指定账号和任务参数。'),
     'provider_executable_missing': ('未发现此 Agent 的 CLI。', '安装后运行 agf status 检查。'),
     'provider_status_timeout': ('查询登录状态超时。', '稍后重新运行 status。'),
@@ -59,6 +65,7 @@ ERRORS = {
     'transport_unknown': ('连接中断，操作结果尚未确认。', '保留恢复编号，使用原参数和 --client-token 查询或恢复。'),
     'task_confirmation_required': ('任务需要审批。', '到 Fleet 网页查看并处理审批。'),
     'account_selection_cancelled': ('已取消选择，未提交任务。', ''),
+    'project_selection_cancelled': ('已取消项目选择，未提交任务。', ''),
     'task_input_cancelled': ('已取消任务输入，未提交任务。', ''),
     'selection_cancelled': ('已取消选择。', ''),
     'unknown_session': ('未找到可操作的本机会话。', '运行 agf session list 查看会话。'),
@@ -97,7 +104,10 @@ def google_identity_label(identity):
 
 
 def google_account_label(row):
-    return google_identity_label(row.get('google_identity')) + ' · 名称：' + text(row.get('name', ''), limit=80)
+    account = text(row.get('account_id', ''), limit=80)
+    account_suffix = ' · Fleet ID：' + account if account else ''
+    return (google_identity_label(row.get('google_identity')) + ' · 名称：'
+            + text(row.get('name', ''), limit=80) + account_suffix)
 
 
 def agy_account_state(row):
@@ -105,7 +115,7 @@ def agy_account_state(row):
         return '已停用'
     if row.get('state') == 'failed' and row.get('error') == 'login_expired':
         return '登录已过期，请重新登录'
-    return {'ready': '可用', 'signed_out': '未登录', 'starting': '正在启动登录',
+    return {'ready': '已登录', 'signed_out': '未登录', 'starting': '正在启动登录',
             'waiting': '等待授权', 'verifying': '正在验证', 'failed': '登录失败'}.get(row.get('state'), '状态未知')
 
 
@@ -220,6 +230,9 @@ def event(row, *, stream=None):
     if kind in {'assistant_message', 'user_message'} and isinstance(body.get('text'), str):
         print(('AGY' if kind == 'assistant_message' else '你') + '：' +
               text(body['text'], limit=65536, multiline=True), file=stream, flush=True)
+        if kind == 'assistant_message' and body['text'].strip() == '⚠ Verification Required':
+            print('AGY 提示需要 Google 账号验证。请按 Google 官方验证页面完成操作后重试；'
+                  '仅重新登录未必能解除限制。进程结束不代表模型请求成功。', file=stream, flush=True)
     elif kind in {'tool_call', 'tool_result'}:
         print(('执行工具' if kind == 'tool_call' else '工具结果') + '：' +
               text(body.get('tool_name') or '工具') +

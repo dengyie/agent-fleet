@@ -113,7 +113,7 @@ macOS 上可执行的 Win32 故障替身测试不能替代真实 Windows ConPTY 
 PYTHONPATH=. python3 -m pytest \
   tests/test_agf_cli_contract.py tests/test_agf_posix_terminal.py \
   tests/test_agf_auth.py tests/test_agf_multiuser.py tests/test_agf_inventory.py tests/test_account_cli_login.py \
-  tests/test_agf_human_ui.py tests/test_agf_agy.py \
+  tests/test_agf_human_ui.py tests/test_agf_agy.py tests/test_agf_agy_slots.py \
   tests/test_agf_windows_terminal.py tests/test_agf_windows_launcher.py tests/test_agf_launcher.py \
   tests/test_agf_supervisor.py tests/test_agf_control_recovery.py \
   tests/test_agf_packaging.py -q
