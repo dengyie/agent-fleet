@@ -272,7 +272,12 @@ def inspect_schema(connection: sqlite3.Connection) -> dict[str, int | str] | Non
             raise WorkflowSchemaError(exc.code) from exc
 
     witness = False
-    if marker_value == 24 or catalog.containing('platform_fixed_test_execution_witness'):
+    # A reader-24 marker without any witness objects is an incomplete parent
+    # migration. Let the aggregate marker gate report the stable
+    # ``unsupported_workflow_schema`` error below; invoke the leaf inspector
+    # only when its namespace is actually present so it can classify partial
+    # or malformed witness catalogs precisely.
+    if catalog.containing('platform_fixed_test_execution_witness'):
         from .workflow_fixed_test_execution_witness_schema import (
             WorkflowFixedTestExecutionWitnessSchemaError,
             inspect_optional_schema as inspect_witness_schema,
