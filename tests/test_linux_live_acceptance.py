@@ -1,9 +1,30 @@
 from pathlib import Path
+import shlex
+import sys
 import xml.etree.ElementTree as ET
 
 import pytest
 
 from tools.testing import linux_live_acceptance as live
+
+
+def test_ci_portable_prefix_accepts_exact_home_and_rejects_escape(tmp_path, monkeypatch):
+    workflow = (live.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    command = next(line for line in workflow.splitlines() if "assert prefix == base" in line)
+    code = shlex.split(command)[-1]
+    prefix = tmp_path.resolve() / "private-python"
+    monkeypatch.setenv("PYTHONHOME", str(prefix))
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    monkeypatch.setattr(sys, "base_prefix", str(prefix))
+    monkeypatch.setattr(sys, "executable", str(prefix / "bin/python3"))
+    exec(code, {})
+    monkeypatch.setattr(sys, "base_prefix", "/opt/hostedtoolcache/Python")
+    with pytest.raises(AssertionError):
+        exec(code, {})
+    monkeypatch.setattr(sys, "base_prefix", str(prefix))
+    monkeypatch.setattr(sys, "executable", str(prefix.parent / "foreign/bin/python3"))
+    with pytest.raises(AssertionError):
+        exec(code, {})
 
 
 def _junit(path: Path, names):
