@@ -221,3 +221,23 @@ def test_browser_upgrade_with_fresh_old_asset_cache(tmp_path, versioned):
         server.shutdown()
         server.server_close()
         thread.join(5)
+
+
+def test_prompt_queue_modules_are_packaged_and_imports_versioned(tmp_path):
+    result = _package(REPO_ROOT / 'frontend', tmp_path / 'queue-release', {}, 'queue-test')
+    assert result.returncode == 0, result.stderr
+    output = tmp_path / 'queue-release'
+    manifest = json.loads((output / 'manifest.json').read_text())
+    expected = {
+        'assets/api/prompt-queue-contracts.js',
+        'assets/views/agent-chat/prompt-queue.js',
+        'assets/views/agent-chat/queue-journal.js',
+        'assets/views/agent-chat/queue-panel.js',
+    }
+    assert expected <= set(manifest['files'])
+    for name in expected:
+        assert (output / name).is_file()
+    controller = (output / 'assets/views/agent-chat/prompt-queue.js').read_text()
+    assert "'../../api/prompt-queue-contracts.js?v=queue-test'" in controller
+    assert "'./queue-journal.js?v=queue-test'" in controller
+    assert (REPO_ROOT / 'frontend/assets/views/agent-chat/prompt-queue.js').read_bytes()[:3] != b'\xef\xbb\xbf'

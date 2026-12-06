@@ -24,6 +24,7 @@ from hub.application.errors import ApplicationError
 __all__ = [
     "ApplicationError",
     "attach_request_id",
+    "error_payload",
     "error_response",
     "get_request_id",
     "register_error_handlers",
@@ -45,8 +46,8 @@ def attach_request_id():
     return None
 
 
-def error_response(error, request_id: str | None = None):
-    """Convert a stable error into the unified ``{ok:false,...}`` response.
+def error_payload(error, request_id: str | None = None) -> dict:
+    """Build the bounded error body before serialization.
 
     ``error`` may be any object exposing ``code`` / ``detail`` / ``status``
     (``ApplicationError``, ``DomainError``, ``ObserveError``). Bounds are
@@ -56,14 +57,18 @@ def error_response(error, request_id: str | None = None):
     code = getattr(error, "code", None) or "internal_error"
     detail = getattr(error, "detail", None) or ""
     detail = str(detail)[:200]
-    status = int(getattr(error, "status", 400))
     rid = request_id or get_request_id()
-    return jsonify({
+    return {
         "ok": False,
         "error": str(code),
         "detail": detail,
         "request_id": rid,
-    }), status
+    }
+
+
+def error_response(error, request_id: str | None = None):
+    """Serialize the unified error contract with the declared HTTP status."""
+    return jsonify(error_payload(error, request_id)), int(getattr(error, "status", 400))
 
 
 def _is_api_path() -> bool:

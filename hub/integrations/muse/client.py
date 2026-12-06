@@ -9,7 +9,15 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from .protocol import MAX_BODY, FrameDecoder, NoiseXX, ProtocolError, decode, one, request_frames
+from .protocol import (
+    MAX_BODY,
+    FrameDecoder,
+    NoiseXX,
+    ProtocolError,
+    decode,
+    one,
+    request_frames,
+)
 
 ORIGIN = 'https://muse.ai'
 GATEWAY = 'wss://hatch.metaaivm.com/v1/noise'
@@ -131,10 +139,12 @@ class MuseClient:
             self._credentials = (time.monotonic() + 240, vm_id, token)
             return vm_id, token
 
-    def request(self, method, path, params=None, *, service=0, subscription=False):
+    def request(self, method, path, params=None, *, service=0, subscription=False, max_response_bytes=MAX_BODY):
         """Execute one bounded operation. Never automatically replay a write."""
         if method not in ('GET', 'POST', 'PATCH') or not path.startswith('/') or '://' in path:
             raise ValueError('invalid gateway operation')
+        if type(max_response_bytes) is not int or not 1 <= max_response_bytes <= MAX_BODY:
+            raise ValueError('invalid response budget')
         params = params or {}
         body = b''
         if method == 'GET' and params:
@@ -160,7 +170,7 @@ class MuseClient:
             ws.send_binary(third)
             for frame in request_frames(method, path, body, service, send):
                 ws.send_binary(frame)
-            return self._response(ws, receive, subscription)
+            return self._response(ws, receive, subscription, max_response_bytes=max_response_bytes)
         except MuseError:
             raise
         except ProtocolError as exc:
@@ -180,7 +190,9 @@ class MuseClient:
                 except Exception:
                     pass
 
-    def _response(self, ws, receive, subscription):
+    def _response(self, ws, receive, subscription, *, max_response_bytes=MAX_BODY):
+        if type(max_response_bytes) is not int or not 1 <= max_response_bytes <= MAX_BODY:
+            raise ValueError('invalid response budget')
         decoder, content, status = FrameDecoder(), bytearray(), None
         deadline = time.monotonic() + self.timeout
         while time.monotonic() < deadline:
@@ -203,16 +215,19 @@ class MuseClient:
                     header = decode(raw)
                     if one(header, 1, b'').lower() == b'content-encoding' and one(header, 2) not in (b'identity', b''):
                         raise ProtocolError('unexpected compression')
-                content.extend(one(response, 3, b''))
+                incoming = one(response, 3, b'')
                 ended = one(response, 4, 0)
             elif 4 in frame and status is not None:
                 chunk = decode(one(frame, 4))
-                content.extend(one(chunk, 1, b''))
+                incoming = one(chunk, 1, b'')
                 ended = one(chunk, 2, 0)
             else:
                 raise ProtocolError('unexpected response')
-            if len(content) > MAX_BODY:
+            if len(content) + len(incoming) > max_response_bytes:
+                if max_response_bytes < MAX_BODY:
+                    raise MuseError('muse_response_bounded', 'Muse 响应超过此读取的大小上限。', 502)
                 raise ProtocolError('response too large')
+            content.extend(incoming)
             if subscription and 200 <= status < 300 and content.strip():
                 first = bytes(content).split(b'\n', 1)[0]
                 try:

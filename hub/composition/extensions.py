@@ -166,3 +166,8 @@ def register_fleet_extension(app, config, repositories, core, platform, sessions
         services["control_router"] = control.control_router
     if control.adoption_service is not None:
         services["adoptions"] = control.adoption_service
+
+    from hub.composition.workbench import wire_workbench
+    wire_workbench(app, config)
+    from hub.composition.workbench_profiles import wire_workbench_profiles
+    wire_workbench_profiles(app, config)

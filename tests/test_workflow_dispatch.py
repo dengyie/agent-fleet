@@ -215,6 +215,143 @@ def test_lookup_failure_becomes_unknown_and_preserves_cause_and_reservations(set
     assert counts(setup) == (0, 0, 0)
 
 
+def test_definite_first_dispatch_rejection_releases_only_unused_reservations(setup: Setup) -> None:
+    class RejectBeforeCreate(RunStepExecutor):
+        async def create_or_lookup(self, token: str, payload_hash: str, resolved: ResolvedContract) -> ExecutionBinding:
+            raise WorkflowDispatchError("target_unavailable", uncertain=False)
+
+    with pytest.raises(WorkflowDispatchError, match="target_unavailable"):
+        setup.dispatch(RejectBeforeCreate(setup.repository, setup.target, clock=setup.clock))
+
+    dispatch = setup.repository.get_dispatch(OWNER, "workflow-a", "develop", 1)
+    assert dispatch.stage == "sending" and dispatch.binding is None and dispatch.step_state == "failed"
+    with setup.repository.transaction(write=False) as connection:
+        observation = json.loads(connection.execute(
+            "SELECT observation_snapshot FROM workflow_dispatches WHERE token=?", (dispatch.token,),
+        ).fetchone()[0])
+        assert observation == {"not_started": True, "reason_code": "target_unavailable", "state": "failed"}
+        assert tuple(connection.execute("SELECT settlement,charged_tokens,charged_requests FROM workflow_budget_reservations").fetchone()) == (
+            "settled", 0, 0,
+        )
+        reservation = connection.execute("SELECT state,release_evidence_digest FROM capability_reservations").fetchone()
+        assert reservation[0] == "released" and reservation[1]
+        assert connection.execute("SELECT count(*) FROM runs").fetchone()[0] == 0
+
+
+def test_rejected_dispatch_cannot_create_a_run_with_the_old_sending_token(setup: Setup) -> None:
+    record = setup.repository.begin_dispatch(setup.claim, step_key="develop", generation=1,
+        expected_revision=3, now=setup.clock())
+    setup.repository.fail_dispatch(setup.claim, record, reason_code="target_unavailable", uncertain=False,
+        now=setup.clock())
+    with pytest.raises(WorkflowDispatchError, match="admission_closed"):
+        asyncio.run(setup.executor().create_or_lookup(record.token, record.payload_hash, record.resolved))
+    assert counts(setup) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("footprint", ["unbound_run", "bound_run", "recovered"])
+def test_definite_failure_cannot_release_an_existing_or_recovered_execution(setup: Setup, footprint: str) -> None:
+    record = setup.repository.begin_dispatch(setup.claim, step_key="develop", generation=1,
+        expected_revision=3, now=setup.clock())
+    if footprint == "recovered":
+        record = replace(record, recovered=True)
+    else:
+        binding = asyncio.run(setup.executor().create_or_lookup(record.token, record.payload_hash, record.resolved))
+        if footprint == "bound_run":
+            record = setup.repository.bind_dispatch(setup.claim, record, binding, now=setup.clock())
+    setup.repository.fail_dispatch(setup.claim, record, reason_code="target_unavailable", uncertain=False,
+        now=setup.clock())
+    current = setup.repository.get_dispatch(OWNER, "workflow-a", "develop", 1)
+    assert current.stage == "unknown" and current.step_state == "unknown"
+    with setup.repository.transaction(write=False) as connection:
+        assert tuple(connection.execute("SELECT settlement,charged_tokens,charged_requests FROM workflow_budget_reservations").fetchone()) == (
+            "reserved", None, None,
+        )
+        assert tuple(connection.execute("SELECT state,release_evidence_digest FROM capability_reservations").fetchone()) == (
+            "held", None,
+        )
+
+
+@pytest.mark.parametrize("settlement,tokens,requests", [
+    ("unknown", None, None), ("reserved", 5, None), ("reserved", None, 1), ("settled", 0, 0),
+])
+def test_rejection_does_not_erase_existing_budget_evidence(setup: Setup, settlement, tokens, requests) -> None:
+    record = setup.repository.begin_dispatch(setup.claim, step_key="develop", generation=1,
+        expected_revision=3, now=setup.clock())
+    with setup.repository.transaction() as connection:
+        connection.execute(
+            "UPDATE workflow_budget_reservations SET settlement=?,charged_tokens=?,charged_requests=?",
+            (settlement, tokens, requests),
+        )
+    setup.repository.fail_dispatch(setup.claim, record, reason_code="target_unavailable", uncertain=False,
+        now=setup.clock())
+    current = setup.repository.get_dispatch(OWNER, "workflow-a", "develop", 1)
+    assert current.stage == "unknown" and current.step_state == "unknown"
+    with setup.repository.transaction(write=False) as connection:
+        assert tuple(connection.execute("SELECT settlement,charged_tokens,charged_requests FROM workflow_budget_reservations").fetchone()) == (
+            settlement, tokens, requests,
+        )
+        assert tuple(connection.execute("SELECT state,release_evidence_digest FROM capability_reservations").fetchone()) == (
+            "held", None,
+        )
+
+
+def test_rejection_with_fixed_test_command_footprint_keeps_reservations_unknown(setup: Setup) -> None:
+    from hub.infrastructure.command_repository import CommandRepository
+
+    CommandRepository(setup.repository.db_path).init()
+    record = setup.repository.begin_dispatch(setup.claim, step_key="develop", generation=1,
+        expected_revision=3, now=setup.clock())
+    command_id = "workflow-test-" + record.token
+    with setup.repository.transaction() as connection:
+        connection.execute(
+            "INSERT INTO platform_commands(command_id,owner_id,target_node,action,resource_id,arguments,retry_class,"
+            "expires_at,args_hash,run_id,grant_id,signature,status,created_at,updated_at,idempotency_key) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (command_id, OWNER, "node-a", "workflow.test", WORKSPACE, "{}", "manual", 1000,
+             record.payload_hash, None, None, None, "pending", setup.clock(), setup.clock(), command_id),
+        )
+    setup.repository.fail_dispatch(setup.claim, record, reason_code="target_unavailable", uncertain=False,
+        now=setup.clock())
+    current = setup.repository.get_dispatch(OWNER, "workflow-a", "develop", 1)
+    assert current.stage == "unknown" and current.step_state == "unknown"
+    with setup.repository.transaction(write=False) as connection:
+        assert tuple(connection.execute("SELECT settlement,charged_tokens,charged_requests FROM workflow_budget_reservations").fetchone()) == (
+            "reserved", None, None,
+        )
+        assert tuple(connection.execute("SELECT state,release_evidence_digest FROM capability_reservations").fetchone()) == (
+            "held", None,
+        )
+
+
+def test_rejection_release_rolls_back_with_original_dispatch_event(setup: Setup, monkeypatch) -> None:
+    record = setup.repository.begin_dispatch(setup.claim, step_key="develop", generation=1,
+        expected_revision=3, now=setup.clock())
+
+    def unavailable(connection, owner):
+        # This is after the event and release, so the failure proves those
+        # writes roll back together rather than failing before any release.
+        assert tuple(connection.execute("SELECT settlement,charged_tokens,charged_requests FROM workflow_budget_reservations").fetchone()) == (
+            "settled", 0, 0,
+        )
+        assert connection.execute("SELECT state FROM capability_reservations").fetchone()[0] == "released"
+        raise sqlite3.OperationalError("owner queue unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(setup.repository, "_refresh_owner_queue", unavailable)
+        with pytest.raises(WorkflowRepositoryError, match="workflow_store"):
+            setup.repository.fail_dispatch(setup.claim, record, reason_code="target_unavailable", uncertain=False,
+                now=setup.clock())
+    current = setup.repository.get_dispatch(OWNER, "workflow-a", "develop", 1)
+    assert current.stage == "sending" and current.step_state == "dispatching" and current.revision == record.revision
+    with setup.repository.transaction(write=False) as connection:
+        assert tuple(connection.execute("SELECT settlement,charged_tokens,charged_requests FROM workflow_budget_reservations").fetchone()) == (
+            "reserved", None, None,
+        )
+        assert tuple(connection.execute("SELECT state,release_evidence_digest FROM capability_reservations").fetchone()) == (
+            "held", None,
+        )
+
+
 @pytest.mark.parametrize("capabilities", [ExecutorCapabilities(False, False), ExecutorCapabilities(True, False), ExecutorCapabilities(False, True)])
 def test_uncertain_nonrecoverable_executor_is_never_replayed(setup: Setup, capabilities: ExecutorCapabilities) -> None:
     setup.repository.begin_dispatch(setup.claim, step_key="develop", generation=1, expected_revision=3, now=104)

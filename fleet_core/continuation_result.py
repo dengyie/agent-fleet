@@ -22,9 +22,22 @@ _WHEN = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z$")
 
 def validate_result(raw: Mapping) -> dict:
     """Strict shape followed by repeated redaction; no opaque vendor fields."""
-    if not isinstance(raw, Mapping) or set(raw) != RESULT_FIELDS:
+    if not isinstance(raw, Mapping) or set(raw) not in (RESULT_FIELDS, RESULT_FIELDS | {'completion'}):
         raise ValueError("invalid_continuation_result")
     value = dict(raw)
+    if 'completion' in value:
+        proof = value['completion']
+        keys = {'version', 'machine_id', 'attempt_id', 'process_group_id',
+                'native_binding_revision', 'node_boot_id', 'end_observed'}
+        if (not isinstance(proof, Mapping) or set(proof) != keys
+                or type(proof['version']) is not int or proof['version'] != 1
+                or proof['end_observed'] is not True
+                or any(not isinstance(proof[k], str) or not _ID.fullmatch(proof[k]) for k in
+                    ('machine_id', 'attempt_id', 'process_group_id', 'node_boot_id'))
+                or not isinstance(proof['native_binding_revision'], str)
+                or not re.fullmatch('[a-f0-9]{64}', proof['native_binding_revision'])):
+            raise ValueError('invalid_continuation_result')
+        value['completion'] = dict(proof)
     if any(not isinstance(value[key], str) or not _ID.fullmatch(value[key])
            for key in ("command_id", "session_id", "task_id")):
         raise ValueError("invalid_continuation_result")

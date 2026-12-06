@@ -130,6 +130,13 @@ class FleetConfig:
     # access never implies that a model Run may receive MemoryItems.
     platform_memory_context_enabled: bool = False
     platform_workflows_enabled: bool = False
+    platform_workflow_fixed_test_qualification_enabled: bool = False
+    platform_collaboration_enabled: bool = False
+    platform_engine_health_reporting_enabled: bool = False
+    platform_engine_health_migration_enabled: bool = False
+    platform_engine_health_routing_enabled: bool = False
+    platform_engine_health_explain_enabled: bool = False
+    platform_engine_health_backup_root: Path | None = None
     platform_workflow_dispatch_enabled: bool = False
     platform_workflow_registration_file: Path | None = None
     platform_mcp_connectors_enabled: bool = False
@@ -144,7 +151,46 @@ class FleetConfig:
     # Retention horizon (days) for operational history: finished tasks and
     # their audit, execution windows, transcript audit and policy signals.
     history_retention_days: float = 90.0
+    # Persistent native prompt management and promotion are separate gates.
+    prompt_queue_enabled: bool = False
+    prompt_queue_dispatch_enabled: bool = False
+    prompt_queue_interval_s: float = 1.0
+    prompt_queue_batch_size: int = 32
+    # Saved result review and its original-store migration are independent.
+    result_review_enabled: bool = False
+    result_review_migrations_enabled: bool = False
+    # Workbench directory and explicit migrations are independent rollout gates.
+    workbench_enabled: bool = False
+    workbench_migrations_enabled: bool = False
+    workbench_profiles_enabled: bool = False
+    workbench_profile_migrations_enabled: bool = False
+    workbench_inbox_enabled: bool = False
+    workbench_inbox_migrations_enabled: bool = False
+    # Muse workbench projection and its two explicit schema extensions are
+    # independent of the other Workbench source gates.
+    workbench_muse_enabled: bool = False
+    workbench_muse_migrations_enabled: bool = False
+    # Native runtime input, explicit schema migration and provider protocols
+    # are independent fail-closed gates. A family flag never enables the API.
+    native_input_enabled: bool = False
+    native_input_migrations_enabled: bool = False
+    codex_app_server_input_enabled: bool = False
+    claude_stream_input_enabled: bool = False
+    pi_rpc_input_enabled: bool = False
+    agy_acp_input_enabled: bool = False
     extra: dict[str, Any] = field(default_factory=dict, repr=False)
+    # Added last to preserve the meaning of every historical positional field.
+    workbench_notifications_enabled: bool = False
+    workbench_notifications_migrations_enabled: bool = False
+    workbench_notifications_dispatch_enabled: bool = False
+    workbench_notifications_vapid_key_src: Mapping[str, Any] | None = field(default=None, repr=False)
+    workbench_notifications_subject: str | None = None
+    workbench_notifications_allowed_origins: tuple[str, ...] = ()
+    # Added last to preserve historical positional fields. Recovery republishes
+    # original Task cancellation effects; construction never starts a thread.
+    task_cancel_recovery_enabled: bool = False
+    task_cancel_recovery_interval_s: float = 1.0
+    task_cancel_recovery_batch_size: int = 16
     # Diagnostic encrypted duplicate; normal operator transcripts are separate.
     session_raw_capture_enabled: bool = False
 
@@ -223,6 +269,13 @@ class FleetConfig:
         platform_memory_enabled: bool = False,
         platform_memory_context_enabled: bool = False,
         platform_workflows_enabled: bool = False,
+        platform_workflow_fixed_test_qualification_enabled: bool = False,
+        platform_collaboration_enabled: bool = False,
+        platform_engine_health_reporting_enabled: bool = False,
+        platform_engine_health_migration_enabled: bool = False,
+        platform_engine_health_routing_enabled: bool = False,
+        platform_engine_health_explain_enabled: bool = False,
+        platform_engine_health_backup_root: str | Path | None = None,
         platform_workflow_dispatch_enabled: bool = False,
         platform_workflow_registration_file: str | Path | None = None,
         platform_mcp_connectors_enabled: bool = False,
@@ -235,6 +288,35 @@ class FleetConfig:
         platform_artifact_transfer_enabled: bool = False,
         platform_artifact_transfer_max_bytes: int = 64 * 1024 * 1024,
         history_retention_days: float = 90.0,
+        prompt_queue_enabled: bool = False,
+        prompt_queue_dispatch_enabled: bool = False,
+        prompt_queue_interval_s: float = 1.0,
+        prompt_queue_batch_size: int = 32,
+        task_cancel_recovery_enabled: bool = False,
+        task_cancel_recovery_interval_s: float = 1.0,
+        task_cancel_recovery_batch_size: int = 16,
+        result_review_enabled: bool = False,
+        result_review_migrations_enabled: bool = False,
+        workbench_enabled: bool = False,
+        workbench_migrations_enabled: bool = False,
+        workbench_profiles_enabled: bool = False,
+        workbench_profile_migrations_enabled: bool = False,
+        workbench_inbox_enabled: bool = False,
+        workbench_inbox_migrations_enabled: bool = False,
+        workbench_notifications_enabled: bool = False,
+        workbench_notifications_migrations_enabled: bool = False,
+        workbench_notifications_dispatch_enabled: bool = False,
+        workbench_notifications_vapid_key_src: Mapping[str, Any] | None = None,
+        workbench_notifications_subject: str | None = None,
+        workbench_notifications_allowed_origins: tuple[str, ...] | list[str] | None = None,
+        workbench_muse_enabled: bool = False,
+        workbench_muse_migrations_enabled: bool = False,
+        native_input_enabled: bool = False,
+        native_input_migrations_enabled: bool = False,
+        codex_app_server_input_enabled: bool = False,
+        claude_stream_input_enabled: bool = False,
+        pi_rpc_input_enabled: bool = False,
+        agy_acp_input_enabled: bool = False,
         **extra: Any,
     ) -> "FleetConfig":
         root = Path(root).expanduser()
@@ -350,7 +432,129 @@ class FleetConfig:
                 or any(not isinstance(arg, str) or not arg or len(arg) > 4096 or "\x00" in arg
                        for arg in platform_sandbox_launcher)):
             raise ValueError("platform_sandbox_launcher must be an argv list")
+        if prompt_queue_dispatch_enabled and not prompt_queue_enabled:
+            raise ValueError("prompt queue dispatch requires queue gate")
+        if (type(prompt_queue_batch_size) is not int or not 1 <= prompt_queue_batch_size <= 32
+                or isinstance(prompt_queue_interval_s, bool)):
+            raise ValueError("invalid prompt queue scheduler bounds")
+        queue_interval = float(prompt_queue_interval_s)
+        if not math.isfinite(queue_interval) or not 1.0 <= queue_interval <= 60.0:
+            raise ValueError("invalid prompt queue scheduler bounds")
+        if (type(task_cancel_recovery_enabled) is not bool
+                or type(task_cancel_recovery_batch_size) is not int
+                or not 1 <= task_cancel_recovery_batch_size <= 16
+                or type(task_cancel_recovery_interval_s) not in (int, float)
+                or not math.isfinite(task_cancel_recovery_interval_s)
+                or not 1 <= task_cancel_recovery_interval_s <= 60):
+            raise ValueError('invalid task cancel recovery configuration')
+        if any(type(value) is not bool for value in
+               (result_review_enabled, result_review_migrations_enabled)):
+            raise ValueError('invalid result review gate')
+        if type(platform_collaboration_enabled) is not bool:
+            raise ValueError('invalid collaboration gate')
+        if type(platform_workflow_fixed_test_qualification_enabled) is not bool:
+            raise ValueError('invalid fixed-test qualification gate')
+        if platform_workflow_fixed_test_qualification_enabled and not (
+                platform_enabled is True and platform_workflows_enabled is True):
+            raise ValueError('fixed-test qualification requires original platform and workflow stores')
+        if platform_collaboration_enabled and not (platform_enabled is True and platform_workflows_enabled is True):
+            raise ValueError('collaboration requires original platform and workflow stores')
+        health_gates = (platform_engine_health_reporting_enabled,
+            platform_engine_health_migration_enabled, platform_engine_health_routing_enabled,
+            platform_engine_health_explain_enabled)
+        if any(type(value) is not bool for value in health_gates):
+            raise ValueError('invalid engine health gate')
+        if any(health_gates) and not (platform_enabled is True and platform_workflows_enabled is True):
+            raise ValueError('engine health requires original platform and workflow stores')
+        if any(health_gates) and platform_capability_routing_enabled is not True:
+            raise ValueError('engine health requires capability routing')
+        if workbench_migrations_enabled and not platform_enabled:
+            raise ValueError("workbench migration requires platform source")
+        if any(type(value) is not bool for value in (workbench_profiles_enabled, workbench_profile_migrations_enabled)):
+            raise ValueError('invalid workbench profile gate')
+        if (workbench_profiles_enabled or workbench_profile_migrations_enabled) and not tasks_enabled:
+            raise ValueError('workbench profiles require task store')
+        if any(type(value) is not bool for value in (workbench_inbox_enabled, workbench_inbox_migrations_enabled)):
+            raise ValueError('invalid workbench inbox gate')
+        if (workbench_inbox_enabled or workbench_inbox_migrations_enabled) and not platform_enabled:
+            raise ValueError('workbench inbox requires platform store')
+        notification_gates = (workbench_notifications_enabled,
+            workbench_notifications_migrations_enabled, workbench_notifications_dispatch_enabled)
+        if any(type(value) is not bool for value in notification_gates):
+            raise ValueError('invalid workbench notification gate')
+        if (any(notification_gates) and not platform_enabled):
+            raise ValueError('workbench notifications require platform store')
+        if (workbench_notifications_enabled or workbench_notifications_dispatch_enabled) and not workbench_inbox_enabled:
+            raise ValueError('workbench notifications require inbox API')
+        if workbench_notifications_dispatch_enabled and not workbench_notifications_enabled:
+            raise ValueError('workbench notification dispatch requires API')
+        notification_origins = workbench_notifications_allowed_origins
+        if notification_origins is None:
+            notification_origins = ()
+        if type(notification_origins) not in (tuple, list) or len(notification_origins) > 32:
+            raise ValueError('invalid workbench notification configuration')
+        notification_origins = tuple(notification_origins)
+        if workbench_notifications_enabled and not notification_origins:
+            raise ValueError('workbench notifications require push origin allowlist')
+        try:
+            from hub.infrastructure.notification_codec import validate_push_origin
+            notification_origins = tuple(validate_push_origin(value) for value in notification_origins)
+            if len(set(notification_origins)) != len(notification_origins):
+                raise ValueError()
+        except Exception:
+            raise ValueError('invalid workbench notification origin configuration') from None
+        if workbench_notifications_dispatch_enabled:
+            from hub.infrastructure.web_push import _subject
+            try:
+                if (type(workbench_notifications_vapid_key_src) is not dict
+                        or set(workbench_notifications_vapid_key_src) not in ({'raw'}, {'b64'})):
+                    raise ValueError()
+                _subject(workbench_notifications_subject)
+                if not notification_origins or len(set(notification_origins)) != len(notification_origins):
+                    raise ValueError()
+            except Exception:
+                raise ValueError('invalid workbench notification provider configuration') from None
+        elif workbench_notifications_vapid_key_src is not None or workbench_notifications_subject is not None:
+            raise ValueError('notification provider config requires dispatch gate')
+        if any(type(value) is not bool for value in (workbench_muse_enabled, workbench_muse_migrations_enabled)):
+            raise ValueError('invalid workbench Muse gate')
+        if (workbench_muse_enabled or workbench_muse_migrations_enabled) and not platform_enabled:
+            raise ValueError('workbench Muse requires platform store')
+        if any(type(value) is not bool for value in (native_input_enabled,
+                native_input_migrations_enabled, codex_app_server_input_enabled,
+                claude_stream_input_enabled, pi_rpc_input_enabled, agy_acp_input_enabled)):
+            raise ValueError('invalid native input gate')
         return cls(
+            result_review_enabled=result_review_enabled,
+            result_review_migrations_enabled=result_review_migrations_enabled,
+            native_input_enabled=native_input_enabled,
+            native_input_migrations_enabled=native_input_migrations_enabled,
+            codex_app_server_input_enabled=codex_app_server_input_enabled,
+            claude_stream_input_enabled=claude_stream_input_enabled,
+            pi_rpc_input_enabled=pi_rpc_input_enabled,
+            agy_acp_input_enabled=agy_acp_input_enabled,
+            workbench_enabled=bool(workbench_enabled),
+            workbench_migrations_enabled=bool(workbench_migrations_enabled),
+            workbench_profiles_enabled=workbench_profiles_enabled,
+            workbench_profile_migrations_enabled=workbench_profile_migrations_enabled,
+            workbench_inbox_enabled=workbench_inbox_enabled,
+            workbench_inbox_migrations_enabled=workbench_inbox_migrations_enabled,
+            workbench_notifications_enabled=workbench_notifications_enabled,
+            workbench_notifications_migrations_enabled=workbench_notifications_migrations_enabled,
+            workbench_notifications_dispatch_enabled=workbench_notifications_dispatch_enabled,
+            workbench_notifications_vapid_key_src=dict(workbench_notifications_vapid_key_src)
+                if workbench_notifications_vapid_key_src is not None else None,
+            workbench_notifications_subject=workbench_notifications_subject,
+            workbench_notifications_allowed_origins=notification_origins,
+            workbench_muse_enabled=workbench_muse_enabled,
+            workbench_muse_migrations_enabled=workbench_muse_migrations_enabled,
+            prompt_queue_enabled=bool(prompt_queue_enabled),
+            prompt_queue_dispatch_enabled=bool(prompt_queue_dispatch_enabled),
+            prompt_queue_interval_s=queue_interval,
+            prompt_queue_batch_size=prompt_queue_batch_size,
+            task_cancel_recovery_enabled=task_cancel_recovery_enabled,
+            task_cancel_recovery_interval_s=float(task_cancel_recovery_interval_s),
+            task_cancel_recovery_batch_size=task_cancel_recovery_batch_size,
             root=root,
             state_dir=state,
             hosts_file=Path(hosts_file).expanduser() if hosts_file is not None else root / "hosts.yaml",
@@ -383,7 +587,7 @@ class FleetConfig:
             supervisor_command_db=(Path(supervisor_command_db).expanduser()
                                    if supervisor_command_db is not None
                                    else root / "var" / "supervisor" / "commands.db")
-            if supervisor_enabled else None,
+            if supervisor_enabled or native_input_migrations_enabled or result_review_migrations_enabled else None,
             adoption_repositories_enabled=bool(adoption_repositories_enabled),
             adoption_db=adoption_db_path,
             append_user_turn_enabled=bool(supervisor_enabled if append_user_turn_enabled is None else append_user_turn_enabled),
@@ -453,6 +657,14 @@ class FleetConfig:
                 platform_memory_context_enabled and platform_enabled
                 and platform_memory_enabled),
             platform_workflows_enabled=bool(platform_enabled and platform_workflows_enabled),
+            platform_workflow_fixed_test_qualification_enabled=platform_workflow_fixed_test_qualification_enabled,
+            platform_collaboration_enabled=platform_collaboration_enabled,
+            platform_engine_health_reporting_enabled=platform_engine_health_reporting_enabled,
+            platform_engine_health_migration_enabled=platform_engine_health_migration_enabled,
+            platform_engine_health_routing_enabled=platform_engine_health_routing_enabled,
+            platform_engine_health_explain_enabled=platform_engine_health_explain_enabled,
+            platform_engine_health_backup_root=(Path(platform_engine_health_backup_root).expanduser()
+                if platform_engine_health_backup_root is not None else None),
             platform_workflow_dispatch_enabled=bool(
                 platform_enabled and platform_workflows_enabled and platform_workflow_dispatch_enabled),
             platform_workflow_registration_file=(Path(platform_workflow_registration_file).expanduser()

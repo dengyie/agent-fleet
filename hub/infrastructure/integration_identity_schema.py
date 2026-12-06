@@ -23,12 +23,12 @@ STATEMENTS = (
 )
 
 
-def inspect_integration_schema(connection: sqlite3.Connection) -> bool:
+def inspect_integration_schema(connection: sqlite3.Connection, *, _catalog=None) -> bool:
     from .workflow_schema import WorkflowSchemaError
+    from .workflow_schema_catalog import read_schema_catalog
 
-    tables = {row[0] for row in connection.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'workflow_integration_*'",
-    )}
+    catalog = _catalog if _catalog is not None else read_schema_catalog(connection)
+    tables = catalog.table_names('workflow_integration_*')
     if not tables:
         return False
     if not set(TABLE_COLUMNS).issubset(tables):
@@ -47,7 +47,7 @@ def inspect_integration_schema(connection: sqlite3.Connection) -> bool:
     columns = tuple((row[2], row[4]) for row in connection.execute("PRAGMA index_xinfo(workflow_integration_token)") if row[5])
     if indexes.get("workflow_integration_token") != (1, 0) or columns != (("token_digest", "BINARY"),):
         raise WorkflowSchemaError("invalid_integration_schema")
-    if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_schema_meta'").fetchone() is None:
+    if not catalog.has_table('workflow_schema_meta'):
         raise WorkflowSchemaError("incomplete_workflow_schema")
     workflow = connection.execute("SELECT minimum_reader_version FROM workflow_schema_meta WHERE singleton=1").fetchone()
     if workflow is None or type(workflow[0]) is not int or workflow[0] < 4:

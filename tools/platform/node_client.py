@@ -1,18 +1,27 @@
 """Node-side authenticated poll/execute loop with journal idempotency."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+import base64
+import hashlib
 import json
 import time
+from collections.abc import Mapping
 from typing import Any
 
-from fleet_core.platform_command import args_hash, verify_command
-from fleet_core.web_agent_contract import WEB_AGENT_TOOLS
-from fleet_core.artifact_receive import RECEIVE_ACTION
 from fleet_core.artifact_export import EXPORT_ACTION
+from fleet_core.artifact_receive import RECEIVE_ACTION
 from fleet_core.capability_execution import CAPABILITY_ARGUMENT
+from fleet_core.platform_command import args_hash, verify_command
 from fleet_core.remote_workflow_test import REMOTE_TEST_ACTION
+from fleet_core.web_agent_contract import WEB_AGENT_TOOLS
+from fleet_core.workflow.dag_fixed_test_receipt import (
+    DagFixedTestJournalReceipt,
+    dag_fixed_test_outer_result,
+    dag_fixed_test_result_digest,
+)
+
 from .command_control import CommandControl, ControlRejected
+from .journal import JournalError, _is_dag_command
 
 
 class BrowserSessionSyncError(RuntimeError):
@@ -182,7 +191,7 @@ class NodeClient:
         safe_outer["result"] = safe_inner
         return safe_outer
 
-    def _signature_ok(self, command: Mapping):
+    def _signature_ok(self, command: Mapping, *, allow_expired=False):
         if self.public_key is None:
             action = command.get("action")
             protected = {"tool.browser.submit", RECEIVE_ACTION, EXPORT_ACTION, REMOTE_TEST_ACTION} | {"tool." + tool for tool in WEB_AGENT_TOOLS}
@@ -197,7 +206,7 @@ class NodeClient:
             return False
         try:
             expires_at = float(command.get("expires_at"))
-            if expires_at <= self.clock():
+            if not allow_expired and expires_at <= self.clock():
                 return False
             if args_hash(command.get("arguments") or {}) != command.get("args_hash"):
                 return False
@@ -219,19 +228,60 @@ class NodeClient:
             raise ControlRejected('invalid_command_control')
         return payload.get('control')
 
-    def _execute(self, command, *, control_supported=False, lease_s=60.0):
+    def _execute(self, command, *, control_supported=False, lease_s=60.0,
+                 fixed_test_claim=None):
         controlled = getattr(self.executor, 'execute_controlled', None)
+        claimed = getattr(self.executor, 'execute_claimed', None) if _is_dag_command(command) else None
+        if _is_dag_command(command) and not callable(claimed):
+            return {"state": "unknown", "result": {},
+                    "error_code": "dag_fixed_test_first_claim_unavailable",
+                    "command_id": command["command_id"]}
         if (not callable(controlled)
                 or command.get('action') not in getattr(self.executor, 'controlled_actions', ())):
+            if callable(claimed):
+                return claimed(command, claim=fixed_test_claim)
             return self.executor(command)
         renew = (lambda stopped: self._renew_control(command['command_id'], lease_s, stopped)) if control_supported else None
         with CommandControl(command, renew=renew, should_stop=self.should_cancel,
                             clock=self.clock, lease_s=lease_s) as control:
-            result = controlled(command, should_cancel=control.should_cancel)
+            if callable(claimed):
+                result = claimed(command, claim=fixed_test_claim, should_cancel=control.should_cancel)
+            else:
+                result = controlled(command, should_cancel=control.should_cancel)
             if (control.failure_code and isinstance(result, Mapping)
                     and result.get('error_code') == 'cancelled'):
                 return {**result, 'error_code': control.failure_code}
             return result
+
+    @staticmethod
+    def _journal_rejection(command_id, error):
+        if error.code in {
+            "journal_command_binding_conflict", "journal_command_binding_corrupt",
+            "journal_command_binding_unavailable",
+        }:
+            return {"command_id": command_id, "status": "rejected",
+                    "reason": error.code.removeprefix("journal_"), "deferred": True}
+        if error.code == "journal_command_invalid":
+            return {"command_id": command_id, "status": "rejected",
+                    "reason": "invalid_command", "deferred": True}
+        raise error
+
+    def recover_fixed_test(self, command: Mapping[str, Any]):
+        """Authenticate and query original history without dispatching work."""
+        if not isinstance(command, Mapping):
+            return {"status": "rejected", "reason": "invalid_command"}
+        command_id = command.get("command_id")
+        if not isinstance(command_id, str) or not command_id:
+            return {"status": "rejected", "reason": "invalid_command"}
+        # Expiry ends execution authority, but cannot erase signed history.
+        if not self._signature_ok(command, allow_expired=True):
+            return {"command_id": command_id, "status": "rejected",
+                    "reason": "invalid_signature"}
+        try:
+            return self.journal.lookup_fixed_test(command, now=self.clock())
+        except JournalError as exc:
+            return {**self._journal_rejection(command_id, exc),
+                    "execution_authorized": False, "occupancy_retained": True}
 
     def handle(self, command: dict, *, control_supported=False, lease_s=60.0):
         command_id = command.get("command_id")
@@ -254,12 +304,18 @@ class NodeClient:
             approval_id = arguments.get("approval_id")
             if isinstance(approval_id, str):
                 attribution["approval_id"] = approval_id
-        prior = self.journal.begin(command_id, now=self.clock(), metadata=attribution,
-                                   worker_id=self.worker_id)
-        if not prior["claimed"]:
-            return {"command_id": command_id, "status": prior["state"], "result": prior["result"]}
         try:
-            result = self._execute(command, control_supported=control_supported, lease_s=lease_s)
+            prior = self.journal.begin(command_id, now=self.clock(), command=command,
+                                       metadata=attribution, worker_id=self.worker_id)
+        except JournalError as exc:
+            return self._journal_rejection(command_id, exc)
+        if not prior["claimed"]:
+            return {"command_id": command_id, "status": prior["state"], "result": prior["result"],
+                **({"deferred": True, "occupancy_retained": True}
+                   if prior.get("deferred") else {})}
+        try:
+            result = self._execute(command, control_supported=control_supported, lease_s=lease_s,
+                                   fixed_test_claim=prior.get("fixed_test_claim"))
             if attribution and isinstance(result, Mapping):
                 result = {**result, **attribution}
             if isinstance(result, Mapping):
@@ -268,11 +324,15 @@ class NodeClient:
             execution_state = result.get("state") if isinstance(result, Mapping) else None
             status = execution_state if execution_state in {"succeeded", "failed", "unknown"} else "succeeded"
             saved = self.journal.finish(command_id, status, result, now=self.clock())
-            return {"command_id": command_id, "status": saved["state"], "result": saved["result"] or {}}
+            return {"command_id": command_id, "status": saved["state"], "result": saved["result"] or {},
+                **({"deferred": True, "occupancy_retained": True}
+                   if saved.get("deferred") else {})}
         except Exception:
             failure = {"reason": "executor_interrupted", **attribution}
             saved = self.journal.finish(command_id, "unknown", failure, now=self.clock())
-            return {"command_id": command_id, "status": saved["state"], "result": saved["result"] or {}}
+            return {"command_id": command_id, "status": saved["state"], "result": saved["result"] or {},
+                **({"deferred": True, "occupancy_retained": True}
+                   if saved.get("deferred") else {})}
 
     def _upload_receipt(self, command_id, result, *, worker_id=None, artifact_handler=None, bounded=False):
         wire_status = result.get("status", "unknown")
@@ -294,6 +354,89 @@ class NodeClient:
             if isinstance(result.get("approval_id"), str):
                 receipt["result"]["approval_id"] = result["approval_id"]
         try:
+            if artifact_handler is None:
+                # Only this Node's original first-claim journal can supply
+                # provenance. Never forward a caller-provided journal_receipt.
+                journal_receipt = self.journal.terminal_receipt(command_id)
+                if journal_receipt is not None:
+                    proof = DagFixedTestJournalReceipt(**journal_receipt)
+                    body_result = receipt.get("result", {})
+                    if type(body_result) is dict:
+                        body_result = dag_fixed_test_outer_result(command_id, wire_status, body_result)
+                        receipt["result"] = body_result
+                    if (proof.journal_state != wire_status
+                            or proof.result_digest != dag_fixed_test_result_digest(receipt.get("result", {}))):
+                        # Keep the durable outbox pending; a mismatched result
+                        # must not be acknowledged without its provenance.
+                        return False
+                    receipt["journal_receipt"] = proof.payload()
+                    if proof.type == "dag-fixed-test" and wire_status == "succeeded":
+                        inner_result = result.get("result")
+                        if not isinstance(inner_result, Mapping):
+                            return False
+                        # First upload and retry use the same immutable evidence
+                        # committed with the original terminal result. A provider
+                        # rebuilt after restart cannot retain this Command's
+                        # execution authorities, and an in-memory publication
+                        # path would make the first upload differ from replay.
+                        evidence = self.journal.fixed_test_receipt_evidence(command_id)
+                        if (type(evidence) is not dict
+                                or evidence.get("journal_receipt") != proof.payload()):
+                            return False
+                        witness = evidence["execution_witness"]
+                        if (type(witness) is not dict
+                                or set(witness) != {"witness_bytes", "witness_digest", "witness_size"}):
+                            return False
+                        witness_bytes = witness["witness_bytes"]
+                        witness_digest = witness["witness_digest"]
+                        witness_size = witness["witness_size"]
+                        if (type(witness_bytes) is not bytes or not 1 <= len(witness_bytes) <= 24576
+                                or type(witness_digest) is not str
+                                or hashlib.sha256(witness_bytes).hexdigest() != witness_digest
+                                or type(witness_size) is not int or type(witness_size) is bool
+                                or witness_size != len(witness_bytes)):
+                            return False
+                        from fleet_core.workflow.dag_fixed_test_execution_witness import parse_dag_fixed_test_execution_witness
+                        witness_identity = parse_dag_fixed_test_execution_witness(witness_bytes).identity
+                        if (witness_identity.node_id != self.node_id or type(self.credential) is not str
+                                or witness_identity.credential_digest != hashlib.sha256(
+                                    self.credential.encode("utf-8")).hexdigest()):
+                            return False
+                        receipt["execution_witness"] = {
+                            "witness_bytes": base64.b64encode(witness_bytes).decode("ascii"),
+                            "witness_digest": witness_digest,
+                            "witness_size": witness_size,
+                            "receipt_digest": proof.receipt_digest,
+                        }
+                        # The journal evidence reader revalidates lineage and the
+                        # exact outer terminal result while producing this value.
+                        publication = evidence["closure_publication"]
+                        if (type(publication) is not dict
+                                or set(publication) != {"closure_bytes", "closure_digest", "closure_size",
+                                                        "source_receipt_digest", "publication_state"}):
+                            return False
+                        closure_bytes = publication["closure_bytes"]
+                        closure_digest = publication["closure_digest"]
+                        closure_size = publication["closure_size"]
+                        source_receipt_digest = publication["source_receipt_digest"]
+                        if (type(closure_bytes) is not bytes or not 1 <= len(closure_bytes) <= 16384
+                                or type(closure_digest) is not str
+                                or hashlib.sha256(closure_bytes).hexdigest() != closure_digest
+                                or type(closure_size) is not int or type(closure_size) is bool
+                                or closure_size != len(closure_bytes)
+                                or type(source_receipt_digest) is not str
+                                or len(source_receipt_digest) != 64
+                                or any(char not in "0123456789abcdef" for char in source_receipt_digest)
+                                or source_receipt_digest != proof.receipt_digest
+                                or publication["publication_state"] != "published"):
+                            return False
+                        receipt["closure_publication"] = {
+                            "closure_bytes": base64.b64encode(closure_bytes).decode("ascii"),
+                            "closure_digest": closure_digest,
+                            "closure_size": closure_size,
+                            "source_receipt_digest": source_receipt_digest,
+                            "publication_state": "published",
+                        }
             options = {"bounded": True} if bounded else {}
             status, payload = self._post("/api/platform/v1/nodes/receipts", receipt, **options)
             if status != 200 or not isinstance(payload, Mapping) or not payload.get("ok"):

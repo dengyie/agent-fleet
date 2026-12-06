@@ -82,6 +82,7 @@ def build_core(config, repositories: dict[str, Any], publisher, sessions,
     )
     if sessions.session_service is not None:
         sessions.session_service.account_admission = task_service.assert_session_account
+        sessions.session_service.readonly_account_admission = task_service.assert_session_account_readonly
     legacy_task_bridge = None
     if platform.platform_repository is not None:
         from hub.application.legacy_task_bridge import LegacyTaskBridge

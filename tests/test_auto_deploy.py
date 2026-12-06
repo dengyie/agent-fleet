@@ -636,6 +636,17 @@ def test_each_unsnapshotted_storage_dependency_requires_identical_bytes(tmp_path
     release.validate_unsnapshotted_code(live, candidate, [])
 
 
+def test_workbench_reader_metadata_change_requires_database_restore(tmp_path):
+    path = tmp_path / 'platform.db'
+    with sqlite3.connect(path) as db:
+        db.execute('CREATE TABLE workbench_schema_meta(singleton INTEGER PRIMARY KEY, schema_version INTEGER, minimum_reader_version INTEGER)')
+        db.execute('INSERT INTO workbench_schema_meta VALUES(1,1,1)')
+    before = release.database_schema_fingerprint(path)
+    with sqlite3.connect(path) as db:
+        db.execute('UPDATE workbench_schema_meta SET minimum_reader_version=2')
+    assert release.database_schema_fingerprint(path) != before
+
+
 def test_real_muse_destructive_migration_restores_old_account_and_receipt_schema(deployment):
     from hub.infrastructure.muse_repository import MuseRepository
 
@@ -1000,7 +1011,7 @@ def test_public_probe_has_one_deadline_and_rejects_late_success(tmp_path, monkey
 def test_ci_deploy_is_main_only_after_tests_and_same_run_packaging():
     workflow = yaml.safe_load((Path(__file__).resolve().parents[1] / '.github/workflows/ci.yml').read_text())
     job = workflow['jobs']['deploy']
-    assert set(job['needs']) == {'test', 'package', 'launch-policy-windows', 'agent-adapters-macos'}
+    assert set(job['needs']) == {'test', 'linux-live-acceptance', 'package', 'launch-policy-windows', 'agent-adapters-macos'}
     assert "github.ref == 'refs/heads/main'" in job['if']
     assert "github.event_name == 'push'" in job['if']
     assert job['environment'] == 'production'
@@ -1022,11 +1033,32 @@ def test_windows_ci_uses_verified_ntfs_user_temp_for_private_stores():
     job = workflow['jobs']['launch-policy-windows']
     assert job['timeout-minutes'] >= 45
     steps = job['steps']
-    setup = next(step for step in steps if step.get('name') == 'Prepare and validate Windows test temp directory')
+    setup = next(step for step in steps if step.get('name') == 'Prepare private NTFS Windows test temp')
     command = setup['run']
-    assert '$env:LOCALAPPDATA' in command and 'DriveFormat' in command and "'NTFS'" in command
-    assert all(name in command for name in ('TEMP=', 'TMP=', 'FLEET_TEST_BASETEMP=', '$env:GITHUB_ENV'))
+    assert '$env:LOCALAPPDATA' in command and 'GetVolumeInformationW' in command and "'NTFS'" in command
+    assert "StartsWith('C:\\'" in command and 'persistent ACLs' in command
+    assert all(name in command for name in ('TEMP=', 'TMP=', 'FLEET_WINDOWS_TEST_TEMP=', '$env:GITHUB_ENV'))
+    assert all(value in command for value in ('SetAccessRuleProtection($true, $false)',
+        "'S-1-5-18'", "'S-1-5-32-544'", 'Get-Acl', 'AreAccessRulesProtected'))
+    assert 'from tools.platform.artifact_windows import root_handle' in command
+    assert 'with root_handle(path)' in command and '$LASTEXITCODE -ne 0' in command
     tests = next(step for step in steps if step.get('name') == 'Run Windows process and workspace tests')
     assert steps.index(setup) < steps.index(tests)
-    assert '--basetemp="$env:FLEET_TEST_BASETEMP"' in tests['run']
+    assert '--basetemp="$env:FLEET_WINDOWS_TEST_TEMP/pytest"' in tests['run']
     assert 'RUNNER_TEMP/fleet-tests' not in tests['run']
+
+
+@pytest.mark.parametrize('marker', [
+    'workbench_inbox_schema_meta', 'platform_workbench_run_state_meta',
+    'workflow_workbench_inbox_meta', 'session_workbench_inbox_meta',
+    'supervisor_workbench_inbox_meta',
+])
+def test_workbench_inbox_reader_metadata_change_requires_database_restore(tmp_path, marker):
+    path = tmp_path / 'platform.db'
+    with sqlite3.connect(path) as db:
+        db.execute(f'CREATE TABLE {marker}(singleton INTEGER PRIMARY KEY, schema_version INTEGER, minimum_reader_version INTEGER)')
+        db.execute(f'INSERT INTO {marker} VALUES(1,1,1)')
+    before = release.database_schema_fingerprint(path)
+    with sqlite3.connect(path) as db:
+        db.execute(f'UPDATE {marker} SET minimum_reader_version=2')
+    assert release.database_schema_fingerprint(path) != before

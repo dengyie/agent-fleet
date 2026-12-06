@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import sqlite3
+import time
 from collections.abc import Mapping
 from typing import Any
 
@@ -36,12 +37,17 @@ class PlatformConversationMixin:
         conn = None
         try:
             conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
             if workspace_id:
                 row = conn.execute("SELECT enabled FROM workspaces WHERE owner_id=? AND workspace_id=?", (owner_id, workspace_id)).fetchone()
                 if not row or not bool(row["enabled"]):
                     raise PlatformRepositoryError("reference_forbidden")
             conn.execute("INSERT INTO conversations(conversation_id,owner_id,title,workspace_id,overrides,revision) VALUES(?,?,?,?,?,0)", (conversation_id, owner_id, str(title or "")[:120], workspace_id, _json({} if overrides is None else overrides)))
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='platform_conversation_directory'").fetchone():
+                conn.execute("INSERT INTO platform_conversation_directory(conversation_id,owner_id,created_at) VALUES(?,?,?)",
+                             (conversation_id, owner_id, time.time()))
             row = conn.execute("SELECT * FROM conversations WHERE conversation_id=?", (conversation_id,)).fetchone()
+            conn.execute("COMMIT")
             return self._row_conversation(row)
         except PlatformRepositoryError:
             raise

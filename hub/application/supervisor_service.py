@@ -60,7 +60,9 @@ _TERMINAL = frozenset({
 
 #: Actions that pre-empt a lower-precedence queued resume / follow-up.
 _HIGH_PRECEDENCE = frozenset({"terminate_session", "quarantine_session"})
-_LOW_PRECEDENCE = frozenset({"resume_session", "append_user_turn", "configure_model", "answer_native_request"})
+_LOW_PRECEDENCE = frozenset({"resume_session", "append_user_turn", "configure_model", "answer_native_request",
+                             "steer_native_turn", "interrupt_native_turn"})
+_RUNTIME_ISSUANCE = object()
 
 
 def _now_s() -> float:
@@ -166,6 +168,7 @@ class SupervisorService:
                  ttl_s: float = 3600.0, max_clock_skew_s: float = 300.0,
                  append_user_turn_enabled: bool = False,
                  apply_local_profile_enabled: bool = False,
+                 native_input_enabled: bool = False,
                  command_repository: SupervisorCommandRepository | None = None,
                  delivery_lease_s: float = 60.0):
         self._signing_key = signing_key
@@ -174,6 +177,9 @@ class SupervisorService:
         self._max_clock_skew_s = float(max_clock_skew_s)
         self._append_user_turn_enabled = bool(append_user_turn_enabled)
         self._apply_local_profile_enabled = bool(apply_local_profile_enabled)
+        if type(native_input_enabled) is not bool:
+            raise ValueError('invalid_native_input_gate')
+        self._native_input_enabled = native_input_enabled
         self._repository = command_repository
         self._delivery_lease_s = max(1.0, float(delivery_lease_s))
         if self._repository is not None:
@@ -205,7 +211,10 @@ class SupervisorService:
         """Public capability metadata; never expose keys to tool declarations."""
         if self.public_key() is None:
             return frozenset()
-        actions = set(CONTROL_ACTIONS) - {'append_user_turn', 'apply_local_profile', 'configure_model', 'answer_native_request', 'read_native_history'}
+        actions = set(CONTROL_ACTIONS) - {'append_user_turn', 'apply_local_profile', 'configure_model', 'answer_native_request',
+                                         'steer_native_turn', 'interrupt_native_turn', 'read_native_history'}
+        if self._native_input_enabled:
+            actions.update({'steer_native_turn', 'interrupt_native_turn'})
         if self._append_user_turn_enabled:
             actions.add('append_user_turn')
             actions.add('configure_model')
@@ -257,13 +266,57 @@ class SupervisorService:
     # enqueue
     # ------------------------------------------------------------------
 
+    def enqueue_runtime_input(self, scope, operation, payload, request_id, *, connection):
+        """Internal original-transaction port; generic controls never issue it."""
+        from hub.domain.runtime_input import OPERATIONS, RuntimeInputScope
+        from hub.infrastructure.runtime_input_schema import inspect_optional_schema
+
+        if not self._native_input_enabled:
+            raise SupervisorServiceError('feature_disabled', '', 403)
+        if (type(scope) is not RuntimeInputScope or type(operation) is not str
+                or operation not in OPERATIONS or not scope.can_read or not scope.can_control
+                or operation not in scope.capabilities
+                or not isinstance(payload, Mapping) or payload.get('request_id') != request_id
+                or payload.get('expected_runtime_generation') != scope.runtime_generation
+                or not isinstance(connection, sqlite3.Connection) or not connection.in_transaction
+                or self._repository is None):
+            raise SupervisorServiceError('runtime_input_admission_required', '', 403)
+        scope.__post_init__()
+        database = connection.execute('PRAGMA database_list').fetchone()[2]
+        if (not database or Path(database).resolve() != self._repository.db_path.resolve()
+                or not inspect_optional_schema(connection)):
+            raise SupervisorServiceError('runtime_input_admission_required', '', 403)
+        return self.enqueue(scope.machine_id, scope.session_id, scope.attempt_id,
+            OPERATIONS[operation], 'operator_requested', payload=payload,
+            connection=connection, idempotency_key='runtime-input:' + request_id,
+            _runtime_issuance=_RUNTIME_ISSUANCE)
+
+    def issue_runtime_input_permit(self, **kwargs):
+        """Sign only after the runtime service's fresh dispatch admission."""
+        from fleet_core.runtime_input_permit import issue_runtime_input_permit
+
+        self.assert_keyed()
+        if not self._native_input_enabled:
+            raise SupervisorServiceError('feature_disabled', '', 403)
+        return issue_runtime_input_permit(self._signing_key, **kwargs).wire()
+
+    def audit_runtime_input_permit(self, **kwargs):
+        if not self._native_input_enabled or self._repository is None:
+            raise SupervisorServiceError('feature_disabled', '', 403)
+        try:
+            self._repository.append_runtime_input_permit_audit(**kwargs)
+        except SupervisorCommandRepositoryError as exc:
+            raise SupervisorServiceError(exc.code, '', 503) from None
+
     def enqueue(self, machine: str, session_id: str, attempt_id: str | None,
                 action: str, reason_code: str, *, nonce: str | None = None,
                 candidate: Mapping | None = None,
                 payload: Mapping | None = None,
                 idempotency_key: str | None = None,
                 message_binding: Mapping[str, str] | None = None,
-                connection: sqlite3.Connection | None = None) -> dict:
+                connection: sqlite3.Connection | None = None,
+                queue_item_id: str | None = None,
+                _runtime_issuance=None) -> dict:
         """Create a signed control command for one machine/session/attempt.
 
         Returns the full signed envelope (with ``signature``).  Raises
@@ -289,6 +342,11 @@ class SupervisorService:
         if action not in CONTROL_ACTIONS:
             raise SupervisorServiceError("unsupported_action",
                                          "不支持的控制动作")
+        if action in {'steer_native_turn', 'interrupt_native_turn'}:
+            if not self._native_input_enabled:
+                raise SupervisorServiceError('feature_disabled', '', 403)
+            if _runtime_issuance is not _RUNTIME_ISSUANCE:
+                raise SupervisorServiceError('runtime_input_admission_required', '', 403)
         if action in {"append_user_turn", "configure_model", "answer_native_request"} and not self._append_user_turn_enabled:
             raise SupervisorServiceError("feature_disabled",
                                          "append_user_turn 未启用", 403)
@@ -359,6 +417,7 @@ class SupervisorService:
                 idempotency_key=idempotency_key, wire=body,
                 issued_s=now, expires_s=expires_at_s,
                 message_binding=message_binding,
+                queue_item_id=queue_item_id,
                 **({"connection": connection} if connection is not None else {}),
                 audit_row=_bound_row({
                     "event": "enqueue", "ts": _iso(now),
@@ -367,7 +426,8 @@ class SupervisorService:
                 }))
         except SupervisorCommandRepositoryError as exc:
             status = 409 if exc.code in {
-                "resume_superseded", "command_conflict", "idempotency_conflict"} else 503
+                "resume_superseded", "command_conflict", "idempotency_conflict",
+                "session_busy", "queue_pending", "queue_changed", "queue_target_changed"} else 503
             raise SupervisorServiceError(exc.code, "", status) from exc
         if stored["command_id"] != command_id:
             return dict(stored["wire"])

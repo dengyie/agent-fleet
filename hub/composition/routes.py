@@ -7,6 +7,48 @@ error-handler order); keep new registrations appended in place.
 
 def register_http(app, config, platform, sessions, control):
     """Wire accounts, then every gated blueprint, then hooks/error handlers."""
+    from flask import request
+
+    @app.after_request
+    def notifications_no_store(response):
+        if request.path.startswith('/api/workbench/notification-'):
+            response.headers['Cache-Control'] = 'no-store'
+        return response
+
+    # W5 may be disabled and have no blueprint at all. Keep every response on
+    # its reserved path private, including router-generated 404/405 responses.
+    @app.after_request
+    def workbench_muse_no_store(response):
+        path = request.path
+        if path == '/api/workbench/muse' or path.startswith('/api/workbench/muse/'):
+            response.headers['Cache-Control'] = 'no-store'
+        return response
+
+    @app.after_request
+    def native_input_no_store(response):
+        path = request.path
+        parts = path.split('/')
+        session_path = (len(parts) >= 5 and parts[1:3] == ['api', 'sessions']
+                        and parts[4] in {'steering', 'interrupt', 'runtime-input'})
+        if (session_path or path == '/api/supervisor/runtime-input'
+                or path.startswith('/api/supervisor/runtime-input/')):
+            response.headers['Cache-Control'] = 'no-store'
+        return response
+
+    @app.after_request
+    def result_review_no_store(response):
+        parts = request.path.split('/')
+        if (len(parts) >= 7 and parts[1:3] == ['api', 'sessions']
+                and parts[4] == 'results' and parts[6] in {'files', 'comments'}):
+            response.headers['Cache-Control'] = 'no-store'
+        return response
+
+    @app.after_request
+    def collaboration_no_store(response):
+        if request.path == '/api/platform/v1/collaboration' or request.path.startswith('/api/platform/v1/collaboration/'):
+            response.headers['Cache-Control'] = 'no-store'
+        return response
+
     from hub.accounts.http import init_accounts
     init_accounts(app, config)
     provider_accounts = app.extensions['fleet']['services'].get('provider_accounts')
@@ -16,6 +58,15 @@ def register_http(app, config, platform, sessions, control):
         # an accepted queue entry does not survive administrator revocation.
         provider_accounts.authorize = accounts.is_active_admin
 
+    prompt_queue = app.extensions['fleet']['services'].get('prompt_queue')
+    if prompt_queue is not None and accounts is not None:
+        prompt_queue.authorize = accounts.is_active_admin
+    runtime_input = app.extensions['fleet']['services'].get('runtime_input')
+    if runtime_input is not None and accounts is not None:
+        runtime_input.authorize = accounts.is_active_admin
+    review_comments = app.extensions['fleet']['services'].get('review_comments')
+    if review_comments is not None and accounts is not None:
+        review_comments.authorize = accounts.is_active_admin
     _register_blueprints(app, config, platform, sessions, control)
 
     # 每个请求在 transport 边界打上不透明 request_id（错误响应携带）
@@ -46,9 +97,27 @@ def _register_blueprints(app, config, platform, sessions, control):
     app.register_blueprint(pages_bp)
     from hub.http.settings_routes import bp as settings_bp
     app.register_blueprint(settings_bp)
+    if "workbench" in app.extensions["fleet"]["services"]:
+        from hub.http.workbench_routes import bp as workbench_bp
+        app.register_blueprint(workbench_bp)
+    if 'workbench_profiles' in app.extensions['fleet']['services']:
+        from hub.http.workbench_profile_routes import bp as workbench_profiles_bp
+        app.register_blueprint(workbench_profiles_bp)
+    if 'workbench_inbox' in app.extensions['fleet']['services']:
+        from hub.http.workbench_inbox_routes import bp as workbench_inbox_bp
+        app.register_blueprint(workbench_inbox_bp)
+    if 'notifications' in app.extensions['fleet']['services']:
+        from hub.http.notification_routes import bp as notifications_bp
+        app.register_blueprint(notifications_bp)
+    if 'workbench_receipts' in app.extensions['fleet']['services']:
+        from hub.http.workbench_receipt_routes import bp as workbench_receipt_bp
+        app.register_blueprint(workbench_receipt_bp)
     # 版本化 /api/v1 兼容表面：复用旧 view，旧 /api/* 仍权威。
     app.register_blueprint(observe_v1_bp)
     app.register_blueprint(tasks_v1_bp)
+    if 'runtime_input' in app.extensions['fleet']['services']:
+        from hub.http.native_control_routes import bp as native_control_bp
+        app.register_blueprint(native_control_bp)
     if platform.platform_service is not None:
         _register_platform_blueprints(app, config, platform)
 
@@ -60,8 +129,14 @@ def _register_blueprints(app, config, platform, sessions, control):
 
         app.register_blueprint(session_bp)
         app.register_blueprint(session_v1_bp)
+        if config.prompt_queue_enabled:
+            from hub.http.prompt_queue_routes import bp as prompt_queue_bp
+            app.register_blueprint(prompt_queue_bp)
         from hub.http.continuation_result_routes import bp as continuation_result_bp
         app.register_blueprint(continuation_result_bp)
+        if 'review_comments' in app.extensions['fleet']['services']:
+            from hub.http.review_comment_routes import bp as review_comments_bp
+            app.register_blueprint(review_comments_bp)
 
     # Task 9: supervisor 蓝图仅在显式启用时注册（无 503/404 歧义，旧 surface 不变）。
     # 有签名 key 时 supervisor_service 才真正签发命令；无 key = fail-closed。
@@ -105,6 +180,11 @@ def _register_platform_blueprints(app, config, platform):
                                owner_enabled=muse_accounts.is_active if muse_accounts else None,
                                owner_operation=muse_accounts.background_operation if muse_accounts else None)
     app.extensions['fleet']['services']['muse'] = muse_service
+    from hub.composition.workbench_muse import wire_workbench_muse
+    wire_workbench_muse(app, config, platform, muse_service)
+    if 'workbench_muse' in app.extensions['fleet']['services']:
+        from hub.http.workbench_muse_routes import bp as workbench_muse_bp
+        app.register_blueprint(workbench_muse_bp)
     # create_app 不派生线程：已有 Muse 持久化时的自动审批 worker 由
     # start_background_jobs 启动；运行期操作员显式开启时服务自行按需启动。
     app.register_blueprint(muse_bp)
@@ -112,6 +192,11 @@ def _register_platform_blueprints(app, config, platform):
     if config.platform_workflows_enabled:
         from hub.http.workflow_routes import bp as workflows_bp
         app.register_blueprint(workflows_bp)
+        if config.platform_collaboration_enabled:
+            from hub.http.collaboration_routes import bp as collaboration_bp
+            app.register_blueprint(collaboration_bp)
+        from hub.http.engine_health_routes import bp as engine_health_bp
+        app.register_blueprint(engine_health_bp)
         if config.platform_fleet_mcp_enabled:
             from hub.http.fleet_mcp_routes import bp as fleet_mcp_bp
             from hub.http.integration_admin_routes import bp as integration_admin_bp
@@ -122,6 +207,15 @@ def _register_platform_blueprints(app, config, platform):
             from hub.http.artifact_input_routes import bp as input_bp
             app.register_blueprint(transfer_bp)
             app.register_blueprint(input_bp)
+        if "workflow_fixed_test_qualification" in app.extensions["fleet"]["services"]:
+            from hub.http.workflow_fixed_test_qualification_routes import (
+                node_bp as fixed_test_qualification_node_bp,
+            )
+            from hub.http.workflow_fixed_test_qualification_routes import (
+                operator_bp as fixed_test_qualification_operator_bp,
+            )
+            app.register_blueprint(fixed_test_qualification_operator_bp)
+            app.register_blueprint(fixed_test_qualification_node_bp)
     app.register_blueprint(node_bp)
     from hub.http.plugin_routes import bp as plugins_bp
     app.register_blueprint(plugins_bp)

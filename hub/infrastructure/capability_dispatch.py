@@ -160,10 +160,15 @@ def reject_disabled_command(connection: sqlite3.Connection, command: Mapping[str
 
 
 class CapabilityDispatchRepository:
-    def __init__(self, repository: CapabilityRepository, *, actions: tuple[RegisteredCapabilityAction, ...] = ()) -> None:
+    def __init__(self, repository: CapabilityRepository, *, actions: tuple[RegisteredCapabilityAction, ...] = (),
+                 fixed_test_command_public_key: bytes | None = None) -> None:
         if type(repository) is not CapabilityRepository or type(actions) is not tuple or len(actions) > 2048:
             raise CapabilityError("invalid_capability_dispatch")
         self.repository = repository
+        if fixed_test_command_public_key is not None and (
+                type(fixed_test_command_public_key) is not bytes or len(fixed_test_command_public_key) != 32):
+            raise CapabilityError("invalid_capability_dispatch")
+        self.fixed_test_command_public_key = fixed_test_command_public_key
         self.actions: dict[tuple[str, str, str, int], RegisteredCapabilityAction] = {}
         for item in actions:
             if type(item) is not RegisteredCapabilityAction or item.action not in CAPABILITY_ACTIONS:
@@ -261,6 +266,11 @@ class CapabilityDispatchRepository:
         return context, row["active_deadline"]
 
     def _context(self, connection: sqlite3.Connection, command: Mapping[str, Any], *, now: float) -> tuple[CapabilityExecutionContext, float | None] | None:
+        if command.get("action") == REMOTE_TEST_ACTION and command.get("run_id") is None:
+            if self.fixed_test_command_public_key is None:
+                raise CapabilityStoreError("capability_unavailable")
+            from .workflow_fixed_test_capability_dispatch import fixed_test_command_context
+            return fixed_test_command_context(self, connection, command, now=now)
         origin = _postcheck_origin(connection, command.get("command_id"))
         postcheck = origin is not None or command.get("action") == POSTCHECK_ACTION
         origin_is_capability = bool(origin is not None and CAPABILITY_ARGUMENT in origin["arguments"])

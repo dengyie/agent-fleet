@@ -6,45 +6,60 @@ future process supervisors call ``poll_once`` through the existing NodeClient.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
-from collections.abc import Mapping
-from pathlib import Path
 import threading
 import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 from urllib.parse import urlsplit
 
 from fleet_core.backends.sandbox import SandboxBackend
 from fleet_core.backends.vm import VMBackend
-from fleet_core.workspace_execution import validate_execution_mode
-from fleet_core.node_action_contract import SERVICE_COMMAND_ACTIONS, SERVICE_LOG_ACTION, SERVICE_NODE_ACTIONS
+from fleet_core.node_action_contract import (
+    SERVICE_COMMAND_ACTIONS,
+    SERVICE_LOG_ACTION,
+    SERVICE_NODE_ACTIONS,
+)
+from fleet_core.remote_workflow_test import REMOTE_TEST_ACTION
 from fleet_core.web_agent_contract import WEB_AGENT_TOOLS
+from fleet_core.workspace_execution import validate_execution_mode
 from tools.browser_bridge.contract import WebAgentExecutor
 from tools.browser_bridge.muse import MuseBridge
+
+from .artifact_export import ArtifactExporter, OutputFile
+from .artifact_transfer import ArtifactReceiver, InputDirectory
 from .journal import NodeJournal
+from .node_capabilities import (
+    CapabilityObserver,
+    NodeCapabilityConfig,
+    NodeCapabilityReceipt,
+    NodeCapabilityReporter,
+    NodeCapabilityReportError,
+    NodeCapabilityService,
+    observe_local_capabilities,
+)
 from .node_client import NodeClient
+from .node_engine_health import (
+    NodeEngineHealthConfig,
+    NodeEngineHealthReceipt,
+    NodeEngineHealthReporter,
+    NodeEngineHealthReportError,
+)
 from .node_executor import (
     BROWSER_SESSION_CAPABILITY,
     BROWSER_TOOLS,
     NODE_TOOLS,
-    POSTCHECK_ACTIONS,
-    SERVICE_POSTCHECK_ACTION,
-    SERVICE_LOGS_POSTCHECK_ACTION,
-    NodeToolExecutor,
     POSTCHECK_ACTION,
+    POSTCHECK_ACTIONS,
+    SERVICE_LOGS_POSTCHECK_ACTION,
+    SERVICE_POSTCHECK_ACTION,
+    NodeToolExecutor,
 )
-from .services.logs import FixedServiceLogReader
 from .services.actions import ServiceActionExecutor
-from .artifact_transfer import ArtifactReceiver, InputDirectory
-from .artifact_export import ArtifactExporter, OutputFile
-from .node_capabilities import (
-    CapabilityObserver, NodeCapabilityConfig, NodeCapabilityReceipt, NodeCapabilityReportError,
-    NodeCapabilityReporter, NodeCapabilityService, observe_local_capabilities,
-)
-from fleet_core.remote_workflow_test import REMOTE_TEST_ACTION
+from .services.logs import FixedServiceLogReader
 from .workflow_remote_test import NodeRemoteTestExecutor
-
 
 NODE_RUNTIME_CAPABILITIES = frozenset(NODE_TOOLS | POSTCHECK_ACTIONS | SERVICE_NODE_ACTIONS | {
     BROWSER_SESSION_CAPABILITY, "artifact.receive", "artifact.export",
@@ -91,7 +106,11 @@ class NodeRuntimeConfig:
     artifact_export_journal_path: Path | None = None
     artifact_max_bytes: int = 64 * 1024 * 1024
     capability_config: NodeCapabilityConfig | None = None
+    engine_health_config: NodeEngineHealthConfig | None = None
     workflow_test_enabled: bool = False
+    fixed_test_execution_provider: Any | None = field(default=None, repr=False, compare=False)
+    fixed_test_execution_provider_factory: Callable[[NodeJournal, ArtifactReceiver], Any] | None = field(
+        default=None, repr=False, compare=False)
 
     def __post_init__(self):
         validate_execution_mode(self.execution_mode)
@@ -109,6 +128,8 @@ class NodeRuntimeConfig:
             raise ValueError("public_key must be raw Ed25519 bytes")
         if self.capability_config is not None and (type(self.capability_config) is not NodeCapabilityConfig or not self.public_key):
             raise ValueError("capability reporting requires explicit configuration and command signing")
+        if self.engine_health_config is not None and type(self.engine_health_config) is not NodeEngineHealthConfig:
+            raise ValueError("engine health reporting requires explicit configuration")
         node_id = _bounded_identity(self.node_id, "node_id")
         credential = _bounded_identity(self.credential, "credential", 4096)
         credential_node, separator, credential_secret = credential.partition(":")
@@ -128,6 +149,19 @@ class NodeRuntimeConfig:
                 REMOTE_TEST_ACTION not in capabilities or "artifact.receive" not in capabilities
                 or self.capability_config is None or not self.sandbox_launcher)):
             raise ValueError("remote fixed tests require signed receive, capability registration and sandbox launcher")
+        if self.fixed_test_execution_provider is not None:
+            from .workflow_remote_test import FixedTestExecutionProvider
+            if not isinstance(self.fixed_test_execution_provider, FixedTestExecutionProvider):
+                raise ValueError("fixed-test execution provider must implement the trusted provider protocol")
+        if (self.fixed_test_execution_provider_factory is not None
+                and not callable(self.fixed_test_execution_provider_factory)):
+            raise ValueError("fixed-test execution provider factory must be callable")
+        if (self.fixed_test_execution_provider is not None
+                and self.fixed_test_execution_provider_factory is not None):
+            raise ValueError("fixed-test execution provider and factory are mutually exclusive")
+        if (self.fixed_test_execution_provider_factory is not None
+                and (not self.workflow_test_enabled or "artifact.receive" not in capabilities)):
+            raise ValueError("fixed-test provider factory requires the explicit remote-test consumer")
         if any(capability not in NODE_RUNTIME_CAPABILITIES
                for capability in capabilities):
             raise ValueError("unknown capability")
@@ -290,6 +324,15 @@ class NodeRuntime:
                 inputs=dict(config.artifact_inputs), journal_path=config.artifact_journal_path or config.journal_path.with_suffix(".receives.db"),
                 slot_path=config.journal_path, transport=transport, max_bytes=config.artifact_max_bytes,
                 should_cancel=self._stopped.is_set, **({"clock": clock} if clock is not None else {}))
+        fixed_test_provider = config.fixed_test_execution_provider
+        if config.fixed_test_execution_provider_factory is not None:
+            if self.artifact_receiver is None:
+                raise ValueError("fixed-test provider factory requires an artifact receiver")
+            fixed_test_provider = config.fixed_test_execution_provider_factory(
+                self.journal, self.artifact_receiver)
+            from .workflow_remote_test import FixedTestExecutionProvider
+            if not isinstance(fixed_test_provider, FixedTestExecutionProvider):
+                raise ValueError("fixed-test provider factory returned an invalid provider")
         self.artifact_exporter = None
         if "artifact.export" in config.capabilities:
             self.artifact_exporter = ArtifactExporter(node_id=config.node_id, credential=config.credential,
@@ -299,7 +342,9 @@ class NodeRuntime:
                 slot_path=config.journal_path, transport=transport, max_bytes=config.artifact_max_bytes,
                 should_cancel=self._stopped.is_set, **({"clock": clock} if clock is not None else {}))
         self.workflow_test_executor = (NodeRemoteTestExecutor(self.artifact_receiver, launcher=config.sandbox_launcher,
-            clock=self.clock, should_cancel=self._stopped.is_set) if config.workflow_test_enabled else None)
+            clock=self.clock, should_cancel=self._stopped.is_set,
+            provider=fixed_test_provider,
+            expected_fixed_test_journal=self.journal) if config.workflow_test_enabled else None)
         self.executor = NodeToolExecutor(
             self.backend,
             workspace_backends=self.workspace_backends,
@@ -328,6 +373,14 @@ class NodeRuntime:
             self.capability_reporter = NodeCapabilityReporter(self.capability_service, hub_url=config.hub_url,
                 credential=config.credential, transport=transport, clock=self.clock, should_cancel=self._stopped.is_set)
             self.executor.capability_prepare = lambda command: self.capability_service.prepare(command, now=self.clock())
+        self.engine_health_reporter = None
+        if config.engine_health_config is not None:
+            if transport is None:
+                from tools.transport import Transport
+                transport = Transport()
+            self.engine_health_reporter = NodeEngineHealthReporter(config.engine_health_config,
+                node_id=config.node_id, credential=config.credential, hub_url=config.hub_url,
+                transport=transport, wall_clock=self.clock, should_cancel=self._stopped.is_set)
         kwargs = {
             "executor": self.executor,
             "node_id": config.node_id,
@@ -373,6 +426,11 @@ class NodeRuntime:
             raise NodeCapabilityReportError("capability_reporting_disabled")
         return self.capability_reporter.report()
 
+    def report_engine_health(self) -> NodeEngineHealthReceipt:
+        if self.engine_health_reporter is None:
+            raise NodeEngineHealthReportError("engine_health_reporting_disabled")
+        return self.engine_health_reporter.report_next()
+
     def manifest(self) -> dict[str, Any]:
         return {
             "node_id": self.config.node_id,
@@ -403,13 +461,21 @@ class NodeRuntime:
         if self._stopped.is_set():
             return {'ok': True, 'commands': 0, 'receipts': 0}
         report_error = None
+        health_error = None
         if self.capability_reporter is not None:
             try:
                 self.report_capabilities()
             except NodeCapabilityReportError as exc:
                 report_error = exc.code
+        if self.engine_health_reporter is not None:
+            try:
+                self.report_engine_health()
+            except NodeEngineHealthReportError as exc:
+                health_error = exc.code
         result = self.client.poll_once(limit=limit, lease_s=lease_s)
-        return {**result, "capability_report_error": report_error} if report_error else result
+        return {**result,
+            **({"capability_report_error": report_error} if report_error else {}),
+            **({"engine_health_report_error": health_error} if health_error else {})}
 
     def request_stop(self) -> None:
         """Notify owned in-flight work without closing resources in a signal handler."""

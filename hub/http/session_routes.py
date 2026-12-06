@@ -193,7 +193,7 @@ def api_sessions():
 @require_operator
 def api_session_detail(session_id):
     try:
-        result = _sessions().get_session(session_id)
+        result = _sessions().get_session(session_id, actor=g.operator)
     except SessionServiceError as exc:
         return _session_error(exc)
     return jsonify(result)

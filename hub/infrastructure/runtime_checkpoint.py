@@ -5,6 +5,7 @@ import json
 import sqlite3
 
 from hub.infrastructure.platform_db_base import PlatformRepositoryError
+from hub.infrastructure.platform_run_inbox import record_run_transition_in_transaction
 
 MAX_CHECKPOINT_BYTES = 8 * 1024 * 1024
 SAFE_PHASES = frozenset({'ready', 'response', 'receipt', 'complete', 'remote_wait'})
@@ -97,6 +98,11 @@ class RuntimeCheckpointMixin:
     def suspend_native_run(self, owner_id, run_id, *, lease_id, worker_id, now):
         conn = self._connect()
         try:
+            conn.execute('BEGIN IMMEDIATE')
+            prior = conn.execute('SELECT state FROM runs WHERE owner_id=? AND run_id=?',
+                                 (owner_id, run_id)).fetchone()
+            if prior is None:
+                raise PlatformRepositoryError('lease_mismatch')
             cur = conn.execute(
                 "UPDATE runs SET state=CASE WHEN cancel_requested=1 THEN 'cancelling' ELSE 'waiting_node' END,"
                 'lease_id=NULL,lease_owner=NULL,lease_expires_at=NULL,runtime_resume_at=?,updated_at=? '
@@ -105,6 +111,18 @@ class RuntimeCheckpointMixin:
                 (float(now) + 0.1, float(now), owner_id, run_id, lease_id, worker_id, float(now)))
             if cur.rowcount != 1:
                 raise PlatformRepositoryError('lease_mismatch')
+            record_run_transition_in_transaction(conn, owner_id, run_id, prior['state'], now=float(now))
+            conn.execute('COMMIT')
             return self.get_run(owner_id, run_id)
+        except PlatformRepositoryError:
+            if conn.in_transaction:
+                try: conn.execute('ROLLBACK')
+                except sqlite3.Error: pass
+            raise
+        except sqlite3.Error as exc:
+            if conn.in_transaction:
+                try: conn.execute('ROLLBACK')
+                except sqlite3.Error: pass
+            raise PlatformRepositoryError('platform_store') from exc
         finally:
             conn.close()

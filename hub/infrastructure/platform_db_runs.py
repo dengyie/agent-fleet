@@ -22,6 +22,7 @@ from hub.infrastructure.platform_db_base import (
 )
 from hub.infrastructure.run_capacity import workspace_capacity_filter
 from hub.infrastructure.runtime_checkpoint import resumable_checkpoint, decode_checkpoint
+from hub.infrastructure.platform_run_inbox import record_run_transition_in_transaction
 from hub.domain.run_progress import PROGRESS_KINDS, project_progress
 from platform_schema import PlatformValidationError, validate_id, validate_owner_id
 
@@ -210,6 +211,7 @@ class PlatformRunMixin:
                     "lease_expires_at=NULL,updated_at=? WHERE owner_id=? AND run_id=?",
                     (now, owner_id, row["run_id"]),
                 )
+                record_run_transition_in_transaction(conn, owner_id, row['run_id'], row['state'], now=now)
                 freeze_run_request_summary(conn, row["run_id"], "unknown")
                 sequence = conn.execute(
                     "SELECT COALESCE(MAX(sequence),0)+1 FROM run_events WHERE run_id=?",
@@ -231,6 +233,7 @@ class PlatformRunMixin:
                     " WHERE owner_id=? AND run_id=?",
                     (now, owner_id, row["run_id"]),
                 )
+                record_run_transition_in_transaction(conn, owner_id, row['run_id'], row['state'], now=now)
                 freeze_run_request_summary(conn, row["run_id"], "cancelled")
                 row = conn.execute(
                     "SELECT r.*, m.role AS message_role, m.content AS message_content,"
@@ -249,6 +252,7 @@ class PlatformRunMixin:
                 " WHERE owner_id=? AND run_id=?",
                 (lease_id, worker_id, now + lease_s, attempt, now, owner_id, row["run_id"]),
             )
+            record_run_transition_in_transaction(conn, owner_id, row['run_id'], row['state'], now=now)
             row = conn.execute(
                 "SELECT r.*, m.role AS message_role, m.content AS message_content,"
                 " c.workspace_id AS conversation_workspace_id"
@@ -304,6 +308,9 @@ class PlatformRunMixin:
         conn = None
         try:
             conn = self._connect()
+            conn.execute('BEGIN IMMEDIATE')
+            prior = conn.execute('SELECT state FROM runs WHERE owner_id=? AND run_id=?',
+                                 (owner_id, run_id)).fetchone()
             cur = conn.execute(
                 "UPDATE runs SET state='queued', lease_id=NULL, lease_owner=NULL, "
                 "lease_expires_at=NULL, attempt=CASE WHEN attempt>0 THEN attempt-1 ELSE 0 END, "
@@ -311,8 +318,21 @@ class PlatformRunMixin:
                 "AND state='running' AND lease_id=? AND lease_owner=? AND lease_expires_at>?",
                 (float(now), owner_id, run_id, lease_id, worker_id, float(now)),
             )
+            if cur.rowcount == 1:
+                record_run_transition_in_transaction(conn, owner_id, run_id, prior['state'], now=float(now))
+                conn.execute('COMMIT')
+            else:
+                conn.execute('ROLLBACK')
             return cur.rowcount == 1
+        except PlatformRepositoryError:
+            if conn is not None and conn.in_transaction:
+                try: conn.execute('ROLLBACK')
+                except sqlite3.Error: pass
+            raise
         except (sqlite3.Error, TypeError, ValueError):
+            if conn is not None and conn.in_transaction:
+                try: conn.execute('ROLLBACK')
+                except sqlite3.Error: pass
             raise PlatformRepositoryError("platform_store") from None
         finally:
             if conn is not None: conn.close()
@@ -350,6 +370,7 @@ class PlatformRunMixin:
                 raise PlatformRepositoryError("run_not_found")
             if row["state"] not in {"succeeded", "failed", "unknown", "cancelled"}:
                 conn.execute("UPDATE runs SET cancel_requested=1,state='cancelling',updated_at=? WHERE owner_id=? AND run_id=?", (float(now), owner_id, run_id))
+                record_run_transition_in_transaction(conn, owner_id, run_id, row['state'], now=float(now))
                 if row['runtime_checkpoint']:
                     from hub.infrastructure.command_repository import CommandRepository
                     try:
@@ -522,6 +543,7 @@ class PlatformRunMixin:
                 " WHERE owner_id=? AND run_id=? AND lease_id=? AND lease_owner=?",
                 (state, str(result_text or "")[:32768], *usage_values, float(now), owner_id, run_id, lease_id, worker_id),
             )
+            record_run_transition_in_transaction(conn, owner_id, run_id, row['state'], now=float(now))
             if native_completed and conn.execute(
                     "SELECT 1 FROM run_events WHERE run_id=? AND kind='run_finished' LIMIT 1", (run_id,)).fetchone() is None:
                 sequence = conn.execute(
@@ -594,6 +616,7 @@ class PlatformRunMixin:
                 usage_values = tuple(max(0, int(usage.get(key, 0) or 0)) for key in (
                     "input_tokens", "output_tokens", "total_tokens", "provider_requests"))
             conn.execute("UPDATE runs SET state=?,result_text=?,usage_input_tokens=?,usage_output_tokens=?,usage_total_tokens=?,usage_provider_requests=?,updated_at=? WHERE owner_id=? AND run_id=?", (state, str(result_text or "")[:32768], *usage_values, float(now), owner_id, run_id))
+            record_run_transition_in_transaction(conn, owner_id, run_id, row['state'], now=float(now))
             if state in TERMINAL_STATES:
                 conn.execute('UPDATE runs SET runtime_wait_command_id=NULL,runtime_resume_at=NULL WHERE run_id=?', (run_id,))
                 freeze_run_request_summary(conn, run_id, state)

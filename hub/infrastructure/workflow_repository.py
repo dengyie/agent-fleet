@@ -9,24 +9,68 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Iterator
 
-from hub.domain.workflow_contract import parse_contract, parse_definition, parse_resolved, resolve_contract
+from fleet_core.workflow.dag import WorkflowDagDefinition
+from hub.domain.workflow import transition_step
+from hub.domain.workflow_contract import (
+    parse_contract,
+    parse_definition,
+    parse_resolved,
+    resolve_contract,
+)
 from hub.domain.workflow_contract_types import (
-    ArtifactReference, AuthorizedInputs, CatalogRef, CodeRevisionReference,
-    InputBinding, NamedReference, PriorOutputReference, ResolvedContract, WorkflowDefinition,
+    ArtifactReference,
+    AuthorizedInputs,
+    CatalogRef,
+    CodeRevisionReference,
+    InputBinding,
+    NamedReference,
+    PriorOutputReference,
+    ResolvedContract,
+    WorkflowDefinition,
+)
+from hub.domain.workflow_control import (
+    WorkflowReconciliationRequest,
+    WorkflowStopRequest,
+)
+from hub.domain.workflow_dag_execution_facts import DagExecutionFacts
+from hub.domain.workflow_dag_preparation import (
+    DagPreparationCandidate,
+    DagPreparationResult,
+    DagPreparedCodeMaterial,
+)
+from hub.domain.workflow_dag_projection import project_dag_workflow
+from hub.domain.workflow_dag_records import (
+    DagCreateReceipt,
+    WorkflowDagSnapshot,
+    WorkflowDagStepPage,
 )
 from hub.domain.workflow_errors import WorkflowPersistenceError, WorkflowValidationError
-from hub.domain.workflow_execution import DispatchRecord, ExecutionBinding
-from hub.domain.workflow_execution import ExecutionObservation, HubInputTarget
-from hub.domain.workflow_external import RegisteredExternalTarget
-from hub.domain.workflow_control import WorkflowReconciliationRequest, WorkflowStopRequest
 from hub.domain.workflow_evidence import ValidationEvidence
-from hub.domain.workflow import transition_step
-from hub.domain.workflow_projection import TERMINAL_STATES, project_workflow
-from hub.domain.workflow_identity import canonical_digest, canonical_json, dispatch_token, validate_reference
-from hub.domain.workflow_json import decode_snapshot
-from hub.domain.workflow_records import (
-    CoordinatorClaim, DispatchIntent, WorkflowEvent, WorkflowEventPage, WorkflowRecord, WorkflowSnapshot, WorkflowStepRecord,
+from hub.domain.workflow_execution import (
+    DispatchRecord,
+    ExecutionBinding,
+    ExecutionObservation,
+    HubInputTarget,
 )
+from hub.domain.workflow_external import RegisteredExternalTarget
+from hub.domain.workflow_identity import (
+    canonical_digest,
+    canonical_json,
+    dispatch_token,
+    validate_reference,
+)
+from hub.domain.workflow_json import decode_snapshot
+from hub.domain.workflow_projection import TERMINAL_STATES, project_workflow
+from hub.domain.workflow_records import (
+    CoordinatorClaim,
+    DispatchIntent,
+    WorkflowEvent,
+    WorkflowEventPage,
+    WorkflowRecord,
+    WorkflowSnapshot,
+    WorkflowStepRecord,
+)
+
 from . import workflow_schema
 
 _RUN_COLUMNS = (
@@ -69,6 +113,7 @@ def _run(row: sqlite3.Row) -> WorkflowRecord:
         row["definition_digest"], row["execution_state"], row["validation_state"], row["acceptance_state"],
         row["revision"], bool(row["cancel_requested"]), bool(row["pause_requested"]),
         row["next_poll_at"], row["created_at"], row["updated_at"], row["reason_code"],
+        row["workflow_definition_version"] if "workflow_definition_version" in row.keys() else 1,  # noqa: SIM118 -- sqlite3.Row membership checks values.
     )
 
 
@@ -84,8 +129,25 @@ def _step(row: sqlite3.Row) -> WorkflowStepRecord:
 
 
 class WorkflowRepository:
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, dag_creation_enabled: bool = False, dag_input_authorizer=None,
+                 dag_preparation_enabled: bool = False, dag_control_enabled: bool = False,
+                 dag_budget_precheck_enabled: bool = False) -> None:
+        if type(dag_creation_enabled) is not bool:
+            raise WorkflowRepositoryError("invalid_dag_creation_gate")
+        if type(dag_preparation_enabled) is not bool:
+            raise WorkflowRepositoryError("invalid_dag_preparation_gate")
+        if type(dag_control_enabled) is not bool:
+            raise WorkflowRepositoryError("invalid_dag_control_gate")
+        if type(dag_budget_precheck_enabled) is not bool:
+            raise WorkflowRepositoryError("invalid_dag_budget_precheck_gate")
         self.db_path = Path(db_path).resolve()
+        self.dag_creation_enabled = dag_creation_enabled
+        self.dag_input_authorizer = dag_input_authorizer
+        self.dag_preparation_enabled = dag_preparation_enabled
+        # Generation control is an independent, default-off capability.  It
+        # never follows creation/preparation enablement implicitly.
+        self.dag_control_enabled = dag_control_enabled
+        self.dag_budget_precheck_enabled = dag_budget_precheck_enabled
         self.artifact_input_public_key: bytes | None = None
         self._hub_input_targets: dict[tuple[str, str, str], HubInputTarget] = {}
 
@@ -96,6 +158,197 @@ class WorkflowRepository:
         if len(indexed) != len(targets):
             raise WorkflowRepositoryError("duplicate_hub_input_target")
         self._hub_input_targets = indexed
+
+    def migrate_dag(self, *, enabled=False, artifact_root=None, backup_root=None) -> bool:
+        """Explicit backed-up schema migration; never enable DAG admission."""
+        from .workflow_dag_schema import WorkflowDagSchemaError, migrate
+
+        try:
+            return migrate(self, enabled=enabled, artifact_root=artifact_root, backup_root=backup_root)
+        except WorkflowDagSchemaError as exc:
+            raise WorkflowRepositoryError(exc.code) from exc
+        except workflow_schema.WorkflowSchemaError as exc:
+            raise WorkflowRepositoryError(exc.code) from exc
+        except (sqlite3.Error, OSError, TypeError, ValueError) as exc:
+            raise WorkflowRepositoryError('dag_migration_failed') from exc
+
+    def migrate_workflow_routing(self, *, enabled=False, artifact_root=None, backup_root=None) -> bool:
+        from .workflow_routing_schema import WorkflowRoutingSchemaError, migrate
+
+        try:
+            return migrate(self, enabled=enabled, artifact_root=artifact_root, backup_root=backup_root)
+        except WorkflowRoutingSchemaError as exc:
+            raise WorkflowRepositoryError(exc.code) from exc
+        except workflow_schema.WorkflowSchemaError as exc:
+            raise WorkflowRepositoryError(exc.code) from exc
+        except (sqlite3.Error, OSError, TypeError, ValueError) as exc:
+            raise WorkflowRepositoryError('workflow_routing_migration_failed') from exc
+
+    def migrate_workflow_isolation(self, *, enabled=False, artifact_root=None, backup_root=None) -> bool:
+        """Explicit observation-storage migration; never activate execution."""
+        from .workflow_isolation_schema import WorkflowIsolationSchemaError, migrate
+
+        try:
+            return migrate(self, enabled=enabled, artifact_root=artifact_root, backup_root=backup_root)
+        except WorkflowIsolationSchemaError as exc:
+            raise WorkflowRepositoryError(exc.code) from exc
+        except workflow_schema.WorkflowSchemaError as exc:
+            raise WorkflowRepositoryError(exc.code) from exc
+        except (sqlite3.Error, OSError, TypeError, ValueError) as exc:
+            raise WorkflowRepositoryError('workflow_isolation_migration_failed') from exc
+
+    def migrate_workflow_preparation(self, *, enabled=False, artifact_root=None, backup_root=None) -> bool:
+        """Install preparation storage explicitly, without enabling its writer."""
+        from .workflow_preparation_schema import WorkflowPreparationSchemaError, migrate
+
+        try:
+            return migrate(self, enabled=enabled, artifact_root=artifact_root, backup_root=backup_root)
+        except (WorkflowPreparationSchemaError, workflow_schema.WorkflowSchemaError) as exc:
+            raise WorkflowRepositoryError(exc.code) from exc
+        except (sqlite3.Error, OSError, TypeError, ValueError) as exc:
+            raise WorkflowRepositoryError('workflow_preparation_migration_failed') from exc
+
+    def migrate_workflow_fixed_test(self, *, enabled=False, artifact_root=None, backup_root=None) -> bool:
+        """Install reader-21 fixed-test observations behind an explicit gate."""
+        from .workflow_fixed_test_schema import WorkflowFixedTestSchemaError, migrate
+
+        try:
+            return migrate(self, enabled=enabled, artifact_root=artifact_root, backup_root=backup_root)
+        except WorkflowFixedTestSchemaError as exc:
+            raise WorkflowRepositoryError(exc.code) from exc
+        except (sqlite3.Error, OSError, TypeError, ValueError) as exc:
+            raise WorkflowRepositoryError('workflow_fixed_test_migration_failed') from exc
+
+    def migrate_workflow_fixed_test_closure(self, *, enabled=False, artifact_root=None, backup_root=None,
+                                            fixed_test_command_public_key=None,
+                                            fixed_test_source_command_public_key=None) -> bool:
+        """Install reader-22 closure persistence behind an explicit backup gate."""
+        from .workflow_fixed_test_schema import WorkflowFixedTestSchemaError, migrate_closure
+
+        try:
+            return migrate_closure(
+                self, enabled=enabled, artifact_root=artifact_root, backup_root=backup_root,
+                fixed_test_command_public_key=fixed_test_command_public_key,
+                fixed_test_source_command_public_key=fixed_test_source_command_public_key,
+            )
+        except WorkflowFixedTestSchemaError as exc:
+            raise WorkflowRepositoryError(exc.code) from exc
+        except workflow_schema.WorkflowSchemaError as exc:
+            raise WorkflowRepositoryError(exc.code) from exc
+        except (sqlite3.Error, OSError, TypeError, ValueError) as exc:
+            raise WorkflowRepositoryError('workflow_fixed_test_closure_migration_failed') from exc
+
+    def migrate_workflow_fixed_test_qualification(self, *, enabled=False, artifact_root=None,
+                                                 backup_root=None, fixed_test_command_public_key=None,
+                                                 fixed_test_source_command_public_key=None) -> bool:
+        """Install reader-23 qualification authority after a whole-pair backup."""
+        from .workflow_fixed_test_qualification_migration import migrate
+        from .workflow_fixed_test_qualification_schema import WorkflowFixedTestQualificationSchemaError
+
+        try:
+            return migrate(self, enabled=enabled, artifact_root=artifact_root, backup_root=backup_root,
+                fixed_test_command_public_key=fixed_test_command_public_key,
+                fixed_test_source_command_public_key=fixed_test_source_command_public_key)
+        except WorkflowFixedTestQualificationSchemaError as exc:
+            raise WorkflowRepositoryError(exc.code) from exc
+
+    def migrate_workflow_fixed_test_execution_witness(self, *, enabled=False, artifact_root=None,
+                                                      backup_root=None, fixed_test_command_public_key=None,
+                                                      fixed_test_source_command_public_key=None) -> bool:
+        """Install reader-24 witness evidence behind an explicit backup gate."""
+        from .workflow_fixed_test_execution_witness_schema import (
+            WorkflowFixedTestExecutionWitnessSchemaError, migrate,
+        )
+        try:
+            return migrate(self, enabled=enabled, artifact_root=artifact_root,
+                           backup_root=backup_root,
+                           fixed_test_command_public_key=fixed_test_command_public_key,
+                           fixed_test_source_command_public_key=fixed_test_source_command_public_key)
+        except WorkflowFixedTestExecutionWitnessSchemaError as exc:
+            raise WorkflowRepositoryError(exc.code) from exc
+        except workflow_schema.WorkflowSchemaError as exc:
+            raise WorkflowRepositoryError(exc.code) from exc
+        except (sqlite3.Error, OSError, TypeError, ValueError) as exc:
+            raise WorkflowRepositoryError("workflow_fixed_test_execution_witness_migration_failed") from exc
+
+    def create_dag(self, owner: str, workspace: str, workflow_id: str, *, client_token: str,
+                   definition: WorkflowDagDefinition, now: float, conversation_id: str | None = None,
+                   connection: sqlite3.Connection | None = None) -> WorkflowRecord:
+        from .workflow_dag_repository import WorkflowDagRepository
+        return WorkflowDagRepository(self).create(owner, workspace, workflow_id, client_token=client_token,
+            definition=definition, now=now, conversation_id=conversation_id, connection=connection)
+
+    def find_dag_create(self, owner: str, client_token: str) -> DagCreateReceipt | None:
+        from .workflow_dag_repository import WorkflowDagRepository
+        return WorkflowDagRepository(self).find_create(owner, client_token)
+
+    def dag_snapshot(self, owner: str, workflow_id: str) -> WorkflowDagSnapshot:
+        from .workflow_dag_repository import WorkflowDagRepository
+        return WorkflowDagRepository(self).snapshot(owner, workflow_id)
+
+    def dag_steps(self, owner: str, workflow_id: str, *, history: bool = False,
+                  after: tuple[str, int] | None = None, limit: int = 32) -> WorkflowDagStepPage:
+        from .workflow_dag_repository import WorkflowDagRepository
+        return WorkflowDagRepository(self).steps(owner, workflow_id, history=history, after=after, limit=limit)
+
+    @staticmethod
+    def _get_in_transaction(connection: sqlite3.Connection, owner: str, workflow_id: str) -> WorkflowRecord:
+        row = connection.execute(f"SELECT {WorkflowRepository._run_columns(connection)} FROM workflow_runs "
+            "WHERE owner_id=? AND workflow_id=?", (owner, workflow_id)).fetchone()
+        if row is None:
+            raise WorkflowRepositoryError('workflow_not_found')
+        return _run(row)
+
+    @staticmethod
+    def _v1_predicate(connection: sqlite3.Connection) -> str:
+        return "workflow_definition_version=1 AND " if any(row[1] == "workflow_definition_version"
+            for row in connection.execute("PRAGMA table_info(workflow_runs)")) else ""
+
+    @staticmethod
+    def _scheduler_source(connection: sqlite3.Connection, index: str) -> str:
+        return "workflow_runs INDEXED BY " + index if WorkflowRepository._v1_predicate(connection) else "workflow_runs"
+
+    @staticmethod
+    def _run_columns(connection: sqlite3.Connection) -> str:
+        if any(row[1] == "workflow_definition_version" for row in connection.execute("PRAGMA table_info(workflow_runs)")):
+            return _RUN_COLUMNS + ",workflow_definition_version"
+        return _RUN_COLUMNS + ",1 AS workflow_definition_version"
+
+    @staticmethod
+    def _schema_version(connection: sqlite3.Connection, owner: str, workflow: str, *, fast_v1: bool = False) -> int:
+        # Inspection validates the durable reader/schema closure before a version
+        # discriminator can authorize any legacy execution or projection path.
+        workflow_schema.inspect_schema(connection)
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(workflow_runs)")}
+        if fast_v1:
+            # Inbox metadata readers cannot hydrate definition bodies. The
+            # installed exact discriminator schema is their routing authority;
+            # only graph-specific paths go on to parse the bounded definition.
+            discriminator = connection.execute("SELECT " +
+                ("workflow_definition_version" if "workflow_definition_version" in columns else "1") +
+                " FROM workflow_runs WHERE owner_id=? AND workflow_id=?", (owner, workflow)).fetchone()
+            if discriminator is None:
+                raise WorkflowRepositoryError("workflow_not_found")
+            if discriminator[0] == 1:
+                return 1
+        row = connection.execute("SELECT definition_snapshot,definition_digest" +
+            (",workflow_definition_version" if "workflow_definition_version" in columns else "") +
+            " FROM workflow_runs WHERE owner_id=? AND workflow_id=?", (owner, workflow)).fetchone()
+        if row is None:
+            raise WorkflowRepositoryError("workflow_not_found")
+        try:
+            definition = parse_definition(bytes(row[0]))
+        except (WorkflowValidationError, TypeError, ValueError):
+            raise WorkflowRepositoryError("invalid_workflow_snapshot") from None
+        if (hashlib.sha256(definition.snapshot).hexdigest() != row[1] or definition.snapshot != bytes(row[0])
+                or (len(row) > 2 and row[2] != getattr(definition, "schema_version", 1))):
+            raise WorkflowRepositoryError("workflow_schema_discriminator")
+        return getattr(definition, "schema_version", 1)
+
+    @staticmethod
+    def _require_v1(connection: sqlite3.Connection, owner: str, workflow: str) -> None:
+        if WorkflowRepository._schema_version(connection, owner, workflow) != 1:
+            raise WorkflowRepositoryError("workflow_schema_unsupported")
 
     def requires_node_inputs(self, resolved: ResolvedContract, *, kind: str, target_key: str) -> bool:
         target = self._hub_input_targets.get((resolved.owner_id, resolved.workspace_id, target_key))
@@ -152,6 +405,7 @@ class WorkflowRepository:
             if row is None or row[0] not in ("3", "4"):
                 raise WorkflowRepositoryError("unsupported_platform_schema")
             from hub.domain.mcp_catalog import MCPCatalogError
+
             from .mcp_catalog_schema import inspect_catalog_schema
 
             try:
@@ -196,10 +450,16 @@ class WorkflowRepository:
             connection.executemany("INSERT OR IGNORE INTO workflow_budget_checks(owner_id,workflow_id,step_key,generation) VALUES(?,?,?,?)", identities)
 
     def _init_coordinator_queue(self, connection: sqlite3.Connection) -> None:
-        if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_coordinator_owners'").fetchone():
+        if type(self.dag_preparation_enabled) is not bool:
+            raise WorkflowRepositoryError('invalid_dag_preparation_gate')
+        exists = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_coordinator_owners'").fetchone()
+        if exists and not self.dag_preparation_enabled:
             return
-        for statement in workflow_schema.COORDINATOR_STATEMENTS:
-            connection.execute(statement)
+        if not exists:
+            for statement in workflow_schema.COORDINATOR_STATEMENTS:
+                connection.execute(statement)
+        if self.dag_preparation_enabled:
+            self._preparation_scheduler_enabled(connection)
         # An older schema-v1 backup has execution facts but no optional queue.
         cursor = ""
         while True:
@@ -212,13 +472,43 @@ class WorkflowRepository:
                 return
             cursor = rows[-1][0]
 
-    @staticmethod
-    def _refresh_owner_queue(connection: sqlite3.Connection, owner: str) -> None:
-        row = connection.execute(
-            f"SELECT {workflow_schema.AVAILABLE_AT} FROM workflow_runs WHERE owner_id=? "
-            f"AND {workflow_schema.SCHEDULABLE} ORDER BY {workflow_schema.AVAILABLE_AT},workflow_id LIMIT 1", (owner,),
-        ).fetchone()
-        due = row[0] if row is not None else None
+    def _preparation_scheduler_enabled(self, connection: sqlite3.Connection) -> bool:
+        if type(self.dag_preparation_enabled) is not bool:
+            raise WorkflowRepositoryError('invalid_dag_preparation_gate')
+        if not self.dag_preparation_enabled:
+            return False
+        metadata = workflow_schema.inspect_schema(connection)
+        if metadata is None or metadata['minimum_reader_version'] not in (20, 21, 22, 23, 24):
+            raise WorkflowRepositoryError('workflow_preparation_required')
+        return True
+
+    def _scheduler_candidates(self, connection: sqlite3.Connection, owner: str, *,
+                              now: float | None = None, limit: int = 1, due: bool = False):
+        """Merge bounded heads from the original exact v1 and v2 indexes."""
+        available = 'next_poll_at' if due else workflow_schema.AVAILABLE_AT
+        index = 'workflow_routing_v1_due' if due else 'workflow_routing_v1_available'
+        source = self._scheduler_source(connection, index)
+        suffix = '' if now is None else (" AND next_poll_at<=? AND (lease_expires_at IS NULL OR lease_expires_at<=?)"
+                                         if due else f' AND {available}<=?')
+        parameters = (owner,) + (() if now is None else (now, now) if due else (now,)) + (limit,)
+        rows = connection.execute(
+            f'SELECT workflow_id,workspace_id,coordinator_epoch,{available} AS available_at FROM {source} '
+            f'WHERE owner_id=? AND {self._v1_predicate(connection)}{workflow_schema.SCHEDULABLE}' + suffix +
+            f' ORDER BY {available},workflow_id LIMIT ?', parameters).fetchall()
+        if self._preparation_scheduler_enabled(connection):
+            dag_index = 'workflow_preparation_v2_due' if due else 'workflow_preparation_v2_available'
+            rows += connection.execute(
+                f'SELECT workflow_id,workspace_id,coordinator_epoch,{available} AS available_at FROM workflow_runs '
+                f'INDEXED BY {dag_index} WHERE owner_id=? AND workflow_definition_version=2 '
+                f'AND {workflow_schema.SCHEDULABLE}' + suffix +
+                f' ORDER BY {available},workflow_id LIMIT ?', parameters).fetchall()
+            rows.sort(key=lambda row: (row['available_at'], row['workflow_id']))
+        return rows[:limit]
+
+    def _refresh_owner_queue(self, connection: sqlite3.Connection, owner: str) -> None:
+        candidates = self._scheduler_candidates(connection, owner)
+        row = candidates[0] if candidates else None
+        due = row['available_at'] if row is not None else None
         connection.execute(
             "INSERT INTO workflow_coordinator_owners(owner_id,ready_at) VALUES(?,?) "
             "ON CONFLICT(owner_id) DO UPDATE SET ready_at=CASE WHEN excluded.ready_at IS NULL THEN NULL "
@@ -239,6 +529,7 @@ class WorkflowRepository:
     def _event(
         self, connection: sqlite3.Connection, owner: str, workflow: str,
         kind: str, payload: dict[str, object], now: float,
+        *, state_changes: tuple[tuple[str, int, str], ...] = (),
     ) -> None:
         raw = canonical_json(payload)
         if len(raw) > 16384:
@@ -252,6 +543,9 @@ class WorkflowRepository:
             "SELECT owner_id,workspace_id,workflow_id,event_sequence,?,?,? FROM workflow_runs WHERE owner_id=? AND workflow_id=?",
             (kind, raw, now, owner, workflow),
         )
+        from .workflow_inbox import record_workflow_event_in_transaction
+
+        record_workflow_event_in_transaction(connection, owner, workflow, kind=kind, state_changes=state_changes, now=now)
 
     @staticmethod
     def _definition(value: WorkflowDefinition) -> WorkflowDefinition:
@@ -276,9 +570,11 @@ class WorkflowRepository:
         request_digest = canonical_digest({"workspace_id": workspace, "conversation_id": conversation_id, "definition_digest": digest})
         with self._connection(connection) as conn:
             metadata = workflow_schema.inspect_schema(conn)
+            if getattr(definition, "schema_version", 1) == 2:
+                raise WorkflowRepositoryError("workflow_schema_unsupported")
             requires_reader_6 = any(step.contract.schema_version == 2 for step in definition.steps)
             previous = conn.execute(
-                f"SELECT {_RUN_COLUMNS},request_digest FROM workflow_runs WHERE owner_id=? AND client_token=?",
+                f"SELECT {self._run_columns(conn)},request_digest FROM workflow_runs WHERE owner_id=? AND client_token=?",
                 (owner, client_token),
             ).fetchone()
             if previous is not None:
@@ -347,7 +643,7 @@ class WorkflowRepository:
     def get(self, owner: str, workflow_id: str) -> WorkflowRecord | None:
         owner, workflow_id = _id(owner), _id(workflow_id)
         with self.transaction(write=False) as connection:
-            row = connection.execute(f"SELECT {_RUN_COLUMNS} FROM workflow_runs WHERE owner_id=? AND workflow_id=?", (owner, workflow_id)).fetchone()
+            row = connection.execute(f"SELECT {self._run_columns(connection)} FROM workflow_runs WHERE owner_id=? AND workflow_id=?", (owner, workflow_id)).fetchone()
             return _run(row) if row is not None else None
 
     def list(self, owner: str, *, limit: int = 50, before: str | None = None) -> tuple[WorkflowRecord, ...]:
@@ -359,7 +655,7 @@ class WorkflowRepository:
         parameters = (owner, before, limit) if before is not None else (owner, limit)
         with self.transaction(write=False) as connection:
             rows = connection.execute(
-                f"SELECT {_RUN_COLUMNS} FROM workflow_runs WHERE owner_id=?{cursor_filter} ORDER BY workflow_id DESC LIMIT ?",
+                f"SELECT {self._run_columns(connection)} FROM workflow_runs WHERE owner_id=?{cursor_filter} ORDER BY workflow_id DESC LIMIT ?",
                 parameters,
             ).fetchall()
             return tuple(_run(row) for row in rows)
@@ -367,6 +663,7 @@ class WorkflowRepository:
     def current_steps(self, owner: str, workflow_id: str) -> tuple[WorkflowStepRecord, ...]:
         owner, workflow_id = _id(owner), _id(workflow_id)
         with self.transaction(write=False) as connection:
+            self._require_v1(connection, owner, workflow_id)
             rows = connection.execute(
                 f"SELECT {_STEP_COLUMNS} FROM workflow_steps WHERE owner_id=? AND workflow_id=? AND is_current=1 ORDER BY position LIMIT 8",
                 (owner, workflow_id),
@@ -380,12 +677,13 @@ class WorkflowRepository:
         with self.transaction(write=False) as connection:
             if connection.execute("SELECT 1 FROM workflow_runs WHERE owner_id=? AND workflow_id=?", (owner, workflow_id)).fetchone() is None:
                 raise WorkflowRepositoryError("workflow_not_found")
+            schema_version = self._schema_version(connection, owner, workflow_id)
             rows = connection.execute(
                 "SELECT sequence,kind,payload,created_at FROM workflow_events WHERE owner_id=? AND workflow_id=? "
                 "AND sequence>? ORDER BY sequence LIMIT ?", (owner, workflow_id, after, limit),
             ).fetchall()
             events = tuple(WorkflowEvent(row[0], row[1], bytes(row[2]), row[3]) for row in rows)
-            return WorkflowEventPage(events, events[-1].sequence if events else after)
+            return WorkflowEventPage(events, events[-1].sequence if events else after, schema_version)
 
     def claim_due(
         self, owner: str, *, worker_id: str, now: float, limit: int = 32, lease_seconds: float = 30,
@@ -398,12 +696,7 @@ class WorkflowRepository:
             meta = workflow_schema.inspect_schema(connection)
             if meta is None or meta["admission_mode"] == "frozen":
                 return ()
-            rows = connection.execute(
-                "SELECT workflow_id,workspace_id,coordinator_epoch FROM workflow_runs WHERE owner_id=? "
-                f"AND {workflow_schema.SCHEDULABLE} AND next_poll_at<=? "
-                "AND (lease_expires_at IS NULL OR lease_expires_at<=?) ORDER BY next_poll_at,workflow_id LIMIT ?",
-                (owner, now, now, limit),
-            ).fetchall()
+            rows = self._scheduler_candidates(connection, owner, now=now, limit=limit, due=True)
             claims: list[CoordinatorClaim] = []
             for row in rows:
                 epoch = _integer(row["coordinator_epoch"] + 1)
@@ -426,6 +719,7 @@ class WorkflowRepository:
         expires = _time(now + lease_seconds)
         with self.transaction() as connection:
             meta = workflow_schema.inspect_schema(connection)
+            self._preparation_scheduler_enabled(connection)
             if meta is None or meta["admission_mode"] == "frozen":
                 return ()
             claims: list[CoordinatorClaim] = []
@@ -436,11 +730,8 @@ class WorkflowRepository:
                 ).fetchone()
                 if owner is None:
                     break
-                row = connection.execute(
-                    "SELECT workflow_id,workspace_id,coordinator_epoch FROM workflow_runs WHERE owner_id=? "
-                    f"AND {workflow_schema.SCHEDULABLE} AND {workflow_schema.AVAILABLE_AT}<=? "
-                    f"ORDER BY {workflow_schema.AVAILABLE_AT},workflow_id LIMIT 1", (owner[0], now),
-                ).fetchone()
+                candidates = self._scheduler_candidates(connection, owner[0], now=now)
+                row = candidates[0] if candidates else None
                 if row is None:
                     self._refresh_owner_queue(connection, owner[0])
                     continue
@@ -455,15 +746,18 @@ class WorkflowRepository:
             return tuple(claims)
 
     @staticmethod
-    def _fenced(connection: sqlite3.Connection, claim: CoordinatorClaim, now: float, expected_revision: int) -> sqlite3.Row:
+    def _fenced(connection: sqlite3.Connection, claim: CoordinatorClaim, now: float, expected_revision: int,
+                *, workflow_schema_version: int = 1) -> sqlite3.Row:
         if type(claim) is not CoordinatorClaim:
             raise WorkflowRepositoryError("invalid_claim")
         _integer(expected_revision)
+        WorkflowRepository._require_preparation_version(connection, claim.owner_id, claim.workflow_id,
+                                                       workflow_schema_version)
         mode = connection.execute("SELECT admission_mode FROM workflow_schema_meta WHERE singleton=1").fetchone()
         if mode is None or mode[0] == "frozen":
             raise WorkflowRepositoryError("admission_frozen")
         row = connection.execute(
-            f"SELECT {_RUN_COLUMNS},definition_digest FROM workflow_runs WHERE owner_id=? AND workspace_id=? AND workflow_id=? "
+            f"SELECT {WorkflowRepository._run_columns(connection)} FROM workflow_runs WHERE owner_id=? AND workspace_id=? AND workflow_id=? "
             "AND lease_owner=? AND coordinator_epoch=? AND lease_expires_at>?",
             (claim.owner_id, claim.workspace_id, claim.workflow_id, claim.worker_id, claim.epoch, now),
         ).fetchone()
@@ -478,10 +772,46 @@ class WorkflowRepository:
         resolved: ResolvedContract, expected_revision: int, now: float,
         connection: sqlite3.Connection | None = None,
         input_target: str | None = None, inputs_pending: bool = False,
+        dag_candidate: DagPreparationCandidate | None = None,
+        code_materials: tuple[DagPreparedCodeMaterial, ...] = (),
+    ) -> WorkflowRecord:
+        return self._freeze_inputs_versioned(claim, step_key=step_key, generation=generation,
+            resolved=resolved, expected_revision=expected_revision, now=now, connection=connection,
+            input_target=input_target, inputs_pending=inputs_pending, dag_candidate=dag_candidate,
+            code_materials=code_materials)
+
+    def _freeze_inputs_versioned(
+        self, claim: CoordinatorClaim, *, step_key: str, generation: int,
+        resolved: ResolvedContract, expected_revision: int, now: float,
+        connection: sqlite3.Connection | None,
+        input_target: str | None, inputs_pending: bool,
+        dag_candidate: DagPreparationCandidate | None,
+        code_materials: tuple[DagPreparedCodeMaterial, ...],
     ) -> WorkflowRecord:
         _id(step_key)
         _integer(generation)
         now = _time(now)
+        if dag_candidate is not None:
+            from fleet_core.workflow.dag_resolver import _typed_equal
+
+            from .workflow_dag_preparation_repository import (
+                WorkflowDagPreparationRepository,
+            )
+
+            if type(dag_candidate) is not DagPreparationCandidate:
+                raise WorkflowRepositoryError('dag_preparation_facts_invalid')
+            try:
+                matches = ((step_key, generation, input_target) == (dag_candidate.consumer.step_key,
+                    dag_candidate.consumer.generation, dag_candidate.input_target)
+                    and _typed_equal(resolved, dag_candidate.resolution.resolved))
+            except AttributeError as exc:
+                raise WorkflowRepositoryError('dag_preparation_facts_invalid') from exc
+            if not matches:
+                raise WorkflowRepositoryError('dag_resolved_conflict')
+            with self._connection(connection) as conn:
+                return WorkflowDagPreparationRepository(self).freeze(conn, claim, candidate=dag_candidate,
+                    expected_revision=expected_revision, now=now, inputs_pending=inputs_pending,
+                    code_materials=code_materials)
         with self._connection(connection) as conn:
             workflow = self._fenced(conn, claim, now, expected_revision)
             self._creation_open(conn, workflow)
@@ -526,7 +856,8 @@ class WorkflowRepository:
             self._event(conn, claim.owner_id, claim.workflow_id,
                 "step.inputs_receiving" if inputs_pending else "step.ready",
                 {"step_key": step_key, "generation": generation, "resolved_digest": resolved.digest,
-                 **({"target_key": input_target} if inputs_pending else {})}, now)
+                 **({"target_key": input_target} if inputs_pending else {})}, now,
+                state_changes=((step_key, generation, step["state"]),))
             return _run(conn.execute(f"SELECT {_RUN_COLUMNS} FROM workflow_runs WHERE owner_id=? AND workflow_id=?", (claim.owner_id, claim.workflow_id)).fetchone())
 
     @staticmethod
@@ -576,8 +907,9 @@ class WorkflowRepository:
                 raise WorkflowRepositoryError("step_not_ready")
             if (step["kind"] == "external_agent") != (external_target is not None):
                 raise WorkflowRepositoryError("external_registration_required")
-            from .artifact_input_repository import node_input_receipts_ready
             from hub.domain.workflow_contract import parse_resolved
+
+            from .artifact_input_repository import node_input_receipts_ready
             if step["target_key"] is not None and step["target_key"] != target_key:
                 raise WorkflowRepositoryError("input_target_conflict")
             resolved = parse_resolved(bytes(step["resolved_snapshot"]))
@@ -627,7 +959,8 @@ class WorkflowRepository:
                  claim.owner_id, claim.workflow_id, step_key, generation),
             )
             conn.execute("UPDATE workflow_runs SET execution_state='running',revision=revision+1,updated_at=? WHERE owner_id=? AND workflow_id=?", (now, claim.owner_id, claim.workflow_id))
-            self._event(conn, claim.owner_id, claim.workflow_id, "step.admitted", {"step_key": step_key, "generation": generation, "dispatch_token": token}, now)
+            self._event(conn, claim.owner_id, claim.workflow_id, "step.admitted", {"step_key": step_key, "generation": generation, "dispatch_token": token}, now,
+                        state_changes=((step_key, generation, step["state"]),))
             return DispatchIntent(token, step["resolved_digest"], target_key, bytes(step["resolved_snapshot"]))
 
     def release_claim(self, claim: CoordinatorClaim, *, now: float, next_poll_at: float) -> bool:
@@ -646,6 +979,8 @@ class WorkflowRepository:
             released = []
             owners = set()
             for claim in claims:
+                version = self._schema_version(connection, claim.owner_id, claim.workflow_id)
+                self._require_preparation_version(connection, claim.owner_id, claim.workflow_id, version)
                 changed = connection.execute(
                     "UPDATE workflow_runs SET lease_owner=NULL,lease_expires_at=NULL,next_poll_at=? WHERE owner_id=? AND workspace_id=? AND workflow_id=? "
                     "AND lease_owner=? AND coordinator_epoch=? AND lease_expires_at>?",
@@ -663,6 +998,7 @@ class WorkflowRepository:
         connection: sqlite3.Connection, owner: str, workflow_id: str, step_key: str, generation: int,
         *, recovered: bool = False,
     ) -> DispatchRecord:
+        WorkflowRepository._require_v1(connection, owner, workflow_id)
         row = connection.execute(
             "SELECT d.*,s.resolved_snapshot,s.resolved_digest,s.state AS step_state,r.revision "
             "FROM workflow_dispatches d JOIN workflow_steps s USING(owner_id,workspace_id,workflow_id,step_key,generation) "
@@ -695,13 +1031,96 @@ class WorkflowRepository:
         _id(step_key)
         _integer(generation)
         with self.transaction(write=False) as connection:
+            self._require_v1(connection, owner, workflow_id)
             return self._dispatch_record(connection, owner, workflow_id, step_key, generation)
 
     @staticmethod
-    def _creation_open(connection: sqlite3.Connection, workflow: sqlite3.Row) -> None:
+    def _creation_open(connection: sqlite3.Connection, workflow: sqlite3.Row,
+                       *, workflow_schema_version: int = 1) -> None:
+        WorkflowRepository._require_preparation_version(connection, workflow['owner_id'], workflow['workflow_id'],
+                                                       workflow_schema_version)
         mode = connection.execute("SELECT admission_mode FROM workflow_schema_meta WHERE singleton=1").fetchone()
         if mode is None or mode[0] != "open" or workflow["cancel_requested"] or workflow["pause_requested"]:
             raise WorkflowRepositoryError("admission_closed")
+
+    @staticmethod
+    def _require_preparation_version(connection: sqlite3.Connection, owner: str, workflow: str, version: int) -> None:
+        if type(version) is not int or version not in (1, 2):
+            raise WorkflowRepositoryError('workflow_schema_unsupported')
+        if version == 1:
+            WorkflowRepository._require_v1(connection, owner, workflow)
+            return
+        metadata = workflow_schema.inspect_schema(connection)
+        if metadata is None or metadata['minimum_reader_version'] not in (20, 21, 22, 23, 24):
+            raise WorkflowRepositoryError('workflow_preparation_required')
+        if WorkflowRepository._schema_version(connection, owner, workflow) != 2:
+            raise WorkflowRepositoryError('workflow_schema_unsupported')
+
+    def mark_dag_inputs_ready(self, claim: CoordinatorClaim, *, step_key: str, generation: int,
+                              expected_revision: int, now: float,
+                              code_materials: tuple[DagPreparedCodeMaterial, ...] = ()) -> DagPreparationResult:
+        from .workflow_dag_preparation_repository import (
+            WorkflowDagPreparationRepository,
+        )
+        return WorkflowDagPreparationRepository(self).mark_ready(claim, step_key=step_key,
+            generation=generation, expected_revision=expected_revision, now=now,
+            code_materials=code_materials)
+
+    def precheck_dag_budget(self, claim: CoordinatorClaim, *, step_key: str, generation: int,
+                            expected_revision: int, now: float):
+        """Observe one prepared DAG budget under the original writer fence.
+
+        This deliberately returns only the pure budget decision.  The method
+        never inserts a reservation, dispatch, command, lease or settlement.
+        """
+        if self.dag_budget_precheck_enabled is not True:
+            raise WorkflowRepositoryError('dag_budget_precheck_disabled')
+        _id(step_key)
+        _integer(generation)
+        now = _time(now)
+        from .workflow_dag_budget import WorkflowDagBudgetReader
+        from .workflow_dag_execution_reader import WorkflowDagExecutionReader
+
+        with self.transaction() as connection:
+            workflow = self._fenced(connection, claim, now, expected_revision, workflow_schema_version=2)
+            self._creation_open(connection, workflow, workflow_schema_version=2)
+            facts = WorkflowDagExecutionReader(self).read(claim.owner_id, claim.workflow_id, connection=connection)
+            current = next((item for item in facts.steps if item.step_key == step_key), None)
+            if current is None or current.generation != generation:
+                raise WorkflowRepositoryError('dag_generation_conflict')
+            if (current.state != 'ready' or current.resolved_snapshot is None
+                    or current.dispatch_stage is not None):
+                raise WorkflowRepositoryError('dag_budget_precheck_not_ready')
+            projection = project_dag_workflow(
+                facts.definition,
+                WorkflowSnapshot(facts.workflow, facts.steps, facts.admission_mode),
+            )
+            if step_key not in projection.ready_steps:
+                raise WorkflowRepositoryError('dag_budget_precheck_not_ready')
+            declared = next((item for item in facts.definition.steps if item.step_key == step_key), None)
+            if declared is None:
+                raise WorkflowRepositoryError('dag_budget_candidate_invalid')
+            return WorkflowDagBudgetReader(self).precheck(
+                claim.owner_id, claim.workflow_id, step_key=step_key, generation=generation,
+                reserve_tokens=declared.contract.budget.max_tokens,
+                reserve_requests=declared.contract.budget.max_model_requests,
+                connection=connection)
+
+    def defer_dag_preparation(self, claim: CoordinatorClaim, *, step_key: str, generation: int,
+                              expected_revision: int, reason_code: str, now: float) -> WorkflowRecord:
+        from .workflow_dag_preparation_repository import (
+            WorkflowDagPreparationRepository,
+        )
+        return WorkflowDagPreparationRepository(self).defer(claim, step_key=step_key,
+            generation=generation, expected_revision=expected_revision, reason_code=reason_code, now=now)
+
+    def expire_dag_preparation_wait(self, claim: CoordinatorClaim, *, step_key: str, generation: int,
+                                    expected_revision: int, now: float) -> bool:
+        from .workflow_dag_preparation_repository import (
+            WorkflowDagPreparationRepository,
+        )
+        return WorkflowDagPreparationRepository(self).expire_waiting(claim, step_key=step_key,
+            generation=generation, expected_revision=expected_revision, now=now)
 
     @staticmethod
     def _current_dispatch(connection: sqlite3.Connection, claim: CoordinatorClaim, record: DispatchRecord) -> None:
@@ -817,7 +1236,7 @@ class WorkflowRepository:
             self._event(connection, claim.owner_id, claim.workflow_id, "step.bound", {
                 "step_key": record.step_key, "generation": record.generation,
                 "binding_kind": binding.kind, "binding_id": binding.execution_id,
-            }, now)
+            }, now, state_changes=((record.step_key, record.generation, current.step_state),))
             return self._dispatch_record(connection, claim.owner_id, claim.workflow_id, record.step_key, record.generation)
 
     def fail_dispatch(
@@ -836,6 +1255,47 @@ class WorkflowRepository:
                 raise WorkflowRepositoryError("reconciliation_required")
             if current.step_state in TERMINAL_STATES:
                 raise WorkflowRepositoryError("terminal_workflow")
+            if not uncertain:
+                # A negative executor response is not sufficient on its own:
+                # the original token may already have created a Run or begun
+                # an external command. Only a first, unbound dispatch with no
+                # durable execution footprint can release its reservation.
+                reservation = connection.execute(
+                    "SELECT b.child_request_id,c.state,c.release_evidence_digest,"
+                    "b.settlement,b.charged_tokens,b.charged_requests,c.target_key "
+                    "FROM workflow_budget_reservations b JOIN capability_reservations c "
+                    "USING(owner_id,workspace_id,workflow_id,step_key,generation) "
+                    "WHERE b.owner_id=? AND b.workspace_id=? AND b.workflow_id=? AND b.step_key=? AND b.generation=?",
+                    (claim.owner_id, claim.workspace_id, claim.workflow_id, record.step_key, record.generation),
+                ).fetchone()
+                run_id = "wf-run-" + record.token
+                run = connection.execute("SELECT 1 FROM runs WHERE owner_id=? AND run_id=?", (claim.owner_id, run_id)).fetchone()
+                tables = {row[0] for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('platform_commands','workflow_external_bindings')")}
+                command = None
+                remote_command = None
+                if "platform_commands" in tables:
+                    command = connection.execute(
+                        "SELECT 1 FROM platform_commands WHERE owner_id=? AND run_id=? LIMIT 1",
+                        (claim.owner_id, run_id),
+                    ).fetchone()
+                    remote_command = connection.execute(
+                        "SELECT 1 FROM platform_commands WHERE command_id=? LIMIT 1", ("workflow-test-" + record.token,),
+                    ).fetchone()
+                external = None
+                if "workflow_external_bindings" in tables:
+                    external = connection.execute(
+                        "SELECT 1 FROM workflow_external_bindings WHERE token=? AND (send_started_at IS NOT NULL OR task_snapshot IS NOT NULL) LIMIT 1",
+                        (record.token,),
+                    ).fetchone()
+                never_started = (not record.recovered and current.binding is None and current.stage == "sending"
+                    and current.step_state == "dispatching" and reservation is not None
+                    and reservation[0] is None and reservation[1] == "held" and reservation[2] is None
+                    and tuple(reservation[3:6]) == ("reserved", None, None) and reservation[6] == record.target_key
+                    and run is None and command is None and remote_command is None and external is None)
+                if not never_started:
+                    uncertain = True
+                    state = "unknown"
             observation = canonical_json({"state": state, "reason_code": reason_code, "not_started": not uncertain})
             connection.execute(
                 "UPDATE workflow_dispatches SET stage=CASE WHEN ? THEN 'unknown' ELSE stage END,observation_snapshot=?,updated_at=? WHERE token=?",
@@ -848,7 +1308,14 @@ class WorkflowRepository:
             connection.execute("UPDATE workflow_runs SET execution_state=?,reason_code=?,revision=revision+1,updated_at=? WHERE owner_id=? AND workflow_id=?",
                                (state, reason_code, now, claim.owner_id, claim.workflow_id))
             self._event(connection, claim.owner_id, claim.workflow_id, "step.dispatch_unknown" if uncertain else "step.dispatch_rejected",
-                        {"step_key": record.step_key, "generation": record.generation, "reason_code": reason_code}, now)
+                        {"step_key": record.step_key, "generation": record.generation, "reason_code": reason_code}, now,
+                        state_changes=((record.step_key, record.generation, current.step_state),))
+            if not uncertain:
+                from .workflow_control_repository import WorkflowControlRepository
+
+                WorkflowControlRepository._release_not_started(
+                    connection, claim.owner_id, claim.workflow_id, record.step_key, record.generation, now,
+                )
             self._refresh_owner_queue(connection, claim.owner_id)
 
     @staticmethod
@@ -856,6 +1323,11 @@ class WorkflowRepository:
         if not workflow_ids:
             return ()
         _integer(len(workflow_ids), maximum=32)
+        for workflow in workflow_ids:
+            row = connection.execute("SELECT owner_id FROM workflow_runs WHERE workflow_id=?", (workflow,)).fetchone()
+            if row is None:
+                raise WorkflowRepositoryError("workflow_not_found")
+            WorkflowRepository._require_v1(connection, row[0], workflow)
         placeholders = ",".join("?" for _ in workflow_ids)
         runs = connection.execute(
             f"SELECT {_RUN_COLUMNS} FROM workflow_runs WHERE workflow_id IN ({placeholders}) LIMIT 32", workflow_ids,
@@ -930,6 +1402,46 @@ class WorkflowRepository:
                 return self._snapshots(connection, tuple(by_id))
             except WorkflowValidationError as exc:
                 raise WorkflowRepositoryError("invalid_workflow_snapshot") from exc
+
+    def coordinator_snapshots(self, claims: tuple[CoordinatorClaim, ...], *,
+                              now: float) -> tuple[WorkflowSnapshot | DagExecutionFacts, ...]:
+        """Route complete versioned facts on the original leased read snapshot."""
+        if type(claims) is not tuple or len(claims) > 32 or any(type(item) is not CoordinatorClaim for item in claims):
+            raise WorkflowRepositoryError('invalid_claim')
+        now = _time(now)
+        if not claims:
+            return ()
+        by_id = {claim.workflow_id: claim for claim in claims}
+        if len(by_id) != len(claims):
+            raise WorkflowRepositoryError('invalid_claim')
+        with self.transaction(write=False) as connection:
+            dag_enabled = self._preparation_scheduler_enabled(connection)
+            workflow_schema.inspect_schema(connection)
+            placeholders = ','.join('?' for _ in claims)
+            rows = connection.execute('SELECT owner_id,workspace_id,workflow_id,lease_owner,coordinator_epoch,'
+                'lease_expires_at,' + ('workflow_definition_version' if self._v1_predicate(connection) else
+                                      '1 AS workflow_definition_version') +
+                f' FROM workflow_runs WHERE workflow_id IN ({placeholders}) LIMIT 32', tuple(by_id)).fetchall()
+            if len(rows) != len(claims):
+                raise WorkflowRepositoryError('lease_mismatch')
+            for row in rows:
+                claim = by_id[row['workflow_id']]
+                if (row['owner_id'], row['workspace_id'], row['lease_owner'], row['coordinator_epoch']) != (
+                        claim.owner_id, claim.workspace_id, claim.worker_id, claim.epoch
+                    ) or row['lease_expires_at'] is None or row['lease_expires_at'] <= now:
+                    raise WorkflowRepositoryError('lease_mismatch')
+                if row['workflow_definition_version'] == 2 and not dag_enabled:
+                    raise WorkflowRepositoryError('dag_preparation_disabled')
+            linear_ids = tuple(row['workflow_id'] for row in rows if row['workflow_definition_version'] == 1)
+            values = {item.workflow.workflow_id: item for item in self._snapshots(connection, linear_ids)}
+            from .workflow_dag_execution_reader import WorkflowDagExecutionReader
+            reader = WorkflowDagExecutionReader(self)
+            for row in rows:
+                if row['workflow_definition_version'] == 2:
+                    values[row['workflow_id']] = reader.read(row['owner_id'], row['workflow_id'], connection=connection)
+            if set(values) != set(by_id):
+                raise WorkflowRepositoryError('workflow_schema_unsupported')
+            return tuple(values[claim.workflow_id] for claim in claims)
 
     def _project(self, connection: sqlite3.Connection, claim: CoordinatorClaim, now: float, *, touch: bool = False) -> WorkflowRecord:
         snapshot = self._snapshots(connection, (claim.workflow_id,))[0]
@@ -1055,7 +1567,8 @@ class WorkflowRepository:
                     (observation.state, observation.reason_code, claim.epoch, now, claim.owner_id, claim.workflow_id, record.step_key, record.generation),
                 )
                 self._event(connection, claim.owner_id, claim.workflow_id, "step.observed",
-                            {"step_key": record.step_key, "generation": record.generation, **payload}, now)
+                            {"step_key": record.step_key, "generation": record.generation, **payload}, now,
+                            state_changes=((record.step_key, record.generation, current.step_state),))
             if observation.state in TERMINAL_STATES:
                 connection.execute(
                     "UPDATE workflow_budget_reservations SET settlement='unknown',updated_at=? WHERE owner_id=? AND workflow_id=? "
@@ -1163,7 +1676,8 @@ class WorkflowRepository:
             )
             connection.execute("UPDATE workflow_runs SET revision=revision+1,updated_at=? WHERE owner_id=? AND workflow_id=?",
                                (now, claim.owner_id, claim.workflow_id))
-            self._event(connection, claim.owner_id, claim.workflow_id, "step.stop_requested", {"step_key": step_key, "generation": generation, "reason_code": reason}, now)
+            self._event(connection, claim.owner_id, claim.workflow_id, "step.stop_requested", {"step_key": step_key, "generation": generation, "reason_code": reason}, now,
+                        state_changes=((step_key, generation, step["state"]),))
             return WorkflowStopRequest(step_key, generation, reason, now, deadline)
 
     def apply_stop_observation(
@@ -1194,7 +1708,8 @@ class WorkflowRepository:
                 "UPDATE workflow_budget_reservations SET settlement='unknown',updated_at=? WHERE owner_id=? AND workflow_id=? AND step_key=? AND generation=? AND settlement='reserved'",
                 (now, claim.owner_id, claim.workflow_id, record.step_key, record.generation),
             )
-            self._event(connection, claim.owner_id, claim.workflow_id, "step.stop_unconfirmed", {"step_key": record.step_key, "generation": record.generation}, now)
+            self._event(connection, claim.owner_id, claim.workflow_id, "step.stop_unconfirmed", {"step_key": record.step_key, "generation": record.generation}, now,
+                        state_changes=((record.step_key, record.generation, record.step_state),))
             return self._project(connection, claim, now, touch=True)
 
     def expire_waiting(self, claim: CoordinatorClaim, *, expected_revision: int, now: float) -> bool:
@@ -1217,12 +1732,14 @@ class WorkflowRepository:
 
             WorkflowControlRepository._release_not_started(connection, claim.owner_id, claim.workflow_id, step["step_key"], step["generation"], now)
             self._event(connection, claim.owner_id, claim.workflow_id, "step.wait_expired",
-                        {"step_key": step["step_key"], "generation": step["generation"]}, now)
+                        {"step_key": step["step_key"], "generation": step["generation"]}, now,
+                        state_changes=((step["step_key"], step["generation"], step["state"]),))
             self._project(connection, claim, now, touch=True)
             return True
 
     @staticmethod
     def _start_wait(connection: sqlite3.Connection, owner: str, workflow: str, now: float) -> None:
+        WorkflowRepository._require_v1(connection, owner, workflow)
         step = connection.execute(
             "SELECT step_key,generation,contract_snapshot FROM workflow_steps WHERE owner_id=? AND workflow_id=? AND is_current=1 "
             "AND state NOT IN ('succeeded','failed','unknown','cancelled') ORDER BY position LIMIT 1", (owner, workflow),
@@ -1252,7 +1769,7 @@ class WorkflowRepository:
             if step_key is not None:
                 _id(step_key)
                 step = connection.execute(
-                    "SELECT state,reason_code FROM workflow_steps WHERE owner_id=? AND workflow_id=? AND step_key=? AND is_current=1",
+                    "SELECT state,reason_code,generation FROM workflow_steps WHERE owner_id=? AND workflow_id=? AND step_key=? AND is_current=1",
                     (claim.owner_id, claim.workflow_id, step_key),
                 ).fetchone()
                 allowed = ("pending", "ready", "waiting_node") if state == "waiting_node" else ("ready", "waiting_node")
@@ -1268,6 +1785,7 @@ class WorkflowRepository:
                     "UPDATE workflow_runs SET execution_state=?,reason_code=?,revision=revision+1,updated_at=? WHERE owner_id=? AND workflow_id=?",
                     (state, reason_code, now, claim.owner_id, claim.workflow_id),
                 )
-                self._event(connection, claim.owner_id, claim.workflow_id, "workflow.deferred", {"reason_code": reason_code, "step_key": step_key}, now)
+                self._event(connection, claim.owner_id, claim.workflow_id, "workflow.deferred", {"reason_code": reason_code, "step_key": step_key}, now,
+                            state_changes=((step_key, step["generation"], step["state"]),) if step_key is not None else ())
             return _run(connection.execute(f"SELECT {_RUN_COLUMNS} FROM workflow_runs WHERE owner_id=? AND workflow_id=?",
                                            (claim.owner_id, claim.workflow_id)).fetchone())

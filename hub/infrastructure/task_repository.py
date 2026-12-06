@@ -32,6 +32,7 @@ from hub.domain.handoff import HandoffConflict
 LEASE_TTL_S = 300
 TASK_TTL_S = 24 * 3600
 SQLITE_CONNECT_TIMEOUT_S = 10.0
+DELEGATION_LEASE_SCAN_LIMIT = 32
 
 _log = logging.getLogger(__name__)
 
@@ -43,6 +44,57 @@ def _sql_in(states) -> str:
 
 _TASK_STATES_SQL = _sql_in(TASK_STATES)
 _LEASE_HOLDING_STATES_SQL = _sql_in(LEASE_HOLDING_STATES)
+
+
+def _lease_scan_cursor_key(machine: str) -> str:
+    """Return a per-machine scheduler hint key outside G's strict version namespace."""
+    digest = hashlib.sha256(machine.encode("utf-8")).hexdigest()
+    return "task_lease_scan_v1:" + digest
+
+
+def _read_lease_scan_cursor(connection, machine: str) -> tuple[str, str] | None:
+    """Read a bounded scheduler hint; malformed hints reset to a fresh scan."""
+    row = connection.execute("SELECT value FROM task_repository_meta WHERE key=?",
+        (_lease_scan_cursor_key(machine),)).fetchone()
+    if row is None or type(row[0]) is not str or len(row[0]) > 4096:
+        return None
+    try:
+        value = json.loads(row[0])
+        if (type(value) is not list or len(value) != 2 or any(type(part) is not str for part in value)
+                or not value[0] or not value[1] or len(value[0]) > 64 or len(value[1]) > 256):
+            return None
+        return value[0], value[1]
+    except (TypeError, ValueError, RecursionError):
+        return None
+
+
+def _write_lease_scan_cursor(connection, machine: str, cursor: tuple[str, str]) -> None:
+    """Persist a scheduler hint inside the same Task writer transaction."""
+    connection.execute("INSERT INTO task_repository_meta(key,value) VALUES(?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (_lease_scan_cursor_key(machine), json.dumps(list(cursor), separators=(",", ":"))))
+
+
+def _delegation_lease_candidates(connection, query: str, params: tuple, machine: str):
+    """Yield at most 32 ordered candidates, wrapping once without duplicates.
+
+    The hint affects only where this poll starts. Every yielded Task still
+    needs the original dispatch authority check inside this writer transaction.
+    """
+    cursor = _read_lease_scan_cursor(connection, machine)
+    after, after_params = "", ()
+    if cursor is not None:
+        after, after_params = " AND (t.created_at,t.task_id)>(?,?)", cursor
+    order = " ORDER BY t.created_at,t.task_id LIMIT ?"
+    candidates = connection.execute(query + after + order,
+        (*params, *after_params, DELEGATION_LEASE_SCAN_LIMIT)).fetchall()
+    yield from candidates
+    remaining = DELEGATION_LEASE_SCAN_LIMIT - len(candidates)
+    if cursor is not None and remaining:
+        # <= the poll's starting cursor partitions the queue from the first
+        # query. Even a stale/forged hint cannot revisit a row in this poll.
+        yield from connection.execute(query + " AND (t.created_at,t.task_id)<=(?,?)" + order,
+            (*params, *cursor, remaining)).fetchall()
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -162,6 +214,21 @@ class SqliteTaskRepository:
         # helper retries only the idempotent setup until the deadline.
         return sqlite_connect(self.db_path, timeout=SQLITE_CONNECT_TIMEOUT_S)
 
+    def _connect_readonly(self) -> sqlite3.Connection:
+        """Open a metadata-only snapshot without WAL negotiation."""
+        path = self.db_path
+        if path.is_symlink() or not path.is_file():
+            raise sqlite3.OperationalError("task store unavailable")
+        connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True,
+                                     isolation_level=None, timeout=1)
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA query_only=ON")
+            return connection
+        except BaseException:
+            connection.close()
+            raise
+
 
     def init(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -169,6 +236,9 @@ class SqliteTaskRepository:
             try:
                 with contextlib.closing(self._connect()) as conn:
                     ok = conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+                    if ok:
+                        self._validate_profile_schema(conn)
+                        self._validate_delegation_schema(conn)
             except sqlite3.DatabaseError as exc:
                 code = getattr(exc, "sqlite_errorcode", None)
                 # SQLite primary codes CORRUPT=11 and NOTADB=26 are stable;
@@ -187,12 +257,50 @@ class SqliteTaskRepository:
             # table replacement is checked before committing and it then closes.
             conn.execute("PRAGMA foreign_keys=OFF")
             with conn:
-                # executescript commits any preceding transaction, so BEGIN
-                # belongs in the script, before the first schema change.
-                conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
+                # Serialize startup before *any* base DDL. The fast preflight
+                # above keeps ordinary starts cheap, while this second check
+                # closes the race where another writer changes an installed
+                # profile schema after preflight but before initialization.
+                conn.execute("BEGIN IMMEDIATE")
+                self._validate_profile_schema(conn)
+                self._validate_delegation_schema(conn)
+                # executescript() implicitly commits an open transaction.
+                # SCHEMA is fixed trusted SQL, so execute its statements one
+                # by one to keep every base change inside BEGIN IMMEDIATE.
+                for statement in SCHEMA.split(";"):
+                    statement = statement.strip()
+                    if statement:
+                        conn.execute(statement)
                 self._migrate_schema(conn)
         finally:
             conn.close()
+
+    @staticmethod
+    def _validate_delegation_schema(conn) -> bool:
+        """Installed G state remains strict even when delegation admission is off."""
+        from hub.infrastructure.agent_delegation_schema import inspect_delegation_schema
+        return inspect_delegation_schema(conn, allow_missing=True)
+
+    @staticmethod
+    def _validate_profile_schema(conn) -> None:
+        """Honor installed profile readers even when profile admission is off.
+
+        Run before base DDL: a partial/future optional schema is not corruption
+        and must never be repaired, quarantined, or replaced by task startup.
+        New and unmigrated task databases install no profile state here.
+        """
+        objects = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name GLOB 'agent_profile*' "
+            "OR name GLOB 'task_profile*' OR tbl_name IN "
+            "('agent_profiles','agent_profile_mutations','task_profile_snapshots') LIMIT 1",
+        ).fetchone()
+        metadata = None
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_repository_meta'").fetchone():
+            metadata = conn.execute("SELECT 1 FROM task_repository_meta WHERE key GLOB 'agent_profile_*' "
+                                    "OR key='task_profile_snapshot_schema' LIMIT 1").fetchone()
+        if objects is not None or metadata is not None:
+            from hub.infrastructure.agent_profile_repository import AgentProfileRepository
+            AgentProfileRepository._require_schema(conn)
 
     def _quarantine_corrupt_database(self) -> None:
         """Move the corrupt db and its -wal/-shm sidecars aside together.
@@ -394,61 +502,105 @@ class SqliteTaskRepository:
             return self._find_task_submission(
                 conn, request, handoff=handoff, legacy_origin=legacy_origin)
 
+    def _task_transaction_connection(self, connection):
+        """Require the caller's open transaction on this repository's main DB.
+
+        An ATTACH of fleet.db to some other main database is not participation.
+        Reject handles before any savepoint/write; the caller retains ownership.
+        """
+        valid = isinstance(connection, sqlite3.Connection)
+        if valid:
+            try:
+                main = next((row[2] for row in connection.execute("PRAGMA database_list") if row[1] == "main"), "")
+                valid = bool(main) and connection.in_transaction and (
+                    Path(main).resolve(strict=False) == self.db_path.resolve(strict=False))
+                valid = valid and connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+                valid = valid and connection.row_factory is sqlite3.Row
+            except (sqlite3.Error, OSError, ValueError, TypeError):
+                valid = False
+        if not valid:
+            raise sqlite3.ProgrammingError("task transaction requires an open same-database connection")
+        return connection
+
     def create_task(self, *, machine, agent_type, project, instruction, requested_by,
                     client_token=None, ttl_s=TASK_TTL_S, now=None, confirm=False,
-                    handoff=None, legacy_origin=None, provider_account_id=None):
-        """创建任务；相同 token 和完整请求幂等返回已有任务，否则拒绝。
+                    handoff=None, legacy_origin=None, provider_account_id=None, connection=None):
+        """Create or replay a task; optionally participate in a caller transaction.
 
-        超长 instruction 服务端截断至 2000 字符后再 INSERT（不依赖 SQLite CHECK
-        抛错），符合全局约束「超限服务端截断」。
+        The existing self-owned path keeps its BEGIN IMMEDIATE/commit behavior.
+        A supplied connection must already hold this exact main task database;
+        a savepoint isolates insertion failure, without committing or closing it.
+        Instruction truncation and all token/origin/account rules remain shared.
         """
         provider_account_id = validate_provider_account_binding(agent_type, provider_account_id)
         instruction = instruction[:2000]
         now = time.time() if now is None else now
-        task_id = "t-" + uuid.uuid4().hex[:12]
+        values = dict(machine=machine, agent_type=agent_type, project=project,
+                      instruction=instruction, requested_by=requested_by,
+                      client_token=client_token, ttl_s=ttl_s, now=now, confirm=confirm,
+                      handoff=handoff, legacy_origin=legacy_origin,
+                      provider_account_id=provider_account_id)
+        if connection is not None:
+            conn = self._task_transaction_connection(connection)
+            savepoint = "task_create_" + uuid.uuid4().hex
+            conn.execute("SAVEPOINT " + savepoint)
+            try:
+                result = self._create_task(conn, **values)
+                conn.execute("RELEASE " + savepoint)
+                return result
+            except BaseException:
+                conn.execute("ROLLBACK TO " + savepoint)
+                conn.execute("RELEASE " + savepoint)
+                raise
         conn = self._connect()
         try:
             with _tx(conn):
-                existing = self._find_task_submission(conn, {
-                    "machine": machine, "agent_type": agent_type, "project": project,
-                    "instruction": instruction, "requested_by": requested_by,
-                    "client_token": client_token, "confirm": confirm,
-                    "provider_account_id": provider_account_id,
-                }, handoff=handoff, legacy_origin=legacy_origin)
-                if existing is not None:
-                    return existing, False
-                attempt_id = uuid.uuid4().hex
-                conn.execute(
-                    "INSERT INTO tasks (task_id, client_token, machine, agent_type, project,"
-                    " instruction, requested_by, state, attempt_id, created_at, expires_at,provider_account_id)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (task_id, client_token, machine, agent_type, project, instruction,
-                     requested_by, "queued", attempt_id, _iso(now), _iso(now + ttl_s),provider_account_id))
-                if handoff is not None:
-                    conn.execute(
-                        "INSERT INTO handoff_receipts (client_token, request_digest, source_session_id,"
-                        " handoff_id, task_id, attempt_id) VALUES (?,?,?,?,?,?)",
-                        (client_token, handoff["request_digest"], handoff["source_session_id"],
-                         "h-" + uuid.uuid4().hex, task_id, attempt_id))
-                if legacy_origin is not None:
-                    if set(legacy_origin) != {"owner_id", "run_id", "repository_id"} or requested_by != legacy_origin["owner_id"]:
-                        raise DomainError("invalid_legacy_origin", "invalid_legacy_origin")
-                    conn.execute("INSERT INTO legacy_task_origins VALUES(?,?,?,?)",
-                                 (task_id, legacy_origin["owner_id"], legacy_origin["run_id"], legacy_origin["repository_id"]))
-                if confirm:
-                    conn.execute(
-                        "INSERT INTO task_gates (task_id, kind, state, requested_by,"
-                        " created_at) VALUES (?,?,?,?,?)",
-                        (task_id, "confirm_before_dispatch", "pending", requested_by,
-                         _iso(now)))
-                _audit(conn, requested_by, "create_task", task_id,
-                       {"machine": machine, "agent_type": agent_type, "project": project,
-                        "instruction_len": len(instruction),
-                        "confirm": bool(confirm)}, now)
-                row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
-            return dict(row), True
+                return self._create_task(conn, **values)
         finally:
             conn.close()
+
+    def _create_task(self, conn, *, machine, agent_type, project, instruction, requested_by,
+                     client_token, ttl_s, now, confirm, handoff, legacy_origin, provider_account_id):
+        """Insertion body shared by owned and caller-owned transaction paths."""
+        task_id = "t-" + uuid.uuid4().hex[:12]
+        existing = self._find_task_submission(conn, {
+            "machine": machine, "agent_type": agent_type, "project": project,
+            "instruction": instruction, "requested_by": requested_by,
+            "client_token": client_token, "confirm": confirm,
+            "provider_account_id": provider_account_id,
+        }, handoff=handoff, legacy_origin=legacy_origin)
+        if existing is not None:
+            return existing, False
+        attempt_id = uuid.uuid4().hex
+        conn.execute(
+            "INSERT INTO tasks (task_id, client_token, machine, agent_type, project,"
+            " instruction, requested_by, state, attempt_id, created_at, expires_at,provider_account_id)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (task_id, client_token, machine, agent_type, project, instruction,
+             requested_by, "queued", attempt_id, _iso(now), _iso(now + ttl_s),provider_account_id))
+        if handoff is not None:
+            conn.execute(
+                "INSERT INTO handoff_receipts (client_token, request_digest, source_session_id,"
+                " handoff_id, task_id, attempt_id) VALUES (?,?,?,?,?,?)",
+                (client_token, handoff["request_digest"], handoff["source_session_id"],
+                 "h-" + uuid.uuid4().hex, task_id, attempt_id))
+        if legacy_origin is not None:
+            if set(legacy_origin) != {"owner_id", "run_id", "repository_id"} or requested_by != legacy_origin["owner_id"]:
+                raise DomainError("invalid_legacy_origin", "invalid_legacy_origin")
+            conn.execute("INSERT INTO legacy_task_origins VALUES(?,?,?,?)",
+                         (task_id, legacy_origin["owner_id"], legacy_origin["run_id"], legacy_origin["repository_id"]))
+        if confirm:
+            conn.execute(
+                "INSERT INTO task_gates (task_id, kind, state, requested_by,"
+                " created_at) VALUES (?,?,?,?,?)",
+                (task_id, "confirm_before_dispatch", "pending", requested_by,
+                 _iso(now)))
+        _audit(conn, requested_by, "create_task", task_id,
+               {"machine": machine, "agent_type": agent_type, "project": project,
+                "instruction_len": len(instruction),
+                "confirm": bool(confirm)}, now)
+        row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        return dict(row), True
 
     def _decode_result(self, row):
         if not row:
@@ -491,6 +643,56 @@ class SqliteTaskRepository:
             return {**dict(row), "result": self._decode_result(result)} if row else None
         finally:
             conn.close()
+
+    def _task_metadata_connection(self, connection):
+        """Validate an existing Task snapshot without setup or ownership changes."""
+        valid = isinstance(connection, sqlite3.Connection)
+        if valid:
+            try:
+                # Exercise the reader's named-column contract on the actual
+                # ownership metadata, including audit-decorated Row factories.
+                main = next((row['file'] for row in connection.execute('PRAGMA database_list')
+                             if row['name'] == 'main'), '')
+                valid = (not self.db_path.is_symlink() and self.db_path.is_file()
+                    and connection.in_transaction and connection.row_factory is not None
+                    and bool(main) and Path(main).resolve() == self.db_path.resolve())
+            except (sqlite3.Error, OSError, LookupError, ValueError, TypeError):
+                valid = False
+        if not valid:
+            raise sqlite3.ProgrammingError('task metadata requires an open same-database connection')
+        return connection
+
+    def get_session_account_binding(self, attempt_id: str, machine_id: str, *,
+                                    connection=None) -> dict | None:
+        """Read immutable admission metadata on one Task snapshot, never bodies.
+
+        A caller holding a Task fence supplies that exact handle. This branch
+        performs only indexed metadata reads and retains the caller's existing
+        transaction; it neither negotiates WAL nor opens/initializes a store.
+        """
+        if connection is None:
+            with contextlib.closing(self._connect_readonly()) as conn:
+                conn.execute('BEGIN')
+                return self.get_session_account_binding(attempt_id, machine_id, connection=conn)
+        conn = self._task_metadata_connection(connection)
+        # Retried tasks retain attempts in leases/results. Explicit main names
+        # prevent an attached/TEMP table from replacing the original authority.
+        try:
+            bindings = conn.execute(
+                'SELECT task_id FROM main.tasks INDEXED BY idx_tasks_attempt WHERE attempt_id=? '
+                'UNION ALL SELECT task_id FROM main.leases WHERE attempt_id=? '
+                'UNION ALL SELECT task_id FROM main.results WHERE attempt_id=? LIMIT 4',
+                (attempt_id, attempt_id, attempt_id)).fetchall()
+            identifiers = {row['task_id'] for row in bindings}
+            if len(identifiers) != 1:
+                return None
+            row = conn.execute(
+                'SELECT machine,agent_type,attempt_id,requested_by,provider_account_id,task_id '
+                'FROM main.tasks WHERE task_id=? AND machine=?',
+                (next(iter(identifiers)), machine_id)).fetchone()
+            return dict(row) if row is not None else None
+        except (LookupError, TypeError, ValueError):
+            raise sqlite3.ProgrammingError('task metadata requires named-column rows') from None
 
     def get_session_search_metadata(self, attempt_id: str, machine_id: str) -> dict | None:
         """Resolve an existing session attempt without exposing task content."""
@@ -542,7 +744,7 @@ class SqliteTaskRepository:
             conn.close()
 
     def lease_task(self, *, machine, runner_id, lease_ttl_s=LEASE_TTL_S, now=None,
-                   provider_account_bindings=(), execution=None):
+                   provider_account_bindings=(), profile_account_bindings=(), execution=None):
         """原子领取：BEGIN IMMEDIATE 内 选任务→改状态→作废旧 lease→写新 lease。"""
         now = time.time() if now is None else now
         now_iso = _iso(now)
@@ -564,6 +766,31 @@ class SqliteTaskRepository:
         conn = self._connect()
         try:
             with _tx(conn):
+                self._validate_profile_schema(conn)
+                has_delegations = self._validate_delegation_schema(conn)
+                has_profiles = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                    "AND name='task_profile_snapshots'").fetchone() is not None
+                profile_join, profile_columns, profile_filter = '', ',NULL AS profile_snapshot_json', ''
+                if has_profiles:
+                    profile_join = ' LEFT JOIN task_profile_snapshots p ON p.task_id=t.task_id'
+                    profile_columns = ',p.snapshot_json AS profile_snapshot_json'
+                    # Old nodes understand ID/owner bindings only. They must
+                    # never receive a profile whose frozen account revision
+                    # requires the new node-side admission fence.
+                    profile_filter = " AND (p.task_id IS NULL OR t.agent_type!='agy')"
+                    if profile_account_bindings:
+                        conn.execute('CREATE TEMP TABLE task_delivery_profile_accounts('
+                            'account_id TEXT NOT NULL,owner_id TEXT NOT NULL,revision INTEGER NOT NULL,'
+                            'PRIMARY KEY(account_id,owner_id)) WITHOUT ROWID')
+                        conn.executemany('INSERT INTO task_delivery_profile_accounts VALUES(?,?,?)',
+                                         profile_account_bindings)
+                        profile_filter = (" AND (p.task_id IS NULL OR t.agent_type!='agy' OR "
+                            "CASE WHEN json_valid(p.snapshot_json) THEN "
+                            "json_type(p.snapshot_json,'$.provider_account_revision')='integer' AND EXISTS "
+                            "(SELECT 1 FROM task_delivery_profile_accounts a "
+                            "WHERE a.account_id=t.provider_account_id AND a.owner_id=t.requested_by "
+                            "AND a.revision=json_extract(p.snapshot_json,'$.provider_account_revision')) "
+                            "ELSE 0 END)")
                 account_filter = ' AND t.provider_account_id IS NULL'
                 if provider_account_bindings:
                     # Connection-local grants avoid SQL variable limits and a
@@ -577,23 +804,54 @@ class SqliteTaskRepository:
                     account_filter = (" AND (t.provider_account_id IS NULL OR (t.agent_type='agy' AND EXISTS "
                         '(SELECT 1 FROM task_delivery_accounts a WHERE a.account_id=t.provider_account_id '
                         'AND a.owner_id=t.requested_by)))')
-                row = conn.execute(
-                    "SELECT t.*,o.repository_id AS source_repository_id FROM tasks t"
+                candidate_query = (
+                    "SELECT t.*,o.repository_id AS source_repository_id" + profile_columns + " FROM tasks t"
                     " LEFT JOIN task_gates g ON g.task_id=t.task_id"
                     " LEFT JOIN legacy_task_origins o ON o.task_id=t.task_id"
+                    + profile_join +
                     # ``+`` keeps expires_at off the index choice so the planner seeks
                     # idx_tasks_machine_state_created (machine, state) in created_at order.
                     " WHERE t.machine=? AND t.state='queued' AND +t.expires_at>?"
                     " AND (g.task_id IS NULL OR g.state='confirmed')"
-                    + account_filter + execution_filter +
-                    " ORDER BY t.created_at LIMIT 1", (machine, now_iso, *execution_parameters)).fetchone()
+                    + account_filter + profile_filter + execution_filter)
+                params = (machine, now_iso, *execution_parameters)
+                if has_delegations:
+                    from hub.infrastructure.agent_delegation_repository import AgentDelegationRepository
+                    candidates = _delegation_lease_candidates(conn, candidate_query, params, machine)
+                else:
+                    # Preserve the original single-candidate query when the
+                    # optional delegation store has never been installed.
+                    candidates = conn.execute(candidate_query + " ORDER BY t.created_at LIMIT 1", params)
+                row = None
+                last_checked = None
+                for candidate in candidates:
+                    if has_delegations:
+                        last_checked = candidate['created_at'], candidate['task_id']
+                        if not AgentDelegationRepository.task_dispatch_allowed(conn, candidate, now=now):
+                            continue
+                    row = candidate
+                    break
+                if last_checked is not None:
+                    _write_lease_scan_cursor(conn, machine, last_checked)
                 if row is None:
                     return None
+                profile_revision = None
+                if row['profile_snapshot_json'] is not None:
+                    from hub.domain.agent_profiles import validate_snapshot
+                    snapshot = validate_snapshot(json.loads(row['profile_snapshot_json']))
+                    if (snapshot['machine_id'] != row['machine'] or snapshot['owner_id'] != row['requested_by']
+                            or snapshot['family'] != row['agent_type']
+                            or snapshot['registered_project_name'] != row['project']
+                            or snapshot['provider_account_id'] != row['provider_account_id']):
+                        raise sqlite3.DatabaseError('profile_task_binding_invalid')
+                    profile_revision = snapshot['provider_account_revision']
                 attempt_id = uuid.uuid4().hex
                 nonce = uuid.uuid4().hex
                 expires = _iso(now + lease_ttl_s)
                 conn.execute("UPDATE tasks SET state='leased', attempt_id=? WHERE task_id=?",
                              (attempt_id, row["task_id"]))
+                if has_delegations:
+                    AgentDelegationRepository.record_task_dispatch(conn, row["task_id"], attempt_id)
                 conn.execute("UPDATE leases SET expires_at=? WHERE task_id=? AND expires_at>?",
                              (now_iso, row["task_id"], now_iso))
                 conn.execute(
@@ -613,6 +871,8 @@ class SqliteTaskRepository:
             if row["provider_account_id"] is not None:
                 leased["provider_account_id"] = row["provider_account_id"]
                 leased["provider_account_owner"] = hashlib.sha256(row["requested_by"].encode("utf-8")).hexdigest()
+                if profile_revision is not None:
+                    leased['provider_account_revision'] = profile_revision
             return leased
         finally:
             conn.close()
@@ -960,13 +1220,191 @@ class SqliteTaskRepository:
                 row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
                 if not row:
                     return None, False
+                from hub.infrastructure.agent_delegation_repository import (
+                    pending_cancel_intents,
+                    record_parent_cancel_intents,
+                )
+
+                # Read direct source-owned children before deciding whether a
+                # repeated parent cancel needs to re-arm its durable intents.
+                # Any malformed/over-cap trace fails this original T writer.
+                if can_cancel(row["state"]) or row["state"] == 'cancelled':
+                    record_parent_cancel_intents(conn, parent_task_ref=task_id,
+                        owner_id=row["requested_by"], actor=actor,
+                        now=time.time() if now is None else now)
                 if not can_cancel(row["state"]):
-                    return dict(row), False
+                    unchanged = dict(row)
+                    pending = pending_cancel_intents(conn, parent_task_ref=task_id,
+                        owner_id=row["requested_by"])
+                    if pending:
+                        unchanged["delegation_cancel_intents"] = pending
+                    return unchanged, False
                 conn.execute("UPDATE tasks SET state='cancelled' WHERE task_id=?", (task_id,))
                 _audit(conn, actor, "cancel_task", task_id, {"from": row["state"]}, now)
+                # Re-read after the parent state update so the caller receives
+                # the exact same-T durable fanout snapshot after commit.
+                pending = pending_cancel_intents(conn, parent_task_ref=task_id,
+                    owner_id=row["requested_by"])
             out = dict(row)
             out["state"] = "cancelled"
+            if pending:
+                out["delegation_cancel_intents"] = pending
             return out, True
+        finally:
+            conn.close()
+
+    def delegation_cancel_recovery_candidates(self, *, limit=16, after=None):
+        """Bounded keyset observations; each candidate still needs a writer recheck."""
+        from fleet_core.delegation import DelegationError, opaque_reference
+        from hub.infrastructure.agent_delegation_schema import has_cancel_fanout_schema
+
+        if type(limit) is not int or not 1 <= limit <= 16:
+            raise DelegationError('delegation_store_unavailable')
+        if after is not None:
+            opaque_reference(after, code='delegation_store_unavailable')
+        with contextlib.closing(self._connect()) as connection:
+            connection.execute('BEGIN')
+            if not has_cancel_fanout_schema(connection):
+                return ()
+            query = ('SELECT * FROM main.agent_delegation_cancel_intents WHERE '
+                "(child_cancel_event_pending=1 OR state IN ('control_pending','control_failed',"
+                "'unsupported_control','termination_unknown'))")
+            parameters = []
+            if after is not None:
+                query += ' AND operation_ref>?'
+                parameters.append(after)
+            query += ' ORDER BY operation_ref LIMIT ?'
+            return tuple(dict(row) for row in connection.execute(query, (*parameters, limit)))
+
+    @staticmethod
+    def _revalidate_cancel_recovery(connection, snapshot):
+        """Exact intent/relationship/lifetime CAS inside the caller's original T."""
+        from fleet_core.delegation import DelegationError
+        from hub.infrastructure.agent_delegation_repository import (
+            pending_cancel_intents,
+        )
+        from hub.infrastructure.agent_delegation_schema import has_cancel_fanout_schema
+
+        if type(snapshot) is not dict or type(snapshot.get('operation_ref')) is not str:
+            raise DelegationError('delegation_store_unavailable')
+        if not has_cancel_fanout_schema(connection):
+            return None
+        current = connection.execute(
+            'SELECT * FROM main.agent_delegation_cancel_intents WHERE operation_ref=?',
+            (snapshot['operation_ref'],)).fetchone()
+        if current is None or dict(current) != snapshot:
+            return None
+        # Reuse original ownership, root audit, path and actual-attempt authority.
+        # LIMIT 17 detects an invalid seventeenth descendant rather than truncating it.
+        pending = pending_cancel_intents(connection, parent_task_ref=current['root_task_ref'],
+            owner_id=current['owner_id'], limit=17)
+        if len(pending) > 16:
+            raise DelegationError('delegation_store_unavailable')
+        if not any(row == snapshot for row in pending):
+            return None
+        child = connection.execute('SELECT state,attempt_id FROM main.tasks WHERE task_id=?',
+            (current['child_task_ref'],)).fetchone()
+        expected_attempt = current['actual_attempt_ref'] or current['initial_attempt_ref']
+        if (child is None or child['state'] != 'cancelled'
+                or child['attempt_id'] != expected_attempt
+                or (current['control_required'] and current['actual_attempt_ref'] is None)):
+            return None
+        return dict(current)
+
+    def revalidate_delegation_cancel_recovery(self, snapshot):
+        """Return a frozen observation after committing the caller-owned writer check."""
+        with contextlib.closing(self._connect()) as connection, _tx(connection):
+            return self._revalidate_cancel_recovery(connection, snapshot)
+
+    def complete_delegation_cancel_recovery(self, snapshot, *, event_accepted=False,
+            state=None, command_ref=None):
+        """Ack post-commit effects only after the same-writer exact snapshot CAS."""
+        from fleet_core.delegation import DelegationError
+        from hub.infrastructure.agent_delegation_repository import (
+            acknowledge_child_cancel_event, finish_cancel_intent,
+        )
+
+        if type(event_accepted) is not bool or (state is None and command_ref is not None):
+            raise DelegationError('delegation_store_unavailable')
+        if state is not None and state not in {
+                'control_pending', 'control_failed', 'unsupported_control', 'termination_unknown'}:
+            raise DelegationError('delegation_store_unavailable')
+        with contextlib.closing(self._connect()) as connection, _tx(connection):
+            current = self._revalidate_cancel_recovery(connection, snapshot)
+            if current is None:
+                return False
+            if ((event_accepted and not current['child_cancel_event_pending'])
+                    or (state is not None and not current['control_required'])):
+                return False
+            if state is not None and not finish_cancel_intent(connection,
+                    operation_ref=current['operation_ref'], owner_id=current['owner_id'],
+                    state=state, command_ref=command_ref):
+                return False
+            if event_accepted:
+                return acknowledge_child_cancel_event(connection,
+                    operation_ref=current['operation_ref'], owner_id=current['owner_id'])
+            return True
+
+    def pending_delegation_cancel_intents(self, parent_task_ref, owner_id, *, limit=17):
+        """Read resumable direct-child cancellation facts from the original G store."""
+        conn = self._connect()
+        try:
+            conn.execute('BEGIN')
+            from hub.infrastructure.agent_delegation_repository import (
+                pending_cancel_intents,
+            )
+            return pending_cancel_intents(conn, parent_task_ref=parent_task_ref,
+                owner_id=owner_id, limit=limit)
+        finally:
+            conn.close()
+
+    def finish_delegation_cancel_intent(self, *, operation_ref, owner_id, state, command_ref=None):
+        """Persist the bounded post-T control observation in its own T transaction."""
+        conn = self._connect()
+        try:
+            with _tx(conn):
+                from hub.infrastructure.agent_delegation_repository import (
+                    finish_cancel_intent,
+                )
+                return finish_cancel_intent(conn, operation_ref=operation_ref,
+                    owner_id=owner_id, state=state, command_ref=command_ref)
+        finally:
+            conn.close()
+
+    def acknowledge_delegation_cancel_event(self, *, operation_ref, owner_id):
+        conn = self._connect()
+        try:
+            with _tx(conn):
+                from hub.infrastructure.agent_delegation_repository import (
+                    acknowledge_child_cancel_event,
+                )
+                return acknowledge_child_cancel_event(conn, operation_ref=operation_ref,
+                    owner_id=owner_id)
+        finally:
+            conn.close()
+
+    def delegation_child_cancel_observation(self, *, operation_ref, owner_id):
+        """Prove unstarted using the old G2a release writer; otherwise keep unknown.
+
+        This post-cancel transaction may release only the exact no-lease,
+        no-result, no-descendant child. It never estimates provider spend.
+        """
+        conn = self._connect()
+        try:
+            with _tx(conn):
+                from hub.infrastructure.agent_delegation_repository import (
+                    AgentDelegationRepository,
+                )
+                self._validate_delegation_schema(conn)
+                row = conn.execute('SELECT * FROM main.agent_delegations '
+                    'WHERE operation_ref=? AND owner_id=?', (operation_ref, owner_id)).fetchone()
+                if row is None:
+                    return 'termination_unknown'
+                receipt, _ = AgentDelegationRepository._release_unstarted_in_transaction(
+                    conn, operation_ref, owner_id=owner_id,
+                    source_agent_ref=row['source_agent_ref'], parent_task_ref=row['parent_task_ref'],
+                    source_attempt_ref=row['source_attempt_ref'])
+                return 'child_cancelled' if receipt is not None else 'termination_unknown'
         finally:
             conn.close()
 
@@ -984,6 +1422,14 @@ class SqliteTaskRepository:
                     return None, False
                 self._require_independent_task(conn, task_id)
                 if not can_retry(row["state"]):
+                    return dict(row), False
+                from hub.infrastructure.agent_delegation_repository import (
+                    cancelled_delegation_retry_fenced,
+                )
+                if cancelled_delegation_retry_fenced(conn, row):
+                    # A committed ancestor cancellation permanently fences
+                    # this delegated child. Retrying between the post-T read
+                    # and S enqueue must not replace its frozen old attempt.
                     return dict(row), False
                 if row["client_token"] and conn.execute("SELECT 1 FROM task_submission_cancellations WHERE client_token=?", (row["client_token"],)).fetchone():
                     raise DomainError("task_submission_cancelled", "task_submission_cancelled")

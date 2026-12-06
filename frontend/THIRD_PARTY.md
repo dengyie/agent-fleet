@@ -36,3 +36,9 @@ Metadata-specific icon geometry is from Tabler Icons revision `96593940f6ec5cfc8
 Reviewed [cloveric/tarobird](https://github.com/cloveric/tarobird) revision `516fea92dcda2930f8271ab8b03a65c98b900728`, especially `ConversationOverview.tsx`, `ConversationList.tsx`, `ConversationPanel.tsx` and the published overview screenshot. The independent session inbox borrows the interaction ideas of host navigation, visible attention states and compact conversation context. Application-owned DOM helpers, existing awesome-ui controls and Fleet theme tokens implement it; no TaroBird source, assets, branding or dependencies are bundled.
 
 Fleet deliberately derives counts only from loaded public directory DTOs. It does not infer unread conversations or node connectivity from session activity. Server capability filtering, pagination and authority remain independent of local activity filters. See [frontend behavior and acceptance](../docs/native-web-frontend.md#会话收件箱).
+
+## Collaboration workflow timeline (2026-12-02)
+
+`AgentStepTimeline` follows the inspected Vanilla component contract (`steps` property with `pending`, `running`, `done`, and `error` presentation states) in the same awesome-ui source. The fleet adaptation uses literal DOM text, the existing `UiIcon` module, and application CSS tokens instead of Tailwind class markup. Presentation states never change the authoritative Workflow execution, validation, or acceptance state; an `unknown` execution is shown as requiring reconciliation.
+
+`StatusIndicator` follows the inspected awesome-ui Vanilla `status`, `label`, and `show-dot` attributes at local revision `864ffa008dbdab9db68b3a75feb907408eaa9925`. The adaptation renders literal DOM text, tolerates Node imports, and uses existing theme tokens. The read-only engine explanation also reuses `EmptyState`; unknown facts retain a neutral label and do not confer execution authority.

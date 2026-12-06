@@ -1,9 +1,12 @@
 """Authenticated platform execution-node transport endpoints."""
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
+import re
 from datetime import datetime, timezone
 from typing import Any
-from hub.domain.capability import CapabilityError, CapabilityStoreError
 
 from flask import Blueprint, current_app, g, jsonify, request
 
@@ -14,13 +17,26 @@ from hub.application.browser_artifact_service import (
     validate_screenshot_payload,
 )
 from hub.auth import require_platform_node
-from hub.http.errors import ApplicationError, error_response
+from hub.domain.capability import CapabilityError, CapabilityStoreError
 from hub.http._common import json_object_or_empty as _body
-from hub.infrastructure.platform_db import PlatformRepositoryError
+from hub.http.errors import ApplicationError, error_response
 from hub.infrastructure.browser_repository import BrowserRepositoryError
+from hub.infrastructure.platform_db import PlatformRepositoryError
 from hub.platform.artifacts import ArtifactError
 
 bp = Blueprint("platform_nodes", __name__, url_prefix="/api/platform/v1/nodes")
+_CLOSURE_PUBLICATION_FIELDS = frozenset({
+    "closure_bytes", "closure_digest", "closure_size",
+    "source_receipt_digest", "publication_state",
+})
+_CLOSURE_MAX_BYTES = 16384
+_CLOSURE_MAX_BASE64_CHARS = ((_CLOSURE_MAX_BYTES + 2) // 3) * 4
+_LOWER_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+_EXECUTION_WITNESS_FIELDS = frozenset({
+    "witness_bytes", "witness_digest", "witness_size", "receipt_digest",
+})
+_EXECUTION_WITNESS_MAX_BYTES = 24576
+_EXECUTION_WITNESS_MAX_BASE64_CHARS = ((_EXECUTION_WITNESS_MAX_BYTES + 2) // 3) * 4
 
 
 def _repo():
@@ -68,6 +84,88 @@ def _bounded_number(value, name, *, default, minimum, maximum, integer=False):
     if parsed < minimum or parsed > maximum:
         raise ApplicationError("invalid_" + name, f"{name} 不合法", 400)
     return parsed
+
+
+def _closure_publication_kwargs(body: dict[str, Any]) -> dict[str, Any]:
+    """Validate the optional wire envelope and return repository-shaped fields."""
+    if "closure_publication" not in body:
+        return {}
+    envelope = body["closure_publication"]
+    if type(envelope) is not dict or set(envelope) != _CLOSURE_PUBLICATION_FIELDS:
+        raise ApplicationError("invalid_closure_publication", "closure_publication 字段不合法", 400)
+
+    encoded = envelope["closure_bytes"]
+    if type(encoded) is not str or not encoded or len(encoded) > _CLOSURE_MAX_BASE64_CHARS:
+        raise ApplicationError("invalid_closure_publication", "closure_publication 字段不合法", 400)
+    try:
+        closure_bytes = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, UnicodeEncodeError, ValueError):
+        raise ApplicationError("invalid_closure_publication", "closure_publication 字段不合法", 400) from None
+    if (not 1 <= len(closure_bytes) <= _CLOSURE_MAX_BYTES
+            or base64.b64encode(closure_bytes).decode("ascii") != encoded):
+        raise ApplicationError("invalid_closure_publication", "closure_publication 字段不合法", 400)
+
+    closure_digest = envelope["closure_digest"]
+    source_receipt_digest = envelope["source_receipt_digest"]
+    closure_size = envelope["closure_size"]
+    publication_state = envelope["publication_state"]
+    if (type(closure_digest) is not str or _LOWER_SHA256.fullmatch(closure_digest) is None
+            or hashlib.sha256(closure_bytes).hexdigest() != closure_digest
+            or type(source_receipt_digest) is not str
+            or _LOWER_SHA256.fullmatch(source_receipt_digest) is None
+            or type(closure_size) is not int or type(closure_size) is bool
+            or not 1 <= closure_size <= _CLOSURE_MAX_BYTES or closure_size != len(closure_bytes)
+            or type(publication_state) is not str
+            or publication_state not in {"published", "unknown"}):
+        raise ApplicationError("invalid_closure_publication", "closure_publication 字段不合法", 400)
+    return {
+        "closure_bytes": closure_bytes,
+        "closure_digest": closure_digest,
+        "closure_size": closure_size,
+        "source_receipt_digest": source_receipt_digest,
+        "publication_state": publication_state,
+    }
+
+
+def _execution_witness_kwargs(body: dict[str, Any]) -> dict[str, Any]:
+    """Validate the fixed-test execution witness transport envelope.
+
+    The envelope is deliberately transport-only.  The authenticated receipt
+    writer re-parses the canonical bytes and binds them to the terminal
+    journal receipt inside its original ``BEGIN IMMEDIATE`` transaction.
+    """
+    if "execution_witness" not in body:
+        return {}
+    envelope = body["execution_witness"]
+    if type(envelope) is not dict or set(envelope) != _EXECUTION_WITNESS_FIELDS:
+        raise ApplicationError("invalid_execution_witness", "execution_witness 字段不合法", 400)
+    encoded = envelope["witness_bytes"]
+    if (type(encoded) is not str or not encoded
+            or len(encoded) > _EXECUTION_WITNESS_MAX_BASE64_CHARS):
+        raise ApplicationError("invalid_execution_witness", "execution_witness 字段不合法", 400)
+    try:
+        witness_bytes = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, UnicodeEncodeError, ValueError):
+        raise ApplicationError("invalid_execution_witness", "execution_witness 字段不合法", 400) from None
+    if (not 1 <= len(witness_bytes) <= _EXECUTION_WITNESS_MAX_BYTES
+            or base64.b64encode(witness_bytes).decode("ascii") != encoded):
+        raise ApplicationError("invalid_execution_witness", "execution_witness 字段不合法", 400)
+    witness_digest = envelope["witness_digest"]
+    receipt_digest = envelope["receipt_digest"]
+    witness_size = envelope["witness_size"]
+    if (type(witness_digest) is not str or _LOWER_SHA256.fullmatch(witness_digest) is None
+            or hashlib.sha256(witness_bytes).hexdigest() != witness_digest
+            or type(receipt_digest) is not str or _LOWER_SHA256.fullmatch(receipt_digest) is None
+            or type(witness_size) is not int or type(witness_size) is bool
+            or not 1 <= witness_size <= _EXECUTION_WITNESS_MAX_BYTES
+            or witness_size != len(witness_bytes)):
+        raise ApplicationError("invalid_execution_witness", "execution_witness 字段不合法", 400)
+    return {
+        "execution_witness_bytes": witness_bytes,
+        "execution_witness_digest": witness_digest,
+        "execution_witness_size": witness_size,
+        "execution_witness_receipt_digest": receipt_digest,
+    }
 
 
 def _call(fn):
@@ -165,6 +263,11 @@ def receipt():
         result = body.get("result")
         if result is not None and not isinstance(result, dict):
             raise ApplicationError("invalid_receipt", "result 必须是对象", 400)
+        journal_receipt = body.get("journal_receipt")
+        if journal_receipt is not None and not isinstance(journal_receipt, dict):
+            raise ApplicationError("invalid_receipt", "journal_receipt 必须是对象", 400)
+        closure_publication = _closure_publication_kwargs(body)
+        execution_witness = _execution_witness_kwargs(body)
         worker_id = body.get("worker_id")
         if not isinstance(worker_id, str) or not worker_id or len(worker_id) > 128:
             raise ApplicationError("invalid_worker", "worker_id 不合法", 400)
@@ -172,6 +275,10 @@ def receipt():
             command_id, status, result=result or {}, worker_id=worker_id,
             owner_id=g.platform_node_owner, node_id=g.platform_node_id,
             credential_fingerprint=g.platform_node_credential_fingerprint,
+            credential_digest=getattr(g, "platform_node_credential_digest", None),
+            journal_receipt=journal_receipt,
+            **execution_witness,
+            **closure_publication,
         )
         current_app.extensions['fleet']['services']['plugins'].record_receipt(
             g.platform_node_owner, g.platform_node_id, row,

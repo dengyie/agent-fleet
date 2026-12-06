@@ -17,7 +17,19 @@ const LABELS = {
 };
 function status(value) { return LABELS[value] || value || '未知'; }
 function token() { return crypto.randomUUID(); }
+function safeWorkflowId(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:~-]{0,127}$/.test(value) ? value : null;
+}
+export function workflowIdFromSearch(search) {
+  if (typeof search !== 'string' || search.length > 512) return null;
+  const params = new URLSearchParams(search);
+  if ([...params.keys()].length !== 1 || !params.has('workflow')) return null;
+  const workflowId = safeWorkflowId(params.get('workflow'));
+  if (!workflowId || search !== '?workflow=' + encodeURIComponent(workflowId)) return null;
+  return workflowId;
+}
 function displayState(workflow) {
+  if (workflow.workflow_definition_version === 2) return '图执行未开放';
   return workflow.delivery_state && (workflow.execution_state === 'succeeded' || workflow.validation_state === 'failed')
     ? status(workflow.delivery_state) : status(workflow.execution_state);
 }
@@ -56,6 +68,8 @@ export function mountWorkflowPanel(target, options = {}) {
   let disposed = false, suspended = false, disabled = false, busy = false, listing = false;
   let selected = null, current = null, timer = null, eventCursor = 0, detailVersion = 0, listVersion = 0;
   let workflows = [], templates = [], recentEvents = [], pending = null, activeRead = null;
+  const initialWorkflowId = safeWorkflowId(options.initialWorkflowId);
+  let explicitSelection = initialWorkflowId !== null;
   const readErrors = new Map();
   const scope = typeof options.scope === 'string' && /^[a-f0-9]{64}$/.test(options.scope) ? options.scope : null;
   const storageKey = scope ? 'fleet.workflow.' + scope : null;
@@ -74,10 +88,13 @@ export function mountWorkflowPanel(target, options = {}) {
       if (value && value.pending && ['create', 'control', 'step', 'acceptance'].includes(value.pending.type) && value.pending.payload && typeof value.pending.payload.client_token === 'string') pending = value.pending;
     } catch (error) { notice.textContent = '已忽略失效的流程恢复记录。'; }
   }
+  if (initialWorkflowId) { selected = initialWorkflowId; eventCursor = 0; }
   function renderRetry() {
     const focused = retryHost.contains(document.activeElement) ? document.activeElement : null;
     clear(retryHost);
-    if (pending) retryHost.appendChild(button('重试上次操作', () => submit(pending), busy));
+    const pendingTarget = pending?.workflow && (current?.workflow_id === pending.workflow ? current : workflows.find(item => item.workflow_id === pending.workflow));
+    const pendingIsDag = pendingTarget?.workflow_definition_version === 2;
+    if (pending && !initialWorkflowId && !pendingIsDag) retryHost.appendChild(button('重试上次操作', () => submit(pending), busy));
     restoreFocus(retryHost, focused);
   }
   function setReadError(source, error = null) {
@@ -91,9 +108,10 @@ export function mountWorkflowPanel(target, options = {}) {
     timer = setTimeout(() => { timer = null; refreshAll(); }, 2500);
   }
   function choose(id) {
+    explicitSelection = false;
     selected = id; current = null; eventCursor = 0; recentEvents = [];
     setReadError('detail');
-    detailVersion += 1; activeRead?.abort(); save(); renderList(); renderDetail(); refreshDetail();
+    detailVersion += 1; activeRead?.abort(); save(); renderRetry(); renderList(); renderDetail(); refreshDetail();
   }
   function renderList() {
     const focused = list.contains(document.activeElement) ? document.activeElement : null;
@@ -121,16 +139,24 @@ export function mountWorkflowPanel(target, options = {}) {
     const meta = el('div', 'assistant-workflow-meta');
     for (const text of ['版本 ' + current.revision, '执行：' + status(current.execution_state), '校验：' + status(current.validation_state), '验收：' + status(current.acceptance_state)]) meta.appendChild(el('span', null, text));
     detail.appendChild(meta);
+    const graph = current.workflow_definition_version === 2;
+    if (graph) {
+      const note = el('p', 'assistant-workflow-reason', '当前仅查看图与已记录事实；图执行和操作尚未开放。');
+      note.setAttribute('role', 'note'); detail.appendChild(note);
+      detail.appendChild(el('p', 'meta', '依赖已满足的候选步骤：' + (current.ready_steps.join('、') || '无') + '。候选步骤尚未获得执行许可。'));
+      detail.appendChild(el('p', 'meta', '并行上限声明：' + current.max_parallel + ' · 当前记录中的活动步骤：' + current.active_steps.length));
+    }
     if (current.reason_code) detail.appendChild(el('p', 'assistant-workflow-reason', '等待原因：' + (REASONS[current.reason_code] || current.reason_code)));
     const actions = el('div', 'assistant-workflow-actions'); const locked = busy || !!pending;
-    if (current.execution_state === 'cancelling' || current.cancel_requested && ACTIVE.has(current.execution_state)) actions.appendChild(el('span', null, '正在停止，等待实际回执'));
+    if (graph) { /* Schema2 currently exposes observations only. */ }
+    else if (current.execution_state === 'cancelling' || current.cancel_requested && ACTIVE.has(current.execution_state)) actions.appendChild(el('span', null, '正在停止，等待实际回执'));
     else if (current.cancel_requested && current.execution_state === 'unknown') actions.appendChild(el('span', null, '停止尚未确认，请核对执行'));
     else if (ACTIVE.has(current.execution_state)) {
       const action = current.pause_requested ? 'resume' : 'pause';
       actions.appendChild(button(current.pause_requested ? '继续流程' : '暂停流程', () => control(action), locked));
       actions.appendChild(button('取消流程', () => control('cancel'), locked));
     }
-    if (current.delivery_state === 'awaiting_acceptance' && options.canAccept !== false) {
+    if (!graph && current.delivery_state === 'awaiting_acceptance' && options.canAccept !== false) {
       actions.appendChild(button('接受交付', () => acceptance('accepted'), locked));
       actions.appendChild(button('退回返工', () => acceptance('rejected'), locked));
     }
@@ -139,15 +165,22 @@ export function mountWorkflowPanel(target, options = {}) {
       const card = el('article', 'assistant-workflow-step'); card.setAttribute('data-step', step.step_key);
       const title = el('div', 'assistant-workflow-step-title'); title.appendChild(el('strong', null, step.step_key));
       title.appendChild(el('span', null, status(step.execution_state))); title.appendChild(el('small', null, '第 ' + step.generation + ' 代')); card.appendChild(title);
+      if (graph) {
+        card.appendChild(el('p', 'meta', '前置步骤：' + (step.requires.join('、') || '无')));
+        const isolation = {read_only: '只读', isolated_writer: '独立写入', serial_writer: '串行写入'};
+        card.appendChild(el('p', 'meta', '隔离要求声明：' + isolation[step.isolation_mode]));
+      }
       if (step.reason_code) card.appendChild(el('p', 'assistant-workflow-reason', REASONS[step.reason_code] || step.reason_code));
       const controls = el('div', 'assistant-workflow-actions');
       const focusKey = step.step_key + ':' + step.generation + ':';
-      if (step.execution_state === 'unknown') controls.appendChild(button('核对执行', () => stepControl(step, 'reconcile'), locked, focusKey + 'reconcile'));
-      if (step.execution_state === 'failed') controls.appendChild(button('重试步骤', () => stepControl(step, 'retry'), locked, focusKey + 'retry'));
-      if (['succeeded', 'failed'].includes(step.execution_state) && !['cancelled', 'unknown', 'cancelling'].includes(current.execution_state)) controls.appendChild(button('使此步及后继失效', () => stepControl(step, 'invalidate'), locked, focusKey + 'invalidate'));
+      if (!graph && step.execution_state === 'unknown') controls.appendChild(button('核对执行', () => stepControl(step, 'reconcile'), locked, focusKey + 'reconcile'));
+      if (!graph && step.execution_state === 'failed') controls.appendChild(button('重试步骤', () => stepControl(step, 'retry'), locked, focusKey + 'retry'));
+      if (!graph && ['succeeded', 'failed'].includes(step.execution_state) && !['cancelled', 'unknown', 'cancelling'].includes(current.execution_state)) controls.appendChild(button('使此步及后继失效', () => stepControl(step, 'invalidate'), locked, focusKey + 'invalidate'));
       card.appendChild(controls);
       for (const output of step.outputs) {
-        const row = el('div', 'assistant-workflow-output'); row.appendChild(download(output, output.output_key)); row.appendChild(el('small', null, output.sha256)); card.appendChild(row);
+        const row = el('div', 'assistant-workflow-output');
+        row.appendChild(download(output, output.output_key + (output.kind === 'code_publication' ? ' · 代码发布记录' : '')));
+        row.appendChild(el('small', null, output.sha256)); card.appendChild(row);
       }
       for (const evidence of step.evidence) {
         const row = el('div', 'assistant-workflow-evidence'); row.appendChild(download(evidence.report, evidence.validator_ref));
@@ -157,19 +190,36 @@ export function mountWorkflowPanel(target, options = {}) {
     }
     const budget = el('div', 'assistant-workflow-budget'); budget.appendChild(el('h4', null, '预算'));
     for (const row of current.budget) {
-      const charged = row.charged_tokens === null ? '用量待结算；已预留 ' + row.reserved_tokens : '已计入 ' + row.charged_tokens;
+      const charged = row.settlement === 'unavailable' ? '尚无预算记录' : row.charged_tokens === null
+        ? '用量待结算；已预留 ' + row.reserved_tokens : '已计入 ' + row.charged_tokens;
       budget.appendChild(el('p', null, row.step_key + ' · tokens ' + charged + ' · 费用' + (row.cost_state === 'unknown' ? '未知' : row.cost)));
     }
-    detail.appendChild(budget); detail.appendChild(el('small', 'assistant-workflow-digest', '交付摘要：' + current.delivery_digest));
+    if (current.root_budget) {
+      const root = current.root_budget;
+      const settlement = {reserved: '已预留', unknown: '待核对', settled: '已记录'}[root.settlement];
+      budget.appendChild(el('p', null, '根预算 · 上限 tokens ' + root.max_tokens + ' / requests ' + root.max_requests +
+        ' · ' + settlement + ' tokens ' + root.charged_tokens + ' / requests ' + root.charged_requests));
+    }
+    detail.appendChild(budget); detail.appendChild(el('small', 'assistant-workflow-digest',
+      current.delivery_digest === null ? '交付摘要：尚不可用' : '交付摘要：' + current.delivery_digest));
     const events = el('div', 'assistant-workflow-events'); events.appendChild(el('h4', null, '最近事件'));
     for (const event of recentEvents.slice(-20)) events.appendChild(el('p', 'meta', event.sequence + ' · ' + event.kind));
     detail.appendChild(events);
     restoreFocus(detail, focused);
   }
   async function submit(operation) {
-    if (busy || disposed || disabled) return;
+    if (busy || disposed || disabled || initialWorkflowId && operation === pending) return;
+    const targetWorkflow = operation.type === 'create' ? null : (current?.workflow_id === operation.workflow ? current : workflows.find(item => item.workflow_id === operation.workflow));
+    if (targetWorkflow?.workflow_definition_version === 2) return;
     busy = true; pending = operation; save(); notice.textContent = '正在提交操作…'; renderRetry(); renderDetail();
     try {
+      if (operation.type !== 'create' && !targetWorkflow) {
+        const source = await service.getWorkflow(operation.workflow);
+        if (disposed) return;
+        if (source.workflow.workflow_definition_version === 2) {
+          notice.textContent = '图操作尚未开放；已保留原操作记录。'; return;
+        }
+      }
       const p = operation.payload;
       if (operation.type === 'create') {
         const created = await service.createWorkflow(p); if (disposed) return; selected = created.workflow_id; eventCursor = 0; recentEvents = [];
@@ -225,14 +275,17 @@ export function mountWorkflowPanel(target, options = {}) {
     try {
       const data = await service.getWorkflow(id, {signal});
       if (disposed || version !== detailVersion || id !== selected) return;
-      current = data.workflow; renderDetail();
-      const events = await service.getWorkflowEvents(id, eventCursor, 100, {signal});
+      current = data.workflow; renderRetry(); renderDetail();
+      const events = await service.getWorkflowEvents(id, eventCursor, 100, {signal, workflowDefinitionVersion: current.workflow_definition_version ?? 1});
       if (disposed || version !== detailVersion || id !== selected) return;
       eventCursor = events.next_cursor === null ? eventCursor : events.next_cursor;
       recentEvents = recentEvents.concat(events.events).slice(-100); setReadError('detail'); save(); renderDetail();
     } catch (error) {
       if (disposed || version !== detailVersion || signal.aborted) return;
-      if (error.status === 404) { selected = null; current = null; eventCursor = 0; setReadError('detail'); save(); renderDetail(); }
+      if ([401, 403, 404].includes(error.status)) {
+        selected = null; current = null; eventCursor = 0; recentEvents = [];
+        setReadError('detail', error.status === 404 ? null : error); save(); renderList(); renderDetail();
+      }
       else setReadError('detail', error);
     } finally { schedule(); }
   }
@@ -244,12 +297,15 @@ export function mountWorkflowPanel(target, options = {}) {
       if (disposed || version !== listVersion) return;
       workflows = data.workflows;
       setReadError('list');
-      if (!selected && workflows.length) { selected = workflows[0].workflow_id; save(); }
+      if (!selected && !explicitSelection && workflows.length) { selected = workflows[0].workflow_id; save(); }
       renderList(); await refreshDetail();
     } catch (error) {
       if (disposed) return;
       setReadError('list', error);
-      if (error.status === 404 || error.status === 401) { disabled = true; clear(list); clear(detail); }
+      if ([401, 403, 404].includes(error.status)) {
+        disabled = true; current = null; recentEvents = []; eventCursor = 0;
+        detailVersion += 1; activeRead?.abort(); clear(list); clear(detail);
+      }
     } finally { listing = false; schedule(); }
   }
   async function loadTemplates() {

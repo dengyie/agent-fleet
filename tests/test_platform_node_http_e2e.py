@@ -279,18 +279,9 @@ def test_worker_node_http_receipt_closes_remote_run_without_local_side_effect(tm
 
     # A duplicate delivery is absorbed by NodeJournal; the backend is not
     # called a second time and the terminal Hub receipt remains unchanged.
-    duplicate = node.handle({
-        "command_id": "run-http:step:1", "target_node": "node-http",
-        "action": "tool.workspace.read", "resource_id": "remote",
-        "arguments": {"path": "report.md"}, "retry_class": "read_only",
-        "expires_at": 9_999_999_999,
-        "args_hash": PlatformCommand.create(
-            command_id="tmp", target_node="node-http", action="tool.workspace.read",
-            resource_id="remote", arguments={"path": "report.md"},
-            retry_class="read_only", expires_at=9_999_999_999,
-        ).args_digest,
-        "run_id": "run-http", "grant_id": None, "signature": None,
-    })
+    # The Hub chooses a dynamic expiry when it creates the command. Reuse the
+    # exact wire envelope rather than reconstructing an approximate duplicate.
+    duplicate = node.handle(transport.responses[0][1]["commands"][0])
     assert duplicate["status"] == "succeeded"
     assert calls == ["run-http:step:1"]
 

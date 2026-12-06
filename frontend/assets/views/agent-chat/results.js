@@ -3,7 +3,7 @@ import {pagePath} from '../../routes.js';
 import {el, button, link, errorText} from './dom.js';
 import {mountTurnResults} from './turn-results.js';
 
-export function mountNativeResults(root, service) {
+export function mountNativeResults(root, service, reviewOptions = {}) {
   let identity = '', taskId = '', sessionId = '', controller = null;
   let disposed = false, suspended = false, loaded = false, version = 0;
   const fileRequests = new Map();
@@ -14,7 +14,7 @@ export function mountNativeResults(root, service) {
   const body = el('div', 'native-result-body');
   const turnRoot = el('section', 'native-turn-results');
   root.append(heading, note, load, status, body, turnRoot);
-  const turns = mountTurnResults(turnRoot, service);
+  const turns = mountTurnResults(turnRoot, service, reviewOptions);
 
   function cancel() {
     version++; controller?.abort(); controller = null; load.disabled = false;

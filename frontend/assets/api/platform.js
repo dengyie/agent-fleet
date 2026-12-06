@@ -34,7 +34,7 @@ export async function getWorkflow(workflowId, options) {
 export async function getWorkflowEvents(workflowId, after, limit, options) {
   var bounded = typeof limit === 'number' && isFinite(limit) ? Math.max(1, Math.min(100, Math.floor(limit))) : 100;
   var cursor = typeof after === 'number' && isFinite(after) ? Math.max(0, Math.floor(after)) : 0;
-  return parseWorkflowEvents(await platformRequest(apiPath('platform', 'v1', 'workflows', segment(workflowId), 'events') + '?after=' + encodeURIComponent(String(cursor)) + '&limit=' + encodeURIComponent(String(bounded)), options));
+  return parseWorkflowEvents(await platformRequest(apiPath('platform', 'v1', 'workflows', segment(workflowId), 'events') + '?after=' + encodeURIComponent(String(cursor)) + '&limit=' + encodeURIComponent(String(bounded)), options), options?.workflowDefinitionVersion ?? 1);
 }
 export async function controlWorkflow(workflowId, action, expectedRevision, clientToken) {
   return parseWorkflowOperation(await platformRequest(apiPath('platform', 'v1', 'workflows', segment(workflowId), action), json('POST', {expected_revision: expectedRevision, client_token: clientToken})));

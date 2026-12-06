@@ -46,8 +46,11 @@ STATEMENTS = (
 )
 
 
-def inspect_capability_schema(connection: sqlite3.Connection) -> bool:
-    tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'capability_%'")}
+def inspect_capability_schema(connection: sqlite3.Connection, *, _catalog=None) -> bool:
+    from .workflow_schema_catalog import read_schema_catalog
+
+    catalog = _catalog if _catalog is not None else read_schema_catalog(connection)
+    tables = set(catalog.table_names('capability_%', like=True))
     tables.discard("capability_reservations")
     if not tables:
         return False

@@ -24,6 +24,7 @@ class WorkflowRecord:
     created_at: float
     updated_at: float
     reason_code: str | None = None
+    workflow_definition_version: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,3 +76,4 @@ class WorkflowEvent:
 class WorkflowEventPage:
     events: tuple[WorkflowEvent, ...]
     next_cursor: int
+    workflow_definition_version: int = 1

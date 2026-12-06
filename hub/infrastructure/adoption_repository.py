@@ -45,6 +45,7 @@ from hub.domain.adoption import (
     normalize_adoption_spec,
 )
 from hub.infrastructure.sqlite import connect as sqlite_connect
+from hub.domain.session_access import AdoptionAccess
 
 SCHEMA_VERSION = 1
 
@@ -97,6 +98,20 @@ class AdoptionRepository:
         # 共享 helper：Row/WAL/foreign_keys/autocommit，timeout=10；
         # 失败时总会关闭半初始化连接（fail closed），WAL 协商遇锁重试。
         return sqlite_connect(self.db_path, timeout=10)
+
+    def _connect_readonly(self):
+        path = self.db_path
+        if path.is_symlink() or not path.is_file():
+            raise sqlite3.OperationalError("adoption store unavailable")
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True,
+                               isolation_level=None, timeout=1)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON")
+            return conn
+        except BaseException:
+            conn.close()
+            raise
 
     def init(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -303,6 +318,37 @@ class AdoptionRepository:
                 rows = conn.execute(
                     f"SELECT * FROM adoptions WHERE session_id IN ({marks})", batch).fetchall()
                 result.update((row['session_id'], _sql_row(row)) for row in rows)
+            return result
+        except sqlite3.Error:
+            raise AdoptionRepositoryError("adoption_store") from None
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def get_access_readonly(self, session_ids) -> dict[str, AdoptionAccess]:
+        """Resolve bounded adoption metadata without opening a WAL connection."""
+        ids = list(dict.fromkeys(self._validate_session_id(sid) for sid in session_ids))
+        if len(ids) > 1000:
+            raise AdoptionRepositoryError("invalid_adoption")
+        if not ids:
+            return {}
+        conn = None
+        try:
+            conn = self._connect_readonly()
+            version = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+            if version is None or version[0] != str(SCHEMA_VERSION):
+                raise AdoptionRepositoryError('adoption_store')
+            result = {}
+            for offset in range(0, len(ids), 500):
+                batch = ids[offset:offset + 500]
+                marks = ','.join('?' for _ in batch)
+                rows = conn.execute(
+                    f"SELECT machine_id,session_id,agent_family,status,"
+                    f"CASE WHEN native_file_path IS NOT NULL AND native_file_path<>'' THEN 1 ELSE 0 END AS native_bound "
+                    f"FROM adoptions WHERE session_id IN ({marks})", batch).fetchall()
+                result.update((row['session_id'], AdoptionAccess(machine_id=row['machine_id'],
+                    agent_family=row['agent_family'], status=row['status'],
+                    native_file_path='bound' if row['native_bound'] else None)) for row in rows)
             return result
         except sqlite3.Error:
             raise AdoptionRepositoryError("adoption_store") from None

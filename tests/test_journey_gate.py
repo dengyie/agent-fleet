@@ -47,6 +47,37 @@ def test_deselected_required_parameter_cannot_count_as_full_coverage(tmp_path):
                  'test_ok', 1, ['--deselect=tests/test_sample.py::test_ok[2]'])
 
 
+@pytest.mark.parametrize('source,selection,expected,collected', [
+    ('def test_ok(): pass\ndef test_sibling(): pass', [], 0, 2),
+    ('def test_ok(): pass\ndef test_sibling(): assert False', [], 1, 2),
+    ('import pytest\n@pytest.mark.parametrize("n", [1,2])\ndef test_ok(n): assert n > 0', [], 0, 2),
+    ('def test_ok(): pass\ndef test_sibling(): pass', ['tests/test_sample.py::test_ok'], 1, 2),
+    ('def test_ok(): pass\ndef test_sibling(): pass', ['-k', 'test_ok'], 1, 2),
+    ('import pytest\n@pytest.mark.skip\ndef test_ok(): pass', [], 1, 1),
+    ('def test_ok(): pass\nclass TestSibling:\n def test_in_class(self): pass', [], 0, 2),
+    ('def test_ok(): pass\nclass TestSibling:\n def test_in_class(self): pass', ['tests/test_sample.py::test_ok'], 1, 1),
+    ('class TestChosen:\n def test_ok(self): pass\nclass TestSibling:\n def test_missing(self): pass', ['tests/test_sample.py::TestChosen'], 1, 1),
+])
+def test_exact_module_journey_requires_every_collected_case(tmp_path, source, selection, expected, collected):
+    (tmp_path / 'tests').mkdir()
+    (tmp_path / 'tests/test_sample.py').write_text(source + '\n')
+    # A similarly prefixed sibling module must never satisfy this selector.
+    (tmp_path / 'tests/test_sample_other.py').write_text('def test_other(): pass\n')
+    matrix = {'schema_version': 1, 'journeys': [{'id': 'module', 'layer': 'contract',
+        'acceptance': 'all cases of the exact module', 'tests': ['tests/test_sample.py']}]}
+    (tmp_path / 'matrix.json').write_text(json.dumps(matrix))
+    result = subprocess.run([sys.executable, '-m', 'pytest', '-p', 'tools.testing.pytest_journeys',
+        '--require-journeys', '--journey-matrix=matrix.json', '--journey-report=result.json', '-q', *selection],
+        cwd=tmp_path, env={**os.environ, 'PYTHONPATH': str(ROOT)}, capture_output=True, text=True, timeout=30)
+    assert result.returncode == expected, result.stdout + result.stderr
+    report = json.loads((tmp_path / 'result.json').read_text())
+    row = report['journeys'][0]['selectors'][0]
+    assert row['collected'] == collected
+    assert report['ci_status'] == ('passed' if expected == 0 else 'failed')
+    from tools.testing.release_evidence import _validate_matrix
+    _validate_matrix(matrix)
+
+
 @pytest.mark.parametrize('selection', [
     ['tests/test_sample.py::test_ok[1]'],
     ['tests/test_sample.py::test_ok', '-k', 'not 2'],

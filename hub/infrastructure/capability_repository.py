@@ -3,20 +3,41 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Iterator
 
-from hub.application.capability_router import select_target
+from hub.application.capability_router import qualify_targets, select_target
 from hub.domain.capability import (
-    MAX_CANDIDATES, MAX_DEFINITIONS, MAX_REVISION, AuthorizedNode, CapabilityAdmission, CapabilityDefinition,
-    CapabilityError, CapabilityStoreError, NodeOffer, NodePolicy, SelectionRequirements, SelectionResult,
-    TargetBinding, decode, freeze, identifier, integer, parse_offer, timestamp,
+    MAX_CANDIDATES,
+    MAX_DEFINITIONS,
+    MAX_REVISION,
+    AuthorizedNode,
+    CapabilityAdmission,
+    CapabilityDefinition,
+    CapabilityError,
+    CapabilityStoreError,
+    NodeOffer,
+    NodePolicy,
+    SelectionRequirements,
+    SelectionResult,
+    TargetBinding,
+    decode,
+    freeze,
+    identifier,
+    integer,
+    parse_offer,
+    timestamp,
 )
 from hub.domain.workflow_contract import parse_definition, parse_resolved
 from hub.domain.workflow_contract_types import CatalogRef
 from hub.domain.workflow_errors import WorkflowPersistenceError, WorkflowValidationError
 from hub.domain.workflow_records import CoordinatorClaim, DispatchIntent
+
 from .capability_schema import STATEMENTS, TABLE_COLUMNS, inspect_capability_schema
+from .engine_health_schema import EngineHealthStoreError
+from .engine_health_schema import (
+    inspect_optional_schema as inspect_engine_health_schema,
+)
 from .platform_db import node_credential_is_current
 from .workflow_repository import WorkflowRepository
 
@@ -33,14 +54,16 @@ class CapabilityRepository:
     def _transaction(self, *, write: bool = True, connection: sqlite3.Connection | None = None) -> Iterator[sqlite3.Connection]:
         try:
             scope = self.workflows.transaction(write=write) if connection is None else self.workflows._connection(connection)
-            with scope as connection:
-                if self._startup_sequence is None or not inspect_capability_schema(connection):
+            with scope as transaction_connection:
+                if self._startup_sequence is None or not inspect_capability_schema(transaction_connection):
                     raise CapabilityStoreError("capability_uninitialized")
-                yield connection
+                inspect_engine_health_schema(transaction_connection)
+                yield transaction_connection
         except (WorkflowPersistenceError, CapabilityError, WorkflowValidationError) as exc:
-            if isinstance(exc, CapabilityStoreError):
+            if isinstance(exc, (CapabilityStoreError, EngineHealthStoreError)):
                 raise
-            raise CapabilityStoreError(exc.code) from exc
+            code = "capability_snapshot_corrupt" if exc.code in ("workflow_schema_discriminator", "invalid_workflow_snapshot") else exc.code
+            raise CapabilityStoreError(code) from exc
 
     def init(self) -> None:
         try:
@@ -48,6 +71,7 @@ class CapabilityRepository:
                 if not inspect_capability_schema(connection):
                     self._create_schema(connection)
                 inspect_capability_schema(connection)
+                inspect_engine_health_schema(connection)
                 sequence = connection.execute("SELECT report_sequence FROM capability_schema_meta WHERE singleton=1").fetchone()[0]
             if self._startup_sequence is None:
                 self._startup_sequence = sequence
@@ -147,9 +171,9 @@ class CapabilityRepository:
             definitions.append(item)
         return tuple(definitions)
 
-    def _select(self, connection: sqlite3.Connection, requirements: SelectionRequirements, *, now: float,
+    def _candidates(self, connection: sqlite3.Connection, requirements: SelectionRequirements, *,
                 node_id: str | None = None, exclude: tuple[str, str, str, int] | None = None,
-                eligible_nodes: tuple[str, ...] | None = None) -> SelectionResult:
+                eligible_nodes: tuple[str, ...] | None = None) -> tuple[AuthorizedNode, ...]:
         eligible_sql = ""
         eligible_args: tuple[str, ...] = ()
         if eligible_nodes is not None:
@@ -196,7 +220,21 @@ class CapabilityRepository:
             candidates.append(AuthorizedNode(policy, offer, bool(row["enabled"]), bool(row["credential_enabled"]), bool(row["workspace_enabled"]),
                 usage["slots"] if usage else 0, usage["memory_bytes"] if usage else 0, usage["disk_bytes"] if usage else 0,
                 usage["known"] == usage["slots"] if usage else True))
-        return select_target(requirements, tuple(candidates), self._definitions(connection, requirements), now=now, boot_id=self.boot_id)
+        return tuple(candidates)
+
+    def _qualified(self, connection: sqlite3.Connection, requirements: SelectionRequirements, *, now: float,
+                   node_id: str | None = None, eligible_nodes: tuple[str, ...] | None = None):
+        with self._transaction(write=False, connection=connection):
+            return qualify_targets(requirements, self._candidates(connection, requirements, node_id=node_id,
+                eligible_nodes=eligible_nodes),
+                self._definitions(connection, requirements), now=now, boot_id=self.boot_id)
+
+    def _select(self, connection: sqlite3.Connection, requirements: SelectionRequirements, *, now: float,
+                node_id: str | None = None, exclude: tuple[str, str, str, int] | None = None,
+                eligible_nodes: tuple[str, ...] | None = None) -> SelectionResult:
+        return select_target(requirements, self._candidates(connection, requirements, node_id=node_id,
+            exclude=exclude, eligible_nodes=eligible_nodes), self._definitions(connection, requirements),
+            now=now, boot_id=self.boot_id)
 
     def select(self, requirements: SelectionRequirements, *, now: float) -> SelectionResult:
         if type(requirements) is not SelectionRequirements:
@@ -207,7 +245,8 @@ class CapabilityRepository:
 
     def admit(self, claim: CoordinatorClaim, *, step_key: str, generation: int, expected_revision: int,
               requirements: SelectionRequirements, reserve_tokens: int, reserve_requests: int, now: float,
-              connection: sqlite3.Connection | None = None, eligible_nodes: tuple[str, ...] | None = None) -> CapabilityAdmission:
+              connection: sqlite3.Connection | None = None, eligible_nodes: tuple[str, ...] | None = None,
+              expected_binding: TargetBinding | None = None, capacity_limit: int | None = None) -> CapabilityAdmission:
         identifier(step_key)
         integer(generation, minimum=1)
         integer(expected_revision, minimum=1)
@@ -216,7 +255,13 @@ class CapabilityRepository:
         now = timestamp(now)
         if type(requirements) is not SelectionRequirements or type(claim) is not CoordinatorClaim:
             raise CapabilityError("invalid_requirements")
-        with self._transaction(connection=connection) as connection:
+        if expected_binding is not None and type(expected_binding) is not TargetBinding:
+            raise CapabilityError("invalid_binding")
+        if capacity_limit is not None:
+            integer(capacity_limit, minimum=1, maximum=1024)
+        with self._transaction(connection=connection) as transaction_connection:
+            connection = transaction_connection
+            self.workflows._require_v1(connection, claim.owner_id, claim.workflow_id)
             identity = (claim.owner_id, claim.workflow_id, step_key, generation)
             previous = connection.execute("SELECT snapshot,digest,requirements_snapshot,admission_revision FROM capability_step_bindings "
                 "WHERE owner_id=? AND workflow_id=? AND step_key=? AND generation=?", identity).fetchone()
@@ -230,6 +275,8 @@ class CapabilityRepository:
                 raise CapabilityStoreError("step_not_ready")
             self._validate_requirements(workflow, step, claim, requirements)
             selection = self._select(connection, requirements, now=now, node_id=step["target_key"], eligible_nodes=eligible_nodes)
+            if expected_binding is not None and selection.binding != expected_binding:
+                raise CapabilityStoreError("binding_conflict")
             if selection.binding is None:
                 self.workflows.defer_admission(claim, expected_revision=expected_revision, step_key=step_key,
                     reason_code="capability_unavailable", now=now, connection=connection)
@@ -238,8 +285,9 @@ class CapabilityRepository:
             policy_row = connection.execute("SELECT snapshot FROM capability_node_policies WHERE owner_id=? AND node_id=?",
                 (claim.owner_id, binding.node_id)).fetchone()
             policy = NodePolicy.from_snapshot(bytes(policy_row[0]))
+            capacity = policy.slot_limit if capacity_limit is None else min(policy.slot_limit, capacity_limit)
             intent = self.workflows.admit_step(claim, step_key=step_key, generation=generation, expected_revision=expected_revision,
-                target_key=binding.node_id, capacity=policy.slot_limit, reserve_tokens=reserve_tokens, reserve_requests=reserve_requests,
+                target_key=binding.node_id, capacity=capacity, reserve_tokens=reserve_tokens, reserve_requests=reserve_requests,
                 now=now, connection=connection)
             self._limit(connection, "capability_step_bindings", MAX_BINDINGS)
             connection.execute("INSERT INTO capability_step_bindings VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -296,6 +344,10 @@ class CapabilityRepository:
         connection.row_factory = sqlite3.Row
         try:
             cls._validate_records(connection)
+            # The original backup validator also recognizes optional health
+            # declarations and pins, even while runtime routing is disabled.
+            from .engine_health_repository import EngineHealthRepository
+            EngineHealthRepository.validate_snapshot(connection)
         finally:
             connection.row_factory = previous_factory
 
