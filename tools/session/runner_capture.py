@@ -58,6 +58,27 @@ class RunnerCapture:
         key = _load_or_create_spool_key(self.root / 'spool.key')
         self.session_id = session_prefix(cfg.machine) + task['attempt_id']
         self.record = self.root / (self.session_id + '.json')
+        self.agy_sync_scope = task.get('agy_sync_scope')
+        if task.get('agent_type') == 'agy' and task['attempt_id'].startswith(NATIVE_PREFIX):
+            if self.record.exists():
+                from tools.runner_source import MAX_RECORD_BYTES
+                # Recovery records predating the scoped native sidecar may
+                # have inherited ordinary cache permissions.  Preserve their
+                # existing replay behavior; scoped records are validated
+                # below before any upload.
+                if self.record.is_symlink() or self.record.stat().st_size > MAX_RECORD_BYTES:
+                    raise ValueError('agy_source_scope_invalid')
+                with self.record.open('rb') as stream:
+                    raw = stream.read(MAX_RECORD_BYTES + 1)
+                if len(raw) > MAX_RECORD_BYTES:
+                    raise ValueError('agy_source_scope_invalid')
+                stored = json.loads(raw).get('agy_sync_scope')
+                if self.agy_sync_scope is not None and stored != self.agy_sync_scope:
+                    raise ValueError('agy_source_scope_mismatch')
+                self.agy_sync_scope = stored
+            if self.agy_sync_scope is not None:
+                from tools.interactive.agy_sync import validate_scope
+                validate_scope(cfg, self.agy_sync_scope)
         self.lock = threading.RLock()
         # Serializes flushers; held across the POST, unlike ``lock``.
         self.flush_lock = threading.Lock()
@@ -90,7 +111,7 @@ class RunnerCapture:
                 # No credential or prompt in this recovery index.
                 metadata = {k: task[k] for k in
                     ('attempt_id', 'agent_type', 'task_id', 'project', 'launch_origin',
-                     'terminal_kind', 'native_binding') if k in task}
+                     'terminal_kind', 'native_binding', 'agy_sync_scope') if k in task}
                 if execution_cwd is not None:
                     metadata['execution_cwd'] = str(Path(execution_cwd).resolve())
                 atomic_private_json(self.record, metadata)
@@ -152,6 +173,9 @@ class RunnerCapture:
             return False
 
     def _post(self, post, batch):
+        if self.agy_sync_scope is not None:
+            from tools.interactive.agy_sync import validate_scope
+            validate_scope(self.cfg, self.agy_sync_scope)
         status, body = post(self.cfg, '/api/runner-session-events', batch['events'])
         if status != 200:
             log.warning('Conversation upload pending: session=%s status=%s', self.session_id, status)
@@ -439,6 +463,9 @@ def replay_pending(cfg, post, *, should_stop=lambda: False, refresh_quiet=True):
         capture = None
         try:
             data = json.loads(record.read_text())
+            if 'agy_sync_scope' in data:
+                from tools.interactive.agy_sync import validate_scope
+                validate_scope(cfg, data['agy_sync_scope'])
             if _expire_tombstone(record, data):
                 continue
             if not refresh_quiet and _quiet_native_record(root, record, data):

@@ -83,7 +83,7 @@ checks remain the final execution fence. No schema migration is needed.
 
 ### 简单的 agf 命令
 
-已安装新版客户端时，可直接执行 `agf agy login --profile second`、
+已安装新版客户端时，可直接执行 `agf agy login --acp --profile second`、
 `agf agy status --profile second`、`agf agy accounts`。这些命令复用本页同一套管理员身份、
 独立账号、签名节点登录和幂等回执。profile 是账号标签；第二个账号应使用不同标签。
 命令默认从本机 runner.yaml 仅读取 Hub/节点/项目路由，管理员身份独立提示，不使用节点凭据。
@@ -168,16 +168,9 @@ python3 tools/fleet-client.py provider-accounts --hub https://fleet.example.com 
 
 ## Authority and capability
 
-For simultaneous local use, the [terminal chat contract](native-cli-api.md#两个账号同时对话)
-binds one selected account to each sustained conversation. First and continued
-turns share node capacity; different profiles may execute concurrently after
-an explicit `execution.max_parallel_turns: 2` upgrade, while each profile has
-one active turn. The native default profile has its own key. This does not
-assert that two profiles represent different Google users, merge worktrees,
-change the ordinary `agy` default login, or pool/rotate provider quotas.
-Account disable/logout, generation fences, owner validation and no implicit
-OAuth remain unchanged. Local directory `execution_state` is an optional,
-read-only reservation snapshot (`busy`/`idle`), not authentication evidence.
+Ordinary local `agf agy -N` now follows the [native terminal contract](native-cli-api.md#首次设置与同时使用两个账号): one private HOME per numbered account, native terminal interaction and direct native model requests, with read-only history observation. Its Google login is separate from the ACP state described on this page.
+
+Explicit `chat` / `use` / `resume` retain the ACP task contract. First and continued ACP turns share node capacity; different profiles may execute concurrently after an explicit `execution.max_parallel_turns: 2` upgrade, while each profile has one active turn. Local `execution_state` remains an ACP reservation snapshot, not native authentication evidence. Neither contract pools or rotates provider quotas.
 
 Public routes require the existing operator identity or active administrator
 account session. Anonymous requests receive 401, ordinary account users 403.
@@ -359,7 +352,7 @@ not a claim that credentials were cleared. A new token is an explicit attempt.
 
 Profiles use `SHA256(account_id)/profile` under the owned supervisor store,
 with POSIX private permissions or Windows private inheritable DACLs.
-`GEMINI_HOME` points there. Every selected-account launch also explicitly passes
+`GEMINI_HOME` points there for ACP. Every selected-account ACP launch explicitly passes
 `agy acp --gemini-dir <profile> --app-data-dir antigravity-acp`; login,
 authentication verification, task workers, logout and exact-session continuation
 therefore use the same native credential and ACP history directories. This

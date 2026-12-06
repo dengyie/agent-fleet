@@ -1,10 +1,12 @@
 """One bounded console reader; HTTP workers never touch stdin or terminal mode."""
 from __future__ import annotations
 
+import codecs
 import os
 import select
 import sys
 import time
+import unicodedata
 from typing import TextIO
 
 from tools.provider_accounts_cli import AccountCliError
@@ -20,15 +22,19 @@ class ChatTerminal:
         self._invalid = False
         self._termios = None
         self._windows_input = None
+        self._pending = bytearray()
+        self._decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+        self._escape = ''
 
     def __enter__(self):
         if os.name != 'nt' and self.stdin.isatty():
             import termios
             self._termios = termios.tcgetattr(self.stdin.fileno())
             mode = termios.tcgetattr(self.stdin.fileno())
-            # Keep ISIG/echo/input translation, remove the OS's 1–4 KiB
-            # canonical line cap; our bounded reader validates the whole line.
-            mode[3] &= ~termios.ICANON
+            # Noncanonical mode removes the OS's 1–4 KiB line cap, but also
+            # disables kernel erase handling. Own echo as well as editing so
+            # DEL is not printed as ^? while silently changing the message.
+            mode[3] &= ~(termios.ICANON | termios.ECHO | termios.ECHONL)
             mode[6][termios.VMIN], mode[6][termios.VTIME] = 1, 0
             termios.tcsetattr(self.stdin.fileno(), termios.TCSANOW, mode)
         return self
@@ -46,6 +52,9 @@ class ChatTerminal:
         self.characters.clear()
         self.discarding = False
         self._surrogate, self._invalid = None, False
+        self._pending.clear()
+        self._decoder.reset()
+        self._escape = ''
         if self._termios is not None:
             import termios
             termios.tcflush(self.stdin.fileno(), termios.TCIFLUSH)
@@ -54,6 +63,8 @@ class ChatTerminal:
         """None is no line; EOF is explicit. Bound input before decoding it."""
         if os.name == 'nt':
             return self._windows(timeout)
+        if self._termios is not None:
+            return self._posix_tty(timeout)
         if b'\n' not in self.buffer:
             if not select.select([self.stdin.fileno()], [], [], timeout)[0]:
                 return None
@@ -62,18 +73,10 @@ class ChatTerminal:
                 raise EOFError()
             if b'\x04' in chunk or b'\x1a' in chunk:
                 raise EOFError()
-            if self._termios is not None and (b'\x7f' in chunk or b'\b' in chunk):
-                for byte in chunk:
-                    if byte in (8, 127):
-                        if self.buffer:
-                            while self.buffer and self.buffer[-1] & 0xc0 == 0x80:
-                                self.buffer.pop()
-                            if self.buffer:
-                                self.buffer.pop()
-                    else:
-                        self.buffer.append(byte)
-            else:
-                self.buffer.extend(chunk)
+            self.buffer.extend(chunk)
+        return self._line()
+
+    def _line(self):
         boundary = self.buffer.find(b'\n')
         if boundary < 0:
             if len(self.buffer) > 8192:
@@ -92,6 +95,84 @@ class ChatTerminal:
         if len(text) > 2000:
             raise AccountCliError('chat_input_too_long')
         return text
+
+    def _erase(self) -> str:
+        partial = self._decoder.getstate()[0]
+        self._decoder.reset()
+        if partial:
+            del self.buffer[-len(partial):]
+            return ''
+        while self.buffer:
+            start = len(self.buffer) - 1
+            while start and self.buffer[start] & 0xc0 == 0x80:
+                start -= 1
+            char = bytes(self.buffer[start:]).decode('utf-8', errors='replace')
+            del self.buffer[start:]
+            width = sum(4 if c == '\t' else 0 if unicodedata.category(c) in {'Mn', 'Me', 'Cf'}
+                        else 2 if unicodedata.east_asian_width(c) in {'W', 'F'} else 1 for c in char)
+            if width:
+                return '\b \b' * width
+        return ''
+
+    def _posix_tty(self, timeout: float) -> str | None:
+        if not self._pending:
+            if not select.select([self.stdin.fileno()], [], [], timeout)[0]:
+                return None
+            self._pending.extend(os.read(self.stdin.fileno(), 4096))
+            if not self._pending:
+                raise EOFError()
+        echo = []
+        consumed = 0
+        try:
+            for byte in self._pending:
+                consumed += 1
+                if byte in (10, 13):
+                    self.buffer.append(10)
+                    echo.append('\n')
+                    self._decoder.reset()
+                    self._escape = ''
+                    return self._line()
+                if byte == 4:
+                    if not self.buffer and not self.discarding:
+                        raise EOFError()
+                    self.buffer.append(10)
+                    echo.append('\n')
+                    self._decoder.reset()
+                    return self._line()
+                if self.discarding:
+                    continue
+                # Consume cursor/function key sequences without inserting
+                # their trailing bytes (e.g. "[D") into the user's task.
+                if byte == 27:
+                    self._escape = '\x1b'
+                    continue
+                if self._escape:
+                    if self._escape == '\x1b' and byte in (ord('['), ord('O')):
+                        self._escape += chr(byte)
+                    elif len(self._escape) >= 16 or 0x40 <= byte <= 0x7e:
+                        self._escape = ''
+                    else:
+                        self._escape += chr(byte)
+                    continue
+                if byte in (8, 127):
+                    echo.append(self._erase())
+                elif byte == 21:  # Ctrl-U: erase this line only.
+                    while self.buffer:
+                        echo.append(self._erase())
+                elif byte == 9 or byte >= 32:
+                    self.buffer.append(byte)
+                    if len(self.buffer) > 8192:
+                        self.buffer.clear()
+                        self.discarding = True
+                        self._decoder.reset()
+                        echo.append('\a')
+                    else:
+                        echo.append(self._decoder.decode(bytes([byte])).replace('\t', '    '))
+            return None
+        finally:
+            del self._pending[:consumed]
+            if echo:
+                print(''.join(echo), file=self.stdout, end='', flush=True)
 
     def _windows(self, timeout: float) -> str | None:
         if self._windows_input is None:

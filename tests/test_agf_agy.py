@@ -26,13 +26,21 @@ def fleet_login(request):
 
 def invoke(live, monkeypatch, action, *extra):
     monkeypatch.setattr(getpass, 'getpass', lambda prompt: PASSWORD if 'Fleet' in prompt else CODE)
-    return agf.main(['agy', action, '--hub', live[0], '--machine', 'fixture-mac',
+    return agf.main(['agy', action, *(['--acp'] if action == 'login' else []), '--hub', live[0], '--machine', 'fixture-mac',
                      '--operator', EMAIL, '--json', *extra])
 
 
 def last_output(capsys):
     # OAuth URL/prompts precede the final JSON receipt.
     return json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+
+
+def test_single_login_receipt_does_not_claim_directory_total(capsys):
+    agf_agy._emit({'ok': True, 'account': {'account_id': 'pa_' + 'a' * 32,
+        'machine': 'mac', 'account_number': 3, 'state': 'ready', 'enabled': True}}, as_json=False)
+    output = capsys.readouterr().out
+    assert '[3]' in output
+    assert '已添加' not in output
 
 
 def test_named_second_login_preserves_first_and_website_state(live, monkeypatch, capsys, tmp_path):
@@ -70,7 +78,7 @@ def test_negative_login_index_reauthenticates_exact_existing_account(live, monke
     selected, other = directory
     before = len(live[4])
     monkeypatch.setattr(getpass, 'getpass', lambda prompt: CODE)
-    assert agf.main(['agy', 'login', '-1', '--hub', live[0], '--machine', 'fixture-mac',
+    assert agf.main(['agy', 'login', '--acp', '-1', '--hub', live[0], '--machine', 'fixture-mac',
                      '--operator', EMAIL, '--json']) == 0
     result = last_output(capsys)['account']
     assert result['account_id'] == selected['account_id']
@@ -81,13 +89,85 @@ def test_negative_login_index_reauthenticates_exact_existing_account(live, monke
     assert other['account_id'] not in {row['account_id'] for row in writes}
 
 
-def test_negative_login_index_out_of_range_does_not_create_or_login(live, monkeypatch, capsys):
+def test_negative_login_index_above_default_limit_does_not_create_or_login(live, monkeypatch, capsys):
     ready_profiles(live, monkeypatch, capsys, 'only')
     before = len(live[4])
-    assert agf.main(['agy', 'login', '-2', '--hub', live[0], '--machine', 'fixture-mac',
+    assert agf.main(['agy', 'login', '--acp', '-11', '--hub', live[0], '--machine', 'fixture-mac',
                      '--operator', EMAIL, '--json']) == 1
-    assert last_output(capsys)['error'] == 'account_number_not_found'
+    assert last_output(capsys)['error'] == 'account_slots_full'
     assert len(live[4]) == before
+
+
+def test_numbered_login_creates_sparse_tenth_slot_and_keeps_existing_numbers(live, monkeypatch, capsys):
+    ready_profiles(live, monkeypatch, capsys, 'first', 'second')
+    assert invoke(live, monkeypatch, 'accounts') == 0
+    before = last_output(capsys)['accounts']
+    assert invoke(live, monkeypatch, 'login', '-10') == 0
+    created = last_output(capsys)['account']
+    assert created['account_number'] == 10 and created['state'] == 'ready'
+    assert invoke(live, monkeypatch, 'accounts') == 0
+    after = last_output(capsys)['accounts']
+    assert [(r['account_id'], r['account_number']) for r in after[:2]] == [
+        (r['account_id'], i) for i, r in enumerate(before, 1)]
+    assert len(after) == 3 and after[-1]['account_id'] == created['account_id']
+    assert invoke(live, monkeypatch, 'login', '-10') == 0
+    assert last_output(capsys)['account']['account_id'] == created['account_id']
+
+
+def test_ten_slots_allow_tenth_login_but_reject_eleventh_creation(live, monkeypatch, capsys):
+    for number in range(1, 11):
+        assert invoke(live, monkeypatch, 'login', f'-{number}') == 0
+        assert last_output(capsys)['account']['account_number'] == number
+    before = len(live[4])
+    for args in [('-11',), ('--profile', 'eleventh')]:
+        assert invoke(live, monkeypatch, 'login', *args) == 1
+        output = capsys.readouterr()
+        assert json.loads(output.out)['error'] == 'account_slots_full'
+        assert 'client_token=' not in output.err and '恢复结果' not in output.err
+        assert len(live[4]) == before
+    assert invoke(live, monkeypatch, 'login', '-10') == 0
+    assert last_output(capsys)['account']['account_number'] == 10
+
+
+def test_numbered_create_lost_response_reuses_reserved_token_and_tenth_slot(live, monkeypatch, capsys):
+    ready_profiles(live, monkeypatch, capsys, 'first', 'second')
+    original = accounts.ProviderAccountClient.request
+    dropped = []
+    def lose(self, path, body=None, **kwargs):
+        result = original(self, path, body, **kwargs)
+        if path.endswith('/provider-accounts') and body and not dropped:
+            dropped.append(result['account']['account_id'])
+            raise accounts.AccountCliError('transport_unknown')
+        return result
+    monkeypatch.setattr(accounts.ProviderAccountClient, 'request', lose)
+    before = len(live[4])
+    assert invoke(live, monkeypatch, 'login', '-10') == 1
+    assert last_output(capsys)['error'] == 'transport_unknown'
+    assert invoke(live, monkeypatch, 'accounts') == 0
+    directory = last_output(capsys)['accounts']
+    assert next(row for row in directory if row['account_id'] == dropped[0])['account_number'] is None
+    assert invoke(live, monkeypatch, 'login', '-10') == 0
+    result = last_output(capsys)['account']
+    assert result['account_number'] == 10 and result['account_id'] == dropped[0]
+    assert [wire['payload']['operation'] for wire in live[4][before:]] == ['create', 'login', 'submit_login']
+
+
+def test_sparse_account_menu_uses_saved_slot_ten(live, monkeypatch, capsys):
+    from tools.agf_auth import authenticated_client
+    assert invoke(live, monkeypatch, 'login', '-10') == 0
+    tenth = last_output(capsys)['account']
+    client, user = authenticated_client(live[0])
+    try:
+        rows = agf_agy._directory(client, 'fixture-mac', user['id'])
+        monkeypatch.setattr(agf_agy.sys.stdin, 'isatty', lambda: True)
+        choices = iter(['2', '10'])
+        monkeypatch.setattr('builtins.input', lambda: next(choices))
+        chosen = agf_agy._pick_account(rows, 'fixture-mac')
+        assert chosen['account_id'] == tenth['account_id']
+        output = capsys.readouterr().err
+        assert 'agf agy login -2' in output and output.index('[2]') < output.index('[10]')
+    finally:
+        client.close()
 
 
 def test_negative_selection_enriches_only_selected_row(monkeypatch, capsys):
@@ -106,9 +186,9 @@ def test_negative_selection_enriches_only_selected_row(monkeypatch, capsys):
 
     monkeypatch.setattr(agf_agy, '_identities', record)
     ns = SimpleNamespace(account_number=-1)
-    result = agf_agy._select(object(), ns, 'fixture-mac', 'operator')
-    assert result == rows[0]
-    assert calls == [[rows[0]]]
+    result = agf_agy._select(SimpleNamespace(origin='https://fleet.example.test'), ns, 'fixture-mac', 'operator')
+    assert result == {**rows[0], 'account_number': 1}
+    assert calls == [[result]]
     assert '已选择 [1]' in capsys.readouterr().err
 
 
@@ -119,16 +199,17 @@ def test_negative_selection_checks_range_before_identity_scan(monkeypatch):
     monkeypatch.setattr(agf_agy, '_identities',
                         lambda *args: pytest.fail('out-of-range selection scanned local identities'))
     with pytest.raises(accounts.AccountCliError, match='account_number_not_found'):
-        agf_agy._select(object(), SimpleNamespace(account_number=-2), 'fixture-mac', 'operator')
+        agf_agy._select(SimpleNamespace(origin='https://fleet.example.test'), SimpleNamespace(account_number=-2),
+                        'fixture-mac', 'operator')
 
 
 @pytest.mark.parametrize('argv', [
-    ['agy', 'login', '-0'], ['agy', 'login', '-01'], ['agy', 'login', '-201'],
-    ['agy', 'login', '1'], ['agy', 'login', '-1', '-2'],
-    ['agy', 'login', '-1', '--profile', 'second'],
-    ['agy', 'login', '-1', '--account', 'pa_' + 'a' * 32],
-    ['agy', 'login', '-1', '--client-token', 'original-login'],
-    ['agy', 'login', '-1', '--native-default'], ['agy', 'use', '-1'],
+    ['agy', 'login', '--acp', '-0'], ['agy', 'login', '--acp', '-01'], ['agy', 'login', '--acp', '-201'],
+    ['agy', 'login', '--acp', '1'], ['agy', 'login', '--acp', '-1', '-2'],
+    ['agy', 'login', '--acp', '-1', '--profile', 'second'],
+    ['agy', 'login', '--acp', '-1', '--account', 'pa_' + 'a' * 32],
+    ['agy', 'login', '--acp', '-1', '--client-token', 'original-login'],
+    ['agy', 'login', '--acp', '-1', '--native-default'], ['agy', 'use', '-1'],
     ['agy', 'status', '-1'], ['codex', 'login', '-1'],
 ])
 def test_negative_login_index_rejects_invalid_or_conflicting_selectors_before_io(monkeypatch, argv):
@@ -168,7 +249,7 @@ def test_negative_login_index_recovery_pins_original_id_after_directory_change(l
 
 
 def test_negative_profile_name_and_task_text_keep_literal_meaning():
-    ns = agf.build_parser().parse_args(['agy', 'login', '--profile', '-1'])
+    ns = agf.build_parser().parse_args(['agy', 'login', '--acp', '--profile', '-1'])
     assert ns.profile == '-1' and ns.account_number is None
     ns = agf.build_parser().parse_args(['agy', 'use', '--native-default', '--', '-1'])
     assert ns.provider_args == ['-1'] and ns.account_number is None
@@ -209,14 +290,15 @@ def test_login_menu_selects_existing_account_without_new_oauth(live, monkeypatch
     assert '添加新的独立账号' in output.err and len(live[4]) == before
 
 
-def test_login_menu_adds_numeric_name_as_literal_new_account(live, monkeypatch, capsys):
+def test_login_menu_adds_selected_empty_slot_without_a_name_prompt(live, monkeypatch, capsys):
     ready_profiles(live, monkeypatch, capsys, 'first')
     monkeypatch.setattr(agf_agy.sys.stdin, 'isatty', lambda: True)
-    values = iter(['2', '2'])  # Second menu option adds an account literally named "2".
+    values = iter(['2'])
     monkeypatch.setattr('builtins.input', lambda: next(values))
     assert invoke(live, monkeypatch, 'login') == 0
     output = capsys.readouterr()
-    assert json.loads(output.out)['account']['name'] == '2'
+    assert json.loads(output.out)['account']['name'] == 'AGY 账号 2'
+    assert json.loads(output.out)['account']['account_number'] == 2
     assert len(live[4]) == 6
 
 
@@ -244,7 +326,8 @@ def test_named_login_lost_response_recovers_same_profile_and_flow(live, monkeypa
     monkeypatch.setattr(accounts.ProviderAccountClient,'request',lose)
     assert invoke(live,monkeypatch,'login','--profile','second','--client-token','same-login') == 1
     output = capsys.readouterr()
-    assert 'same-login' in output.err and CODE not in output.out + output.err
+    assert ('create_client_token=' if operation == 'create' else 'same-login') in output.err
+    assert CODE not in output.out + output.err
     assert invoke(live,monkeypatch,'login','--profile','second','--client-token','same-login') == 0
     assert last_output(capsys)['account']['state'] == 'ready'
     assert [w['payload']['operation'] for w in live[4]] == ['create','login','submit_login']
@@ -252,13 +335,35 @@ def test_named_login_lost_response_recovers_same_profile_and_flow(live, monkeypa
 
 def test_concurrent_named_create_and_login_have_one_persistent_account(live, monkeypatch, capsys):
     monkeypatch.setattr(getpass, 'getpass', lambda prompt: PASSWORD if 'Fleet' in prompt else CODE)
-    args = ['agy','login','--hub',live[0],'--machine','fixture-mac','--operator',EMAIL,
+    args = ['agy','login','--acp','--hub',live[0],'--machine','fixture-mac','--operator',EMAIL,
             '--profile','second','--client-token','parallel-login']
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(lambda _: agf.main(args), range(2)))
     assert results == [0, 0]
     capsys.readouterr()
     assert [w['payload']['operation'] for w in live[4]] == ['create','login','submit_login']
+
+
+def test_named_creation_on_distinct_cli_installations_keeps_one_hub_account(live, tmp_path):
+    from tools.agf_auth import authenticated_client
+    from tools.agf_agy_slots import AccountSlots
+    from threading import Barrier
+    barrier = Barrier(2)
+    def create(index):
+        client, user = authenticated_client(live[0])
+        store = AccountSlots(live[0], user['id'], 'fixture-mac', tmp_path / f'client-{index}')
+        def fetch():
+            rows = agf_agy._list(client, 'fixture-mac')
+            barrier.wait(timeout=5)
+            return rows
+        try:
+            return store.create(client, fetch, name='same-profile')['account_id']
+        finally:
+            client.close()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        identifiers = list(pool.map(create, (1, 2)))
+    assert identifiers[0] == identifiers[1]
+    assert [wire['payload']['operation'] for wire in live[4]] == ['create']
 
 
 def test_duplicate_website_names_require_explicit_id(live, monkeypatch, capsys):
@@ -286,10 +391,31 @@ def test_configuration_reads_only_metadata_not_credential_file(tmp_path, monkeyp
     assert agf_agy._configuration(ns) == ('https://fleet.example.test','mac','project')
 
 
+def test_configuration_prompts_for_registered_project_outside_project_directory(tmp_path, monkeypatch):
+    cfg = tmp_path / 'runner.yaml'
+    project_root = tmp_path / 'registered-project'
+    project_root.mkdir()
+    launch_dir = tmp_path / 'home'
+    launch_dir.mkdir()
+    cfg.write_text(
+        'hub: https://fleet.example.test\n'
+        'machine: mac\n'
+        'projects:\n'
+        '  registered: \n'
+        f'    path: {project_root}\n',
+        encoding='utf-8')
+    monkeypatch.chdir(launch_dir)
+    monkeypatch.setattr(agf_agy.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr(agf_agy.sys.stdout, 'isatty', lambda: True)
+    monkeypatch.setattr('builtins.input', lambda: '1')
+    ns = agf.build_parser().parse_args(['agy', 'chat', '-1', '--config', str(cfg)])
+    assert agf_agy._configuration(ns) == ('https://fleet.example.test', 'mac', 'registered')
+
+
 def test_oversized_or_broken_routing_file_is_bounded(tmp_path):
     cfg = tmp_path/'runner.yaml'
     cfg.write_bytes(b'x'*65537)
-    ns = agf.build_parser().parse_args(['agy','login','--config',str(cfg)])
+    ns = agf.build_parser().parse_args(['agy','login','--acp','--config',str(cfg)])
     with pytest.raises(accounts.AccountCliError,match='fleet_connection_required'):
         agf_agy._configuration(ns)
 
@@ -364,7 +490,7 @@ def test_cli_auth_revocation_and_sqlite_failures_are_redacted(live, monkeypatch,
 
 def test_unsafe_origin_rejected_before_password(monkeypatch, capsys):
     monkeypatch.setattr(getpass,'getpass',lambda _: pytest.fail('password requested'))
-    assert agf.main(['agy','login','--profile','second','--hub','http://evil.example',
+    assert agf.main(['agy','login','--acp','--profile','second','--hub','http://evil.example',
                      '--machine','mac','--operator',EMAIL, '--json']) == 1
     assert last_output(capsys)['error'] == 'invalid_hub_origin'
 
@@ -472,9 +598,9 @@ def test_human_account_directory_and_status_preserve_json_opt_in(live, monkeypat
         output = capsys.readouterr().out
         assert 'AGY 账号（fixture-mac）' in output
         assert '[1]' in output and '[2]' in output
-        assert '工作账号' in output and '2' in output and '可用' in output
+        assert '工作账号' in output and '2' in output and '原生 Google 身份未确认' in output
         assert 'agf agy' in output and '--json' in output
-        assert '本次 Fleet ACP 会话' in output and '原生默认登录' in output
+        assert '独立原生目录' in output and '旧 ACP 登录状态与原生登录分开' in output
         assert 'account_id' not in output and '{' not in output
     assert invoke(live, monkeypatch, 'accounts') == 0
     assert len(last_output(capsys)['accounts']) == 2
@@ -528,7 +654,7 @@ def test_human_account_status_is_readable(live, monkeypatch, capsys):
     assert agf.main(['agy', 'status', '--hub', live[0], '--machine', 'fixture-mac',
                      '--profile', '工作账号']) == 0
     output = capsys.readouterr().out
-    assert '工作账号' in output and '可用' in output and row['account_id'] in output
+    assert '工作账号' in output and '已登录' in output and row['account_id'] in output
     assert '{' not in output
 
 
@@ -706,7 +832,7 @@ def test_native_default_directory_is_visible_separate_from_hub_profiles(live, tm
     assert agf.main(['agy', 'accounts', '--hub', live[0], '--machine', 'fixture-mac',
                      '--config', str(config)]) == 0
     out = capsys.readouterr().out
-    assert '[0] 本机原生默认账号' in out and '登录态未核验' in out
+    assert '[0] 本机原生默认账号' in out and '当前默认登录' in out
     assert 'Fleet 独立账号' in out and '[1]' in out
     assert 'DO_NOT_OPEN_OR_IMPORT' not in out + json.dumps(data)
     assert marker.read_bytes() == before[2] and len(live[4]) == before[1]
@@ -793,7 +919,7 @@ def test_native_only_picker_cancellation_does_not_write(live, tmp_path, monkeypa
 @pytest.mark.parametrize('argv', [
     ['agy', '--native-default', '--profile', 'work'],
     ['agy', '--native-default', '--account', 'pa_' + 'a' * 32],
-    ['agy', 'login', '--native-default'], ['agy', 'accounts', '--native-default'],
+    ['agy', 'login', '--acp', '--native-default'], ['agy', 'accounts', '--native-default'],
     ['codex', '--native-default'], ['claude', 'status', '--native-default'],
     ['agy', 'info', '--native-default'],
 ])
@@ -816,7 +942,7 @@ def pending_profiles(live, monkeypatch, capsys, *names):
         raise KeyboardInterrupt
     monkeypatch.setattr(getpass, 'getpass', interrupt)
     for index, name in enumerate(names):
-        assert agf.main(['agy', 'login', '--hub', live[0], '--machine', 'fixture-mac',
+        assert agf.main(['agy', 'login', '--acp', '--hub', live[0], '--machine', 'fixture-mac',
                          '--profile', name, '--client-token', f'pending-{index}', '--json']) == 130
         output = capsys.readouterr()
         assert '本地等待已中断' in output.err

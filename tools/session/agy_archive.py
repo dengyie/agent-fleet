@@ -65,7 +65,7 @@ def recover_receipt(capture):
                           error='agy_receipt_invalid')
 
 
-def sync_agy(cfg, path, send, *, should_stop=lambda: False):
+def sync_agy(cfg, path, send, *, should_stop=lambda: False, task=None):
     """One finite SQLite page. Return true only at acknowledged terminal EOF."""
     from tools.session.sync import native_identity
     identity = native_identity('agy', path)
@@ -80,8 +80,15 @@ def sync_agy(cfg, path, send, *, should_stop=lambda: False):
     # The input is already an allowlisted projection. Explicit large visible
     # fields have stable source chunks; automatic raw wrapping would create
     # random source IDs on a recovered step and duplicate its source archive.
-    capture = RunnerCapture(cfg, {'attempt_id': identity, 'agent_type': 'agy', 'task_id': ''},
-                            send, preserve_source=False)
+    capture_task = {'attempt_id': identity, 'agent_type': 'agy', 'task_id': ''}
+    if isinstance(task, dict):
+        # Only bounded, non-secret launch metadata may accompany a native
+        # archive.  The source identity remains the canonical native path
+        # identity above; callers cannot override it with an arbitrary id.
+        for key in ('provider_account_id', 'agy_sync_scope'):
+            if key in task:
+                capture_task[key] = task[key]
+    capture = RunnerCapture(cfg, capture_task, send, preserve_source=False)
     try:
         # A second scanner may have waited for this writer lock after reading
         # the old source cursor. Reload under ownership before writing events.

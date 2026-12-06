@@ -35,6 +35,10 @@ _SAFE_ENV = frozenset({
     'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy',
     'https_proxy', 'all_proxy', 'no_proxy', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
     'NODE_EXTRA_CA_CERTS', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME',
+    'BROWSER',
+})
+_NATIVE_TERMINAL_ENV = frozenset({
+    'COLORTERM', 'TERM_PROGRAM', 'TERM_PROGRAM_VERSION', 'NO_COLOR', 'FORCE_COLOR',
 })
 
 
@@ -135,6 +139,7 @@ class AgyRuntimeLease:
         except (OSError, ValueError, KeyError):
             return True
 
+
     def close(self):
         self._lock.release()
         try:
@@ -148,6 +153,18 @@ class AgyRuntimeLease:
     def __exit__(self, *_):
         self.close()
         return False
+
+
+class AgyNativeRuntimeLease(AgyRuntimeLease):
+    """Lease for ordinary native AGY; ACP login state is intentionally ignored."""
+    def cancelled(self) -> bool:
+        try:
+            state = self._accounts.read(self.account_id)
+            return (state['generation'] != self.generation
+                    or state['state'] == 'disabled'
+                    or self.owner_digest is not None and state['owner_digest'] != self.owner_digest)
+        except (OSError, ValueError, KeyError):
+            return True
 
 
 class AgyAccounts:
@@ -261,6 +278,48 @@ class AgyAccounts:
             env.setdefault('SYSTEMROOT', os.environ.get('SYSTEMROOT', r'C:\Windows'))
         return env
 
+    def native_environment(self, identifier, source=None):
+        """Build a private HOME/XDG namespace for ordinary native ``agy``."""
+        if os.name == 'nt':
+            _fail('provider_account_native_isolation_unsupported')
+        identifier = account_id(identifier)
+        if self.root.resolve() != self.root:
+            _fail('provider_account_store')
+        profile = self.profile(identifier)
+        native_home = profile / 'native-home'
+        _directory(native_home)
+        gemini = native_home / '.gemini'
+        native_cli = gemini / 'antigravity-cli'
+        _directory(gemini)
+        _directory(native_cli)
+        source = os.environ if source is None else source
+        env = {key: str(source[key]) for key in _SAFE_ENV
+               if key in source and isinstance(source[key], str)}
+        env.update({key: source[key] for key in _NATIVE_TERMINAL_ENV
+                    if key in source and isinstance(source[key], str) and len(source[key]) <= 256})
+        blocked = {'GEMINI_HOME', 'GEMINI_API_KEY', 'GOOGLE_API_KEY',
+                   'GOOGLE_APPLICATION_CREDENTIALS', 'GOOGLE_CLOUD_PROJECT',
+                   'GOOGLE_CLOUD_LOCATION', 'GOOGLE_CLOUD_QUOTA_PROJECT',
+                   'GOOGLE_CLOUD_USE_VERTEXAI', 'GOOGLE_GENAI_USE_VERTEXAI',
+                   'GCLOUD_PROJECT', 'CLOUDSDK_CORE_PROJECT', 'AGENT_FLEET_TOKEN'}
+        for key in list(env):
+            if key.upper() in blocked:
+                env.pop(key, None)
+        env['HOME'] = env['USERPROFILE'] = str(native_home)
+        env['XDG_CONFIG_HOME'] = str(native_home / '.config')
+        env['XDG_DATA_HOME'] = str(native_home / '.local' / 'share')
+        env['XDG_CACHE_HOME'] = str(native_home / '.cache')
+        env['SSH_CONNECTION'] = '127.0.0.1 0 127.0.0.1 0'
+        env['AGY_CLI_DISABLE_AUTO_UPDATE'] = 'true'
+        env.setdefault('PATH', os.defpath)
+        env['TMPDIR'] = str(native_home / 'tmp')
+        env['TEMP'] = str(native_home / 'tmp')
+        env['TMP'] = str(native_home / 'tmp')
+        for path in (Path(env['XDG_CONFIG_HOME']), native_home / '.local', Path(env['XDG_DATA_HOME']),
+                     Path(env['XDG_CACHE_HOME']), native_home / 'tmp'):
+            _directory(path)
+        return env
+
     def launch_spec(self, identifier, command, source=None):
         """Pin auth and runtime to the same T3-style owned ACP storage."""
         directory_flags = {'--gemini-dir', '--gemini_dir', '--app-data-dir',
@@ -350,11 +409,10 @@ class AgyAccounts:
                 # unconfirmed logout's credentials. Native cleanup still runs
                 # regardless of this flag and preserves the profile/history.
                 logged_in = False
-                if before == 'signed_out' and not logged_in:
-                    after = 'signed_out'
-                else:
-                    after = 'signed_out'
-                    generation += 1
+                after = 'signed_out'
+                # Native sessions may be authenticated while ACP still says
+                # signed_out. Every new signed logout must fence their leases.
+                generation += 1
             if after != before and after not in _TRANSITIONS[before]:
                 _fail('provider_account_state_conflict')
             state.update(revision=revision, generation=generation, state=after,
@@ -412,6 +470,37 @@ class AgyAccounts:
             lease_lock = OwnedLock(directory / name, purpose='agy-account-runtime')
             lease_lock.acquire(timeout=0)
             lease = AgyRuntimeLease(self, identifier, owner_digest, state['generation'], lease_lock)
+        finally:
+            admission.release()
+        try:
+            yield lease
+        finally:
+            lease.close()
+
+    @contextmanager
+    def native_runtime(self, identifier, owner_digest=None):
+        """Admit native TUI without requiring ACP ``logged_in`` readiness."""
+        account_id(identifier)
+        if self.root.resolve() != self.root:
+            _fail('provider_account_store')
+        directory = self._directory(identifier) / 'leases'
+        _directory(directory)
+        admission = self._admission_lock(identifier)
+        try:
+            admission.acquire(timeout=10)
+        except LockBusy:
+            _fail('provider_account_busy')
+        lease_lock = None
+        try:
+            state = self.read(identifier)
+            if owner_digest is not None and state['owner_digest'] != owner_digest:
+                _fail('provider_account_owner_mismatch')
+            if state['state'] == 'disabled':
+                _fail('provider_account_disabled')
+            name = f'native-{os.getpid()}-{secrets.token_hex(12)}.lease'
+            lease_lock = OwnedLock(directory / name, purpose='agy-native-runtime')
+            lease_lock.acquire(timeout=0)
+            lease = AgyNativeRuntimeLease(self, identifier, owner_digest, state['generation'], lease_lock)
         finally:
             admission.release()
         try:

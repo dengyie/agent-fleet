@@ -18,7 +18,7 @@
 
 ## 最新更新
 
-2026-11-21：Agent 会话准入、原生续聊、采集与前端控制各自分层；已验证的 Hermes Runner 会话可以从会话页续聊。查看 [Agent 分层架构](docs/agent-capability-architecture.md) 与 [发布说明](docs/releases/release-notes.md)。
+2026-12-06 本机预览：AGY 普通入口改为原生终端，AGF 负责10个固定账号位、独立启动环境和旁路历史同步；每轮交互与模型请求由 `agy` 完成。旧 ACP 工作流需显式选择。用法与当前验收边界见 [CLI 操作说明](docs/native-cli-api.md#登录账号和使用) 和 [原生终端计划](docs/superpowers/plans/2026-12-06-agy-native-terminal.md)。
 
 ## 为什么选择 Agent Fleet？
 
