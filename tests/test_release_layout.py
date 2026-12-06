@@ -112,11 +112,52 @@ class ReleaseLayoutTests(unittest.TestCase):
                         'assets/views/agent-chat/service.js', 'assets/views/agent-chat/live.js',
                         'assets/views/agent-chat/messages.js', 'assets/views/agent-chat/inspector.js',
                         'assets/views/agent-chat/operations.js'})
+        allowed.update({'assets/api/prompt-queue-contracts.js',
+                        'assets/views/agent-chat/prompt-queue.js',
+                        'assets/views/agent-chat/queue-journal.js',
+                        'assets/views/agent-chat/queue-panel.js'})
         allowed.update({'assets/views/agent-chat/results.js', 'assets/views/agent-chat/turn-results.js',
-                        'assets/api/continuation-results.js'})
+                        'assets/api/continuation-results.js',
+                        'assets/api/result-review-contracts.js',
+                        'assets/views/agent-chat/result-review.js',
+                        'assets/views/agent-chat/result-review-journal.js'})
+        allowed.update({'assets/api/runtime-input-fallback-contracts.js',
+                        'assets/views/agent-chat/runtime-input.js',
+                        'assets/views/agent-chat/runtime-input-journal.js',
+                        'assets/views/agent-chat/runtime-input-view.js'})
+        allowed.update({'assets/api/collaboration-contracts.js',
+                        'assets/api/engine-health-contracts.js',
+                        'assets/views/collaboration.js',
+                        'assets/views/collaboration/engine-health.js',
+                        'assets/views/collaboration/controller.js',
+                        'assets/views/collaboration/journal.js',
+                        'assets/views/collaboration/model.js',
+                        'assets/views/collaboration/service.js'})
         allowed.update({'assets/views/muse.js', 'assets/views/muse/cards.js', 'assets/views/muse/model.js', 'assets/api/muse.js'})
         allowed.update({'assets/api/plugins.js', 'assets/views/plugins.js', 'assets/plugins/registry.js',
                         'assets/plugins/dom.js', 'assets/plugins/github-cli.js'})
+        allowed.update({'assets/api/workbench-contracts.js', 'assets/api/workbench-receipts.js', 'assets/views/workbench.js',
+                        'assets/api/workbench-notification-contracts.js',
+                        'assets/views/workbench/notification-journal.js',
+                        'assets/views/workbench/notifications.js',
+                        'assets/views/workbench/notifications-controller.js',
+                        'assets/views/workbench/notifications-browser.js',
+                        'assets/views/workbench/notifications-device.js',
+                        'workbench-notification-sw.js',
+                        'assets/views/workbench/directory.js',
+                        'assets/views/workbench/composer.js',
+                        'assets/views/workbench/panes.js',
+                        'assets/views/workbench/reader.js',
+                        'assets/views/workbench/inbox.js', 'assets/views/workbench/inbox.css', 'assets/api/workbench-inbox-contracts.js',
+                        'assets/api/profile-contracts.js', 'assets/views/agent-profiles.js',
+                        'assets/views/agent-profiles/controller.js',
+                        'assets/views/agent-profiles/journal.js',
+                        'assets/views/workbench/journal.js',
+                        'assets/views/workbench/pending-operations.js',
+                        'assets/views/workbench/refs.js', 'assets/views/workbench/scope.js',
+                        'assets/api/workbench-muse-contracts.js',
+                        'assets/views/workbench/muse-pane.js',
+                        'assets/views/workbench/muse-directory.js'})
         for folder in ('assets/ui', 'assets/vendor', 'assets/shell', 'assets/styles', 'assets/views/assistant'):
             allowed.update(p.relative_to(FRONTEND_DIR).as_posix() for p in (FRONTEND_DIR / folder).rglob('*') if p.is_file())
         unexpected = present - allowed

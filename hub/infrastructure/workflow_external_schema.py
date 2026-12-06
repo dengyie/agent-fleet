@@ -28,10 +28,12 @@ STATEMENTS = (
 )
 
 
-def inspect_external_schema(connection: sqlite3.Connection) -> int | None:
+def inspect_external_schema(connection: sqlite3.Connection, *, _catalog=None) -> int | None:
     from .workflow_schema import WorkflowSchemaError
+    from .workflow_schema_catalog import read_schema_catalog
 
-    tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'workflow_external_%'")}
+    catalog = _catalog if _catalog is not None else read_schema_catalog(connection)
+    tables = catalog.table_names('workflow_external_%', like=True)
     if not tables:
         return None
     if not set(TABLE_COLUMNS).issubset(tables):
@@ -48,7 +50,7 @@ def inspect_external_schema(connection: sqlite3.Connection) -> int | None:
         expected = columns - {"request_snapshot"} if version == 1 else columns
         if {row[1] for row in connection.execute(f"PRAGMA table_info({name})")} != expected:
             raise WorkflowSchemaError("invalid_external_schema")
-    if connection.execute("SELECT 1 FROM sqlite_master WHERE name='workflow_schema_meta' AND type='table'").fetchone() is None:
+    if not catalog.has_table('workflow_schema_meta'):
         raise WorkflowSchemaError("incomplete_workflow_schema")
     workflow = connection.execute("SELECT minimum_reader_version FROM workflow_schema_meta WHERE singleton=1").fetchone()
     if workflow is None or type(workflow[0]) is not int or workflow[0] < {1: 3, 2: 5, 3: 6, 4: 11}[version]:

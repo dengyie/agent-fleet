@@ -1,17 +1,26 @@
 """Operator workflow use cases and explicit public DTOs."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timezone
-from typing import Callable, Literal, ParamSpec, Protocol, TypeVar, TypedDict
+from typing import Literal, ParamSpec, Protocol, TypedDict, TypeVar
 
+from hub.domain.integration_identity import IntegrationIdentity
+from hub.domain.workflow_contract_types import (
+    ArtifactReference,
+    CodeRevisionReference,
+    WorkflowDefinition,
+)
 from hub.domain.workflow_control import WorkflowControlReceipt, WorkflowControlRequest
-from hub.domain.workflow_contract_types import ArtifactReference, CodeRevisionReference, WorkflowDefinition
 from hub.domain.workflow_errors import WorkflowPersistenceError, WorkflowValidationError
-from hub.domain.workflow_operator import WorkflowAcceptanceRequest, WorkflowCreateRequest
+from hub.domain.workflow_operator import (
+    WorkflowAcceptanceRequest,
+    WorkflowCreateRequest,
+)
+from hub.platform.async_io import run_owned_io
+
 from .workflow_control import WorkflowControlError, WorkflowControlService
 from .workflow_templates import WorkflowTemplateCatalog
-from hub.domain.integration_identity import IntegrationIdentity
-from hub.platform.async_io import run_owned_io
 
 
 class WorkflowSummaryDTO(TypedDict):
@@ -28,8 +37,15 @@ class WorkflowSummaryDTO(TypedDict):
     updated_at: str
 
 
+class WorkflowDagSummaryDTO(WorkflowSummaryDTO):
+    workflow_definition_version: Literal[2]
+    execution_supported: Literal[False]
+    operations_supported: Literal[False]
+    support_reason_code: Literal["dag_dispatch_unsupported"]
+
+
 class WorkflowPageDTO(TypedDict):
-    workflows: list[WorkflowSummaryDTO]
+    workflows: list[WorkflowSummaryDTO | WorkflowDagSummaryDTO]
     next_cursor: str | None
 
 
@@ -87,6 +103,66 @@ class WorkflowDetailDTO(WorkflowSummaryDTO):
     cancel_requested: bool
     pause_requested: bool
     admission_mode: str
+
+
+class WorkflowDagOutputDTO(WorkflowOutputDTO):
+    kind: Literal["artifact", "structured", "code_publication"]
+
+
+class WorkflowDagStepDTO(TypedDict):
+    step_key: str
+    generation: int
+    position: int
+    kind: str
+    requires: list[str]
+    isolation_mode: Literal["read_only", "isolated_writer", "serial_writer"]
+    execution_state: str
+    validation_state: str
+    subject_digest: str | None
+    reason_code: str | None
+    outputs: list[WorkflowDagOutputDTO]
+    evidence: list[WorkflowEvidenceDTO]
+
+
+class WorkflowDagBudgetDTO(TypedDict):
+    step_key: str
+    generation_count: int
+    reserved_tokens: int | str | None
+    reserved_requests: int | str | None
+    charged_tokens: int | str | None
+    charged_requests: int | str | None
+    settlement: Literal["unavailable", "reserved", "unknown", "settled"]
+    cost: None
+    cost_state: Literal["unknown"]
+
+
+class WorkflowDagRootBudgetDTO(TypedDict):
+    max_tokens: int
+    max_requests: int
+    charged_tokens: int
+    charged_requests: int
+    settlement: str
+
+
+class WorkflowDagDetailDTO(WorkflowDagSummaryDTO):
+    delivery_state: Literal["unavailable"]
+    delivery_digest: None
+    steps: list[WorkflowDagStepDTO]
+    budget: list[WorkflowDagBudgetDTO]
+    root_budget: WorkflowDagRootBudgetDTO | None
+    cancel_requested: bool
+    pause_requested: bool
+    admission_mode: str
+    max_parallel: int
+    failure_policy: Literal["fail_fast"]
+    event_sequence: int
+    ready_steps: list[str]
+    active_steps: list[str]
+    required_outputs_ready: bool
+    all_steps_succeeded: bool
+
+
+WorkflowOperatorDetailDTO = WorkflowDetailDTO | WorkflowDagDetailDTO
 
 
 class WorkflowEventDTO(TypedDict):
@@ -157,7 +233,7 @@ class WorkflowOperatorStore(Protocol):
 
     def list(self, owner: str, *, limit: int, cursor: str | None) -> WorkflowPageDTO: ...
 
-    def detail(self, owner: str, workflow: str) -> WorkflowDetailDTO: ...
+    def detail(self, owner: str, workflow: str) -> WorkflowOperatorDetailDTO: ...
 
     def integration_detail(self, identity: IntegrationIdentity, workflow: str, *, scope: str) -> WorkflowDetailDTO: ...
 
@@ -177,7 +253,7 @@ class WorkflowOperatorError(RuntimeError):
 
 
 def utc_timestamp(value: float) -> str:
-    return datetime.fromtimestamp(value, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return datetime.fromtimestamp(value, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")  # noqa: UP017 -- Python 3.10
 
 
 def operation_dto(receipt: WorkflowControlReceipt) -> WorkflowOperationDTO:
@@ -236,7 +312,7 @@ class WorkflowOperatorService:
     async def list(self, owner: str, *, limit: int, cursor: str | None) -> WorkflowPageDTO:
         return await self._read(self.repository.list, owner, limit=limit, cursor=cursor)
 
-    async def detail(self, owner: str, workflow: str) -> WorkflowDetailDTO:
+    async def detail(self, owner: str, workflow: str) -> WorkflowOperatorDetailDTO:
         return await self._read(self.repository.detail, owner, workflow)
 
     async def integration_detail(self, identity: IntegrationIdentity, workflow: str, *, scope: str) -> WorkflowDetailDTO:

@@ -19,6 +19,7 @@ returns an HTTP response.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import logging
 import threading
 import time
@@ -206,27 +207,59 @@ class TaskService:
             self._emit("task_queued", task["machine"], task["task_id"], "queued")
         return {"ok": True, "created": created, "task": self._public_task(task)}
 
-    def _assert_provider_account(self, task, actor):
+    def _assert_provider_account(self, task, actor, *, connection=None, require_connection=False):
         if not task.get("provider_account_id"):
             return
         if task.get("requested_by") != actor:
             raise ApplicationError("forbidden", "", 403)
         if self.provider_accounts is None:
             raise ApplicationError("provider_accounts_unavailable", "", 409)
-        self.provider_accounts.assert_ready(task["provider_account_id"], task["machine"], actor)
+        if require_connection and connection is None:
+            # A Task fence must never acquire a fresh Supervisor writer. The
+            # original queue owner already holds S before entering T.
+            raise ApplicationError('tasks_unavailable', '', 503)
+        if connection is None:
+            self.provider_accounts.assert_ready(task["provider_account_id"], task["machine"], actor)
+        else:
+            try:
+                supports_connection = 'connection' in inspect.signature(
+                    self.provider_accounts.assert_ready).parameters
+            except TypeError:
+                supports_connection = False
+            except ValueError:
+                supports_connection = False
+            if supports_connection:
+                self.provider_accounts.assert_ready(task["provider_account_id"], task["machine"], actor,
+                                                    connection=connection)
+            else:
+                if require_connection:
+                    raise ApplicationError('tasks_unavailable', '', 503)
+                # Compatibility for injected legacy test doubles; production
+                # ProviderAccountService supports the connection keyword.
+                self.provider_accounts.assert_ready(task["provider_account_id"], task["machine"], actor)
 
     def _assert_existing_provider_account(self, task_id, actor):
         task = self._task_op(self.task_repo.get_task, task_id)
         if task is not None:
             self._assert_provider_account(task, actor)
 
-    def assert_session_account(self, session, actor):
+    def assert_session_account(self, session, actor, *, connection=None,
+                               task_connection=None, supervisor_connection=None):
         """Admit personal AGY use from the exact original Runner task only.
 
         Session metadata is observational, so it cannot grant access to a
         Google profile. Retained attempts resolve through the existing lease
         and result indexes; task owner/account bindings are immutable.
+
+        Legacy ``connection`` is a Supervisor/account handle, never Task. A
+        source-fenced caller passes the distinct Task/Supervisor arguments and
+        reuses its Task snapshot rather than opening another Task connection.
         """
+        if connection is not None and supervisor_connection is not None:
+            raise ApplicationError('tasks_unavailable', '', 503)
+        provider_connection = supervisor_connection if supervisor_connection is not None else connection
+        if task_connection is not None and provider_connection is task_connection:
+            raise ApplicationError('tasks_unavailable', '', 503)
         machine = session.get('machine_id')
         attempt = session.get('attempt_id')
         if not isinstance(machine, str) or not machine or not isinstance(attempt, str) or not attempt:
@@ -234,14 +267,47 @@ class TaskService:
         expected = 'runner_' + hashlib.sha256(machine.encode('utf-8')).hexdigest()[:16] + '_' + attempt
         if session.get('session_id') != expected:
             raise ApplicationError('native_session_unbound', '', 409)
-        binding = self._task_op(self.task_repo.get_task_for_attempt, attempt)
-        task = self._task_op(self.task_repo.get_task, binding['task_id']) if binding else None
+        if task_connection is not None:
+            task = self._task_op(self.task_repo.get_session_account_binding, attempt, machine,
+                                 connection=task_connection)
+        else:
+            binding = self._task_op(self.task_repo.get_task_for_attempt, attempt)
+            task = self._task_op(self.task_repo.get_task, binding['task_id']) if binding else None
         if (not task or task.get('machine') != machine or task.get('agent_type') != 'agy'
                 or session.get('agent_family') != 'agy'):
             raise ApplicationError('native_session_unbound', '', 409)
         if not actor or task.get('requested_by') != actor:
             raise ApplicationError('provider_account_forbidden', '', 403)
-        self._assert_provider_account(task, actor)
+        self._assert_provider_account(task, actor, connection=provider_connection,
+                                      require_connection=task_connection is not None)
+        return {
+            'machine_id': machine,
+            'session_id': session['session_id'],
+            'attempt_id': attempt,
+            'owner_id': task['requested_by'],
+            'provider_account_id': task.get('provider_account_id'),
+        }
+
+    def assert_session_account_readonly(self, session, actor):
+        """Observer admission from exact task metadata, with no task/result hydration."""
+        machine, attempt = session.get('machine_id'), session.get('attempt_id')
+        if not isinstance(machine, str) or not machine or not isinstance(attempt, str) or not attempt:
+            raise ApplicationError('native_session_unbound', '', 409)
+        expected = 'runner_' + hashlib.sha256(machine.encode('utf-8')).hexdigest()[:16] + '_' + attempt
+        if session.get('session_id') != expected or session.get('agent_family') != 'agy':
+            raise ApplicationError('native_session_unbound', '', 409)
+        task = self._task_op(self.task_repo.get_session_account_binding, attempt, machine)
+        if not task or task.get('machine') != machine or task.get('agent_type') != 'agy':
+            raise ApplicationError('native_session_unbound', '', 409)
+        if not actor or task.get('requested_by') != actor:
+            raise ApplicationError('provider_account_forbidden', '', 403)
+        identifier = task.get('provider_account_id')
+        if identifier:
+            if self.provider_accounts is None:
+                raise ApplicationError('provider_accounts_unavailable', '', 503)
+            self.provider_accounts.assert_ready_readonly(identifier, machine, actor)
+        return {'machine_id': machine, 'session_id': session['session_id'], 'attempt_id': attempt,
+                'owner_id': task['requested_by'], 'provider_account_id': identifier}
 
     # -- read use cases ------------------------------------------------------
 
@@ -374,7 +440,65 @@ class TaskService:
                     # The router records its own bounded audit; the committed
                     # cancel transition is never rolled back or re-driven here.
                     logger.debug("cancel control enqueue skipped", exc_info=True)
-        return {"ok": True, "changed": changed, "task": self._public_task(row)}
+        result = {"ok": True, "changed": changed, "task": self._public_task(row)}
+        intents = row.get("delegation_cancel_intents")
+        if intents:
+            result["delegation_fanout"] = self._drain_delegation_cancels(
+                task_id, row.get("requested_by") or actor, actor, intents)
+        return result
+
+    def _drain_delegation_cancels(self, parent_task_ref, owner_id, actor, intents):
+        """Drain at most sixteen original direct-child intents after parent T commits.
+
+        Child Task state remains the only cancellation authority. A command
+        enqueue failure is resumable observation and never releases budget.
+        """
+        if type(intents) is not tuple or len(intents) > 16:
+            return {"parent_task_ref": parent_task_ref, "parent_cancelled": True,
+                    "child_results": [], "partial": True}
+        children = []
+        partial = False
+        router = getattr(self, "cancel_router", None)
+        for intent in intents:
+            child_ref = intent["child_task_ref"]
+            try:
+                if intent["child_cancel_event_pending"]:
+                    emitted = safe_emit(self.publisher, "task_cancelled",
+                        machine=intent["machine_id"], task_id=child_ref, state="cancelled")
+                    if emitted is not None:
+                        self._task_op(self.task_repo.acknowledge_delegation_cancel_event,
+                            operation_ref=intent["operation_ref"], owner_id=owner_id)
+                actual = intent["actual_attempt_ref"]
+                command = None
+                if intent["control_required"]:
+                    if router is None:
+                        state = "unsupported_control"
+                    else:
+                        command = router.enqueue_cancel_attempt(
+                            task_id=child_ref, attempt_id=actual, operator=actor,
+                            reason_code="parent_cancelled",
+                            idempotency_key=intent["control_token"])
+                        state = "control_pending" if command else "termination_unknown"
+                else:
+                    state = self._task_op(self.task_repo.delegation_child_cancel_observation,
+                        operation_ref=intent["operation_ref"], owner_id=owner_id)
+                self._task_op(self.task_repo.finish_delegation_cancel_intent,
+                    operation_ref=intent["operation_ref"], owner_id=owner_id,
+                    state=state, command_ref=command)
+            except (ApplicationError, TypeError, ValueError, RuntimeError):
+                state, command = "control_failed", None
+                try:
+                    self._task_op(self.task_repo.finish_delegation_cancel_intent,
+                        operation_ref=intent["operation_ref"], owner_id=owner_id,
+                        state=state, command_ref=None)
+                except ApplicationError:
+                    pass
+            partial = partial or state != "child_cancelled"
+            children.append({"operation_ref": intent["operation_ref"],
+                "child_task_ref": child_ref, "actual_attempt_ref": intent["actual_attempt_ref"],
+                "state": state, "command_ref": command})
+        return {"parent_task_ref": parent_task_ref, "parent_cancelled": True,
+                "child_results": children, "partial": partial}
 
     def retry(self, task_id: str, actor: str) -> dict:
         """Requeue a terminal task; emit ``task_queued``."""

@@ -1,0 +1,22 @@
+.engine-health-panel { margin-top: 20px; padding: 20px; border: 1px solid var(--border); border-radius: 14px; background: var(--panel); display: grid; gap: 14px; min-width: 0; }
+.engine-health-panel[hidden] { display: none; }
+.engine-health-panel h3, .engine-health-panel h4, .engine-health-panel p { margin: 0; overflow-wrap: anywhere; }
+.engine-health-panel h3 { font-size: 17px; }
+.engine-health-panel h4 { font-size: 13px; }
+.engine-health-heading { display: flex; justify-content: space-between; align-items: center; gap: 14px; }
+.engine-health-heading button { min-height: 40px; flex-shrink: 0; }
+.engine-health-panel status-indicator { display: inline-flex; }
+.engine-health-status-pill { display: inline-flex; align-items: center; gap: 7px; padding: 5px 9px; border: 1px solid var(--border); border-radius: 99px; font-size: 11px; }
+.engine-health-status-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
+.engine-health-status-online { color: var(--success, #2b7654); }
+.engine-health-status-busy { color: var(--warning, #b7791f); }
+.engine-health-status-offline { color: var(--text-2); }
+.engine-health-candidates { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 10px; }
+.engine-health-candidate { display: grid; gap: 9px; padding: 14px; border: 1px solid var(--border); border-radius: 9px; min-width: 0; }
+.engine-health-candidate p { font-size: 12px; }
+.engine-health-notice { font-size: 12px; line-height: 1.6; color: var(--text-2); }
+.engine-health-exclusions { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; }
+.engine-health-exclusions li { display: grid; gap: 5px; padding: 10px 12px; border-left: 2px solid var(--border); min-width: 0; overflow-wrap: anywhere; font-size: 12px; }
+.engine-health-exclusions small { color: var(--text-2); font-size: 11px; }
+.engine-health-empty { display: grid; justify-items: center; gap: 8px; padding: 20px; font-size: 12px; }
+@media (max-width: 700px) { .engine-health-panel { padding: 14px; } .engine-health-heading { flex-wrap: wrap; gap: 10px; } }

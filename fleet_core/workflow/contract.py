@@ -3,17 +3,33 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import replace
-from typing import Any, Callable, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from .contract_types import (
-    ArtifactReference, AuthorizedInputs, CapabilityRequirement, CatalogRef, CodeRevisionReference,
-    ContextReference, InputBinding, NamedReference, OutputSpec, PriorOutputReference,
-    ResolvedContract, WorkContract, WorkflowBudget, WorkflowDefinition, WorkflowStepDefinition,
+    ArtifactReference,
+    AuthorizedInputs,
+    CapabilityRequirement,
+    CatalogRef,
+    CodeRevisionReference,
+    ContextReference,
+    InputBinding,
+    NamedReference,
+    OutputSpec,
+    PriorOutputReference,
+    ResolvedContract,
+    WorkContract,
+    WorkflowBudget,
+    WorkflowDefinition,
+    WorkflowStepDefinition,
 )
 from .errors import WorkflowValidationError
 from .identity import canonical_digest, canonical_json, validate_reference
 from .json import decode_snapshot
+
+if TYPE_CHECKING:
+    from .dag import WorkflowDagDefinition
 
 MAX_SAFE_INTEGER = 9007199254740991
 MAX_CONTRACT_BYTES = 16384
@@ -294,9 +310,14 @@ def rebind_contract(template: WorkContract, references: tuple[NamedReference, ..
     return _contract(raw)
 
 
-def parse_definition(raw_json: bytes) -> WorkflowDefinition:
+def parse_definition(raw_json: bytes) -> WorkflowDefinition | WorkflowDagDefinition:
     """Accept an expanded registration snapshot, never a live template lookup."""
-    raw = _object(decode_snapshot(raw_json), {"schema_version", "template_id", "revision", "steps", "acceptance_required"})
+    decoded = decode_snapshot(raw_json)
+    if type(decoded.get("schema_version")) is int and decoded["schema_version"] == 2:
+        from .dag import parse_dag_definition
+
+        return parse_dag_definition(raw_json)
+    raw = _object(decoded, {"schema_version", "template_id", "revision", "steps", "acceptance_required"})
     if type(raw["schema_version"]) is not int or raw["schema_version"] != 1:
         raise WorkflowValidationError("unsupported_workflow_schema")
     template_id, revision = _id(raw["template_id"]), _integer(raw["revision"])

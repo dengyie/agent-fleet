@@ -561,8 +561,24 @@ def run_task_managed(cfg, task, supervisor, *, capacity_lease=None):
             if account_id is not None:
                 if task.get('agent_type') != 'agy' or cfg.supervisor_manifest_dir is None:
                     raise UnsafeInstruction('invalid_provider_account')
-                adapter.bind_account(Path(cfg.supervisor_manifest_dir) / 'provider-accounts',
-                                     account_id, task.get('provider_account_owner'))
+                # Freeze the account generation before launch. The worker
+                # checks it under its runtime lease before spawning the vendor,
+                # and retained native proof must refer to this same login.
+                from tools.providers.agy_accounts import AgyAccounts
+                account_root = Path(cfg.supervisor_manifest_dir) / 'provider-accounts'
+                expected_revision = task.get('provider_account_revision')
+                if 'provider_account_revision' in task and (type(expected_revision) is not int
+                        or not 1 <= expected_revision <= 2**53 - 1):
+                    raise UnsafeInstruction('invalid_provider_account')
+                try:
+                    account_state = AgyAccounts(account_root).read(account_id)
+                    if expected_revision is not None and account_state['revision'] != expected_revision:
+                        raise ValueError('provider_account_stale_operation')
+                    account_generation = account_state['generation']
+                except (OSError, ValueError, KeyError):
+                    raise UnsafeInstruction('provider_account_unavailable') from None
+                adapter.bind_account(account_root, account_id, task.get('provider_account_owner'),
+                                     generation=account_generation, expected_revision=expected_revision)
             env = adapter.execution_env(wt)
             argv = adapter.build_argv(str(task["instruction"]))
             refuse_windows_batch(argv, str(task["instruction"]), env)
@@ -817,6 +833,7 @@ def poll_once(cfg, *, dispatcher=None):
         request['execution'] = available.to_wire()
     if getattr(cfg, 'managed_enabled', False):
         request['provider_accounts_schema'] = 1
+        request['profile_binding_schema'] = 1
     status, data = post_json(cfg, "/api/commands/poll", request)
     if status == 0:
         raise RunnerPollError(str(data.get("error", "网络不可达")))

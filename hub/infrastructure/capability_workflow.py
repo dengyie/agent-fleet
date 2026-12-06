@@ -84,20 +84,8 @@ class CapabilityWorkflowAdmission:
         if has_inputs:
             self.inputs.validate_inputs(resolved)
         with self.capabilities._transaction() as connection:
-            workflow = self.capabilities.workflows._fenced(connection, claim, now, expected_revision)
-            self.capabilities.workflows._creation_open(connection, workflow)
-            definition = parse_definition(bytes(workflow["definition_snapshot"]))
-            if hashlib.sha256(definition.snapshot).hexdigest() != registration.definition_digest or registration.definition_digest != workflow["definition_digest"]:
-                raise CapabilityStoreError("registration_conflict")
-            requirements = registration.requirements(definition, resolved)
-            step = connection.execute("SELECT kind,state,resolved_snapshot,resolved_digest,target_key,contract_snapshot FROM workflow_steps "
-                "WHERE owner_id=? AND workflow_id=? AND step_key=? AND generation=? AND is_current=1 LIMIT 1",
-                (claim.owner_id, claim.workflow_id, registration.step_key, generation)).fetchone()
-            if step is None or step["state"] not in {"pending", "ready", "waiting_node", "waiting_approval", "paused"}:
-                raise CapabilityStoreError("step_not_ready")
-            if step["kind"] != "native_run" and not (step["kind"] == "validation" and resolved.step_key == "test"
-                    and requirements.template == CatalogRef("coding-delivery", 1)):
-                raise CapabilityStoreError("unsupported_capability_target")
+            workflow, step, requirements = self._context(connection, claim, expected_revision=expected_revision,
+                generation=generation, resolved=resolved, registration=registration, now=now)
             if step["resolved_snapshot"] is None:
                 self._freeze(connection, claim, workflow, step, resolved, requirements, nodes, expected_revision, generation, now)
                 return
@@ -114,6 +102,25 @@ class CapabilityWorkflowAdmission:
             self.capabilities.admit(claim, step_key=resolved.step_key, generation=generation, expected_revision=expected_revision,
                 requirements=requirements, reserve_tokens=registration.reserve_tokens, reserve_requests=registration.reserve_requests,
                 now=now, connection=connection, eligible_nodes=nodes)
+
+    def _context(self, connection, claim, *, expected_revision, generation, resolved, registration, now):
+        """The original immutable registration and step checks, shared by narrowing adapters."""
+        workflow = self.capabilities.workflows._fenced(connection, claim, now, expected_revision)
+        self.capabilities.workflows._creation_open(connection, workflow)
+        definition = parse_definition(bytes(workflow["definition_snapshot"]))
+        if (hashlib.sha256(definition.snapshot).hexdigest() != registration.definition_digest
+                or registration.definition_digest != workflow["definition_digest"]):
+            raise CapabilityStoreError("registration_conflict")
+        requirements = registration.requirements(definition, resolved)
+        step = connection.execute("SELECT kind,state,resolved_snapshot,resolved_digest,target_key,contract_snapshot FROM workflow_steps "
+            "WHERE owner_id=? AND workflow_id=? AND step_key=? AND generation=? AND is_current=1 LIMIT 1",
+            (claim.owner_id, claim.workflow_id, registration.step_key, generation)).fetchone()
+        if step is None or step["state"] not in {"pending", "ready", "waiting_node", "waiting_approval", "paused"}:
+            raise CapabilityStoreError("step_not_ready")
+        if step["kind"] != "native_run" and not (step["kind"] == "validation" and resolved.step_key == "test"
+                and requirements.template == CatalogRef("coding-delivery", 1)):
+            raise CapabilityStoreError("unsupported_capability_target")
+        return workflow, step, requirements
 
     def _freeze(self, connection: sqlite3.Connection, claim: CoordinatorClaim, workflow: sqlite3.Row, step: sqlite3.Row,
                 resolved: ResolvedContract, requirements: SelectionRequirements, nodes: tuple[str, ...], expected_revision: int,

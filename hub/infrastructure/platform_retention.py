@@ -42,8 +42,9 @@ Rules (every table is optional; a missing table is skipped):
 * task store (``task_db``, history horizon): terminal tasks whose queue TTL
   and every audit row are older than the cutoff, with their leases, results,
   result files, gates and handoff receipts; plus task audit rows older than
-  the cutoff. Workflow origins, source receipts and cancellation observations
-  retain their tasks and audit history, including already terminal tasks.
+  the cutoff. Workflow origins, source receipts, cancellation observations and
+  permanent profile launch receipts retain their tasks and audit history,
+  including already terminal tasks and their immutable profile snapshots.
 
 The history horizon is ``AGENT_FLEET_HISTORY_RETENTION_DAYS`` (see
 ``FleetConfig.history_retention_days``).
@@ -89,6 +90,7 @@ TASK_CHILD_TABLES = (
     "leases",
     "task_gates",
     "handoff_receipts",
+    "task_profile_snapshots",
     "audit",
 )
 
@@ -424,6 +426,8 @@ class PlatformRetention:
         Submission fences outlive their task TTL: forgetting a cancellation
         would turn a late bridge create into a new execution. Keeping the
         original task also preserves whether its attempt actually stopped.
+        Permanent profile launch receipts likewise need their original task,
+        audit and immutable snapshot to recover a lost launch response safely.
         """
         guards = []
         for table, key, reference in (
@@ -433,6 +437,9 @@ class PlatformRetention:
         ):
             if table in tables:
                 guards.append(f" AND NOT EXISTS (SELECT 1 FROM {table} ref WHERE ref.{key}={reference})")
+        if "agent_profile_mutations" in tables:
+            guards.append(" AND NOT EXISTS (SELECT 1 FROM agent_profile_mutations ref "
+                          "WHERE ref.task_id=t.task_id AND ref.operation='launch')")
         return "".join(guards)
 
 

@@ -33,6 +33,7 @@ MAX_LOG_LINES = 50
 MAX_LOG_LINE = 500
 MAX_LOG_SUMMARY = 10240
 MAX_DIFF_STAT = 5120
+_ABSENT_CAPABILITY = object()
 
 
 class RunnerService:
@@ -69,7 +70,8 @@ class RunnerService:
                 503,
             ) from None
 
-    def poll(self, machine: str, runner_id: str, *, provider_accounts_schema=None, execution=None) -> dict:
+    def poll(self, machine: str, runner_id: str, *, provider_accounts_schema=None,
+             profile_binding_schema=_ABSENT_CAPABILITY, execution=None) -> dict:
         """Lease the next queued task for ``machine`` and announce it.
 
         ``machine`` is the authenticated machine from the HTTP adapter; the
@@ -87,7 +89,16 @@ class RunnerService:
             except ValueError as exc:
                 raise ApplicationError('invalid_execution_admission', '', 400) from exc
         options = {'execution': admission} if admission is not None else {}
-        if provider_accounts_schema == 1 and self.provider_accounts is not None:
+        if (profile_binding_schema is not _ABSENT_CAPABILITY
+                and (type(profile_binding_schema) is not int or profile_binding_schema != 1
+                     or provider_accounts_schema != 1)):
+            raise ApplicationError('invalid_runner_capability', '', 400)
+        if profile_binding_schema == 1 and self.provider_accounts is not None:
+            with self.provider_accounts.profile_task_delivery(machine) as (bindings, exact):
+                task = self._task_op(self.repo.lease_task, machine=machine,
+                    runner_id=runner_id, provider_account_bindings=bindings,
+                    profile_account_bindings=exact, **options)
+        elif provider_accounts_schema == 1 and self.provider_accounts is not None:
             # Lock order: supervisor account store -> task store. A capability
             # declaration cannot substitute for current account/owner admission.
             with self.provider_accounts.task_delivery(machine) as bindings:

@@ -75,13 +75,14 @@ class ExternalWorkflowRepository:
         if inspect_external_schema(connection) not in (3, 4):
             raise WorkflowRepositoryError("external_schema_unavailable")
         row = connection.execute(
-            "SELECT d.owner_id,d.workspace_id,d.target_key,s.kind,s.resolved_snapshot FROM workflow_dispatches d "
+            "SELECT d.owner_id,d.workspace_id,d.target_key,s.kind,s.resolved_snapshot,d.workflow_id FROM workflow_dispatches d "
             "JOIN workflow_steps s USING(owner_id,workspace_id,workflow_id,step_key,generation) WHERE d.token=?", (token,),
         ).fetchone()
         if type(target) is not RegisteredExternalTarget or row is None or (row[0], row[1], row[2], row[3]) != (
             target.owner_id, target.workspace_id, target.target_key, "external_agent",
         ):
             raise WorkflowRepositoryError("external_registration_conflict")
+        WorkflowRepository._require_v1(connection, row[0], row[5])
         try:
             resolved = parse_resolved(bytes(row[4]))
             target.validate_resolved(resolved)
@@ -166,6 +167,7 @@ class ExternalWorkflowRepository:
         row = connection.execute(_query(connection) + "WHERE e.token=?", (token,)).fetchone()
         if row is None:
             raise WorkflowRepositoryError("external_dispatch_unpinned")
+        WorkflowRepository._require_v1(connection, row['owner_id'], row['workflow_id'])
         pin = cls._decode(row)
         recovered = pin.observation is not None and resolved is None and (
             pin.target.owner_id, pin.target.workspace_id, pin.target.target_key) == (target.owner_id, target.workspace_id, target.target_key)
@@ -241,6 +243,7 @@ class ExternalWorkflowRepository:
         row = connection.execute(_query(connection) + "WHERE e.token=?", (record.token,)).fetchone()
         if row is None:
             raise WorkflowRepositoryError("external_dispatch_unpinned")
+        WorkflowRepository._require_v1(connection, row['owner_id'], row['workflow_id'])
         pin = cls._decode(row)
         cls._validate_output_refs(connection, (row,), (pin,))
         cls._validate_summary_refs(connection, (pin,))

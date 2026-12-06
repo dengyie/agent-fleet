@@ -337,6 +337,11 @@ class ControlClient:
         execution_capacity=None,
         async_turns=False,
         native_history=None,
+        native_input_enabled: bool = False,
+        codex_app_server_input_enabled: bool = False,
+        claude_stream_input_enabled: bool = False,
+        pi_rpc_input_enabled: bool = False,
+        agy_acp_input_enabled: bool = False,
     ):
         if not isinstance(machine_id, str) or not machine_id:
             raise ValueError("machine_id required")
@@ -375,6 +380,24 @@ class ControlClient:
         self._pending_stops = {}
         self._execution_schema_confirmed = False
         self.draining = False
+        gates = (native_input_enabled, codex_app_server_input_enabled,
+            claude_stream_input_enabled, pi_rpc_input_enabled, agy_acp_input_enabled)
+        if any(type(gate) is not bool for gate in gates):
+            raise ValueError('invalid_runtime_input_gate')
+        self._native_input_enabled = native_input_enabled
+        self._native_input_families = {'codex': codex_app_server_input_enabled,
+            'claude': claude_stream_input_enabled, 'pi': pi_rpc_input_enabled,
+            'agy': agy_acp_input_enabled}
+        from tools.supervisor.runtime_input_control import NativeInputOutcomeStore
+        nonce_root = getattr(self._nonces, '_dir', None)
+        self._native_input_store = NativeInputOutcomeStore(
+            Path(nonce_root) / 'runtime-input' if nonce_root is not None else None)
+        self._native_uploaded: set[str] = set()
+        self._native_receipts_uploaded: set[str] = set()
+        self._native_proofs_uploaded: set[str] = set()
+        self._runtime_owner_cursor = 0
+        self._runtime_proof_cursor = 0
+        self._runtime_outcome_cursor = 0
         self._adoption_recovery_after: str | None = "" if bridge_factory is not None else None
         # nonce/回执目录的周期清理（限频，首次 poll 即执行一次）
         self._last_prune = 0.0
@@ -400,6 +423,11 @@ class ControlClient:
                 self._receipt(cid, 'failed', 'execution_unknown')
                 del self._pending_stops[cid]
         self._maybe_prune_nonces()
+        self._replay_native_outcomes()
+        try:
+            self._publish_native_runtime()
+        except Exception:  # noqa: BLE001,S110 - Publication never blocks command polling.
+            pass
         if self.provider_accounts is not None:
             try:
                 self.provider_accounts.tick(self._transport, self._headers())
@@ -422,6 +450,14 @@ class ControlClient:
                     accept_turns = False
                 request = {**(request or {}), 'execution': {'schema': 1,
                     'accept_turns': not self.draining and accept_turns}}
+            observe = getattr(self.continuation, 'queue_observations', None)
+            if callable(observe):
+                from fleet_core.prompt_queue_node import validate_queue_observations
+                try:
+                    observations = validate_queue_observations(observe())
+                    request = {**(request or {}), 'queue_observations': observations}
+                except Exception:
+                    pass  # Unavailable proof must not refresh Hub freshness.
             status, body = self._transport(
                 "/api/supervisor/poll", request, self._headers())
         except Exception:
@@ -452,6 +488,12 @@ class ControlClient:
             elif "adoption_recovery" not in body:
                 # Older Hub: retain compatibility until its next upgrade.
                 self._adoption_recovery_after = None
+        if self._native_input_enabled and any(isinstance(c, dict)
+                and c.get('action') in ctrl.RUNTIME_INPUT_ACTIONS for c in commands):
+            priority = {'terminate_session': 0, 'quarantine_session': 0,
+                'interrupt_native_turn': 1, 'steer_native_turn': 3}
+            commands = sorted(commands, key=lambda c: priority.get(c.get('action'), 2)
+                              if isinstance(c, dict) else 2)
         for command in commands:
             if isinstance(command, dict):
                 self._handle_command(command)
@@ -508,10 +550,15 @@ class ControlClient:
             return
         previous = self._nonces.receipt(cid)
         if previous is not None:
+            self._replay_native_command(cid)
             try:
                 self._transport("/api/supervisor/receipts", previous, self._headers())
             except Exception:
                 pass
+            return
+        if self._replay_native_command(cid, receipt=True):
+            return
+        if self._recover_native_mailbox(command, cid):
             return
         target = command.get("target")
         session_id = target.get("session_id") if isinstance(target, dict) else None
@@ -585,7 +632,10 @@ class ControlClient:
                 # a process crash. Without a persisted receipt, the local
                 # side effect is indeterminate; never relabel that state as
                 # an ordinary rejection and never replay the command.
-                self._receipt(cid, "failed", "execution_unknown")
+                if self._native_input_enabled and action in ctrl.RUNTIME_INPUT_ACTIONS:
+                    self._native_unknown(command)
+                else:
+                    self._receipt(cid, "failed", "execution_unknown")
                 return
             self._receipt(cid, "rejected", code)
             return
@@ -646,6 +696,13 @@ class ControlClient:
                 except Exception:
                     status, reason = 'failed', 'history_read_failed'
             self._receipt(cid, status, reason)
+        # Native payloads have their own guarded owner route. They must never
+        # reach the continuation/profile fallback below.
+        if action in ctrl.RUNTIME_INPUT_ACTIONS:
+            if not self._native_input_enabled:
+                self._receipt(cid, 'rejected', 'unsupported_action')
+                return
+            self._execute_native_input(command)
             return
 
         # 4. local conflict/state gate (a stale resume never resurrects a
@@ -697,7 +754,8 @@ class ControlClient:
             status, reason = self._execute_adopt(command, cid, session_id)
         elif action in _PAYLOAD_ACTIONS:
             status, reason = self._execute_payload(action, cid, session_id,
-                command.get("payload"), capacity_lease=capacity_lease,
+                command.get("payload"), require_queue=command.get("reason_code") == "queued_followup",
+                capacity_lease=capacity_lease,
                 start_deadline=(time.monotonic() + max(0, (ctrl._parse_ts(command.get('expires_at')) or 0) - _now())
                                 if capacity_lease is not None else None))
         else:
@@ -876,7 +934,7 @@ class ControlClient:
         return list(self._bridges.values())
 
     def _execute_payload(self, action: str, cid: str, session_id: str,
-                         payload: Any, *, capacity_lease=None, start_deadline=None):
+                         payload: Any, *, require_queue=False, capacity_lease=None, start_deadline=None):
         """Execute a Phase 4/5 action from a bounded signed payload.
 
         Extra keys were already refused by ``validate_command``.  This path
@@ -891,11 +949,17 @@ class ControlClient:
         try:
             if action == "append_user_turn":
                 if self.desktop is not None and self._supervisor.get(session_id).capability_manifest.get('desktop_bridge'):
+                    if require_queue:
+                        return 'rejected', 'native_session_unbound'
                     return self.desktop.send(session_id, cid, clean['text'])
                 if self.continuation is not None and session_id.startswith("runner_"):
                     options = {'capacity_lease': capacity_lease, 'start_deadline': start_deadline} if capacity_lease is not None else {}
+                    if require_queue:
+                        options['require_queue'] = True
                     result = self.continuation.send(session_id, clean["text"], command_id=cid, **options)
                 else:
+                    if require_queue:
+                        return 'rejected', 'native_session_unbound'
                     if capacity_lease is not None:
                         return 'rejected', 'capture_unavailable'
                     result = self._supervisor.append_user_turn(session_id, clean["text"])
@@ -914,9 +978,11 @@ class ControlClient:
             elif action == 'answer_native_request':
                 result = self._supervisor.answer_native_request(session_id,
                     clean['request_id'], clean['selected'])
-            else:
+            elif action == 'apply_local_profile':
                 result = self._supervisor.apply_local_profile(
                     session_id, clean["profile_id"])
+            else:
+                return 'rejected', 'unsupported_action'
         except KeyError:
             return ("rejected", "unknown_session")
         except Exception:
@@ -945,6 +1011,234 @@ class ControlClient:
         if result in ("already_finished", "no_live_process"):
             return ("already_finished", result)
         return ("failed", result or _UNEXPECTED)
+
+    def _upload_native_outcome(self, body):
+        try:
+            code, _ = self._transport('/api/supervisor/runtime-input/outcomes',
+                body, self._headers())
+            if code == 200:
+                self._native_uploaded.add(body['command_id'])
+        except Exception:  # noqa: BLE001,S110 - Retry only this durable upload.
+            pass
+
+    def _original_native_mailbox(self, cid):
+        """Exact command-id lookup across retained original local owners only."""
+        from tools.supervisor.runtime_input_control import RuntimeInputOwner
+        found = None
+        for owner in tuple(getattr(self._supervisor, '_runtime_input_owners', {}).values()):
+            if type(owner) is not RuntimeInputOwner or owner.supervisor is not self._supervisor:
+                continue
+            original = owner.lookup_original(cid)
+            if original is not None:
+                if found is not None:
+                    raise ValueError('runtime_input_command_conflict')
+                found = original
+        return found
+
+    def _replay_native_command(self, cid, *, receipt=False):
+        if (not self._native_input_enabled and (self._native_input_store.root is None
+                or not self._native_input_store.root.exists())):
+            return False
+        try:
+            body = self._native_input_store.lookup(cid,
+                recover=lambda: self._original_native_mailbox(cid))
+        except Exception:  # noqa: BLE001 - Corrupt dispatch state is unknown.
+            # A damaged prior dispatch marker may conceal a possible write.
+            # Never reinterpret that uncertainty as a fresh executable command.
+            if receipt:
+                self._receipt(cid, 'failed', 'native_input_unknown')
+            return True
+        if body is None:
+            return False
+        self._upload_native_outcome(body)
+        if receipt:
+            from tools.supervisor.runtime_input_control import legacy_receipt
+            status, reason = legacy_receipt(body['outcome'])
+            if self._receipt(cid, status, reason):
+                self._native_receipts_uploaded.add(cid)
+        return True
+
+    def _replay_native_outcomes(self):
+        if (not self._native_input_enabled and (self._native_input_store.root is None
+                or not self._native_input_store.root.exists())):
+            return
+        try:
+            values, cursor = self._native_input_store.scan_outcomes(recover=self._original_native_mailbox,
+                limit=32, start=self._runtime_outcome_cursor)
+            self._runtime_outcome_cursor = cursor
+        except Exception:  # noqa: BLE001 - Unavailable storage grants no write.
+            return
+        from tools.supervisor.runtime_input_control import legacy_receipt
+        for body in values:
+            if body['command_id'] not in self._native_uploaded:
+                self._upload_native_outcome(body)
+            if body['command_id'] in self._native_receipts_uploaded:
+                continue
+            previous = self._nonces.receipt(body['command_id'])
+            if previous is None:
+                status, reason = legacy_receipt(body['outcome'])
+                if self._receipt(body['command_id'], status, reason):
+                    self._native_receipts_uploaded.add(body['command_id'])
+            else:
+                try:
+                    status, _ = self._transport('/api/supervisor/receipts', previous, self._headers())
+                    if status == 200:
+                        self._native_receipts_uploaded.add(body['command_id'])
+                except Exception:  # noqa: BLE001,S110 - Retry the original receipt.
+                    pass
+
+    def _runtime_owners_for_publication(self):
+        from tools.supervisor.runtime_input_control import RuntimeInputOwner
+        owners = []
+        for owner in tuple(getattr(self._supervisor, '_runtime_input_owners', {}).values()):
+            try:
+                if (type(owner) is RuntimeInputOwner and owner.supervisor is self._supervisor
+                        and type(owner.binding.session_id) is str):
+                    owners.append((owner.binding.session_id, owner))
+            except Exception:  # noqa: BLE001 - Malformed owner grants no publication authority.
+                continue
+        owners.sort(key=lambda row: row[0])
+        if not owners:
+            self._runtime_owner_cursor = 0
+            return []
+        start = self._runtime_owner_cursor % len(owners)
+        selected = (owners[start:] + owners[:start])[:32]
+        self._runtime_owner_cursor = (start + len(selected)) % len(owners)
+        return [owner for _, owner in selected]
+
+    def _publish_native_runtime(self):
+        """Best-effort bounded publisher; every remote write uses machine auth.
+
+        Existing immutable proof metadata is replayed even after the feature gate
+        closes. New observations/proofs are created only while the original
+        family gate and owner are both live. Errors never starve command polling.
+        """
+        can_create = (self._native_input_enabled
+            and self._native_input_families.get('codex') is True)
+        owners = self._runtime_owners_for_publication() if can_create else []
+        observations = []
+        if owners:
+            for owner in owners[:32]:
+                try:
+                    observations.append(owner.runtime_observation())
+                except Exception:  # noqa: BLE001 - Failed authority evidence is omitted.
+                    continue
+        if observations:
+            try:
+                self._transport('/api/supervisor/runtime-input/observations',
+                    observations[:32], self._headers())
+            except Exception:  # noqa: BLE001 - Publication failure does not block polling.
+                pass
+
+        if can_create and owners:
+            remaining = 32
+            for owner in owners:
+                if remaining <= 0:
+                    break
+                try:
+                    values = owner.completion_proofs(limit=1)
+                    for value in values:
+                        self._native_input_store.save_proof(value['command_id'], value)
+                        remaining -= 1
+                        if remaining <= 0:
+                            break
+                except Exception:  # noqa: BLE001 - Original proof remains locally owned.
+                    continue
+
+        try:
+            proofs, cursor = self._native_input_store.scan_proofs(limit=32,
+                start=self._runtime_proof_cursor)
+            self._runtime_proof_cursor = cursor
+        except Exception:  # noqa: BLE001 - Bad/unavailable proof storage is fail-closed.
+            proofs = []
+        for evidence in proofs:
+            try:
+                if evidence['proof_digest'] in self._native_proofs_uploaded:
+                    continue
+                original = self._native_input_store.lookup(evidence['command_id'])
+                if original is None:
+                    continue
+                body = {'command_id': evidence['command_id'],
+                    'outcome': original['outcome'], 'evidence': evidence}
+                code, _ = self._transport('/api/supervisor/runtime-input/outcomes', body,
+                    self._headers())
+                if code == 200:
+                    self._native_proofs_uploaded.add(evidence['proof_digest'])
+            except Exception:  # noqa: BLE001 - Re-send only this exact immutable proof.
+                continue
+
+    def _recover_native_mailbox(self, command, cid):
+        if not self._native_input_enabled:
+            return False
+        target = command.get('target')
+        if not isinstance(target, dict):
+            return False
+        from tools.supervisor.runtime_input_control import (
+            RuntimeInputOwner,
+            legacy_receipt,
+        )
+        owner = getattr(self._supervisor, '_runtime_input_owners', {}).get(target.get('session_id'))
+        if type(owner) is not RuntimeInputOwner or owner.supervisor is not self._supervisor:
+            return False
+        try:
+            original = owner.lookup_original(cid)
+            if original is None:
+                return False
+            body = self._native_input_store.remember_original(cid,
+                original['action'], original['outcome'])
+        except Exception:  # noqa: BLE001 - A possible original write remains unknown.
+            self._receipt(cid, 'failed', 'native_input_unknown')
+            return True
+        self._upload_native_outcome(body)
+        status, reason = legacy_receipt(body['outcome'])
+        if self._receipt(cid, status, reason):
+            self._native_receipts_uploaded.add(cid)
+        return True
+
+    def _native_unknown(self, command):
+        from tools.supervisor.runtime_input_control import outcome
+        try:
+            payload = ctrl.validated_control_payload(command['action'], command.get('payload'))
+            self._native_input_store.begin(command)
+            result = outcome(command['action'], payload['request_id'], 'unknown', 'native_input_unknown')
+            self._finish_native_input(command, result)
+        except Exception:  # noqa: BLE001 - Never replay a consumed native nonce.
+            self._receipt(command['command_id'], 'failed', 'native_input_unknown')
+
+    def _finish_native_input(self, command, result):
+        from tools.supervisor.runtime_input_control import legacy_receipt
+        try:
+            body = self._native_input_store.finish(command, result)
+        except Exception:  # noqa: BLE001 - Possible native write remains unknown.
+            # A possible native write can never become rejected on log failure.
+            self._receipt(command['command_id'], 'failed', 'native_input_unknown')
+            return
+        self._upload_native_outcome(body)
+        status, reason = legacy_receipt(body['outcome'])
+        if self._receipt(command['command_id'], status, reason):
+            self._native_receipts_uploaded.add(command['command_id'])
+
+    def _execute_native_input(self, command):
+        from tools.supervisor.runtime_input_control import RuntimeInputOwner, outcome
+        cid, action, payload = command['command_id'], command['action'], command['payload']
+        try:
+            if not self._native_input_store.begin(command):
+                self._replay_native_command(cid, receipt=True)
+                return
+        except Exception:  # noqa: BLE001 - Cannot disprove an earlier dispatch.
+            self._receipt(cid, 'failed', 'native_input_unknown')
+            return
+        result = outcome(action, payload['request_id'], 'rejected', 'source_unavailable')
+        try:
+            owner = getattr(self._supervisor, '_runtime_input_owners', {}).get(
+                command['target']['session_id'])
+            if type(owner) is RuntimeInputOwner and owner.supervisor is self._supervisor:
+                result = owner.execute(command, public_key=self._public_key,
+                    transport=self._transport, headers=self._headers(),
+                    family_enabled=self._native_input_families)
+        except Exception:  # noqa: BLE001 - Owner failure may follow native write.
+            result = outcome(action, payload['request_id'], 'unknown', 'native_input_unknown')
+        self._finish_native_input(command, result)
 
     def _execute(self, action: str, cid: str, session_id: str):
         if action not in _LOCAL_ACTIONS:

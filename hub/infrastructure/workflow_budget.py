@@ -45,6 +45,7 @@ def check_request_budget(connection: sqlite3.Connection, owner: str, run: str, e
     ).fetchone()
     if row is None:
         return None
+    WorkflowRepository._require_v1(connection, owner, row['workflow_id'])
     if row["owner_id"] != owner or not row["is_current"] or row["cancel_requested"] or row["admission_mode"] == "frozen":
         return "usage"
     if row["state"] in ("unknown", "failed", "succeeded", "cancelled", "cancelling"):
@@ -88,6 +89,7 @@ class WorkflowBudgetRepository:
         self.repository = repository
 
     def _project(self, connection: sqlite3.Connection, owner: str, workflow: str, step: str, generation: int, now: float) -> bool:
+        self.repository._require_v1(connection, owner, workflow)
         row = connection.execute(
             "SELECT q.settlement,q.charged_tokens,q.charged_requests,q.child_request_id,s.state FROM workflow_budget_reservations q "
             "JOIN workflow_steps s USING(owner_id,workspace_id,workflow_id,step_key,generation) "

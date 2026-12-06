@@ -63,6 +63,31 @@ def create_app(
     from hub.composition.routes import register_http
     from hub.composition.sessions import build_sessions
     from hub.composition.workflows import assert_workflow_visibility, wire_workflows
+    from hub.composition.runtime_input import prepare_runtime_input, wire_runtime_input
+    from hub.composition.review_comments import prepare_review_comments, wire_review_comments
+    from hub.composition.collaboration import validate_collaboration_config, wire_collaboration
+    from hub.composition.engine_health import wire_engine_health
+    from hub.composition.notifications import prepare_notifications, wire_notifications
+
+    notification_transport = prepare_notifications(config)
+    qualification_enabled = config.platform_workflow_fixed_test_qualification_enabled
+    if type(qualification_enabled) is not bool:
+        raise ValueError('invalid fixed-test qualification gate')
+    if qualification_enabled and not (
+            config.platform_enabled is True and config.platform_workflows_enabled is True):
+        raise ValueError('fixed-test qualification requires original platform and workflow stores')
+    validate_collaboration_config(config)
+    if (repositories or {}).get('collaboration_presets') and config.platform_collaboration_enabled is not True:
+        raise ValueError('collaboration presets require collaboration gate')
+    health_gates = tuple(getattr(config, f'platform_engine_health_{name}_enabled', False)
+        for name in ('reporting', 'migration', 'routing', 'explain'))
+    if any(type(value) is not bool for value in health_gates):
+        raise ValueError('invalid engine health gate')
+    if any(health_gates) and not (config.platform_enabled is True
+            and config.platform_workflows_enabled is True and config.platform_capability_routing_enabled is True):
+        raise ValueError('engine health requires original platform, workflow and capability stores')
+    runtime_input_repository = prepare_runtime_input(config)
+    review_comment_repository = prepare_review_comments(config)
 
     if ((config.platform_workflows_enabled and not config.platform_enabled)
             or (config.platform_workflow_dispatch_enabled and not config.platform_workflows_enabled)):
@@ -71,6 +96,10 @@ def create_app(
         raise ValueError("artifact transfer gate dependencies")
     if config.platform_capability_routing_enabled and not config.platform_workflows_enabled:
         raise ValueError("capability routing gate dependencies")
+    if ((getattr(config, 'workbench_muse_enabled', False)
+         or getattr(config, 'workbench_muse_migrations_enabled', False))
+            and not config.platform_enabled):
+        raise ValueError('workbench Muse requires platform source')
     assert_workflow_visibility(
         config.platform_db or config.root / "var" / "platform" / "platform.db",
         enabled=config.platform_workflows_enabled,
@@ -93,7 +122,20 @@ def create_app(
     if config.platform_workflows_enabled:
         workflow_dependencies = dict(repositories)
         workflow_dependencies["task_repository"] = core.task_repository
-        wire_workflows(app, config, workflow_dependencies)
+        workflow_dependencies = wire_workflows(app, config, workflow_dependencies)
+        wire_collaboration(app, config, workflow_dependencies)
+        wire_engine_health(app, config, workflow_dependencies)
+    from hub.composition.prompt_queue import wire_prompt_queue
+    wire_prompt_queue(app, config)
+    from hub.composition.task_recovery import wire_task_recovery
+    wire_task_recovery(app, config)
+    from hub.composition.workbench_inbox import wire_workbench_inbox
+    wire_workbench_inbox(app, config)
+    wire_notifications(app, config, transport=notification_transport)
+    from hub.composition.workbench_receipts import wire_workbench_receipts
+    wire_workbench_receipts(app, config)
+    wire_runtime_input(app, config, runtime_input_repository)
+    wire_review_comments(app, config, review_comment_repository)
     register_http(app, config, platform, sessions, control)
     from hub.composition.assistant_management import wire_assistant_management
     wire_assistant_management(app, config, platform, sessions, core, control)
@@ -139,11 +181,27 @@ def start_background_jobs(
         from hub.diagnostics import log_failure
         log_failure(app.logger, "initial_observation_reconciliation_failed", exc)
 
+    lease_tick = service.reconcile_leases
+    notification_worker = fleet.get('services', {}).get('notification_worker')
+    if notification_worker is not None:
+        def lease_tick():
+            # Run leases first on the existing daemon. One delivery adds at
+            # most one transport deadline plus bounded local reads/writes;
+            # the next configured interval starts after this callback ends.
+            result = service.reconcile_leases()
+            try:
+                notification_worker.tick(limit=1)
+            except Exception:
+                # Do not attach an opaque provider/storage exception to the
+                # existing reconciliation diagnostic or change lease results.
+                app.logger.warning('notification_tick_unavailable')
+            return result
+
     stops = {
         "reconciliation": start_reconciliation(
             service.reconcile_observation, interval_s=reconcile_interval_s),
         "lease_reconciler": start_lease_reconciler(
-            service.reconcile_leases, interval_s=lease_reconciler_interval_s),
+            lease_tick, interval_s=lease_reconciler_interval_s),
     }
     fleet_config = fleet.get("config")
     transcript_enabled = bool(
@@ -298,6 +356,17 @@ def start_background_jobs(
         stops["platform_worker"] = start_platform_worker(app)
     if fleet.get("services", {}).get("workflow_coordinator") is not None:
         stops["workflow_coordinator"] = start_platform_workflow_coordinator(app)
+    queue_dispatcher = fleet.get("services", {}).get("prompt_queue_dispatcher")
+    if queue_dispatcher is not None:
+        from hub.application.prompt_queue_dispatcher import start_prompt_queue_dispatcher
+        stops["prompt_queue"] = start_prompt_queue_dispatcher(queue_dispatcher,
+            interval_s=fleet_config.prompt_queue_interval_s)
+    from hub.composition.task_recovery import (
+        start_task_recovery,
+    )
+    task_recovery_stop = start_task_recovery(app, fleet_config)
+    if task_recovery_stop is not None:
+        stops['task_cancel_recovery'] = task_recovery_stop
     return stops
 
 

@@ -3,14 +3,32 @@ from __future__ import annotations
 
 import sqlite3
 
-from hub.domain.workflow_contract import parse_contract, parse_definition, rebind_contract, reference_values
-from hub.domain.workflow_control import AuthorizedInputRevision, WorkflowControlReceipt, WorkflowControlRequest, WorkflowStopRequest, generation_plan
+from fleet_core.workflow.dag import WorkflowDagDefinition, dag_descendants
+from hub.domain.workflow_contract import (
+    parse_contract,
+    parse_definition,
+    rebind_contract,
+    reference_values,
+)
+from hub.domain.workflow_control import (
+    AuthorizedInputRevision,
+    WorkflowControlReceipt,
+    WorkflowControlRequest,
+    WorkflowStopRequest,
+    generation_plan,
+)
 from hub.domain.workflow_errors import WorkflowValidationError
 from hub.domain.workflow_identity import canonical_digest, canonical_json
 from hub.domain.workflow_json import decode_snapshot
 from hub.domain.workflow_projection import TERMINAL_STATES
 from hub.domain.workflow_records import CoordinatorClaim
-from .workflow_repository import WorkflowRepository, WorkflowRepositoryError, _RUN_COLUMNS, _time
+
+from .workflow_repository import (
+    _RUN_COLUMNS,
+    WorkflowRepository,
+    WorkflowRepositoryError,
+    _time,
+)
 
 
 class WorkflowControlRepository:
@@ -35,6 +53,9 @@ class WorkflowControlRepository:
                                    "generation": request.expected_generation, "reason": request.reason,
                                    "input_refs": reference_values(request.input_refs) if request.input_refs is not None else None})
         with self.repository.transaction() as connection:
+            schema_version = self.repository._schema_version(connection, request.owner_id, request.workflow_id)
+            if schema_version != 2:
+                self.repository._require_v1(connection, request.owner_id, request.workflow_id)
             workflow = connection.execute(f"SELECT {_RUN_COLUMNS},acceptance_required FROM workflow_runs WHERE owner_id=? AND workflow_id=?",
                                           (request.owner_id, request.workflow_id)).fetchone()
             if workflow is None:
@@ -47,6 +68,22 @@ class WorkflowControlRepository:
                 if previous[0] != digest:
                     raise WorkflowRepositoryError("idempotency_conflict")
                 return self._receipt(bytes(previous[1]))
+            if schema_version == 2:
+                if type(self.repository.dag_control_enabled) is not bool:
+                    raise WorkflowRepositoryError("invalid_dag_control_gate")
+                if not self.repository.dag_control_enabled:
+                    # Preserve the established public refusal for schema-2
+                    # control callers while the independent gate is closed.
+                    raise WorkflowRepositoryError("workflow_schema_unsupported")
+                from .workflow_dag_schema import (
+                    WorkflowDagSchemaError,
+                    inspect_optional_schema,
+                )
+                try:
+                    if not inspect_optional_schema(connection):
+                        raise WorkflowRepositoryError("workflow_routing_required")
+                except WorkflowDagSchemaError as exc:
+                    raise WorkflowRepositoryError(exc.code) from exc
             if workflow["revision"] != request.expected_revision:
                 raise WorkflowRepositoryError("revision_conflict")
             if request.input_refs is not None and (type(authorized_inputs) is not AuthorizedInputRevision or
@@ -56,7 +93,7 @@ class WorkflowControlRepository:
             mode = connection.execute("SELECT admission_mode FROM workflow_schema_meta WHERE singleton=1").fetchone()[0]
             if mode == "frozen" and request.action not in ("pause", "cancel"):
                 raise WorkflowRepositoryError("admission_frozen")
-            generations = self._apply(connection, workflow, request, now, cancel_seconds)
+            generations = self._apply(connection, workflow, request, now, cancel_seconds, schema_version=schema_version)
             current = connection.execute(f"SELECT {_RUN_COLUMNS} FROM workflow_runs WHERE owner_id=? AND workflow_id=?",
                                          (request.owner_id, request.workflow_id)).fetchone()
             receipt = WorkflowControlReceipt(request.action, current["revision"], current["execution_state"], generations)
@@ -69,7 +106,13 @@ class WorkflowControlRepository:
 
     def _apply(
         self, connection: sqlite3.Connection, workflow: sqlite3.Row, request: WorkflowControlRequest, now: float, cancel_seconds: float,
+        *, schema_version: int = 1,
     ) -> tuple[tuple[str, int], ...]:
+        if schema_version == 2:
+            if request.action in ("retry", "invalidate"):
+                return self._regenerate_dag(connection, workflow, request, now)
+            raise WorkflowRepositoryError("workflow_schema_unsupported")
+        self.repository._require_v1(connection, request.owner_id, request.workflow_id)
         if request.action in ("retry", "invalidate"):
             return self._regenerate(connection, workflow, request, now)
         if request.action == "reconcile":
@@ -98,8 +141,9 @@ class WorkflowControlRepository:
             if request.action == "cancel":
                 return ()
             raise WorkflowRepositoryError("terminal_workflow")
+        state_changes = ()
         if request.action == "cancel":
-            self._cancel(connection, workflow, now, cancel_seconds)
+            state_changes = self._cancel(connection, workflow, now, cancel_seconds)
         else:
             pause = request.action == "pause"
             if bool(workflow["cancel_requested"]):
@@ -113,11 +157,13 @@ class WorkflowControlRepository:
                 "lease_owner=NULL,lease_expires_at=NULL WHERE owner_id=? AND workflow_id=?",
                 (int(pause), now, now, request.owner_id, request.workflow_id),
             )
-        self.repository._event(connection, request.owner_id, request.workflow_id, "workflow." + request.action + "_requested", {}, now)
+        self.repository._event(connection, request.owner_id, request.workflow_id, "workflow." + request.action + "_requested", {}, now,
+                               state_changes=state_changes)
         return ()
 
     def _cancel_unknown(self, connection: sqlite3.Connection, workflow: sqlite3.Row, request: WorkflowControlRequest,
                         now: float, cancel_seconds: float) -> None:
+        self.repository._require_v1(connection, request.owner_id, request.workflow_id)
         pending = connection.execute("SELECT 1 FROM workflow_reconciliation_requests WHERE owner_id=? AND workflow_id=? AND state='pending'",
                                      (request.owner_id, request.workflow_id)).fetchone()
         if pending is not None:
@@ -129,7 +175,7 @@ class WorkflowControlRepository:
         if len(unknown) != 1:
             raise WorkflowRepositoryError("unresolved_execution")
         step, generation = unknown[0]
-        self._cancel(connection, workflow, now, cancel_seconds)
+        state_changes = self._cancel(connection, workflow, now, cancel_seconds)
         if workflow["cancel_requested"]:
             self._wake(connection, request, now, "reconciliation_requested")
         self._stop_row(connection, workflow, step, generation, "cancel_requested", now, cancel_seconds)
@@ -137,18 +183,21 @@ class WorkflowControlRepository:
                            (request.owner_id, workflow["workspace_id"], request.workflow_id, step, generation, request.client_token, now))
         connection.execute("UPDATE workflow_runs SET execution_state='unknown',reason_code='reconciliation_requested' WHERE owner_id=? AND workflow_id=?",
                            (request.owner_id, request.workflow_id))
-        self.repository._event(connection, request.owner_id, request.workflow_id, "workflow.cancel_requested", {"unknown_execution": True}, now)
+        self.repository._event(connection, request.owner_id, request.workflow_id, "workflow.cancel_requested", {"unknown_execution": True}, now,
+                               state_changes=state_changes)
 
     @staticmethod
     def _wake(connection: sqlite3.Connection, request: WorkflowControlRequest, now: float, reason: str) -> None:
+        WorkflowRepository._require_v1(connection, request.owner_id, request.workflow_id)
         connection.execute(
             "UPDATE workflow_runs SET reason_code=?,revision=revision+1,next_poll_at=?,updated_at=?,lease_owner=NULL,lease_expires_at=NULL "
             "WHERE owner_id=? AND workflow_id=?", (reason, now, now, request.owner_id, request.workflow_id),
         )
 
-    def _cancel(self, connection: sqlite3.Connection, workflow: sqlite3.Row, now: float, cancel_seconds: float) -> None:
+    def _cancel(self, connection: sqlite3.Connection, workflow: sqlite3.Row, now: float, cancel_seconds: float) -> tuple[tuple[str, int, str], ...]:
+        self.repository._require_v1(connection, workflow['owner_id'], workflow['workflow_id'])
         if workflow["cancel_requested"]:
-            return
+            return ()
         owner, workflow_id = workflow["owner_id"], workflow["workflow_id"]
         steps = connection.execute(
             "SELECT s.step_key,s.generation,s.state,d.stage FROM workflow_steps s "
@@ -178,9 +227,12 @@ class WorkflowControlRepository:
             "next_poll_at=?,updated_at=?,lease_owner=NULL,lease_expires_at=NULL WHERE owner_id=? AND workflow_id=?",
             (state, now, now, owner, workflow_id),
         )
+        return tuple((step["step_key"], step["generation"], step["state"]) for step in steps
+                     if step["state"] not in TERMINAL_STATES)
 
     @staticmethod
     def _stop_row(connection: sqlite3.Connection, workflow: sqlite3.Row, step: str, generation: int, reason: str, now: float, seconds: float) -> None:
+        WorkflowRepository._require_v1(connection, workflow['owner_id'], workflow['workflow_id'])
         connection.execute(
             "INSERT OR IGNORE INTO workflow_stop_requests VALUES(?,?,?,?,?,?,?,?)",
             (workflow["owner_id"], workflow["workspace_id"], workflow["workflow_id"], step, generation, reason, now, _time(now + seconds)),
@@ -188,6 +240,7 @@ class WorkflowControlRepository:
 
     @staticmethod
     def _release_not_started(connection: sqlite3.Connection, owner: str, workflow: str, step: str, generation: int, now: float) -> None:
+        WorkflowRepository._require_v1(connection, owner, workflow)
         parameters = (now, owner, workflow, step, generation)
         connection.execute(
             "UPDATE workflow_budget_reservations SET settlement='settled',charged_tokens=0,charged_requests=0,updated_at=? "
@@ -200,6 +253,7 @@ class WorkflowControlRepository:
         )
 
     def _regenerate(self, connection: sqlite3.Connection, workflow: sqlite3.Row, request: WorkflowControlRequest, now: float) -> tuple[tuple[str, int], ...]:
+        self.repository._require_v1(connection, request.owner_id, request.workflow_id)
         if workflow["execution_state"] in ("unknown", "cancelled") or workflow["cancel_requested"]:
             raise WorkflowRepositoryError("unresolved_execution" if workflow["execution_state"] == "unknown" else "cancelled_workflow")
         rows = connection.execute(
@@ -259,6 +313,102 @@ class WorkflowControlRepository:
         self.repository._event(connection, request.owner_id, request.workflow_id, "workflow.generations_created",
                                {"action": request.action, "reason": request.reason, "generations": [list(item) for item in plan]}, now)
         return plan
+
+    def _regenerate_dag(self, connection: sqlite3.Connection, workflow: sqlite3.Row,
+                        request: WorkflowControlRequest, now: float) -> tuple[tuple[str, int], ...]:
+        """Create only the selected DAG node and its transitive descendants.
+
+        This is a control/history operation. It deliberately does not reserve
+        budget, acquire a writer lease, create a dispatch, or settle usage.
+        """
+        if workflow["execution_state"] == "unknown" or workflow["cancel_requested"]:
+            raise WorkflowRepositoryError("unresolved_execution")
+        if workflow["execution_state"] == "cancelled":
+            raise WorkflowRepositoryError("cancelled_workflow")
+        try:
+            definition = parse_definition(bytes(workflow["definition_snapshot"]))
+        except (WorkflowValidationError, TypeError, ValueError) as exc:
+            raise WorkflowRepositoryError("workflow_schema_discriminator") from exc
+        if type(definition) is not WorkflowDagDefinition:
+            raise WorkflowRepositoryError("workflow_schema_discriminator")
+        current_rows = connection.execute(
+            "SELECT step_key,generation,state,contract_snapshot,position,kind,resolved_snapshot "
+            "FROM workflow_steps WHERE owner_id=? AND workflow_id=? AND is_current=1 ORDER BY position LIMIT 33",
+            (request.owner_id, request.workflow_id),
+        ).fetchall()
+        declared = {item.step_key: item for item in definition.steps}
+        if (len(current_rows) != len(declared) or
+                any(row["step_key"] not in declared or row["position"] != index
+                    for index, row in enumerate(current_rows))):
+            raise WorkflowRepositoryError("workflow_dag_step_closure")
+        by_key = {row["step_key"]: row for row in current_rows}
+        selected = by_key.get(request.step_key)
+        if selected is None or selected["generation"] != request.expected_generation:
+            raise WorkflowRepositoryError("generation_conflict")
+        affected_keys = (request.step_key,) + dag_descendants(definition, request.step_key)
+        # The definition is already in lexical Kahn order, so preserve that
+        # order while selecting the closure. This keeps receipts deterministic.
+        affected_keys = tuple(item.step_key for item in definition.steps if item.step_key in affected_keys)
+        templates = {item.step_key: item for item in definition.steps}
+        plans: list[tuple[str, int, sqlite3.Row, object]] = []
+        for key in affected_keys:
+            previous = by_key[key]
+            held = connection.execute(
+                "SELECT 1 FROM capability_reservations WHERE owner_id=? AND workflow_id=? "
+                "AND step_key=? AND generation=? AND state IN ('held','isolated') LIMIT 1",
+                (request.owner_id, request.workflow_id, key, previous["generation"]),
+            ).fetchone()
+            if previous["state"] in ("unknown", "dispatching", "running", "waiting_node", "waiting_external", "paused",
+                                      "waiting_approval", "cancelling") or held is not None:
+                raise WorkflowRepositoryError("unresolved_execution")
+            if previous["state"] == "cancelled":
+                raise WorkflowRepositoryError("cancelled_generation")
+            if key == request.step_key and request.action == "retry" and previous["state"] != "failed":
+                raise WorkflowRepositoryError("retry_requires_failure")
+            current_contract = parse_contract(bytes(previous["contract_snapshot"]))
+            try:
+                if rebind_contract(templates[key].contract, current_contract.input_refs) != current_contract:
+                    raise WorkflowRepositoryError("invalid_contract_override")
+                if key == request.step_key and request.input_refs is not None:
+                    current_contract = rebind_contract(templates[key].contract, request.input_refs)
+            except WorkflowValidationError as exc:
+                raise WorkflowRepositoryError(exc.code) from exc
+            budget = decode_snapshot(current_contract.snapshot)["budget"]
+            if previous["generation"] >= budget["max_generations"]:
+                raise WorkflowRepositoryError("generation_exhausted")
+            plans.append((key, previous["generation"] + 1, previous, current_contract))
+        for key, generation, previous, current_contract in plans:
+            connection.execute(
+                "UPDATE workflow_steps SET is_current=0 WHERE owner_id=? AND workflow_id=? AND step_key=? AND generation=?",
+                (request.owner_id, request.workflow_id, key, previous["generation"]),
+            )
+            connection.execute(
+                "UPDATE workflow_evidence SET is_current=0 WHERE owner_id=? AND workflow_id=? AND step_key=? AND generation=?",
+                (request.owner_id, request.workflow_id, key, previous["generation"]),
+            )
+            contract_data = decode_snapshot(current_contract.snapshot)
+            connection.execute(
+                "INSERT INTO workflow_steps(owner_id,workspace_id,workflow_id,step_key,generation,position,kind,"
+                "contract_snapshot,validation_state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (request.owner_id, workflow["workspace_id"], request.workflow_id, key, generation, previous["position"],
+                 previous["kind"], current_contract.snapshot,
+                 "pending" if contract_data["validator_refs"] else "not_requested", now, now),
+            )
+            self.repository._input_artifacts(connection, request.owner_id, workflow["workspace_id"], request.workflow_id,
+                                              key, generation, current_contract.input_refs)
+        connection.execute(
+            "UPDATE workflow_runs SET execution_state='running',validation_state='pending',acceptance_state=?,"
+            "delivery_digest=NULL,reason_code=NULL,revision=revision+1,next_poll_at=?,updated_at=?,"
+            "lease_owner=NULL,lease_expires_at=NULL WHERE owner_id=? AND workflow_id=?",
+            ("pending" if workflow["acceptance_required"] else "not_requested", now, now,
+             request.owner_id, request.workflow_id),
+        )
+        result = tuple((key, generation) for key, generation, _previous, _contract in plans)
+        self.repository._event(connection, request.owner_id, request.workflow_id, "workflow.generations_created",
+                               {"action": request.action, "reason": request.reason,
+                                "generations": [list(item) for item in result]}, now,
+                               state_changes=tuple((key, generation - 1, previous["state"]) for key, generation, previous, _contract in plans))
+        return result
 
     def stop_requests(self, claim: CoordinatorClaim, *, now: float, expected_revision: int) -> tuple[WorkflowStopRequest, ...]:
         with self.repository.transaction(write=False) as connection:

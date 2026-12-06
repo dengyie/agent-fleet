@@ -1,19 +1,18 @@
 """Application facade for durable platform command delivery."""
 from __future__ import annotations
 
-import time
 import math
 import sqlite3
+import time
 from dataclasses import replace
 from typing import Any, Protocol
 
 from fleet_core.browser_submit import SubmitApprovalStore
-from hub.domain.execution_window import BROWSER_MUTATION_ACTIONS
-
-from hub.application.task_service import ApplicationError
+from fleet_core.command_timing import MAX_COMMAND_LIFETIME_S, CommandTiming
 from fleet_core.platform_command import PlatformCommand, args_hash
-from fleet_core.command_timing import CommandTiming, MAX_COMMAND_LIFETIME_S
+from hub.application.task_service import ApplicationError
 from hub.domain.capability_execution import CAPABILITY_ARGUMENT
+from hub.domain.execution_window import BROWSER_MUTATION_ACTIONS
 
 
 class CapabilityCommandPreparation(Protocol):
@@ -32,6 +31,18 @@ class CommandDeliveryService:
         self.clock = clock
         self.sleep = sleep
         self.capability_dispatch = capability_dispatch
+        self.repository.fixed_test_receipt_public_key = None
+        if type(signing_key) is bytes and len(signing_key) == 32:
+            try:
+                from cryptography.hazmat.primitives import serialization
+                from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+                    Ed25519PrivateKey,
+                )
+                self.repository.fixed_test_receipt_public_key = Ed25519PrivateKey.from_private_bytes(
+                    signing_key).public_key().public_bytes(
+                        serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+            except (ValueError, TypeError):
+                self.repository.fixed_test_receipt_public_key = None
 
     @staticmethod
     def _translate(exc):
@@ -51,6 +62,29 @@ class CommandDeliveryService:
                   "invalid_unknown_reason": 400, "execution_cancelled": 409,
                   "invalid_command_timing": 400,
                   "invalid_export_receipt": 409, "export_credential_revoked": 409,
+                  "workflow_fixed_test_receipt_credential_revoked": 409,
+                  "workflow_fixed_test_receipt_conflict": 409,
+                  "workflow_fixed_test_receipt_unavailable": 409,
+                  "workflow_fixed_test_execution_witness_missing": 409,
+                  "workflow_fixed_test_execution_witness_unavailable": 409,
+                  "workflow_fixed_test_execution_witness_conflict": 409,
+                  "workflow_fixed_test_execution_witness_credential_conflict": 409,
+                  "workflow_fixed_test_execution_witness_identity_conflict": 409,
+                  "workflow_fixed_test_execution_witness_receipt_conflict": 409,
+                  "workflow_fixed_test_execution_witness_closure_conflict": 409,
+                  "workflow_fixed_test_execution_witness_issuer_conflict": 409,
+                  "workflow_fixed_test_execution_witness_result_conflict": 409,
+                  "workflow_fixed_test_execution_witness_qualification_unavailable": 409,
+                  "workflow_fixed_test_execution_witness_qualification_conflict": 409,
+                  "workflow_fixed_test_execution_witness_qualification_ambiguous": 409,
+                  "workflow_fixed_test_closure_missing": 409,
+                  "workflow_fixed_test_closure_unavailable": 409,
+                  "workflow_fixed_test_closure_conflict": 409,
+                  "workflow_fixed_test_closure_size_conflict": 409,
+                  "workflow_fixed_test_closure_digest_conflict": 409,
+                  "workflow_fixed_test_closure_receipt_conflict": 409,
+                  "workflow_fixed_test_closure_terminal_state_conflict": 409,
+                  "workflow_fixed_test_closure_scope_conflict": 409,
                   "command_conflict": 409, "command_signature_required": 503,
                   "invalid_outbox_worker": 400, "writer_lease_active": 409}.get(code, 503)
         detail = {"command_not_found": "命令不存在", "idempotency_conflict": "命令幂等键冲突",
@@ -60,6 +94,7 @@ class CommandDeliveryService:
                   "invalid_export_receipt": "导出回执与已提交产物不匹配",
                   "export_credential_revoked": "导出命令原节点凭据已失效",
                   "command_signature_required": "平台命令签名配置不可用",
+                  "workflow_fixed_test_receipt_conflict": "测试回执凭据冲突",
                   "writer_lease_active": "浏览器当前由操作员接管",
                   "command_store": "命令存储不可用"}.get(code, "命令投递失败")
         return ApplicationError(code, detail, status)
@@ -157,10 +192,26 @@ class CommandDeliveryService:
             raise self._translate(exc) from exc
 
     def receipt(self, command_id: str, status: str, *, result=None, worker_id=None, owner_id=None, node_id=None,
-                credential_fingerprint: str | None = None):
+                credential_fingerprint: str | None = None, credential_digest: str | None = None,
+                journal_receipt=None,
+                execution_witness_bytes=None, execution_witness_digest=None,
+                execution_witness_size=None, execution_witness_receipt_digest=None,
+                closure_bytes=None, closure_digest=None, closure_size=None,
+                source_receipt_digest=None, publication_state="published"):
         try:
             return self.repository.record_receipt(command_id, status, result=result, worker_id=worker_id, owner_id=owner_id, node_id=node_id,
-                                                 credential_fingerprint=credential_fingerprint)
+                                                 credential_fingerprint=credential_fingerprint,
+                                                 credential_digest=credential_digest,
+                                                 journal_receipt=journal_receipt,
+                                                 execution_witness_bytes=execution_witness_bytes,
+                                                 execution_witness_digest=execution_witness_digest,
+                                                 execution_witness_size=execution_witness_size,
+                                                 execution_witness_receipt_digest=execution_witness_receipt_digest,
+                                                 closure_bytes=closure_bytes,
+                                                 closure_digest=closure_digest,
+                                                 closure_size=closure_size,
+                                                 source_receipt_digest=source_receipt_digest,
+                                                 publication_state=publication_state)
         except Exception as exc:
             raise self._translate(exc) from exc
 

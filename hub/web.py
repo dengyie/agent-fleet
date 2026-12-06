@@ -160,6 +160,12 @@ def _optional_setting(value, *, env: str):
     return os.environ.get(env) or None
 
 
+def _strict_feature_on(value, *, env: str) -> bool:
+    if value is not None and type(value) is not bool:
+        raise ValueError('invalid explicit feature gate')
+    return _feature_on(value, env=env)
+
+
 def _file_setting(value, *, env: str):
     """Resolve a file-backed setting; an explicitly empty value disables it."""
     if value is not None:
@@ -223,6 +229,13 @@ def make_app(ingest_token=None, require_token=True, dev_operator=None,
              platform_worker_max_concurrency=None, platform_sandbox_launcher=None,
              platform_worker_max_workspace_concurrency=None,
              platform_workflows_enabled=None, platform_workflow_dispatch_enabled=None,
+             platform_workflow_fixed_test_qualification_enabled=None,
+             platform_collaboration_enabled=None,
+             platform_engine_health_reporting_enabled=None,
+             platform_engine_health_migration_enabled=None,
+             platform_engine_health_routing_enabled=None,
+             platform_engine_health_explain_enabled=None,
+             platform_engine_health_backup_root=None,
              platform_workflow_registration_file=None,
              platform_mcp_connectors_enabled=None,
              platform_mcp_catalog_registration_enabled=None,
@@ -240,6 +253,16 @@ def make_app(ingest_token=None, require_token=True, dev_operator=None,
              platform_memory_enabled=None,
              platform_memory_context_enabled=None,
              history_retention_days=None,
+             workbench_enabled=None, workbench_migrations_enabled=None,
+             workbench_profiles_enabled=None, workbench_profile_migrations_enabled=None,
+             workbench_inbox_enabled=None, workbench_inbox_migrations_enabled=None,
+             workbench_notifications_enabled=None, workbench_notifications_migrations_enabled=None,
+             workbench_notifications_dispatch_enabled=None,
+             workbench_notifications_vapid_key_src=None, workbench_notifications_subject=None,
+             workbench_notifications_allowed_origins=None,
+             workbench_muse_enabled=None, workbench_muse_migrations_enabled=None,
+             prompt_queue_enabled=None, prompt_queue_dispatch_enabled=None,
+             prompt_queue_interval_s=None, prompt_queue_batch_size=None,
              state_dir=None, event_log=None, task_db=None, publisher=None,
              session_encryption_raw=None, session_encryption_key_src=None,
              session_raw_capture_enabled=None):
@@ -271,6 +294,19 @@ def make_app(ingest_token=None, require_token=True, dev_operator=None,
         encoded_key = os.environ.get('AGENT_FLEET_SESSION_ENCRYPTION_KEY_B64')
         if encoded_key is not None:
             session_encryption_key_src = {'b64': encoded_key}
+    notifications_dispatch_on = _strict_feature_on(workbench_notifications_dispatch_enabled,
+        env='AGENT_FLEET_WORKBENCH_NOTIFICATIONS_DISPATCH_ENABLED')
+    if notifications_dispatch_on:
+        if workbench_notifications_vapid_key_src is None:
+            encoded_vapid = os.environ.get('AGENT_FLEET_WORKBENCH_NOTIFICATIONS_VAPID_KEY_B64')
+            if encoded_vapid is not None:
+                workbench_notifications_vapid_key_src = {'b64': encoded_vapid}
+        workbench_notifications_subject = _optional_setting(workbench_notifications_subject,
+            env='AGENT_FLEET_WORKBENCH_NOTIFICATIONS_SUBJECT')
+    if workbench_notifications_allowed_origins is None:
+        notification_origins = os.environ.get('AGENT_FLEET_WORKBENCH_NOTIFICATIONS_ALLOWED_ORIGINS', '')
+        workbench_notifications_allowed_origins = tuple(value.strip() for value in notification_origins.split(',')
+            if value.strip())
     session_on = _feature_on(
         session_repositories_enabled, env=_SESSION_ENABLE_ENV)
     session_search_on = _feature_on(
@@ -401,6 +437,26 @@ def make_app(ingest_token=None, require_token=True, dev_operator=None,
         session_raw_capture_enabled=_feature_on(
             session_raw_capture_enabled, env=_SESSION_RAW_CAPTURE_ENV),
         supervisor_enabled=supervisor_on,
+        workbench_enabled=_feature_on(workbench_enabled, env="AGENT_FLEET_WORKBENCH_ENABLED"),
+        workbench_migrations_enabled=_feature_on(workbench_migrations_enabled, env="AGENT_FLEET_WORKBENCH_MIGRATIONS_ENABLED"),
+        workbench_profiles_enabled=_feature_on(workbench_profiles_enabled, env='AGENT_FLEET_WORKBENCH_PROFILES_ENABLED'),
+        workbench_profile_migrations_enabled=_feature_on(workbench_profile_migrations_enabled, env='AGENT_FLEET_WORKBENCH_PROFILE_MIGRATIONS_ENABLED'),
+        workbench_inbox_enabled=_feature_on(workbench_inbox_enabled, env='AGENT_FLEET_WORKBENCH_INBOX_ENABLED'),
+        workbench_inbox_migrations_enabled=_feature_on(workbench_inbox_migrations_enabled, env='AGENT_FLEET_WORKBENCH_INBOX_MIGRATIONS_ENABLED'),
+        workbench_notifications_enabled=_strict_feature_on(workbench_notifications_enabled,
+            env='AGENT_FLEET_WORKBENCH_NOTIFICATIONS_ENABLED'),
+        workbench_notifications_migrations_enabled=_strict_feature_on(workbench_notifications_migrations_enabled,
+            env='AGENT_FLEET_WORKBENCH_NOTIFICATIONS_MIGRATIONS_ENABLED'),
+        workbench_notifications_dispatch_enabled=notifications_dispatch_on,
+        workbench_notifications_vapid_key_src=workbench_notifications_vapid_key_src,
+        workbench_notifications_subject=workbench_notifications_subject,
+        workbench_notifications_allowed_origins=workbench_notifications_allowed_origins,
+        workbench_muse_enabled=_feature_on(workbench_muse_enabled, env='AGENT_FLEET_WORKBENCH_MUSE_ENABLED'),
+        workbench_muse_migrations_enabled=_feature_on(workbench_muse_migrations_enabled, env='AGENT_FLEET_WORKBENCH_MUSE_MIGRATIONS_ENABLED'),
+        prompt_queue_enabled=_feature_on(prompt_queue_enabled,env="AGENT_FLEET_PROMPT_QUEUE_ENABLED"),
+        prompt_queue_dispatch_enabled=_feature_on(prompt_queue_dispatch_enabled,env="AGENT_FLEET_PROMPT_QUEUE_DISPATCH_ENABLED"),
+        prompt_queue_interval_s=_bounded_float(_file_setting(prompt_queue_interval_s,env="AGENT_FLEET_PROMPT_QUEUE_INTERVAL_S"),default=1.0,lower=1.0,upper=60.0),
+        prompt_queue_batch_size=_bounded_int(_file_setting(prompt_queue_batch_size,env="AGENT_FLEET_PROMPT_QUEUE_BATCH_SIZE"),default=32,lower=1,upper=32),
         adoption_repositories_enabled=adoption_on,
         append_user_turn_enabled=append_turn_on,
         apply_local_profile_enabled=apply_profile_on,
@@ -430,6 +486,21 @@ def make_app(ingest_token=None, require_token=True, dev_operator=None,
         platform_worker_max_workspace_concurrency=platform_worker_max_workspace_concurrency,
         platform_workflows_enabled=_feature_on(
             platform_workflows_enabled, env="AGENT_FLEET_PLATFORM_WORKFLOWS_ENABLED"),
+        platform_workflow_fixed_test_qualification_enabled=_strict_feature_on(
+            platform_workflow_fixed_test_qualification_enabled,
+            env="AGENT_FLEET_PLATFORM_WORKFLOW_FIXED_TEST_QUALIFICATION_ENABLED"),
+        platform_collaboration_enabled=_strict_feature_on(platform_collaboration_enabled,
+            env="AGENT_FLEET_PLATFORM_COLLABORATION_ENABLED"),
+        platform_engine_health_reporting_enabled=_strict_feature_on(platform_engine_health_reporting_enabled,
+            env="AGENT_FLEET_PLATFORM_ENGINE_HEALTH_REPORTING_ENABLED"),
+        platform_engine_health_migration_enabled=_strict_feature_on(platform_engine_health_migration_enabled,
+            env="AGENT_FLEET_PLATFORM_ENGINE_HEALTH_MIGRATION_ENABLED"),
+        platform_engine_health_routing_enabled=_strict_feature_on(platform_engine_health_routing_enabled,
+            env="AGENT_FLEET_PLATFORM_ENGINE_HEALTH_ROUTING_ENABLED"),
+        platform_engine_health_explain_enabled=_strict_feature_on(platform_engine_health_explain_enabled,
+            env="AGENT_FLEET_PLATFORM_ENGINE_HEALTH_EXPLAIN_ENABLED"),
+        platform_engine_health_backup_root=_file_setting(platform_engine_health_backup_root,
+            env="AGENT_FLEET_PLATFORM_ENGINE_HEALTH_BACKUP_ROOT"),
         platform_workflow_dispatch_enabled=_feature_on(
             platform_workflow_dispatch_enabled, env="AGENT_FLEET_PLATFORM_WORKFLOW_DISPATCH_ENABLED"),
         platform_workflow_registration_file=_file_setting(platform_workflow_registration_file,
@@ -484,6 +555,9 @@ if __name__ == "__main__":
     )
     parser.add_argument("--dev-operator", default=None,
                         help="开发模式 operator 兜底身份（生产勿用）")
+    for notification_gate in ('enabled', 'migrations-enabled', 'dispatch-enabled'):
+        parser.add_argument('--workbench-notifications-' + notification_gate,
+            action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument(
         "--serve-frontend", action=argparse.BooleanOptionalAction, default=True,
         help="serve the independent frontend release from frontend-dir",
@@ -506,6 +580,9 @@ if __name__ == "__main__":
         dev_operator=args.dev_operator,
         serve_frontend=args.serve_frontend,
         frontend_dir=args.frontend_dir,
+        workbench_notifications_enabled=args.workbench_notifications_enabled,
+        workbench_notifications_migrations_enabled=args.workbench_notifications_migrations_enabled,
+        workbench_notifications_dispatch_enabled=args.workbench_notifications_dispatch_enabled,
     )
     # 仅真实进程入口显式启动后台生命周期作业；make_app 本身不派生线程。
     start_background_jobs(app, reconcile_interval_s=args.reconcile_interval)

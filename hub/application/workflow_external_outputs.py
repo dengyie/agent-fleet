@@ -3,51 +3,38 @@ from __future__ import annotations
 
 import hashlib
 import io
-from typing import Any, BinaryIO, NoReturn, Protocol
-
-from jsonschema import Draft202012Validator
-from referencing import Registry
-from referencing.exceptions import NoSuchResource
+from typing import Any, BinaryIO, Protocol
 
 from hub.domain.external_agent import ExternalTaskRef
 from hub.domain.external_outputs import (
-    MAX_RESULT_BYTES, ExternalOutputSet, VerifiedExternalOutputs, validate_external_outputs,
+    MAX_RESULT_BYTES,
+    ExternalOutputSet,
+    VerifiedExternalOutputs,
+    validate_external_outputs,
 )
-from hub.domain.workflow_contract import parse_input_references
-from hub.domain.workflow_contract_types import ArtifactReference, CodeRevisionReference, NamedReference, OutputSpec, ResolvedContract
+from hub.domain.workflow_contract_types import (
+    ArtifactReference,
+    CodeRevisionReference,
+    NamedReference,
+    OutputSpec,
+    ResolvedContract,
+)
 from hub.domain.workflow_errors import WorkflowValidationError
-from hub.domain.workflow_identity import validate_reference
+from hub.domain.workflow_external_output_parser import (
+    WorkflowExternalOutputsError,
+    parse_code_revision_output,
+)
+from hub.domain.workflow_external_output_parser import (
+    validate_output_schema as _validate_schema,
+)
 from hub.domain.workflow_json import decode_snapshot
-from hub.platform.workflow_source import MAX_BYTES as MAX_SOURCE_BYTES, verify_source_stream
+from hub.platform.workflow_source import verify_source_stream
 
 
 class ExternalOutputArtifacts(Protocol):
     def get(self, owner_id: str, workspace_id: str, artifact_id: str) -> dict[str, Any] | None: ...
 
     def open_verified(self, owner_id: str, workspace_id: str, artifact_id: str) -> BinaryIO: ...
-
-
-class WorkflowExternalOutputsError(RuntimeError):
-    def __init__(self, code: str, *, cause: BaseException | None = None) -> None:
-        self.code = code
-        super().__init__(code)
-        if cause is not None:
-            self.__cause__ = cause
-
-
-def _reject_resource(uri: str) -> NoReturn:
-    raise NoSuchResource(ref=uri)
-
-
-def _validate_schema(spec: OutputSpec, value: dict[str, Any]) -> None:
-    if spec.result_schema is None:
-        raise WorkflowExternalOutputsError("invalid_output_schema")
-    schema = decode_snapshot(spec.result_schema, max_bytes=MAX_RESULT_BYTES)
-    Draft202012Validator.check_schema(schema)
-    validator = Draft202012Validator(schema, registry=Registry(retrieve=_reject_resource))
-    error = next(validator.iter_errors(value), None)
-    if error is not None:
-        raise WorkflowExternalOutputsError("external_output_schema_mismatch", cause=error) from error
 
 
 class _VerifiedReader:
@@ -114,16 +101,7 @@ class WorkflowExternalOutputs:
 
     @staticmethod
     def _source(raw: bytes, spec: OutputSpec) -> CodeRevisionReference:
-        value = decode_snapshot(raw, max_bytes=MAX_RESULT_BYTES)
-        if (set(value) != {"schema_version", "source_revision", "executor_id"}
-                or type(value["schema_version"]) is not int or value["schema_version"] != 1):
-            raise WorkflowExternalOutputsError("invalid_code_revision_output")
-        validate_reference(value["executor_id"])
-        parsed = parse_input_references([value["source_revision"]])[0].reference
-        if type(parsed) is not CodeRevisionReference or not 1 <= parsed.source_bundle.size <= MAX_SOURCE_BYTES:
-            raise WorkflowExternalOutputsError("invalid_code_revision_output")
-        _validate_schema(spec, value["source_revision"])
-        return parsed
+        return parse_code_revision_output(raw, spec)
 
     def _bundle(self, resolved: ResolvedContract, source: CodeRevisionReference) -> None:
         with self._open(resolved, source.source_bundle) as handle:
@@ -151,7 +129,7 @@ class WorkflowExternalOutputs:
                     continue
                 sources.append(NamedReference(output.output_key, self._source(raw, spec)))
             proof = VerifiedExternalOutputs(exported, tuple(sources))
-            proof.snapshot  # Bound the complete private proof before reading bundles.
+            _ = proof.snapshot  # Bound the complete private proof before reading bundles.
             bundles: dict[str, CodeRevisionReference] = {}
             for named in proof.source_revisions:
                 source = named.reference
