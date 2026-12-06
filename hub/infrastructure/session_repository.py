@@ -289,7 +289,6 @@ class SessionRepository:
             from hub.infrastructure.native_session_inbox import inspect_optional_schema
             self._stored_schema_version(conn)
             inspect_optional_schema(conn)
-            conn.execute("BEGIN IMMEDIATE")
             self._stored_schema_version(conn)
             inspect_optional_schema(conn)
             baseline_ddl = """
@@ -333,6 +332,13 @@ class SessionRepository:
             for statement in baseline_ddl.split(';'):
                 if statement.strip():
                     conn.execute(statement)
+            # Keep the legacy session store durable even when a later
+            # management migration is rejected.  The management tables and
+            # projections are upgraded atomically below, but a migration
+            # failure must not roll back the baseline ``sessions`` table that
+            # existing runners still use.
+            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
             try:
                 # Recheck after acquiring the writer lock so an older process
                 # cannot downgrade a schema upgraded by a concurrent process.
