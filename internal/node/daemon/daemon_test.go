@@ -1,0 +1,512 @@
+package daemon_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/dengyie/agent-fleet/internal/hub"
+	"github.com/dengyie/agent-fleet/internal/hub/api"
+	hubcfg "github.com/dengyie/agent-fleet/internal/hub/config"
+	"github.com/dengyie/agent-fleet/internal/hub/store"
+	"github.com/dengyie/agent-fleet/internal/node/cli"
+	nodecfg "github.com/dengyie/agent-fleet/internal/node/config"
+	"github.com/dengyie/agent-fleet/internal/node/daemon"
+	"github.com/dengyie/agent-fleet/internal/protocol"
+)
+
+func TestDaemonRunOnceHeartbeatAndWSCommands(t *testing.T) {
+	dir := t.TempDir()
+	nodePub, nodePriv, err := protocol.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair node: %v", err)
+	}
+	hubPub, hubPriv, err := protocol.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair hub: %v", err)
+	}
+
+	keyPath := filepath.Join(dir, "node.key")
+	if err := protocol.SavePrivateKey(keyPath, nodePriv); err != nil {
+		t.Fatalf("SavePrivateKey: %v", err)
+	}
+
+	nonces := protocol.NewNonceCache(protocol.DefaultNonceTTL, protocol.DefaultMaxNonces)
+	hbReceived := make(chan daemon.HeartbeatPayload, 1)
+	wsDone := make(chan error, 1)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/node/heartbeat", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if err := verifyRequestHandshake(r, nodePub, "node-1", nonces); err != nil {
+			http.Error(w, err.Error(), http.StatusUnauthorized)
+			return
+		}
+		var payload daemon.HeartbeatPayload
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		hbReceived <- payload
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+
+	mux.HandleFunc("/api/v1/node/ws", func(w http.ResponseWriter, r *http.Request) {
+		if err := verifyRequestHandshake(r, nodePub, "node-1", nonces); err != nil {
+			http.Error(w, err.Error(), http.StatusUnauthorized)
+			return
+		}
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			wsDone <- err
+			return
+		}
+		defer conn.CloseNow()
+
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+
+		// 1. Expect FrameHello
+		_, raw, err := conn.Read(ctx)
+		if err != nil {
+			wsDone <- err
+			return
+		}
+		helloFrame, err := protocol.DecodeFrame(raw)
+		if err != nil || helloFrame.Type != protocol.FrameHello {
+			wsDone <- err
+			return
+		}
+
+		// 2. Send signed echo command with secret that must be redacted
+		cmdPayload := protocol.CommandPayload{
+			CommandID: "cmd-1",
+			NodeID:    "node-1",
+			Action:    "echo",
+			Args:      json.RawMessage(`{"note":"token sk-1234567890abcdef123456"}`),
+			Nonce:     "cmd-nonce-1",
+			IssuedAt:  time.Now().UTC(),
+			ExpiresAt: time.Now().UTC().Add(time.Minute),
+		}
+		signedCmd, err := protocol.SignCommand(hubPriv, cmdPayload)
+		if err != nil {
+			wsDone <- err
+			return
+		}
+		cmdFrame, err := protocol.NewFrame(protocol.FrameCommand, "frame-cmd-1", signedCmd)
+		if err != nil {
+			wsDone <- err
+			return
+		}
+		cmdBytes, _ := protocol.EncodeFrame(cmdFrame)
+		if err := conn.Write(ctx, websocket.MessageText, cmdBytes); err != nil {
+			wsDone <- err
+			return
+		}
+
+		// Expect CommandAck then CommandResult
+		var gotAck, gotResult bool
+		for !gotAck || !gotResult {
+			_, msg, err := conn.Read(ctx)
+			if err != nil {
+				wsDone <- err
+				return
+			}
+			f, err := protocol.DecodeFrame(msg)
+			if err != nil {
+				wsDone <- err
+				return
+			}
+			switch f.Type {
+			case protocol.FrameCommandAck:
+				ack, err := protocol.DecodePayload[protocol.CommandAck](f)
+				if err != nil || ack.Status != "accepted" {
+					wsDone <- err
+					return
+				}
+				gotAck = true
+			case protocol.FrameCommandResult:
+				res, err := protocol.DecodePayload[protocol.CommandResult](f)
+				if err != nil || res.Status != "succeeded" {
+					wsDone <- err
+					return
+				}
+				if strings.Contains(string(res.Output), "sk-1234567890") {
+					t.Errorf("command result output was not redacted: %s", string(res.Output))
+				}
+				gotResult = true
+			}
+		}
+
+		// 3. Send RPCRequest for session.read_history
+		rpcFrame, _ := protocol.NewFrame(protocol.FrameRPCRequest, "rpc-1", protocol.RPCRequest{
+			Method: "session.read_history",
+			Params: json.RawMessage(`{"session_id":"sess-1","limit":500}`),
+		})
+		rpcBytes, _ := protocol.EncodeFrame(rpcFrame)
+		if err := conn.Write(ctx, websocket.MessageText, rpcBytes); err != nil {
+			wsDone <- err
+			return
+		}
+		_, rpcRespRaw, err := conn.Read(ctx)
+		if err != nil {
+			wsDone <- err
+			return
+		}
+		rpcRespFrame, err := protocol.DecodeFrame(rpcRespRaw)
+		if err != nil || rpcRespFrame.Type != protocol.FrameRPCResponse || rpcRespFrame.ID != "rpc-1" {
+			wsDone <- err
+			return
+		}
+		rpcResp, err := protocol.DecodePayload[protocol.RPCResponse](rpcRespFrame)
+		if err != nil || !rpcResp.OK {
+			wsDone <- err
+			return
+		}
+		wsDone <- nil
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	cfg := &nodecfg.NodeConfig{
+		HubURL:         srv.URL,
+		NodeID:         "node-1",
+		NodeName:       "test-box",
+		PrivateKeyPath: keyPath,
+		HubPublicKey:   protocol.EncodePublicKey(hubPub),
+		Projects:       []nodecfg.ProjectConfig{{Name: "repo", Path: dir}},
+		ProxyMode:      nodecfg.ProxyModeDirect,
+	}
+
+	d, err := daemon.New(cfg, "0.1.0-test")
+	if err != nil {
+		t.Fatalf("New daemon: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := d.RunOnceHeartbeat(ctx); err != nil {
+		t.Fatalf("RunOnceHeartbeat: %v", err)
+	}
+	select {
+	case hb := <-hbReceived:
+		if hb.NodeID != "node-1" || hb.NodeName != "test-box" {
+			t.Fatalf("unexpected heartbeat payload: %+v", hb)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for heartbeat")
+	}
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- d.Run(runCtx)
+	}()
+
+	select {
+	case err := <-wsDone:
+		if err != nil {
+			t.Fatalf("ws session failed: %v", err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for ws exchange")
+	}
+
+	cancelRun()
+	if err := <-runErr; err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+}
+
+func verifyRequestHandshake(r *http.Request, pub []byte, expectedNodeID string, nonces *protocol.NonceCache) error {
+	nodeID := r.Header.Get("X-Node-ID")
+	tsStr := r.Header.Get("X-Node-Timestamp")
+	nonce := r.Header.Get("X-Node-Nonce")
+	sig := r.Header.Get("X-Node-Signature")
+	if nodeID != expectedNodeID {
+		return protocol.ErrInvalidSignature
+	}
+	tsUnix, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil {
+		return err
+	}
+	return protocol.VerifyHandshake(pub, nodeID, tsUnix, nonce, sig, time.Now().UTC(), nonces)
+}
+
+func TestFullHubAndDaemonE2E(t *testing.T) {
+	hubDataDir := t.TempDir()
+	nodeDir := t.TempDir()
+	projDir := t.TempDir()
+
+	hcfg := hubcfg.Default()
+	hcfg.DataDir = hubDataDir
+	hcfg.WebDir = ""
+	hcfg.CookieSecure = false
+
+	app, err := hub.NewApp(hcfg, api.BuildInfo{
+		Version:   "v6-e2e",
+		Commit:    "e2e",
+		BuildDate: "2026-12-07",
+	}, nil)
+	if err != nil {
+		t.Fatalf("hub.NewApp: %v", err)
+	}
+
+	ts := httptest.NewServer(app.Server())
+	t.Cleanup(func() {
+		ts.Close()
+		_ = app.Close()
+	})
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("cookiejar: %v", err)
+	}
+	client := &http.Client{Jar: jar, Timeout: 10 * time.Second}
+
+	// 1. Admin setup + enroll token creation.
+	status, body := doJSONRequest(t, client, http.MethodPost, ts.URL+"/api/v1/auth/setup", map[string]string{
+		"username": "admin",
+		"password": "e2e-strong-password",
+	})
+	if status != http.StatusOK {
+		t.Fatalf("auth setup status=%d body=%s", status, body)
+	}
+
+	status, body = doJSONRequest(t, client, http.MethodPost, ts.URL+"/api/v1/nodes/enroll-token", map[string]string{
+		"label": "e2e-box",
+	})
+	if status != http.StatusOK {
+		t.Fatalf("enroll-token status=%d body=%s", status, body)
+	}
+	var tokenResp struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(body, &tokenResp); err != nil || tokenResp.Token == "" {
+		t.Fatalf("decode enroll-token: err=%v body=%s", err, body)
+	}
+
+	// 2. Real cli.RunNodeInit -> POST /api/v1/nodes/enroll -> writes node.yaml & node.key.
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	configPath := filepath.Join(nodeDir, "node.yaml")
+	if err := cli.RunNodeInit(ctx, ts.URL, tokenResp.Token, "e2e-box", configPath, []nodecfg.ProjectConfig{
+		{Name: "proj", Path: projDir},
+	}); err != nil {
+		t.Fatalf("cli.RunNodeInit: %v", err)
+	}
+
+	ncfg, err := nodecfg.Load(configPath)
+	if err != nil {
+		t.Fatalf("nodecfg.Load: %v", err)
+	}
+	if ncfg.NodeID == "" || ncfg.HubPublicKey != protocol.EncodePublicKey(app.HubPublicKey()) {
+		t.Fatalf("unexpected node config after init: %+v", ncfg)
+	}
+
+	// 3. Start real daemon.Daemon over WebSocket.
+	d, err := daemon.New(ncfg, "0.1.0-e2e")
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- d.Run(runCtx)
+	}()
+
+	type listedNode struct {
+		ID         string                 `json:"id"`
+		Name       string                 `json:"name"`
+		Status     string                 `json:"status"`
+		Telemetry  protocol.NodeTelemetry `json:"telemetry"`
+		LastSeenAt *time.Time             `json:"last_seen_at"`
+	}
+	fetchNodes := func() []listedNode {
+		t.Helper()
+		st, raw := doJSONRequest(t, client, http.MethodGet, ts.URL+"/api/v1/nodes", nil)
+		if st != http.StatusOK {
+			t.Fatalf("GET /api/v1/nodes status=%d body=%s", st, raw)
+		}
+		var out struct {
+			Nodes []listedNode `json:"nodes"`
+		}
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("unmarshal /api/v1/nodes: %v", err)
+		}
+		return out.Nodes
+	}
+	findNode := func(nodes []listedNode) (listedNode, bool) {
+		for _, n := range nodes {
+			if n.ID == ncfg.NodeID {
+				return n, true
+			}
+		}
+		return listedNode{}, false
+	}
+
+	// Wait for daemon hello telemetry and online status in GET /api/v1/nodes.
+	var onlineNode listedNode
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if n, ok := findNode(fetchNodes()); ok && n.Status == "online" && n.Telemetry.AgentVersion == "0.1.0-e2e" {
+			onlineNode = n
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if onlineNode.Status != "online" || onlineNode.Telemetry.OS != runtime.GOOS || onlineNode.Telemetry.Arch != runtime.GOARCH || onlineNode.Telemetry.CPUCores <= 0 {
+		t.Fatalf("node did not reach expected online+telemetry state: %+v", onlineNode)
+	}
+	if len(onlineNode.Telemetry.Projects) != 1 || onlineNode.Telemetry.Projects[0] != "proj" {
+		t.Fatalf("unexpected telemetry projects: %+v", onlineNode.Telemetry.Projects)
+	}
+
+	// 4. Hub pushes a Hub Ed25519-signed ping command and receives succeeded result.
+	hubPriv, err := protocol.LoadPrivateKey(filepath.Join(hubDataDir, "hub_signing.key"))
+	if err != nil {
+		t.Fatalf("LoadPrivateKey hub_signing.key: %v", err)
+	}
+	cmdRec, _, err := app.Store().CreateOrGetCommand(ctx, store.CommandRecord{
+		ClientToken: "e2e-ping-tok-1",
+		NodeID:      ncfg.NodeID,
+		Action:      "ping",
+		Status:      "pending",
+	})
+	if err != nil {
+		t.Fatalf("CreateOrGetCommand: %v", err)
+	}
+	signedPing, err := protocol.SignCommand(hubPriv, protocol.CommandPayload{
+		CommandID: cmdRec.ID,
+		NodeID:    ncfg.NodeID,
+		Action:    "ping",
+		Nonce:     "e2e-ping-nonce-1",
+		IssuedAt:  time.Now().UTC(),
+		ExpiresAt: time.Now().UTC().Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("SignCommand: %v", err)
+	}
+	if err := app.NodeHub().SendCommand(ctx, ncfg.NodeID, signedPing); err != nil {
+		t.Fatalf("NodeHub.SendCommand: %v", err)
+	}
+
+	var finishedCmd store.CommandRecord
+	cmdDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(cmdDeadline) {
+		rec, err := app.Store().GetCommand(ctx, cmdRec.ID)
+		if err != nil {
+			t.Fatalf("GetCommand: %v", err)
+		}
+		if rec.Status == "succeeded" || rec.Status == "failed" || rec.Status == "rejected" {
+			finishedCmd = rec
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if finishedCmd.Status != "succeeded" || !strings.Contains(string(finishedCmd.Output), `"pong":true`) {
+		t.Fatalf("expected succeeded ping command, got: %+v (output=%s)", finishedCmd, string(finishedCmd.Output))
+	}
+
+	// 5. Hub performs session.read_history RPC roundtrip via NodeHub.CallNode.
+	rpcResp, err := app.NodeHub().CallNode(ctx, ncfg.NodeID, "session.read_history", protocol.ReadHistoryRequest{
+		SessionID: "sess-e2e-1",
+		Engine:    protocol.EngineClaudeCode,
+		Limit:     50,
+	}, 5*time.Second)
+	if err != nil {
+		t.Fatalf("NodeHub.CallNode: %v", err)
+	}
+	if !rpcResp.OK {
+		t.Fatalf("expected RPCResponse OK=true, got error=%q", rpcResp.Error)
+	}
+	var hist protocol.ReadHistoryResponse
+	if err := json.Unmarshal(rpcResp.Result, &hist); err != nil {
+		t.Fatalf("unmarshal ReadHistoryResponse: %v", err)
+	}
+	if hist.SessionID != "sess-e2e-1" {
+		t.Fatalf("unexpected ReadHistoryResponse session_id=%q", hist.SessionID)
+	}
+
+	// 6. RunOnceHeartbeat updates node via POST /api/v1/node/heartbeat.
+	var prevSeen time.Time
+	if onlineNode.LastSeenAt != nil {
+		prevSeen = *onlineNode.LastSeenAt
+	}
+	time.Sleep(25 * time.Millisecond)
+	if err := d.RunOnceHeartbeat(ctx); err != nil {
+		t.Fatalf("RunOnceHeartbeat: %v", err)
+	}
+	afterHB, ok := findNode(fetchNodes())
+	if !ok || afterHB.LastSeenAt == nil || !afterHB.LastSeenAt.After(prevSeen) {
+		t.Fatalf("expected last_seen_at to advance after RunOnceHeartbeat: prev=%v after=%+v", prevSeen, afterHB)
+	}
+
+	// 7. Clean shutdown marks node offline.
+	cancelRun()
+	if err := <-runErrCh; err != nil {
+		t.Fatalf("daemon.Run returned error: %v", err)
+	}
+
+	var offlineNode listedNode
+	offDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(offDeadline) {
+		if n, ok := findNode(fetchNodes()); ok && n.Status == "offline" {
+			offlineNode = n
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if offlineNode.Status != "offline" {
+		t.Fatalf("expected node status offline after clean shutdown, got %+v", offlineNode)
+	}
+}
+
+func doJSONRequest(t *testing.T, client *http.Client, method, url string, body any) (int, []byte) {
+	t.Helper()
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal body: %v", err)
+		}
+		reader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequest(method, url, reader)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, url, err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	return resp.StatusCode, data
+}

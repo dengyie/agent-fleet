@@ -1,202 +1,111 @@
-<div align="center">
+# AgentFleet v6
 
-# AgentFleet
+**Multi-machine AI Agent Fleet Control Plane / 跨节点 AI 编码助手统一调度与远程控制台**
 
-**Lightweight, Push-Only AI Agent Fleet Telemetry & Orchestration Control Plane**
+AgentFleet v6 provides a lightweight, zero-trust control plane for supervising and interacting with local AI coding agents across servers, workstations, and laptops from a single Web console.
 
-[![License](https://img.shields.io/badge/license-MIT-green.svg?style=flat-square)](LICENSE)
-[![Python](https://img.shields.io/badge/Python-3.10+-3776AB.svg?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
-[![Flask](https://img.shields.io/badge/Flask-3.0+-000000.svg?style=flat-square&logo=flask&logoColor=white)](https://flask.palletsprojects.com/)
-[![Architecture](https://img.shields.io/badge/Architecture-Push--Only%20%7C%20Zero--Trust-orange.svg?style=flat-square)](#core-architecture--highlights)
-[![Tests](https://img.shields.io/badge/tests-passing-brightgreen.svg?style=flat-square)]()
-
-[English](./README.md) · [简体中文](./README.zh-CN.md) · [Official Plugins](./docs/platform/official-plugins.md) · [Release Notes](./docs/releases/release-notes.md)
-
-</div>
+- **Single-binary Go Hub (`fleet-hub`)**: Serves the Web UI, SSE live stream, REST API, SQLite state (`fleet.db` + `transcript_cache.db`), content-addressed artifacts, and node WebSocket gateway.
+- **Single-binary Node Agent & CLI (`agf`)**: Runs on each managed machine (`agf daemon`) with outbound-only WebSocket connectivity, native agent adapters, local rollout/session discovery, and pre-flight secret redaction.
+- **React 19 + TypeScript + `awesome-ui` Frontend (`web/`)**: Responsive 5-pillar control plane (**Workspace**, **Workflows**, **Fleet & Ops**, **Muse**, **Settings**).
 
 ---
 
-## 最新更新
+## Architecture / 架构概览
 
-2026-12-06 本机预览：AGY 普通入口改为原生终端，AGF 负责10个固定账号位、独立启动环境和旁路历史同步；每轮交互与模型请求由 `agy` 完成。旧 ACP 工作流需显式选择。用法与当前验收边界见 [CLI 操作说明](docs/native-cli-api.md#登录账号和使用) 和 [原生终端计划](docs/superpowers/plans/2026-12-06-agy-native-terminal.md)。
-
-2026-12-02：原生会话待发队列在明确受管能力下支持持久保存、编辑、暂停、恢复、取消和重排；刷新或丢失回执后按原操作只读找回，未知结果不会自动重放或换账号。补充账号代际、身份切换清理、限流退避和脱敏运行摘要；W1–W5 工作台、原生输入/中断的安全恢复、明确拒绝后的手动转队列已在功能分支形成默认关闭的本地实现；不可变结果审查的坐标、版本化批注和原子队列回送后端已接通，审查界面与后续工作包按独立 gate 继续开发。生产账号绑定、真实引擎和发布验收仍待完成。完整历史见 [Release Notes](docs/releases/release-notes.md)。
-
-## Why Agent Fleet?
-
-When running autonomous AI coding agents (such as Claude Code, Codex CLI, Hermes, and ZCode) across heterogeneous development workstations, edge nodes, and cloud servers, engineers face three major challenges:
-1. **Network Ingress & Attack Surface**: Nodes operate behind NATs and firewalls. Direct SSH access from a central plane requires extensive key distribution and open inbound ports, introducing critical security vectors.
-2. **Fragmented Runtime Visibility**: No centralized observability into running agent processes, active sessions, system load, or heartbeat telemetry across nodes.
-3. **Unsanitized Task Dispatch**: Remote command execution often degrades into arbitrary shell invocation lacking directory allow-lists, lease tracking, or secret redaction.
-
-**Agent Fleet** addresses these challenges through a strict, push-only zero-trust design:
-
-```
-┌─ Workstation / VPS / Container Node ────────┐
-│  • Probe (Self-Reporting): Agent & System Telemetry │
-│  • Runner (Pull-Based Worker): Sandboxed Task Runner│
-│  • Outbound HTTPS only — Zero Inbound / Zero Tunnel │
-└──────────────────────┬──────────────────────┘
-                       │ HTTPS POST /api/ingest (Push-only)
-                       │ HTTPS POST /api/commands/poll (Pull-based)
-                       ▼
-┌─ Hub Control Plane (Web API & Real-Time UI) ────────┐
-│  • Unified Dashboard (Sub-Second SSE Push / Web UI)  │
-│  • Session Ingestion with Pre-Flight Secret Scrubbing│
-│  • Lease-Fenced Idempotent Task Queue & Audit Engine │
-└─────────────────────────────────────────────────────┘
+```text
++-----------------------------------------------------------------------+
+|  Browser (React 19 + TypeScript + awesome-ui)                         |
+|  [ Workspace | Workflows | Fleet & Ops | Muse | Settings ]            |
++-------------------+-----------------------------------+---------------+
+                    | HTTPS / REST                      ^ SSE (/api/v1/stream)
+                    v                                   |
++-----------------------------------------------------------------------+
+|  Hub: fleet-hub (Single Go Binary, CGO_ENABLED=0)                     |
+|  - Auth & Ed25519 Command Signer    - Artifact Store (artifacts/<sha>) |
+|  - fleet.db (WAL, authoritative)    - transcript_cache.db (FTS5, LRU)  |
++---------------------------------------^-------------------------------+
+                                        |
+           Outbound WSS ONLY            |  Push-only Zero-Trust
+           /api/v1/node/ws              |  Ed25519 Signed Commands + Nonce
+           (No inbound node ports)      |  Pre-flight Secret Redaction
+                                        |
++---------------------------------------+-------------------------------+
+|  Managed Node: agf (Single Go Binary, Linux / macOS / Windows)        |
+|  - agf daemon (1 process, 1 WSS)  |  optional cron: agf heartbeat --once
+|  - Adapters: claude_code | codex | zcode (CLI + desktop bridge)       |
+|              hermes | agy (1-10 isolated slots, native)               |
+|  - Local Transcripts & Cold History RPC (on-demand pagination)        |
++-----------------------------------------------------------------------+
 ```
 
-For complete visual architecture diagrams, state machines, and dispatch lifecycles, see [Visual Architecture](docs/visual-architecture.md) and [UI Visual Evidence](docs/testing/visual-evidence.md).
+### Core Design Highlights / 核心特性
+
+- **Push-only Zero-Trust / 零信任出向连接**: Nodes open a single outbound `WSS` connection to `/api/v1/node/ws`; no inbound SSH or agent listening port is required.
+- **Ed25519 Signed Commands / Ed25519 指令签名**: Every Hub-to-Node command carries `command_id`, `nonce`, `issued_at`, `expires_at`, and an Ed25519 signature verified by the node before execution.
+- **Pre-flight Secret Redaction / 上传前脱敏**: Telemetry and transcript streams pass through secret pattern redaction before leaving the node.
+- **Bounded Hub Cache + Cold History RPC / 有界缓存与按需冷历史**: Hub keeps a disposable `transcript_cache.db` (default: 3 days, 100 events/session, 256 MiB max, FTS5 indexed); full historical turns remain on nodes and load on demand.
+- **Original Project Directory Default / 默认原项目目录**: Agents work directly in the original workspace path by default, with optional `git worktree` isolation per session.
 
 ---
 
-## Core Architecture & Highlights
+## Quick Start / 快速开始
 
-- **Strict Push-Only Zero-Trust Model**
-  - Worker nodes communicate exclusively via outbound requests: Probes push telemetry and Runners pull assigned work.
-  - **Zero Central-to-Node Ingress**: No SSH keys on the Hub, no listening inbound ports on nodes, and no reverse tunnels.
-- **Pre-Flight Privacy & Credential Scrubbing**
-  - Dual allow-lists on node Probes and Hub APIs. Session transcripts redact sensitive keys (`sk-`, `ghp_`, AWS credentials, Bearer tokens, `*_API_KEY=`) locally on the node before egress, with a secondary guard at Hub persistence.
-- **Native Multi-Agent Ecosystem**
-  - First-class support for **Claude Code**, **Codex CLI**, **ZCode**, **Hermes**, and generic autonomous processes.
-  - Automatic detection of lifecycle state, active session concurrency, and hardware resource utilization.
-- **Sandboxed Task Orchestration (Command Plane)**
-  - Guarded by project directory allow-lists, time-bounded leases, and automatic lease recovery to eliminate shell escape risks.
-  - Idempotent execution caching, network reconnection self-healing, bounded diffs, and log snapshot returns.
-- **Lightweight, Single-Binary Control Plane**
-  - Minimalist Hub architecture (Python 3.10+ and lightweight Flask) with zero external message broker dependencies.
-  - Built-in responsive dashboard featuring dark/light modes and real-time Server-Sent Events (SSE).
-
----
-
-## Quick Start
-
-### 1. Launch the Hub
-
-Deploy the centralized Hub server on a workstation or cloud instance:
+### 1. Build Frontend (`web/`)
 
 ```bash
-# Clone repository and prepare virtual environment
-git clone https://github.com/dengyie/agent-fleet.git
-cd agent-fleet
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-
-# Export Ingest authentication token and start Hub
-export AGENT_FLEET_INGEST_TOKEN='your-secure-random-secret'
-python hub/web.py --host 0.0.0.0 --port 8790
+cd web
+npm ci
+npx tsc --noEmit
+npm run build
+cd ..
 ```
 
-Access the dashboard at `http://<hub-ip>:8790`.
-
----
-
-### 2. Deploy Node Probe (Telemetry Collector)
-
-On any machine running AI coding agents:
+### 2. Start Hub (`fleet-hub serve`)
 
 ```bash
-# 1. Test telemetry collection in dry-run mode
-python3 tools/agent-self-report.py --dry-run --name worker-node-1
+# Copy and customize deploy/config.example.yaml -> config.yaml
+cp deploy/config.example.yaml config.yaml
 
-# 2. Report state to the Hub
-python3 tools/agent-self-report.py \
-  --endpoint https://hub.example.com \
-  --name worker-node-1 \
-  --token "your-secure-random-secret"
+# Run Hub (serves API, /api/v1/node/ws, /api/v1/stream, and web/dist)
+go run ./cmd/fleet-hub serve --config config.yaml
 ```
 
-> **Recommended Cron Setup** (execute every 2 minutes):
-> ```cron
-> */2 * * * * python3 /path/to/agent-fleet/tools/agent-self-report.py --endpoint https://hub.example.com --name worker-node-1 --token "$AGENT_FLEET_INGEST_TOKEN" >/dev/null 2>&1
-> ```
+### 3. Enroll & Run Node (`agf node init` & `agf daemon`)
 
----
+```bash
+# On each managed machine, enroll with a Hub-issued one-time token
+go run ./cmd/agf node init \
+  --hub https://fleet.example.com \
+  --token "<enrollment-token>" \
+  --name "dev-workstation"
 
-### 3. Configure Runner (Optional: Sandboxed Task Dispatch)
-
-To execute controlled AI workflows dispatched from the Web UI:
-
-1. Configure allow-list:
-   ```bash
-   cp deploy/agent-runner.yaml.example ~/.config/agent-fleet/runner.yaml
-   # Edit runner.yaml: Define allowed project paths and agent adapter configurations
-   ```
-2. Start Runner polling:
-   ```bash
-   # Single polling run
-   python3 tools/agent-runner.py --once
-   ```
-
----
-
-## Local Interactive Agent CLI
-
-The signed node client includes `agf`. From a registered Runner project:
-
-```sh
-agf doctor --json
-agf claude
-agf codex --mode local-only
+# Start the single-process node daemon (outbound WSS + local adapters)
+go run ./cmd/agf daemon
 ```
 
-Managed mode records a machine-scoped session through the existing encrypted
-capture pipeline. Terminal output remains best-effort source evidence; verified
-native transcripts supply conversation messages. Active terminals do not accept
-web stdin injection. Exact native continuation remains subject to current
-Supervisor and operator authorization.
+Optional lightweight heartbeat fallback for cron/scheduled environments:
 
-Install the wrappers and configure the user PATH explicitly using the
-[macOS/Windows CLI SOP](docs/native-cli-api.md). `agf agy -N` launches native AGY in an isolated local account environment;
-`agf agy login --profile second` opens native login. The explicit `agf agy use` command retains ACP task submission. Status and version commands do not
-start login. Real OAuth/model acceptance remains an explicit operator action.
+```bash
+agf heartbeat --once
+```
 
-## Web & API Reference
+### 4. Production Deployment / 生产部署
 
-| Endpoint | Type | Description |
-|---|---|---|
-| `GET /` | Web UI | Live fleet overview (machine matrix, system health, real-time event stream) |
-| `GET /machine/<name>` | Web UI | Machine inspection view (metrics telemetry, running agents) |
-| `GET /api/status` | REST API | Query overall fleet and agent availability |
-| `GET /api/stream` | SSE | Low-latency event streaming (auto-reconnect with replay) |
-| `POST /api/ingest` | REST API | Node telemetry ingest endpoint (requires `X-Agent-Fleet-Token`) |
-| `POST /api/tasks` | REST API | Dispatch sandboxed tasks (allow-list validated with idempotent queue) |
+Reference templates are provided in `deploy/`:
+- [`deploy/config.example.yaml`](deploy/config.example.yaml) — Hub YAML configuration
+- [`deploy/fleet-hub.service`](deploy/fleet-hub.service) — systemd service unit (`MemoryMax=512M`, `Restart=on-failure`)
+- [`deploy/nginx.conf.example`](deploy/nginx.conf.example) — Nginx TLS reverse proxy (SSE `proxy_buffering off`, WSS upgrade, immutable `/assets/`, `no-cache` `index.html`)
 
 ---
 
-## Testing & Quality Assurance
+## Roadmap / 开发路线图 (Phase 0–4)
 
-Comprehensive testing and acceptance suites are documented in [Testing & Quality Gates](docs/testing/README.md). Executable journeys are defined in [journeys.json](docs/testing/journeys.json), with assertions and reproducible commands in [Test Chains](docs/testing/test-chains.md).
+| Phase | Focus / 目标 | Key Deliverables / 核心交付 |
+| --- | --- | --- |
+| **Phase 0** | Foundation & Protocol / 底座与协议 | `internal/protocol` (WSS frames, Ed25519 signing/nonce replay guard, secret redaction), Hub/Node CLI skeletons, docs, deploy templates, GitHub Actions CI |
+| **Phase 1** | Hub Core & Node Daemon / Hub 核心与节点守护 | `fleet.db` + `transcript_cache.db` (FTS5), enrollment & `/api/v1/node/ws`, `agf daemon`, SSE `/api/v1/stream`, basic Workspace UI |
+| **Phase 2** | Bidirectional Agent Control / 双向 Agent 控制 | Adapters for `claude_code`, `codex`, `zcode` (CLI + `integrations/zcode` desktop bridge), `hermes`, native `agy` (slots 1–10), Cold History RPC |
+| **Phase 3** | Workflows, Muse & Artifacts / 工作流、Muse 与产物 | Multi-step Workflows DAG/pipelines, Muse persistent assistant, content-addressed `artifacts/<sha256>`, diff review & approvals |
+| **Phase 4** | Fleet & Ops Polish / 运维与影子迁移 | Fleet telemetry & health dashboards, Settings & key rotation, Shadow Instance side-by-side migration & cutover |
 
-For release criteria, automated deployment gates, and rollback policies, refer to [Release Acceptance](docs/testing/release-acceptance.md) and [Automated Deployment](deploy/auto-deploy.md).
-
----
-
-## Muse Workspace
-
-The **Muse** workspace (`/muse`) connects native Muse sessions directly without local browser automation overhead. It supports multi-dialog tabs, sub-sessions, quote replies, automated approval toggles, and tool execution cards. Detailed operational parameters and benchmarks are available in [Muse Workspace](docs/platform/muse-workspace.md).
-
----
-
-## Advanced Documentation
-
-- [Agent Workbench Development Specification](docs/development/agent-workbench/README.md) — tarobird-informed architecture, prompt queue contracts, subsystem roadmap and acceptance plan; proposed capabilities are marked as pending implementation.
-- [ZCode desktop conversation bridge](integrations/zcode/README.md) — send to an existing desktop session and observe its original command receipt.
-
-- [Agent Capability Layers & Extension Guide](docs/agent-capability-architecture.md)
-- [Local Agent CLI & macOS/Windows SOP](docs/native-cli-api.md)
-- [Agent CLI Acceptance & Remaining Boundaries](docs/superpowers/plans/2026-11-29-agent-fleet-cli-acceptance.md)
-- [Architecture Specification v3](docs/architecture-v3.md)
-- [Control Plane Specification v4](docs/architecture-v4-control-plane.md)
-- [Visual Architecture & State Machine](docs/visual-architecture.md)
-- [UI Visual Evidence](docs/testing/visual-evidence.md)
-- [Frontend Release Layout](deploy/frontend-release-layout.md)
-- [VM Workspace Execution Node](docs/platform/workspace-node.md)
-- [Handoff & Operations Guide](docs/HANDOFF.md)
-
----
-
-## License
-
-AgentFleet is released under the [MIT License](LICENSE).
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full architectural specification and locked decisions.

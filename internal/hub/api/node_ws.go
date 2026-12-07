@@ -1,0 +1,347 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/dengyie/agent-fleet/internal/hub/realtime"
+	"github.com/dengyie/agent-fleet/internal/hub/store"
+	"github.com/dengyie/agent-fleet/internal/protocol"
+)
+
+type heartbeatPayload struct {
+	NodeID    string                 `json:"node_id"`
+	NodeName  string                 `json:"node_name"`
+	Telemetry protocol.NodeTelemetry `json:"telemetry"`
+}
+
+func (s *Server) authenticateNodeRequest(r *http.Request) (store.NodeRecord, error) {
+	nodeID := strings.TrimSpace(r.Header.Get("X-Node-ID"))
+	tsStr := strings.TrimSpace(r.Header.Get("X-Node-Timestamp"))
+	nonce := strings.TrimSpace(r.Header.Get("X-Node-Nonce"))
+	sig := strings.TrimSpace(r.Header.Get("X-Node-Signature"))
+
+	if nodeID == "" || tsStr == "" || nonce == "" || sig == "" {
+		return store.NodeRecord{}, errors.New("missing node authentication headers")
+	}
+	tsUnix, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil {
+		return store.NodeRecord{}, errors.New("invalid X-Node-Timestamp")
+	}
+
+	node, err := s.store.GetNode(r.Context(), nodeID)
+	if err != nil {
+		return store.NodeRecord{}, errors.New("unknown node")
+	}
+
+	pub, err := protocol.DecodePublicKey(node.PublicKey)
+	if err != nil {
+		return store.NodeRecord{}, errors.New("invalid stored node public key")
+	}
+
+	if err := protocol.VerifyHandshake(pub, nodeID, tsUnix, nonce, sig, time.Now().UTC(), s.nonceCache); err != nil {
+		return store.NodeRecord{}, err
+	}
+	return node, nil
+}
+
+func (s *Server) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request) {
+	node, err := s.authenticateNodeRequest(r)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized", err.Error())
+		return
+	}
+
+	var payload heartbeatPayload
+	if err := decodeJSON(r, &payload); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "invalid heartbeat JSON")
+		return
+	}
+	if payload.NodeID != "" && payload.NodeID != node.ID {
+		writeError(w, http.StatusBadRequest, "node_mismatch", "payload node_id does not match authenticated node")
+		return
+	}
+
+	now := time.Now().UTC()
+	if err := s.store.UpdateNodeHeartbeat(r.Context(), node.ID, "online", payload.Telemetry, now); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to update node heartbeat")
+		return
+	}
+
+	if updated, err := s.store.GetNode(r.Context(), node.ID); err == nil {
+		s.broker.Publish("node.updated", toNodeDTO(updated, s.nodeHub.IsOnline(updated.ID)))
+	} else {
+		s.broker.Publish("node.updated", map[string]any{"id": node.ID, "status": "online"})
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
+	node, err := s.authenticateNodeRequest(r)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized", err.Error())
+		return
+	}
+
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true,
+	})
+	if err != nil {
+		s.logger.Warn("failed to accept node websocket", "node_id", node.ID, "err", err)
+		return
+	}
+	conn.SetReadLimit(4 << 20)
+
+	sessCtx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	nc := s.nodeHub.Register(node.ID, conn, cancel)
+
+	if err := s.store.SetNodeStatus(context.Background(), node.ID, "online"); err != nil {
+		s.logger.Warn("failed to mark node online", "node_id", node.ID, "err", err)
+	}
+	s.publishNodeUpdated(node.ID)
+
+	defer func() {
+		cancel()
+		s.nodeHub.Unregister(node.ID, nc)
+		if !s.nodeHub.IsOnline(node.ID) {
+			if err := s.store.SetNodeStatus(context.Background(), node.ID, "offline"); err != nil && !errors.Is(err, store.ErrNotFound) {
+				s.logger.Warn("failed to mark node offline", "node_id", node.ID, "err", err)
+			}
+			s.publishNodeUpdated(node.ID)
+		}
+	}()
+
+	for {
+		_, data, err := conn.Read(sessCtx)
+		if err != nil {
+			return
+		}
+		frame, err := protocol.DecodeFrame(data)
+		if err != nil {
+			s.logger.Warn("ignoring malformed node frame", "node_id", node.ID, "err", err)
+			continue
+		}
+		s.handleNodeFrame(sessCtx, node.ID, nc, frame)
+	}
+}
+
+func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtime.NodeConn, frame protocol.Frame) {
+	switch frame.Type {
+	case protocol.FrameHello:
+		hello, err := protocol.DecodePayload[protocol.HelloPayload](frame)
+		if err != nil {
+			s.logger.Warn("invalid hello frame", "node_id", nodeID, "err", err)
+			return
+		}
+		if err := s.store.UpdateNodeHeartbeat(ctx, nodeID, "online", hello.Telemetry, time.Now().UTC()); err != nil {
+			s.logger.Warn("failed to persist hello telemetry", "node_id", nodeID, "err", err)
+			return
+		}
+		s.publishNodeUpdated(nodeID)
+
+	case protocol.FrameHeartbeat:
+		hb, err := protocol.DecodePayload[heartbeatPayload](frame)
+		if err != nil {
+			s.logger.Warn("invalid heartbeat frame", "node_id", nodeID, "err", err)
+			return
+		}
+		if err := s.store.UpdateNodeHeartbeat(ctx, nodeID, "online", hb.Telemetry, time.Now().UTC()); err != nil {
+			s.logger.Warn("failed to persist heartbeat telemetry", "node_id", nodeID, "err", err)
+			return
+		}
+		s.publishNodeUpdated(nodeID)
+
+	case protocol.FrameCommandAck:
+		ack, err := protocol.DecodePayload[protocol.CommandAck](frame)
+		if err != nil {
+			s.logger.Warn("invalid command_ack frame", "node_id", nodeID, "err", err)
+			return
+		}
+		status := ack.Status
+		if status == "accepted" {
+			status = "running"
+		}
+		if err := s.store.UpdateCommandStatus(ctx, ack.CommandID, status, "", ack.Reason, nil, nil); err != nil && !errors.Is(err, store.ErrNotFound) {
+			s.logger.Warn("failed to update command ack", "command_id", ack.CommandID, "err", err)
+		}
+		var sessionID string
+		if cmd, err := s.store.GetCommand(ctx, ack.CommandID); err == nil {
+			sessionID = cmd.SessionID
+		}
+		s.broker.Publish("command.updated", map[string]any{
+			"command_id": ack.CommandID,
+			"session_id": sessionID,
+			"node_id":    nodeID,
+			"status":     status,
+			"reason":     ack.Reason,
+		})
+
+	case protocol.FrameCommandResult:
+		res, err := protocol.DecodePayload[protocol.CommandResult](frame)
+		if err != nil {
+			s.logger.Warn("invalid command_result frame", "node_id", nodeID, "err", err)
+			return
+		}
+		finishedAt := res.FinishedAt
+		if finishedAt.IsZero() {
+			finishedAt = time.Now().UTC()
+		}
+		if err := s.store.UpdateCommandStatus(ctx, res.CommandID, res.Status, res.ErrorCode, res.Message, res.Output, &finishedAt); err != nil && !errors.Is(err, store.ErrNotFound) {
+			s.logger.Warn("failed to update command result", "command_id", res.CommandID, "err", err)
+		}
+		sessionID := res.SessionID
+		if sessionID == "" {
+			if cmd, err := s.store.GetCommand(ctx, res.CommandID); err == nil {
+				sessionID = cmd.SessionID
+			}
+		}
+		if sessionID != "" {
+			if sess, err := s.store.GetSession(ctx, sessionID); err == nil {
+				nextStatus := sess.Status
+				if cmd, cmdErr := s.store.GetCommand(ctx, res.CommandID); cmdErr == nil && cmd.Action == "session.stop" && res.Status == "succeeded" {
+					nextStatus = protocol.StatusIdle
+				} else if res.Status == "failed" {
+					nextStatus = protocol.StatusError
+				}
+				if nextStatus != sess.Status {
+					_ = s.store.UpdateSessionStatus(ctx, sessionID, nextStatus, sess.LastSeq)
+					if updatedSess, err := s.store.GetSession(ctx, sessionID); err == nil {
+						s.broker.Publish("session.updated", updatedSess)
+					}
+				}
+			}
+		}
+		s.broker.Publish("command.updated", map[string]any{
+			"command_id": res.CommandID,
+			"session_id": sessionID,
+			"node_id":    nodeID,
+			"status":     res.Status,
+			"error_code": res.ErrorCode,
+			"message":    res.Message,
+		})
+
+	case protocol.FrameStreamEvent:
+		events, err := decodeStreamEvents(frame)
+		if err != nil {
+			s.logger.Warn("invalid stream_event frame", "node_id", nodeID, "err", err)
+			return
+		}
+		if len(events) == 0 {
+			return
+		}
+		if err := s.store.AppendCachedEvents(ctx, events); err != nil {
+			s.logger.Warn("failed to cache stream events", "node_id", nodeID, "err", err)
+			return
+		}
+
+		// Update session last_seq and publish SSE events.
+		maxSeqBySession := make(map[string]int64)
+		statusBySession := make(map[string]protocol.SessionStatus)
+		for _, ev := range events {
+			if ev.SessionID != "" {
+				if ev.Seq > maxSeqBySession[ev.SessionID] {
+					maxSeqBySession[ev.SessionID] = ev.Seq
+				}
+				if ev.Kind == "status" {
+					var statusPayload struct {
+						Status protocol.SessionStatus `json:"status"`
+					}
+					if json.Unmarshal(ev.Payload, &statusPayload) == nil && statusPayload.Status != "" {
+						statusBySession[ev.SessionID] = statusPayload.Status
+					}
+				}
+			}
+			s.broker.Publish("session.event", map[string]any{
+				"session_id": ev.SessionID,
+				"event":      ev,
+			})
+		}
+
+		for sessID, maxSeq := range maxSeqBySession {
+			sess, err := s.store.GetSession(ctx, sessID)
+			if err != nil {
+				continue
+			}
+			nextStatus := sess.Status
+			if st, ok := statusBySession[sessID]; ok {
+				nextStatus = st
+			}
+			if maxSeq > sess.LastSeq || nextStatus != sess.Status {
+				if err := s.store.UpdateSessionStatus(ctx, sessID, nextStatus, maxSeq); err == nil {
+					if updated, err := s.store.GetSession(ctx, sessID); err == nil {
+						s.broker.Publish("session.updated", updated)
+					}
+				}
+			}
+		}
+
+	case protocol.FrameRPCResponse:
+		resp, err := protocol.DecodePayload[protocol.RPCResponse](frame)
+		if err != nil {
+			s.logger.Warn("invalid rpc_response frame", "node_id", nodeID, "err", err)
+			return
+		}
+		nc.ResolveRPC(frame.ID, resp)
+
+	case protocol.FramePing:
+		pong, err := protocol.NewFrame(protocol.FramePong, frame.ID, nil)
+		if err == nil {
+			_ = nc.SendFrame(ctx, pong)
+		}
+
+	case protocol.FramePong:
+		// Keepalive acknowledged.
+
+	default:
+		s.logger.Debug("unhandled node frame type", "node_id", nodeID, "type", frame.Type)
+	}
+}
+
+func (s *Server) publishNodeUpdated(nodeID string) {
+	if node, err := s.store.GetNode(context.Background(), nodeID); err == nil {
+		s.broker.Publish("node.updated", toNodeDTO(node, s.nodeHub.IsOnline(node.ID)))
+		return
+	}
+	status := "offline"
+	if s.nodeHub.IsOnline(nodeID) {
+		status = "online"
+	}
+	s.broker.Publish("node.updated", map[string]any{
+		"id":     nodeID,
+		"status": status,
+	})
+}
+
+func decodeStreamEvents(frame protocol.Frame) ([]protocol.TranscriptEvent, error) {
+	trimmed := strings.TrimSpace(string(frame.Payload))
+	if trimmed == "" {
+		return nil, errors.New("empty stream_event payload")
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var list []protocol.TranscriptEvent
+		if err := json.Unmarshal(frame.Payload, &list); err != nil {
+			return nil, err
+		}
+		return list, nil
+	}
+	var batch struct {
+		Events []protocol.TranscriptEvent `json:"events"`
+	}
+	if err := json.Unmarshal(frame.Payload, &batch); err == nil && len(batch.Events) > 0 {
+		return batch.Events, nil
+	}
+	var single protocol.TranscriptEvent
+	if err := json.Unmarshal(frame.Payload, &single); err != nil {
+		return nil, err
+	}
+	return []protocol.TranscriptEvent{single}, nil
+}

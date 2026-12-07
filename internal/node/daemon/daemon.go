@@ -1,0 +1,525 @@
+package daemon
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	randv2 "math/rand/v2"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/dengyie/agent-fleet/internal/node/config"
+	"github.com/dengyie/agent-fleet/internal/protocol"
+	"github.com/google/uuid"
+)
+
+const (
+	heartbeatInterval = 30 * time.Second
+	initialBackoff    = 1 * time.Second
+	maxBackoff        = 30 * time.Second
+	writeTimeout      = 10 * time.Second
+	dialTimeout       = 15 * time.Second
+	defaultHistLimit  = 50
+	maxHistLimit      = 200
+)
+
+// HeartbeatPayload is the JSON body for POST /api/v1/node/heartbeat and FrameHeartbeat.
+type HeartbeatPayload struct {
+	NodeID    string                 `json:"node_id"`
+	NodeName  string                 `json:"node_name"`
+	Telemetry protocol.NodeTelemetry `json:"telemetry"`
+}
+
+// Daemon manages the outbound Hub WebSocket connection, heartbeats, and signed command dispatch.
+type Daemon struct {
+	cfg          *config.NodeConfig
+	agentVersion string
+	startedAt    time.Time
+
+	privKey    ed25519.PrivateKey
+	hubPubKey  ed25519.PublicKey
+	transport  *Transport
+	nonceCache *protocol.NonceCache
+	logger     *slog.Logger
+}
+
+// New constructs a Daemon from a validated NodeConfig.
+func New(cfg *config.NodeConfig, agentVersion string) (*Daemon, error) {
+	if cfg == nil {
+		return nil, errors.New("nil node config")
+	}
+	cfgCopy := *cfg
+	cfgCopy.ApplyDefaults()
+	if err := cfgCopy.Validate(); err != nil {
+		return nil, err
+	}
+	if cfgCopy.HubURL == "" {
+		return nil, errors.New("hub_url is required")
+	}
+	if cfgCopy.NodeID == "" {
+		return nil, errors.New("node_id is required")
+	}
+	if cfgCopy.PrivateKeyPath == "" {
+		return nil, errors.New("private_key_path is required")
+	}
+	if cfgCopy.HubPublicKey == "" {
+		return nil, errors.New("hub_public_key is required")
+	}
+
+	privKey, err := protocol.LoadPrivateKey(cfgCopy.PrivateKeyPath)
+	if err != nil {
+		return nil, fmt.Errorf("load node private key %s: %w", cfgCopy.PrivateKeyPath, err)
+	}
+	hubPubKey, err := protocol.DecodePublicKey(cfgCopy.HubPublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("decode hub_public_key: %w", err)
+	}
+
+	return &Daemon{
+		cfg:          &cfgCopy,
+		agentVersion: agentVersion,
+		startedAt:    time.Now().UTC(),
+		privKey:      privKey,
+		hubPubKey:    hubPubKey,
+		transport:    NewTransport(cfgCopy.ProxyMode),
+		nonceCache:   protocol.NewNonceCache(protocol.DefaultNonceTTL, protocol.DefaultMaxNonces),
+		logger:       slog.Default(),
+	}, nil
+}
+
+// Transport returns the daemon's proxy-aware transport.
+func (d *Daemon) Transport() *Transport {
+	return d.transport
+}
+
+// Run maintains a persistent outbound WebSocket connection to the Hub until ctx is canceled.
+func (d *Daemon) Run(ctx context.Context) error {
+	backoff := initialBackoff
+
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+
+		connectedAt := time.Now()
+		err := d.runSession(ctx)
+		if ctx.Err() != nil {
+			return nil
+		}
+
+		// Reset backoff if the session stayed healthy for a meaningful window.
+		if time.Since(connectedAt) >= 15*time.Second {
+			backoff = initialBackoff
+		}
+
+		wait := jitteredBackoff(backoff)
+		if err != nil {
+			d.logger.Warn("hub websocket disconnected; reconnecting", "err", err, "retry_in", wait.String())
+		} else {
+			d.logger.Info("hub websocket closed; reconnecting", "retry_in", wait.String())
+		}
+
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		}
+
+		backoff *= 2
+		if backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
+}
+
+// RunOnceHeartbeat collects telemetry and posts a signed heartbeat to POST /api/v1/node/heartbeat.
+func (d *Daemon) RunOnceHeartbeat(ctx context.Context) error {
+	headers, err := d.signedHandshakeHeaders()
+	if err != nil {
+		return err
+	}
+	payload := HeartbeatPayload{
+		NodeID:    d.cfg.NodeID,
+		NodeName:  d.cfg.NodeName,
+		Telemetry: CollectTelemetry(ctx, d.cfg, d.agentVersion, d.startedAt),
+	}
+	endpoint := d.cfg.HubURL + "/api/v1/node/heartbeat"
+	_, err = d.transport.DoJSON(ctx, http.MethodPost, endpoint, payload, nil, headers)
+	return err
+}
+
+func (d *Daemon) runSession(ctx context.Context) error {
+	wsURL, err := buildWSURL(d.cfg.HubURL, "/api/v1/node/ws")
+	if err != nil {
+		return err
+	}
+	headers, err := d.signedHandshakeHeaders()
+	if err != nil {
+		return err
+	}
+
+	dialCtx, cancelDial := context.WithTimeout(ctx, dialTimeout)
+	conn, _, err := d.transport.DialWS(dialCtx, wsURL, headers)
+	cancelDial()
+	if err != nil {
+		return fmt.Errorf("dial ws %s: %w", wsURL, err)
+	}
+	defer conn.CloseNow()
+
+	// Allow moderately sized command/history frames without hitting default 32KB limit.
+	conn.SetReadLimit(4 << 20)
+
+	sc := &sessionConn{conn: conn}
+
+	hello := protocol.HelloPayload{
+		NodeID:    d.cfg.NodeID,
+		NodeName:  d.cfg.NodeName,
+		Telemetry: CollectTelemetry(ctx, d.cfg, d.agentVersion, d.startedAt),
+	}
+	if err := sc.sendFrame(ctx, protocol.FrameHello, uuid.NewString(), hello); err != nil {
+		return fmt.Errorf("send hello: %w", err)
+	}
+
+	d.logger.Info("connected to hub", "hub_url", d.cfg.HubURL, "node_id", d.cfg.NodeID, "proxy_mode", d.transport.EffectiveMode())
+
+	sessCtx, cancelSess := context.WithCancel(ctx)
+	defer cancelSess()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 1)
+
+	// Periodic heartbeat loop.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(heartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-sessCtx.Done():
+				return
+			case <-ticker.C:
+				hb := HeartbeatPayload{
+					NodeID:    d.cfg.NodeID,
+					NodeName:  d.cfg.NodeName,
+					Telemetry: CollectTelemetry(sessCtx, d.cfg, d.agentVersion, d.startedAt),
+				}
+				if err := sc.sendFrame(sessCtx, protocol.FrameHeartbeat, uuid.NewString(), hb); err != nil {
+					select {
+					case errCh <- fmt.Errorf("send heartbeat: %w", err):
+					default:
+					}
+					cancelSess()
+					return
+				}
+			}
+		}
+	}()
+
+	// Inbound read loop.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			_, data, err := conn.Read(sessCtx)
+			if err != nil {
+				select {
+				case errCh <- err:
+				default:
+				}
+				cancelSess()
+				return
+			}
+			frame, err := protocol.DecodeFrame(data)
+			if err != nil {
+				d.logger.Warn("ignoring malformed frame", "err", err)
+				continue
+			}
+			d.handleFrame(sessCtx, sc, &wg, frame)
+		}
+	}()
+
+	var sessionErr error
+	select {
+	case <-ctx.Done():
+		_ = conn.Close(websocket.StatusNormalClosure, "daemon shutting down")
+	case sessionErr = <-errCh:
+	}
+
+	cancelSess()
+	wg.Wait()
+	return sessionErr
+}
+
+func (d *Daemon) handleFrame(ctx context.Context, sc *sessionConn, wg *sync.WaitGroup, frame protocol.Frame) {
+	switch frame.Type {
+	case protocol.FramePing:
+		if err := sc.sendFrame(ctx, protocol.FramePong, frame.ID, nil); err != nil {
+			d.logger.Warn("failed to send pong", "err", err)
+		}
+	case protocol.FramePong:
+		// Keepalive acknowledged.
+	case protocol.FrameCommand:
+		signedCmd, err := protocol.DecodePayload[protocol.SignedCommand](frame)
+		if err != nil {
+			d.logger.Warn("failed to decode command frame", "err", err)
+			return
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d.handleCommand(ctx, sc, frame.ID, signedCmd)
+		}()
+	case protocol.FrameRPCRequest:
+		rpcReq, err := protocol.DecodePayload[protocol.RPCRequest](frame)
+		if err != nil {
+			d.logger.Warn("failed to decode rpc request", "err", err)
+			_ = sc.sendFrame(ctx, protocol.FrameRPCResponse, frame.ID, protocol.RPCResponse{
+				OK:    false,
+				Error: err.Error(),
+			})
+			return
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d.handleRPC(ctx, sc, frame.ID, rpcReq)
+		}()
+	default:
+		d.logger.Debug("unhandled frame type", "type", frame.Type)
+	}
+}
+
+func (d *Daemon) handleCommand(ctx context.Context, sc *sessionConn, frameID string, signedCmd protocol.SignedCommand) {
+	cmdID := signedCmd.Payload.CommandID
+	if err := d.verifySignedCommand(signedCmd); err != nil {
+		d.logger.Warn("rejected command", "command_id", cmdID, "action", signedCmd.Payload.Action, "err", err)
+		_ = sc.sendFrame(ctx, protocol.FrameCommandAck, frameID, protocol.CommandAck{
+			CommandID: cmdID,
+			Status:    "rejected",
+			Reason:    err.Error(),
+			At:        time.Now().UTC(),
+		})
+		_ = sc.sendFrame(ctx, protocol.FrameCommandResult, frameID, protocol.CommandResult{
+			CommandID:  cmdID,
+			SessionID:  signedCmd.Payload.SessionID,
+			Status:     "rejected",
+			ErrorCode:  "verification_failed",
+			Message:    protocol.RedactText(err.Error()),
+			FinishedAt: time.Now().UTC(),
+		})
+		return
+	}
+
+	if err := sc.sendFrame(ctx, protocol.FrameCommandAck, frameID, protocol.CommandAck{
+		CommandID: cmdID,
+		Status:    "accepted",
+		At:        time.Now().UTC(),
+	}); err != nil {
+		d.logger.Warn("failed to send command ack", "command_id", cmdID, "err", err)
+		return
+	}
+
+	result := d.dispatchCommand(ctx, signedCmd.Payload)
+	result.CommandID = cmdID
+	result.SessionID = signedCmd.Payload.SessionID
+	result.FinishedAt = time.Now().UTC()
+	result.Output = protocol.RedactJSON(result.Output)
+	result.Message = protocol.RedactText(result.Message)
+
+	if err := sc.sendFrame(ctx, protocol.FrameCommandResult, frameID, result); err != nil {
+		d.logger.Warn("failed to send command result", "command_id", cmdID, "err", err)
+	}
+}
+
+func (d *Daemon) verifySignedCommand(signedCmd protocol.SignedCommand) error {
+	if err := protocol.VerifyCommand(d.hubPubKey, signedCmd, time.Now().UTC(), d.nonceCache); err != nil {
+		return err
+	}
+	if signedCmd.Payload.NodeID != d.cfg.NodeID {
+		return fmt.Errorf("command node_id %q does not match local node_id %q", signedCmd.Payload.NodeID, d.cfg.NodeID)
+	}
+	return nil
+}
+
+func (d *Daemon) dispatchCommand(_ context.Context, cmd protocol.CommandPayload) protocol.CommandResult {
+	switch cmd.Action {
+	case "ping":
+		out, _ := json.Marshal(map[string]any{
+			"pong":    true,
+			"node_id": d.cfg.NodeID,
+			"ts":      time.Now().UTC(),
+		})
+		return protocol.CommandResult{
+			Status: "succeeded",
+			Output: out,
+		}
+	case "echo":
+		out := cmd.Args
+		if len(out) == 0 {
+			out = json.RawMessage(`{}`)
+		}
+		return protocol.CommandResult{
+			Status: "succeeded",
+			Output: out,
+		}
+	case "session.read_history":
+		resp, err := d.readHistoryStub(cmd.Args)
+		if err != nil {
+			return protocol.CommandResult{
+				Status:    "failed",
+				ErrorCode: "invalid_args",
+				Message:   err.Error(),
+			}
+		}
+		out, _ := json.Marshal(resp)
+		return protocol.CommandResult{
+			Status: "succeeded",
+			Output: out,
+		}
+	default:
+		return protocol.CommandResult{
+			Status:    "failed",
+			ErrorCode: "unsupported_action",
+			Message:   fmt.Sprintf("unsupported action %q", cmd.Action),
+		}
+	}
+}
+
+func (d *Daemon) handleRPC(ctx context.Context, sc *sessionConn, frameID string, req protocol.RPCRequest) {
+	var resp protocol.RPCResponse
+	switch req.Method {
+	case "ping":
+		out, _ := json.Marshal(map[string]any{
+			"pong":    true,
+			"node_id": d.cfg.NodeID,
+			"ts":      time.Now().UTC(),
+		})
+		resp = protocol.RPCResponse{OK: true, Result: protocol.RedactJSON(out)}
+	case "session.read_history":
+		hist, err := d.readHistoryStub(req.Params)
+		if err != nil {
+			resp = protocol.RPCResponse{OK: false, Error: protocol.RedactText(err.Error())}
+		} else {
+			out, _ := json.Marshal(hist)
+			resp = protocol.RPCResponse{OK: true, Result: protocol.RedactJSON(out)}
+		}
+	default:
+		resp = protocol.RPCResponse{
+			OK:    false,
+			Error: fmt.Sprintf("unsupported rpc method %q", req.Method),
+		}
+	}
+
+	if err := sc.sendFrame(ctx, protocol.FrameRPCResponse, frameID, resp); err != nil {
+		d.logger.Warn("failed to send rpc response", "method", req.Method, "err", err)
+	}
+}
+
+func (d *Daemon) readHistoryStub(raw json.RawMessage) (protocol.ReadHistoryResponse, error) {
+	var req protocol.ReadHistoryRequest
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return protocol.ReadHistoryResponse{}, fmt.Errorf("invalid read_history params: %w", err)
+		}
+	}
+	if req.Limit <= 0 {
+		req.Limit = defaultHistLimit
+	}
+	if req.Limit > maxHistLimit {
+		req.Limit = maxHistLimit
+	}
+	return protocol.ReadHistoryResponse{
+		SessionID: req.SessionID,
+		Events:    []protocol.TranscriptEvent{},
+		HasMore:   false,
+	}, nil
+}
+
+func (d *Daemon) signedHandshakeHeaders() (http.Header, error) {
+	ts := time.Now().UTC()
+	nonce, err := randomNonceHex(16)
+	if err != nil {
+		return nil, fmt.Errorf("generate nonce: %w", err)
+	}
+	sig, err := protocol.SignHandshake(d.privKey, d.cfg.NodeID, ts, nonce)
+	if err != nil {
+		return nil, fmt.Errorf("sign handshake: %w", err)
+	}
+	h := make(http.Header, 4)
+	h.Set("X-Node-ID", d.cfg.NodeID)
+	h.Set("X-Node-Timestamp", strconv.FormatInt(ts.Unix(), 10))
+	h.Set("X-Node-Nonce", nonce)
+	h.Set("X-Node-Signature", sig)
+	return h, nil
+}
+
+type sessionConn struct {
+	mu   sync.Mutex
+	conn *websocket.Conn
+}
+
+func (s *sessionConn) sendFrame(ctx context.Context, frameType protocol.FrameType, id string, payload any) error {
+	f, err := protocol.NewFrame(frameType, id, payload)
+	if err != nil {
+		return err
+	}
+	data, err := protocol.EncodeFrame(f)
+	if err != nil {
+		return err
+	}
+	writeCtx, cancel := context.WithTimeout(ctx, writeTimeout)
+	defer cancel()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.conn.Write(writeCtx, websocket.MessageText, data)
+}
+
+func buildWSURL(hubURL, path string) (string, error) {
+	u, err := url.Parse(strings.TrimRight(hubURL, "/"))
+	if err != nil {
+		return "", fmt.Errorf("invalid hub_url %q: %w", hubURL, err)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		u.Scheme = "ws"
+	case "https":
+		u.Scheme = "wss"
+	case "ws", "wss":
+	default:
+		return "", fmt.Errorf("unsupported hub_url scheme %q", u.Scheme)
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + path
+	return u.String(), nil
+}
+
+func randomNonceHex(nBytes int) (string, error) {
+	buf := make([]byte, nBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+func jitteredBackoff(base time.Duration) time.Duration {
+	// +/- 25% jitter around base
+	factor := 0.75 + randv2.Float64()*0.5
+	d := time.Duration(float64(base) * factor)
+	if d < 250*time.Millisecond {
+		return 250 * time.Millisecond
+	}
+	return d
+}

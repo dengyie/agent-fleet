@@ -1,30 +1,35 @@
-# 凭证目录 — 绝不入库
-credentials/
-*.pem
-*.key
-id_ed25519
-id_rsa
+# Go binaries & build artifacts
+/fleet-hub
+/fleet-hub.exe
+/agf
+/agf.exe
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+coverage.txt
 
-# Python
-__pycache__/
-*.pyc
-.venv/
-
-# 采集状态（本地）
-state/
-var/
+# Runtime data & secrets
+/data/
+*.db
 *.db-wal
 *.db-shm
-# frontend/assets/state 是静态源码模块，不是运行时状态
-!frontend/assets/state/
-!frontend/assets/state/**
+*.key
+*.pem
+config.yaml
+node.yaml
+cli-auth.json
 
-# 临时
-*.tmp
-*.log
+# Node / Frontend
+web/node_modules/
+web/dist/
+web/.vite/
+*.tsbuildinfo
+
+# OS / Editor
 .DS_Store
-.playwright-mcp/
-agent-fleet-release/
-frontend-dist/
-frontend-v2/
-.claude/worktrees/
+Thumbs.db
+.idea/
+.vscode/
+*.log

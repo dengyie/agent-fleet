@@ -1,0 +1,22 @@
+# AgentFleet v6 Hub Configuration Example
+# Copy to config.yaml and adjust for your environment.
+
+# HTTP/WebSocket listen address
+listen: ":8790"
+
+# Persistent data directory (holds fleet.db, transcript_cache.db, artifacts/<sha256>, and Hub Ed25519 keypair)
+data_dir: "./data"
+
+# Built React frontend static files directory (served by fleet-hub)
+web_dir: "./web/dist"
+
+# External public base URL (used for auth cookies, node enrollment snippets, and CORS/Origin checks)
+public_url: "https://fleet.example.com"
+
+# Set true behind HTTPS reverse proxy (Nginx/Caddy); set false only for local HTTP development
+cookie_secure: true
+
+# Disposable transcript_cache.db bounds (raw full history remains on nodes and is fetched on demand)
+cache_retention_days: 3
+cache_max_events_per_session: 100
+cache_max_bytes: 268435456 # 256 MiB

@@ -1,0 +1,29 @@
+[Unit]
+Description=AgentFleet v6 Hub Server
+Documentation=https://github.com/dengyie/agent-fleet
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=fleet
+Group=fleet
+WorkingDirectory=/var/lib/agent-fleet
+ExecStart=/usr/local/bin/fleet-hub serve --config /etc/agent-fleet/config.yaml
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+
+# Resource bounds
+MemoryMax=512M
+LimitNOFILE=65536
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/agent-fleet
+
+[Install]
+WantedBy=multi-user.target

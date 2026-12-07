@@ -1,0 +1,116 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+)
+
+func TestSaveLoadAndDefaults(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "nested", "node.yaml")
+	projDir := filepath.Join(dir, "repo-a")
+
+	in := &NodeConfig{
+		HubURL:         "https://hub.example.com///",
+		NodeID:         "node-123",
+		NodeName:       "dev-box",
+		PrivateKeyPath: filepath.Join(dir, "node.key"),
+		HubPublicKey:   "pub-key-b64",
+		Projects: []ProjectConfig{
+			{Name: "alpha", Path: projDir},
+		},
+	}
+
+	if err := Save(cfgPath, in); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(cfgPath)
+		if err != nil {
+			t.Fatalf("Stat failed: %v", err)
+		}
+		if mode := info.Mode().Perm(); mode != 0o600 {
+			t.Fatalf("expected 0600 permissions, got %o", mode)
+		}
+	}
+
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+
+	if loaded.HubURL != "https://hub.example.com" {
+		t.Fatalf("expected trimmed HubURL, got %q", loaded.HubURL)
+	}
+	if loaded.MaxParallelSessions != DefaultMaxParallelSessions {
+		t.Fatalf("expected default MaxParallelSessions=%d, got %d", DefaultMaxParallelSessions, loaded.MaxParallelSessions)
+	}
+	if loaded.ProxyMode != ProxyModeAuto {
+		t.Fatalf("expected default ProxyMode=%q, got %q", ProxyModeAuto, loaded.ProxyMode)
+	}
+	if loaded.NodeID != "node-123" || loaded.NodeName != "dev-box" {
+		t.Fatalf("unexpected node identity: %+v", loaded)
+	}
+	if len(loaded.Projects) != 1 || loaded.Projects[0].Name != "alpha" {
+		t.Fatalf("unexpected projects: %+v", loaded.Projects)
+	}
+}
+
+func TestResolveProjectAllowlist(t *testing.T) {
+	base := t.TempDir()
+	uncleaned := filepath.Join(base, "sub", "..", "repo-alpha")
+
+	cfg := &NodeConfig{
+		HubURL:    "https://hub.example.com",
+		ProxyMode: ProxyModeDirect,
+		Projects: []ProjectConfig{
+			{Name: "alpha", Path: uncleaned},
+		},
+	}
+
+	got, err := cfg.ResolveProject("alpha")
+	if err != nil {
+		t.Fatalf("ResolveProject(alpha) failed: %v", err)
+	}
+	want, err := filepath.Abs(filepath.Join(base, "repo-alpha"))
+	if err != nil {
+		t.Fatalf("filepath.Abs: %v", err)
+	}
+	if got != want {
+		t.Fatalf("ResolveProject(alpha) = %q, want %q", got, want)
+	}
+
+	for _, disallowed := range []string{"", "beta", "../alpha", "alpha/sub", "."} {
+		if _, err := cfg.ResolveProject(disallowed); err == nil {
+			t.Fatalf("expected ResolveProject(%q) to fail, got nil", disallowed)
+		}
+	}
+}
+
+func TestValidationRejectsBadConfig(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "bad.yaml")
+
+	badProxy := &NodeConfig{
+		HubURL:    "https://hub.example.com",
+		ProxyMode: "bogus",
+	}
+	if err := Save(cfgPath, badProxy); err == nil {
+		t.Fatalf("expected Save to reject invalid proxy_mode")
+	}
+
+	dupProj := &NodeConfig{
+		HubURL:    "https://hub.example.com",
+		ProxyMode: ProxyModeSystem,
+		Projects: []ProjectConfig{
+			{Name: "repo", Path: dir},
+			{Name: "repo", Path: dir},
+		},
+	}
+	if err := Save(cfgPath, dupProj); err == nil {
+		t.Fatalf("expected Save to reject duplicate project names")
+	}
+}
