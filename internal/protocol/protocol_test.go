@@ -3,6 +3,7 @@ package protocol
 import (
 	"encoding/json"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -103,5 +104,383 @@ func TestFrameRoundtrip(t *testing.T) {
 	}
 	if decoded.Type != FramePing || decoded.ID != "id-1" {
 		t.Fatalf("unexpected decoded frame: %+v", decoded)
+	}
+}
+
+func assertJSONRoundtrip[T any](t *testing.T, name string, in T) {
+	t.Helper()
+	b, err := json.Marshal(in)
+	if err != nil {
+		t.Fatalf("%s marshal: %v", name, err)
+	}
+	var out T
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatalf("%s unmarshal: %v", name, err)
+	}
+	if !reflect.DeepEqual(in, out) {
+		t.Fatalf("%s roundtrip mismatch:\n got: %+v\nwant: %+v", name, out, in)
+	}
+}
+
+func TestPhase1FrameEncodeDecode(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	syncPayload := SessionSyncPayload{
+		NodeID: "node-1",
+		Sessions: []SessionSyncEntry{
+			{
+				NativeID:    "native-1",
+				Engine:      EngineClaudeCode,
+				Project:     "proj-a",
+				Title:       "Refactor protocol",
+				Status:      StatusRunning,
+				AccountSlot: 2,
+				WorkDir:     "/workspace/proj-a",
+				Capabilities: SessionCapabilities{
+					Send:       true,
+					Stop:       true,
+					Approve:    true,
+					DiffReview: true,
+				},
+				UpdatedAt: now,
+				RecentEvents: []TranscriptEvent{
+					{
+						EventID:   "evt-1",
+						SessionID: "sess-1",
+						Seq:       1,
+						Kind:      "user_message",
+						Payload:   json.RawMessage(`{"text":"hello"}`),
+						EmittedAt: now,
+					},
+				},
+			},
+		},
+		AGYSlots: []AGYSlotSummary{
+			{
+				Slot:          1,
+				HomeDir:       "/home/user/.agy-1",
+				LoggedIn:      true,
+				AccountHint:   "user@example.com",
+				LastCheckedAt: now,
+			},
+		},
+	}
+
+	turnPayload := TurnDiffPayload{
+		TurnID:    "turn-1",
+		SessionID: "sess-1",
+		CommandID: "cmd-1",
+		TurnIndex: 3,
+		Status:    "succeeded",
+		Summary:   "Updated models",
+		Files: []DiffFileStat{
+			{Path: "internal/protocol/models.go", Additions: 42, Deletions: 3, Status: "modified"},
+		},
+		DiffPatch: "@@ -1,1 +1,2 @@\n+added line",
+		TokensIn:  1200,
+		TokensOut: 350,
+		CostUSD:   0.0125,
+		Model:     "claude-sonnet-4",
+		CreatedAt: now,
+	}
+
+	approvalPayload := ApprovalRequestPayload{
+		RequestID: "req-1",
+		SessionID: "sess-1",
+		NodeID:    "node-1",
+		ToolName:  "bash",
+		Summary:   "Run unit tests",
+		Input:     json.RawMessage(`{"command":"go test ./..."}`),
+		CreatedAt: now,
+	}
+
+	t.Run("FrameSessionSync", func(t *testing.T) {
+		f, err := NewFrame(FrameSessionSync, "sync-1", syncPayload)
+		if err != nil {
+			t.Fatalf("NewFrame: %v", err)
+		}
+		raw, err := EncodeFrame(f)
+		if err != nil {
+			t.Fatalf("EncodeFrame: %v", err)
+		}
+		decoded, err := DecodeFrame(raw)
+		if err != nil {
+			t.Fatalf("DecodeFrame: %v", err)
+		}
+		if decoded.Type != FrameSessionSync || decoded.ID != "sync-1" {
+			t.Fatalf("unexpected frame header: %+v", decoded)
+		}
+		got, err := DecodePayload[SessionSyncPayload](decoded)
+		if err != nil {
+			t.Fatalf("DecodePayload: %v", err)
+		}
+		if !reflect.DeepEqual(got, syncPayload) {
+			t.Fatalf("SessionSyncPayload mismatch:\n got: %+v\nwant: %+v", got, syncPayload)
+		}
+	})
+
+	t.Run("FrameTurnResult", func(t *testing.T) {
+		f, err := NewFrame(FrameTurnResult, "turn-1", turnPayload)
+		if err != nil {
+			t.Fatalf("NewFrame: %v", err)
+		}
+		raw, err := EncodeFrame(f)
+		if err != nil {
+			t.Fatalf("EncodeFrame: %v", err)
+		}
+		decoded, err := DecodeFrame(raw)
+		if err != nil {
+			t.Fatalf("DecodeFrame: %v", err)
+		}
+		if decoded.Type != FrameTurnResult || decoded.ID != "turn-1" {
+			t.Fatalf("unexpected frame header: %+v", decoded)
+		}
+		got, err := DecodePayload[TurnDiffPayload](decoded)
+		if err != nil {
+			t.Fatalf("DecodePayload: %v", err)
+		}
+		if !reflect.DeepEqual(got, turnPayload) {
+			t.Fatalf("TurnDiffPayload mismatch:\n got: %+v\nwant: %+v", got, turnPayload)
+		}
+	})
+
+	t.Run("FrameApprovalRequest", func(t *testing.T) {
+		f, err := NewFrame(FrameApprovalRequest, "appr-1", approvalPayload)
+		if err != nil {
+			t.Fatalf("NewFrame: %v", err)
+		}
+		raw, err := EncodeFrame(f)
+		if err != nil {
+			t.Fatalf("EncodeFrame: %v", err)
+		}
+		decoded, err := DecodeFrame(raw)
+		if err != nil {
+			t.Fatalf("DecodeFrame: %v", err)
+		}
+		if decoded.Type != FrameApprovalRequest || decoded.ID != "appr-1" {
+			t.Fatalf("unexpected frame header: %+v", decoded)
+		}
+		got, err := DecodePayload[ApprovalRequestPayload](decoded)
+		if err != nil {
+			t.Fatalf("DecodePayload: %v", err)
+		}
+		if !reflect.DeepEqual(got, approvalPayload) {
+			t.Fatalf("ApprovalRequestPayload mismatch:\n got: %+v\nwant: %+v", got, approvalPayload)
+		}
+	})
+}
+
+func TestPhase1PayloadJSONRoundtrips(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	assertJSONRoundtrip(t, "SessionStartArgs", SessionStartArgs{
+		SessionID:   "sess-start-1",
+		Engine:      EngineCodex,
+		Project:     "agent-fleet",
+		Prompt:      "Implement protocol types",
+		UseWorktree: true,
+		AccountSlot: 3,
+		Model:       "gpt-5",
+		Effort:      "high",
+		Mode:        "auto",
+	})
+
+	assertJSONRoundtrip(t, "SessionSendArgs", SessionSendArgs{
+		SessionID:   "sess-1",
+		NativeID:    "nat-1",
+		Engine:      EngineAGY,
+		Project:     "agent-fleet",
+		Text:        "Continue",
+		AccountSlot: 2,
+		WorkDir:     "/repo/agent-fleet",
+	})
+
+	assertJSONRoundtrip(t, "SessionStopArgs", SessionStopArgs{
+		SessionID: "sess-1",
+		NativeID:  "nat-1",
+		Engine:    EngineHermes,
+	})
+
+	assertJSONRoundtrip(t, "ApprovalDecisionArgs", ApprovalDecisionArgs{
+		SessionID: "sess-1",
+		RequestID: "req-42",
+		Approved:  true,
+		Reason:    "Looks safe",
+	})
+
+	assertJSONRoundtrip(t, "SessionSyncEntry", SessionSyncEntry{
+		NativeID:     "nat-9",
+		Engine:       EngineZCode,
+		Project:      "proj-z",
+		Title:        "Fix bug",
+		Status:       StatusWaitingApproval,
+		AccountSlot:  1,
+		WorkDir:      "/work/proj-z",
+		Capabilities: SessionCapabilities{Send: true, Queue: true, Steer: true, Stop: true, Approve: true, DiffReview: true},
+		UpdatedAt:    now,
+		RecentEvents: []TranscriptEvent{{EventID: "e1", SessionID: "s1", Seq: 1, Kind: "status", Payload: json.RawMessage(`{"status":"waiting_approval"}`), EmittedAt: now}},
+	})
+
+	assertJSONRoundtrip(t, "AGYSlotSummary", AGYSlotSummary{
+		Slot:          4,
+		HomeDir:       "/home/runner/.agy-4",
+		LoggedIn:      false,
+		AccountHint:   "slot4@example.org",
+		LastCheckedAt: now,
+	})
+
+	assertJSONRoundtrip(t, "GHAuthStatus", GHAuthStatus{
+		Installed: true,
+		LoggedIn:  true,
+		Host:      "github.com",
+		Username:  "octocat",
+		Error:     "",
+		CheckedAt: now,
+	})
+
+	assertJSONRoundtrip(t, "SessionSyncPayload", SessionSyncPayload{
+		NodeID: "node-xyz",
+		Sessions: []SessionSyncEntry{
+			{NativeID: "n1", Engine: EnginePi, Title: "Pi session", Status: StatusIdle, UpdatedAt: now},
+		},
+		AGYSlots: []AGYSlotSummary{
+			{Slot: 1, LoggedIn: true, LastCheckedAt: now},
+		},
+	})
+
+	assertJSONRoundtrip(t, "DiffFileStat", DiffFileStat{
+		Path:      "main.go",
+		Additions: 10,
+		Deletions: 2,
+		Status:    "modified",
+	})
+
+	assertJSONRoundtrip(t, "TurnDiffPayload", TurnDiffPayload{
+		TurnID:    "t-100",
+		SessionID: "s-100",
+		CommandID: "c-100",
+		TurnIndex: 1,
+		Status:    "succeeded",
+		Summary:   "All green",
+		Files:     []DiffFileStat{{Path: "a.go", Additions: 5, Deletions: 1, Status: "added"}},
+		DiffPatch: "diff --git a/a.go b/a.go",
+		TokensIn:  500,
+		TokensOut: 250,
+		CostUSD:   0.005,
+		Model:     "gpt-5",
+		CreatedAt: now,
+	})
+
+	assertJSONRoundtrip(t, "ApprovalRequestPayload", ApprovalRequestPayload{
+		RequestID: "ar-1",
+		SessionID: "s-1",
+		NodeID:    "n-1",
+		ToolName:  "write_file",
+		Summary:   "Write config",
+		Input:     json.RawMessage(`{"path":"config.yaml"}`),
+		CreatedAt: now,
+	})
+
+	assertJSONRoundtrip(t, "ReleaseManifest", ReleaseManifest{
+		Version:     "v6.1.0",
+		Target:      "linux-amd64",
+		SHA256:      "deadbeef",
+		DownloadURL: "https://example.com/agf-linux-amd64",
+		Signature:   "base64sig==",
+		SizeBytes:   12345678,
+		PublishedAt: now,
+	})
+
+	assertJSONRoundtrip(t, "ReadHistoryRequest", ReadHistoryRequest{
+		SessionID:   "s-hist",
+		NativeID:    "nat-hist",
+		Engine:      EngineClaudeCode,
+		AccountSlot: 2,
+		Project:     "agent-fleet",
+		WorkDir:     "/workspace/proj",
+		BeforeSeq:   50,
+		Limit:       25,
+	})
+
+	assertJSONRoundtrip(t, "NodeTelemetry", NodeTelemetry{
+		OS:             "linux",
+		Arch:           "amd64",
+		Hostname:       "builder-1",
+		CPUCores:       8,
+		MemTotalBytes:  16000000000,
+		MemUsedBytes:   4000000000,
+		DiskTotalBytes: 100000000000,
+		DiskUsedBytes:  25000000000,
+		Engines:        map[Engine]bool{EngineClaudeCode: true, EngineCodex: true},
+		Projects:       []string{"agent-fleet"},
+		AGYSlots: []AGYSlotSummary{
+			{Slot: 1, HomeDir: "/home/u/.agy-1", LoggedIn: true, AccountHint: "a@b.com", LastCheckedAt: now},
+		},
+		GHStatus: &GHAuthStatus{
+			Installed: true,
+			LoggedIn:  true,
+			Host:      "github.com",
+			Username:  "fleet-bot",
+			CheckedAt: now,
+		},
+		AgentVersion:  "v6.0.0",
+		UptimeSeconds: 3600,
+		CollectedAt:   now,
+	})
+}
+
+func TestPhase1PayloadRedaction(t *testing.T) {
+	approval := ApprovalRequestPayload{
+		RequestID: "req-sec",
+		SessionID: "sess-sec",
+		NodeID:    "node-sec",
+		ToolName:  "bash",
+		Summary:   "curl with Bearer token_secret_value_12345",
+		Input: json.RawMessage(`{
+			"cmd": "GITHUB_TOKEN=github_pat_1234567890abcdefghij123456 curl -H 'Authorization: Bearer secret_bearer_xyz'",
+			"nested": ["OPENAI_API_KEY=sk-proj-1234567890abcdef123456", "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----"]
+		}`),
+		CreatedAt: time.Now().UTC(),
+	}
+
+	redactedInput := string(RedactJSON(approval.Input))
+	for _, secret := range []string{
+		"github_pat_1234567890abcdefghij123456",
+		"secret_bearer_xyz",
+		"sk-proj-1234567890abcdef123456",
+		"MIIEowIBAAKCAQEA",
+	} {
+		if strings.Contains(redactedInput, secret) {
+			t.Fatalf("secret %q leaked in RedactJSON(ApprovalRequestPayload.Input): %s", secret, redactedInput)
+		}
+	}
+	if !strings.Contains(redactedInput, redactedMarker) {
+		t.Fatalf("expected redacted marker in output: %s", redactedInput)
+	}
+
+	redactedSummary := RedactText(approval.Summary)
+	if strings.Contains(redactedSummary, "token_secret_value_12345") {
+		t.Fatalf("bearer secret leaked in RedactText: %s", redactedSummary)
+	}
+
+	turnDiff := TurnDiffPayload{
+		TurnID:    "turn-sec",
+		SessionID: "sess-sec",
+		Status:    "succeeded",
+		DiffPatch: "+AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n+SECRET_KEY=super_secret_password_value",
+		CreatedAt: time.Now().UTC(),
+	}
+	redactedPatch := RedactText(turnDiff.DiffPatch)
+	for _, secret := range []string{"AKIAIOSFODNN7EXAMPLE", "super_secret_password_value"} {
+		if strings.Contains(redactedPatch, secret) {
+			t.Fatalf("secret %q leaked in RedactText(TurnDiffPayload.DiffPatch): %s", secret, redactedPatch)
+		}
+	}
+
+	// Ensure invalid JSON input to RedactJSON still redacts text safely.
+	badJSON := json.RawMessage(`{broken "API_KEY=my_very_secret_key_123"`)
+	redactedBad := string(RedactJSON(badJSON))
+	if strings.Contains(redactedBad, "my_very_secret_key_123") {
+		t.Fatalf("secret leaked in malformed JSON redaction: %s", redactedBad)
 	}
 }

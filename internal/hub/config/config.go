@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -25,6 +26,8 @@ type Config struct {
 	Listen                   string `yaml:"listen"`
 	DataDir                  string `yaml:"data_dir"`
 	WebDir                   string `yaml:"web_dir"`
+	ReleasesDir              string `yaml:"releases_dir"`
+	ArtifactsDir             string `yaml:"artifacts_dir"`
 	PublicURL                string `yaml:"public_url"`
 	CookieSecure             bool   `yaml:"cookie_secure"`
 	CacheRetentionDays       int    `yaml:"cache_retention_days"`
@@ -94,6 +97,12 @@ func (c *Config) ApplyEnv() {
 	if v := strings.TrimSpace(os.Getenv("FLEET_WEB_DIR")); v != "" {
 		c.WebDir = v
 	}
+	if v := strings.TrimSpace(os.Getenv("FLEET_RELEASES_DIR")); v != "" {
+		c.ReleasesDir = v
+	}
+	if v := strings.TrimSpace(os.Getenv("FLEET_ARTIFACTS_DIR")); v != "" {
+		c.ArtifactsDir = v
+	}
 	if v := strings.TrimSpace(os.Getenv("FLEET_PUBLIC_URL")); v != "" {
 		c.PublicURL = v
 	}
@@ -115,6 +124,14 @@ func (c *Config) ApplyDefaults() {
 		c.DataDir = DefaultDataDir
 	}
 	c.WebDir = strings.TrimSpace(c.WebDir)
+	c.ReleasesDir = strings.TrimSpace(c.ReleasesDir)
+	if c.ReleasesDir == "" {
+		c.ReleasesDir = filepath.Join(c.DataDir, "releases")
+	}
+	c.ArtifactsDir = strings.TrimSpace(c.ArtifactsDir)
+	if c.ArtifactsDir == "" {
+		c.ArtifactsDir = filepath.Join(c.DataDir, "artifacts")
+	}
 	c.PublicURL = strings.TrimRight(strings.TrimSpace(c.PublicURL), "/")
 	if c.CacheRetentionDays <= 0 {
 		c.CacheRetentionDays = DefaultCacheRetentionDays

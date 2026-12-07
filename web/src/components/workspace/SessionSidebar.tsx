@@ -1,0 +1,327 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { api } from "../../api/client";
+import type { Engine, NodeRecord, SessionSummary, TranscriptEvent, UserInfo } from "../../api/types";
+import { formatEngine, formatRelativeTime } from "../../utils/format";
+import { ChatSessionList, type ChatSessionItem } from "../ui/ChatSessionList";
+import { SearchInput } from "../ui/SearchInput";
+import StatusCountTabs from "../ui/StatusCountTabs";
+import { Tag } from "../ui/Tag";
+import { UiIcon } from "../ui/UiIcon";
+
+export type FilterTab = "all" | "running" | "pending";
+export type EngineFilter = "all" | Engine;
+
+const ENGINE_PILLS: Array<{ id: EngineFilter; label: string }> = [
+  { id: "all", label: "全部" },
+  { id: "claude_code", label: "Claude" },
+  { id: "codex", label: "Codex" },
+  { id: "zcode", label: "ZCode" },
+  { id: "hermes", label: "Hermes" },
+  { id: "agy", label: "Native AGY" },
+];
+
+export interface SessionSidebarProps {
+  sessions: SessionSummary[];
+  nodes: NodeRecord[];
+  activeSessionId: string | null;
+  user: UserInfo;
+  onSelectSession: (sessionId: string) => void;
+  onNewSession: () => void;
+  onOpenSettings: () => void;
+}
+
+function extractSnippet(payload: unknown): string {
+  if (typeof payload === "string") return payload;
+  if (payload && typeof payload === "object") {
+    const obj = payload as Record<string, unknown>;
+    for (const key of ["text", "content", "delta", "message", "summary"]) {
+      if (typeof obj[key] === "string") return obj[key] as string;
+    }
+  }
+  return "";
+}
+
+export const SessionSidebar: React.FC<SessionSidebarProps> = ({
+  sessions,
+  nodes,
+  activeSessionId,
+  user,
+  onSelectSession,
+  onNewSession,
+  onOpenSettings,
+}) => {
+  const [activeTab, setActiveTab] = useState<FilterTab>("all");
+  const [nodeFilter, setNodeFilter] = useState<string>("all");
+  const [engineFilter, setEngineFilter] = useState<EngineFilter>("all");
+  const [searchInput, setSearchInput] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+
+  useEffect(() => {
+    const trimmed = searchInput.trim();
+    if (!trimmed) {
+      setDebouncedQuery("");
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(trimmed);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [searchInput]);
+
+  const searchQuery = useQuery({
+    queryKey: ["sessions-search", debouncedQuery],
+    queryFn: () => api.searchSessions(debouncedQuery, 20),
+    enabled: debouncedQuery.length > 0,
+  });
+
+  const nodeById = useMemo(() => {
+    const map = new Map<string, NodeRecord>();
+    for (const n of nodes) map.set(n.id, n);
+    return map;
+  }, [nodes]);
+
+  const sessionById = useMemo(() => {
+    const map = new Map<string, SessionSummary>();
+    for (const s of sessions) map.set(s.id, s);
+    return map;
+  }, [sessions]);
+
+  const searchHits = useMemo(() => {
+    if (!debouncedQuery || !searchQuery.data) return [];
+    const seen = new Set<string>();
+    const hits: Array<{
+      sessionId: string;
+      title: string;
+      engine?: Engine;
+      snippet: string;
+    }> = [];
+
+    for (const s of searchQuery.data.sessions ?? []) {
+      if (seen.has(s.id)) continue;
+      seen.add(s.id);
+      hits.push({
+        sessionId: s.id,
+        title: s.title || formatEngine(s.engine),
+        engine: s.engine,
+        snippet: s.project || s.work_dir || "",
+      });
+    }
+
+    for (const ev of searchQuery.data.events ?? ([] as TranscriptEvent[])) {
+      if (!ev.session_id || seen.has(ev.session_id)) continue;
+      seen.add(ev.session_id);
+      const sess = sessionById.get(ev.session_id);
+      hits.push({
+        sessionId: ev.session_id,
+        title: sess?.title || (sess ? formatEngine(sess.engine) : ev.session_id.slice(0, 8)),
+        engine: sess?.engine,
+        snippet: extractSnippet(ev.payload).slice(0, 90),
+      });
+    }
+
+    return hits;
+  }, [debouncedQuery, searchQuery.data, sessionById]);
+
+  // Apply node and engine filters before computing status tab counts
+  const scopedSessions = useMemo(() => {
+    return sessions.filter((s) => {
+      if (nodeFilter !== "all" && s.node_id !== nodeFilter) return false;
+      if (engineFilter !== "all" && s.engine !== engineFilter) return false;
+      return true;
+    });
+  }, [sessions, nodeFilter, engineFilter]);
+
+  const runningCount = scopedSessions.filter((s) => s.status === "running").length;
+  const pendingCount = scopedSessions.filter(
+    (s) => s.status === "waiting_approval" || s.status === "error"
+  ).length;
+
+  const filteredSessions = useMemo(() => {
+    if (activeTab === "running") {
+      return scopedSessions.filter((s) => s.status === "running");
+    }
+    if (activeTab === "pending") {
+      return scopedSessions.filter(
+        (s) => s.status === "waiting_approval" || s.status === "error"
+      );
+    }
+    return scopedSessions;
+  }, [scopedSessions, activeTab]);
+
+  const chatSessionItems = useMemo<ChatSessionItem[]>(() => {
+    return filteredSessions.map((s) => {
+      const nodeName = s.node_id ? nodeById.get(s.node_id)?.name : undefined;
+      const isNativeTerminal = s.source === "native_agent" && Boolean(s.native_id);
+      const group =
+        s.status === "running"
+          ? "运行中"
+          : s.status === "waiting_approval"
+            ? "待审批"
+            : "最近会话";
+
+      return {
+        id: s.id,
+        title: s.title || `${formatEngine(s.engine)} · ${s.project || s.id.slice(0, 8)}`,
+        timeLabel: `${formatEngine(s.engine)}${nodeName ? ` · ${nodeName}` : ""} · ${formatRelativeTime(
+          s.updated_at
+        )}`,
+        group,
+        badge: isNativeTerminal ? (
+          <Tag label="本地终端 · 可接管" tone="amber" size="sm" icon="terminal" />
+        ) : (
+          <Tag
+            label={s.source === "muse" ? "Muse" : "Web 会话"}
+            tone={s.source === "muse" ? "sky" : "indigo"}
+            size="sm"
+            icon="globe"
+          />
+        ),
+      };
+    });
+  }, [filteredSessions, nodeById]);
+
+  return (
+    <div className="flex h-full flex-col gap-2 p-3 bg-zinc-50/70 dark:bg-zinc-950/60 border-r border-zinc-200 dark:border-zinc-800">
+      <button
+        type="button"
+        onClick={onNewSession}
+        className="flex items-center justify-center gap-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-3 py-2 text-xs font-semibold text-white shadow-sm transition-colors"
+      >
+        <UiIcon name="plus" size={14} />
+        <span>新建对话</span>
+      </button>
+
+      {/* FTS5 Search Input + Quick Jump */}
+      <div className="relative">
+        <SearchInput
+          value={searchInput}
+          onChange={setSearchInput}
+          onSearch={(val) => setDebouncedQuery(val.trim())}
+          onClear={() => setDebouncedQuery("")}
+          loading={searchQuery.isFetching}
+          placeholder="FTS5 全文检索会话..."
+        />
+        {debouncedQuery.length > 0 && (
+          <div className="absolute left-0 right-0 top-full z-20 mt-1 max-h-56 overflow-y-auto rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-xl">
+            <div className="flex items-center justify-between border-b border-zinc-100 dark:border-zinc-800 px-2.5 py-1.5 text-[10px] text-zinc-400">
+              <span>检索结果 ({searchHits.length})</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchInput("");
+                  setDebouncedQuery("");
+                }}
+                className="hover:text-zinc-600 dark:hover:text-zinc-200"
+              >
+                收起
+              </button>
+            </div>
+            {searchHits.length === 0 ? (
+              <div className="px-3 py-4 text-center text-[11px] text-zinc-400">
+                {searchQuery.isFetching ? "检索中..." : "未找到匹配的会话记录"}
+              </div>
+            ) : (
+              <ul className="divide-y divide-zinc-100 dark:divide-zinc-800">
+                {searchHits.map((hit) => (
+                  <li key={hit.sessionId}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSelectSession(hit.sessionId);
+                        setSearchInput("");
+                        setDebouncedQuery("");
+                      }}
+                      className="flex w-full flex-col gap-0.5 px-2.5 py-2 text-left hover:bg-indigo-50/70 dark:hover:bg-indigo-950/40 transition-colors"
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="truncate text-xs font-medium text-zinc-800 dark:text-zinc-100">
+                          {hit.title}
+                        </span>
+                        {hit.engine && (
+                          <span className="shrink-0 rounded bg-zinc-100 dark:bg-zinc-800 px-1 py-0.5 font-mono text-[9px] text-zinc-500">
+                            {formatEngine(hit.engine)}
+                          </span>
+                        )}
+                      </div>
+                      {hit.snippet && (
+                        <span className="truncate text-[10.5px] text-zinc-500 dark:text-zinc-400">
+                          {hit.snippet}
+                        </span>
+                      )}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Node Filter Dropdown */}
+      <select
+        value={nodeFilter}
+        onChange={(e) => setNodeFilter(e.target.value)}
+        aria-label="按节点筛选"
+        className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-700 dark:text-zinc-200 focus:border-indigo-500 focus:outline-none"
+      >
+        <option value="all">全部节点 ({nodes.length})</option>
+        {nodes.map((n) => (
+          <option key={n.id} value={n.id}>
+            {n.name} ({n.status === "online" ? "在线" : "离线"})
+          </option>
+        ))}
+      </select>
+
+      {/* Engine Filter Pills */}
+      <div className="flex flex-wrap gap-1" role="group" aria-label="按引擎筛选">
+        {ENGINE_PILLS.map((pill) => {
+          const active = engineFilter === pill.id;
+          return (
+            <button
+              key={pill.id}
+              type="button"
+              onClick={() => setEngineFilter(pill.id)}
+              aria-pressed={active}
+              className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
+                active
+                  ? "bg-indigo-600 text-white"
+                  : "bg-zinc-200/70 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-300/70 dark:hover:bg-zinc-700"
+              }`}
+            >
+              {pill.label}
+            </button>
+          );
+        })}
+      </div>
+
+      <StatusCountTabs
+        size="sm"
+        fullWidth
+        value={activeTab}
+        onChange={(id) => setActiveTab(id as FilterTab)}
+        tabs={[
+          { id: "all", label: "全部", count: scopedSessions.length },
+          { id: "running", label: "运行中", count: runningCount },
+          { id: "pending", label: "待处理", count: pendingCount },
+        ]}
+      />
+
+      <ChatSessionList
+        sessions={chatSessionItems}
+        activeId={activeSessionId}
+        onSelect={(item) => onSelectSession(String(item.id))}
+        title="会话列表"
+        emptyText="暂无符合条件的会话"
+        user={{
+          name: user.display_name || user.username,
+          email: `@${user.username}`,
+        }}
+        onUserClick={onOpenSettings}
+        className="flex-1 !w-full min-h-0"
+      />
+    </div>
+  );
+};
+
+export default SessionSidebar;

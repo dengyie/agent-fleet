@@ -12,13 +12,16 @@ import (
 	randv2 "math/rand/v2"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/dengyie/agent-fleet/internal/node/agents"
 	"github.com/dengyie/agent-fleet/internal/node/config"
+	"github.com/dengyie/agent-fleet/internal/node/updater"
 	"github.com/dengyie/agent-fleet/internal/protocol"
 	"github.com/google/uuid"
 )
@@ -50,7 +53,13 @@ type Daemon struct {
 	hubPubKey  ed25519.PublicKey
 	transport  *Transport
 	nonceCache *protocol.NonceCache
+	agentMgr   *agents.Manager
+	syncer     *agents.Syncer
 	logger     *slog.Logger
+
+	syncMu     sync.Mutex
+	activeConn *sessionConn
+	activeCtx  context.Context
 }
 
 // New constructs a Daemon from a validated NodeConfig.
@@ -85,7 +94,8 @@ func New(cfg *config.NodeConfig, agentVersion string) (*Daemon, error) {
 		return nil, fmt.Errorf("decode hub_public_key: %w", err)
 	}
 
-	return &Daemon{
+	agentMgr := agents.NewManager(&cfgCopy)
+	d := &Daemon{
 		cfg:          &cfgCopy,
 		agentVersion: agentVersion,
 		startedAt:    time.Now().UTC(),
@@ -93,8 +103,11 @@ func New(cfg *config.NodeConfig, agentVersion string) (*Daemon, error) {
 		hubPubKey:    hubPubKey,
 		transport:    NewTransport(cfgCopy.ProxyMode),
 		nonceCache:   protocol.NewNonceCache(protocol.DefaultNonceTTL, protocol.DefaultMaxNonces),
+		agentMgr:     agentMgr,
 		logger:       slog.Default(),
-	}, nil
+	}
+	d.syncer = agents.NewSyncer(agentMgr, cfgCopy.NodeID, d.emitSessionSync)
+	return d, nil
 }
 
 // Transport returns the daemon's proxy-aware transport.
@@ -197,8 +210,18 @@ func (d *Daemon) runSession(ctx context.Context) error {
 	sessCtx, cancelSess := context.WithCancel(ctx)
 	defer cancelSess()
 
+	d.setActiveSession(sessCtx, sc)
+	defer d.setActiveSession(nil, nil)
+
 	var wg sync.WaitGroup
 	errCh := make(chan error, 1)
+
+	// Periodic local session discovery & AGY slot sync loop.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = d.syncer.Run(sessCtx)
+	}()
 
 	// Periodic heartbeat loop.
 	wg.Add(1)
@@ -332,9 +355,11 @@ func (d *Daemon) handleCommand(ctx context.Context, sc *sessionConn, frameID str
 		return
 	}
 
-	result := d.dispatchCommand(ctx, signedCmd.Payload)
+	result := d.dispatchCommand(ctx, sc, signedCmd.Payload)
 	result.CommandID = cmdID
-	result.SessionID = signedCmd.Payload.SessionID
+	if result.SessionID == "" {
+		result.SessionID = signedCmd.Payload.SessionID
+	}
 	result.FinishedAt = time.Now().UTC()
 	result.Output = protocol.RedactJSON(result.Output)
 	result.Message = protocol.RedactText(result.Message)
@@ -354,7 +379,30 @@ func (d *Daemon) verifySignedCommand(signedCmd protocol.SignedCommand) error {
 	return nil
 }
 
-func (d *Daemon) dispatchCommand(_ context.Context, cmd protocol.CommandPayload) protocol.CommandResult {
+func (d *Daemon) setActiveSession(ctx context.Context, sc *sessionConn) {
+	d.syncMu.Lock()
+	d.activeCtx = ctx
+	d.activeConn = sc
+	d.syncMu.Unlock()
+}
+
+func (d *Daemon) emitSessionSync(payload protocol.SessionSyncPayload) {
+	d.syncMu.Lock()
+	ctx := d.activeCtx
+	sc := d.activeConn
+	d.syncMu.Unlock()
+	if ctx == nil || sc == nil || ctx.Err() != nil {
+		return
+	}
+	if payload.NodeID == "" {
+		payload.NodeID = d.cfg.NodeID
+	}
+	if err := sc.sendFrame(ctx, protocol.FrameSessionSync, uuid.NewString(), payload); err != nil && ctx.Err() == nil {
+		d.logger.Warn("failed to send session_sync", "err", err)
+	}
+}
+
+func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd protocol.CommandPayload) protocol.CommandResult {
 	switch cmd.Action {
 	case "ping":
 		out, _ := json.Marshal(map[string]any{
@@ -375,8 +423,107 @@ func (d *Daemon) dispatchCommand(_ context.Context, cmd protocol.CommandPayload)
 			Status: "succeeded",
 			Output: out,
 		}
+	case "session.start":
+		var args struct {
+			protocol.SessionStartArgs
+			NativeID string `json:"native_id,omitempty"`
+			WorkDir  string `json:"work_dir,omitempty"`
+		}
+		if len(cmd.Args) > 0 {
+			if err := json.Unmarshal(cmd.Args, &args); err != nil {
+				return invalidArgsResult("invalid session.start args", err)
+			}
+		}
+		if args.SessionID == "" {
+			args.SessionID = cmd.SessionID
+		}
+		return d.runAgentTurn(ctx, sc, cmd.CommandID, agents.RunOptions{
+			SessionID:   args.SessionID,
+			NativeID:    args.NativeID,
+			Engine:      args.Engine,
+			Project:     args.Project,
+			WorkDir:     args.WorkDir,
+			Prompt:      args.Prompt,
+			UseWorktree: args.UseWorktree,
+			AccountSlot: args.AccountSlot,
+			Model:       args.Model,
+			Effort:      args.Effort,
+			Mode:        args.Mode,
+			CommandID:   cmd.CommandID,
+		})
+	case "session.send":
+		var args struct {
+			protocol.SessionSendArgs
+			Prompt string `json:"prompt,omitempty"`
+			Model  string `json:"model,omitempty"`
+			Effort string `json:"effort,omitempty"`
+			Mode   string `json:"mode,omitempty"`
+		}
+		if len(cmd.Args) > 0 {
+			if err := json.Unmarshal(cmd.Args, &args); err != nil {
+				return invalidArgsResult("invalid session.send args", err)
+			}
+		}
+		if args.SessionID == "" {
+			args.SessionID = cmd.SessionID
+		}
+		prompt := args.Text
+		if strings.TrimSpace(prompt) == "" {
+			prompt = args.Prompt
+		}
+		return d.runAgentTurn(ctx, sc, cmd.CommandID, agents.RunOptions{
+			SessionID:   args.SessionID,
+			NativeID:    args.NativeID,
+			Engine:      args.Engine,
+			Project:     args.Project,
+			WorkDir:     args.WorkDir,
+			Prompt:      prompt,
+			AccountSlot: args.AccountSlot,
+			Model:       args.Model,
+			Effort:      args.Effort,
+			Mode:        args.Mode,
+			CommandID:   cmd.CommandID,
+		})
+	case "session.stop":
+		var args protocol.SessionStopArgs
+		if len(cmd.Args) > 0 {
+			if err := json.Unmarshal(cmd.Args, &args); err != nil {
+				return invalidArgsResult("invalid session.stop args", err)
+			}
+		}
+		if args.SessionID == "" {
+			args.SessionID = cmd.SessionID
+		}
+		stopped := d.agentMgr.StopSession(args.SessionID)
+		out, _ := json.Marshal(map[string]any{"stopped": stopped})
+		return protocol.CommandResult{
+			Status: "succeeded",
+			Output: out,
+		}
+	case "session.approve":
+		var args protocol.ApprovalDecisionArgs
+		if len(cmd.Args) > 0 {
+			if err := json.Unmarshal(cmd.Args, &args); err != nil {
+				return invalidArgsResult("invalid session.approve args", err)
+			}
+		}
+		if args.SessionID == "" {
+			args.SessionID = cmd.SessionID
+		}
+		if err := d.agentMgr.ApproveSession(ctx, args); err != nil {
+			return protocol.CommandResult{
+				Status:    "failed",
+				ErrorCode: "approval_failed",
+				Message:   err.Error(),
+			}
+		}
+		out, _ := json.Marshal(map[string]any{"ok": true})
+		return protocol.CommandResult{
+			Status: "succeeded",
+			Output: out,
+		}
 	case "session.read_history":
-		resp, err := d.readHistoryStub(cmd.Args)
+		resp, err := d.readHistory(ctx, cmd.Args)
 		if err != nil {
 			return protocol.CommandResult{
 				Status:    "failed",
@@ -389,12 +536,123 @@ func (d *Daemon) dispatchCommand(_ context.Context, cmd protocol.CommandPayload)
 			Status: "succeeded",
 			Output: out,
 		}
+	case "node.upgrade":
+		var args struct {
+			Target      string `json:"target"`
+			ManifestURL string `json:"manifest_url"`
+		}
+		if len(cmd.Args) > 0 {
+			if err := json.Unmarshal(cmd.Args, &args); err != nil {
+				return invalidArgsResult("invalid node.upgrade args", err)
+			}
+		}
+		target := strings.TrimSpace(args.Target)
+		if target == "" {
+			target = updater.DefaultTarget()
+		}
+		exePath, err := os.Executable()
+		if err != nil {
+			return protocol.CommandResult{
+				Status:    "failed",
+				ErrorCode: "upgrade_failed",
+				Message:   fmt.Sprintf("resolve executable: %v", err),
+			}
+		}
+		updated, manifest, err := updater.ApplyTarget(
+			ctx,
+			d.transport.HTTPClient(),
+			d.cfg.HubURL,
+			d.hubPubKey,
+			target,
+			d.agentVersion,
+			exePath,
+		)
+		if err != nil {
+			return protocol.CommandResult{
+				Status:    "failed",
+				ErrorCode: "upgrade_failed",
+				Message:   err.Error(),
+			}
+		}
+		out, _ := json.Marshal(map[string]any{
+			"updated": updated,
+			"version": manifest.Version,
+			"target":  manifest.Target,
+			"sha256":  manifest.SHA256,
+		})
+		return protocol.CommandResult{
+			Status: "succeeded",
+			Output: out,
+		}
 	default:
 		return protocol.CommandResult{
 			Status:    "failed",
 			ErrorCode: "unsupported_action",
 			Message:   fmt.Sprintf("unsupported action %q", cmd.Action),
 		}
+	}
+}
+
+func (d *Daemon) runAgentTurn(ctx context.Context, sc *sessionConn, commandID string, opts agents.RunOptions) protocol.CommandResult {
+	emit := func(ev protocol.TranscriptEvent) {
+		if sc == nil {
+			return
+		}
+		if err := sc.sendFrame(ctx, protocol.FrameStreamEvent, uuid.NewString(), ev); err != nil && ctx.Err() == nil {
+			d.logger.Warn("failed to send stream_event", "session_id", opts.SessionID, "err", err)
+		}
+	}
+	onTurn := func(turn protocol.TurnDiffPayload) {
+		if sc == nil {
+			return
+		}
+		if turn.CommandID == "" {
+			turn.CommandID = commandID
+		}
+		if err := sc.sendFrame(ctx, protocol.FrameTurnResult, uuid.NewString(), turn); err != nil && ctx.Err() == nil {
+			d.logger.Warn("failed to send turn_result", "session_id", opts.SessionID, "err", err)
+		}
+	}
+
+	res, err := d.agentMgr.RunTurn(ctx, opts, emit, onTurn)
+	out, _ := json.Marshal(map[string]any{
+		"native_id": res.NativeID,
+		"work_dir":  res.WorkDir,
+		"summary":   res.Summary,
+	})
+
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return protocol.CommandResult{
+				Status:    "cancelled",
+				ErrorCode: "cancelled",
+				Message:   err.Error(),
+				Output:    out,
+			}
+		}
+		errCode := "agent_failed"
+		if errors.Is(err, config.ErrProjectNotAllowed) {
+			errCode = "project_not_allowed"
+		}
+		return protocol.CommandResult{
+			Status:    "failed",
+			ErrorCode: errCode,
+			Message:   err.Error(),
+			Output:    out,
+		}
+	}
+
+	return protocol.CommandResult{
+		Status: "succeeded",
+		Output: out,
+	}
+}
+
+func invalidArgsResult(prefix string, err error) protocol.CommandResult {
+	return protocol.CommandResult{
+		Status:    "failed",
+		ErrorCode: "invalid_args",
+		Message:   fmt.Sprintf("%s: %v", prefix, err),
 	}
 }
 
@@ -409,7 +667,7 @@ func (d *Daemon) handleRPC(ctx context.Context, sc *sessionConn, frameID string,
 		})
 		resp = protocol.RPCResponse{OK: true, Result: protocol.RedactJSON(out)}
 	case "session.read_history":
-		hist, err := d.readHistoryStub(req.Params)
+		hist, err := d.readHistory(ctx, req.Params)
 		if err != nil {
 			resp = protocol.RPCResponse{OK: false, Error: protocol.RedactText(err.Error())}
 		} else {
@@ -428,24 +686,27 @@ func (d *Daemon) handleRPC(ctx context.Context, sc *sessionConn, frameID string,
 	}
 }
 
-func (d *Daemon) readHistoryStub(raw json.RawMessage) (protocol.ReadHistoryResponse, error) {
+func (d *Daemon) readHistory(ctx context.Context, raw json.RawMessage) (protocol.ReadHistoryResponse, error) {
 	var req protocol.ReadHistoryRequest
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return protocol.ReadHistoryResponse{}, fmt.Errorf("invalid read_history params: %w", err)
 		}
 	}
-	if req.Limit <= 0 {
-		req.Limit = defaultHistLimit
+	if req.Engine == "" && strings.TrimSpace(req.NativeID) == "" {
+		if req.Limit <= 0 {
+			req.Limit = defaultHistLimit
+		}
+		if req.Limit > maxHistLimit {
+			req.Limit = maxHistLimit
+		}
+		return protocol.ReadHistoryResponse{
+			SessionID: req.SessionID,
+			Events:    []protocol.TranscriptEvent{},
+			HasMore:   false,
+		}, nil
 	}
-	if req.Limit > maxHistLimit {
-		req.Limit = maxHistLimit
-	}
-	return protocol.ReadHistoryResponse{
-		SessionID: req.SessionID,
-		Events:    []protocol.TranscriptEvent{},
-		HasMore:   false,
-	}, nil
+	return d.agentMgr.ReadHistory(ctx, req)
 }
 
 func (d *Daemon) signedHandshakeHeaders() (http.Header, error) {

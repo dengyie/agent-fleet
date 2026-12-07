@@ -45,8 +45,45 @@ export function useFleetSSE(enabled: boolean): StatusType {
       void queryClient.invalidateQueries({ queryKey: ["nodes"] });
     };
 
-    const onSessionUpdated = () => {
+    const onSessionUpdated = (ev: MessageEvent<string>) => {
+      const sessionId = extractSessionId(ev.data);
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      if (sessionId) {
+        void queryClient.invalidateQueries({ queryKey: ["session-queue", sessionId] });
+        void queryClient.invalidateQueries({ queryKey: ["session-turns", sessionId] });
+      } else {
+        void queryClient.invalidateQueries({ queryKey: ["session-queue"] });
+        void queryClient.invalidateQueries({ queryKey: ["session-turns"] });
+      }
+    };
+
+    const onQueueUpdated = (ev: MessageEvent<string>) => {
+      const sessionId = extractSessionId(ev.data);
+      if (sessionId) {
+        void queryClient.invalidateQueries({ queryKey: ["session-queue", sessionId] });
+      } else {
+        void queryClient.invalidateQueries({ queryKey: ["session-queue"] });
+      }
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+    };
+
+    const onTurnUpdated = (ev: MessageEvent<string>) => {
+      const sessionId = extractSessionId(ev.data);
+      if (sessionId) {
+        void queryClient.invalidateQueries({ queryKey: ["session-turns", sessionId] });
+        void queryClient.invalidateQueries({ queryKey: ["session-events", sessionId] });
+      } else {
+        void queryClient.invalidateQueries({ queryKey: ["session-turns"] });
+      }
+    };
+
+    const onCommentUpdated = (ev: MessageEvent<string>) => {
+      const sessionId = extractSessionId(ev.data);
+      if (sessionId) {
+        void queryClient.invalidateQueries({ queryKey: ["session-comments", sessionId] });
+      } else {
+        void queryClient.invalidateQueries({ queryKey: ["session-comments"] });
+      }
     };
 
     const onSessionEvent = (ev: MessageEvent<string>) => {
@@ -63,6 +100,7 @@ export function useFleetSSE(enabled: boolean): StatusType {
       const sessionId = extractSessionId(ev.data);
       if (sessionId) {
         void queryClient.invalidateQueries({ queryKey: ["session-events", sessionId] });
+        void queryClient.invalidateQueries({ queryKey: ["session-turns", sessionId] });
       }
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
     };
@@ -71,6 +109,10 @@ export function useFleetSSE(enabled: boolean): StatusType {
     source.addEventListener("error", onError);
     source.addEventListener("node.updated", onNodeUpdated as EventListener);
     source.addEventListener("session.updated", onSessionUpdated as EventListener);
+    source.addEventListener("queue.updated", onQueueUpdated as EventListener);
+    source.addEventListener("turn.updated", onTurnUpdated as EventListener);
+    source.addEventListener("turn.completed", onTurnUpdated as EventListener);
+    source.addEventListener("comment.updated", onCommentUpdated as EventListener);
     source.addEventListener("session.event", onSessionEvent as EventListener);
     source.addEventListener("command.updated", onCommandUpdated as EventListener);
 
@@ -79,6 +121,10 @@ export function useFleetSSE(enabled: boolean): StatusType {
       source.removeEventListener("error", onError);
       source.removeEventListener("node.updated", onNodeUpdated as EventListener);
       source.removeEventListener("session.updated", onSessionUpdated as EventListener);
+      source.removeEventListener("queue.updated", onQueueUpdated as EventListener);
+      source.removeEventListener("turn.updated", onTurnUpdated as EventListener);
+      source.removeEventListener("turn.completed", onTurnUpdated as EventListener);
+      source.removeEventListener("comment.updated", onCommentUpdated as EventListener);
       source.removeEventListener("session.event", onSessionEvent as EventListener);
       source.removeEventListener("command.updated", onCommandUpdated as EventListener);
       source.close();

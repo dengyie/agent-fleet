@@ -29,11 +29,12 @@ import (
 )
 
 type testEnv struct {
-	app        *hub.App
-	srv        *httptest.Server
-	client     *http.Client
-	webDir     string
-	hubPubKey  ed25519.PublicKey
+	app       *hub.App
+	srv       *httptest.Server
+	client    *http.Client
+	dataDir   string
+	webDir    string
+	hubPubKey ed25519.PublicKey
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -84,6 +85,7 @@ func newTestEnv(t *testing.T) *testEnv {
 		app:       app,
 		srv:       ts,
 		client:    client,
+		dataDir:   dataDir,
 		webDir:    webDir,
 		hubPubKey: app.HubPublicKey(),
 	}
@@ -571,14 +573,17 @@ func TestNodeEnrollWSSignedCommandsColdHistoryAndSSE(t *testing.T) {
 				b, _ := protocol.EncodeFrame(ackFrame)
 				_ = wsConn.Write(wsCtx, websocket.MessageText, b)
 
-				resFrame, _ := protocol.NewFrame(protocol.FrameCommandResult, frame.ID, protocol.CommandResult{
-					CommandID:  sc.Payload.CommandID,
-					SessionID:  sc.Payload.SessionID,
-					Status:     "succeeded",
-					FinishedAt: time.Now().UTC(),
-				})
-				rb, _ := protocol.EncodeFrame(resFrame)
-				_ = wsConn.Write(wsCtx, websocket.MessageText, rb)
+				// Keep session.start and session.send running until stopped/finished; session.stop completes immediately.
+				if sc.Payload.Action == "session.stop" {
+					resFrame, _ := protocol.NewFrame(protocol.FrameCommandResult, frame.ID, protocol.CommandResult{
+						CommandID:  sc.Payload.CommandID,
+						SessionID:  sc.Payload.SessionID,
+						Status:     "succeeded",
+						FinishedAt: time.Now().UTC(),
+					})
+					rb, _ := protocol.EncodeFrame(resFrame)
+					_ = wsConn.Write(wsCtx, websocket.MessageText, rb)
+				}
 
 			case protocol.FrameRPCRequest:
 				req, err := protocol.DecodePayload[protocol.RPCRequest](frame)

@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/dengyie/agent-fleet/internal/node/agents"
 	"github.com/dengyie/agent-fleet/internal/node/config"
 	"github.com/dengyie/agent-fleet/internal/protocol"
 )
@@ -48,6 +49,13 @@ func CollectTelemetry(ctx context.Context, cfg *config.NodeConfig, agentVersion 
 	memTotal, memUsed := readMemoryStats()
 	diskTotal, diskUsed := readDiskStats(pickDiskProbePath(cfg))
 
+	engines := probeEngines(ctx, exec.LookPath)
+	if ctx == nil || ctx.Err() == nil {
+		for eng, avail := range agents.NewManager(cfg).AvailableEngines() {
+			engines[eng] = avail
+		}
+	}
+
 	return protocol.NodeTelemetry{
 		OS:             runtime.GOOS,
 		Arch:           runtime.GOARCH,
@@ -57,8 +65,9 @@ func CollectTelemetry(ctx context.Context, cfg *config.NodeConfig, agentVersion 
 		MemUsedBytes:   memUsed,
 		DiskTotalBytes: diskTotal,
 		DiskUsedBytes:  diskUsed,
-		Engines:        probeEngines(ctx, exec.LookPath),
+		Engines:        engines,
 		Projects:       projects,
+		AGYSlots:       agents.ListAGYSlots(),
 		AgentVersion:   agentVersion,
 		UptimeSeconds:  uptime,
 		CollectedAt:    time.Now().UTC(),

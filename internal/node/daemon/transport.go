@@ -79,6 +79,17 @@ func (t *Transport) Mode() string {
 	return t.mode
 }
 
+// HTTPClient returns an *http.Client configured according to the transport's active proxy strategy.
+func (t *Transport) HTTPClient() *http.Client {
+	if t == nil {
+		return &http.Client{Timeout: defaultHTTPTimeout}
+	}
+	if t.EffectiveMode() == config.ProxyModeSystem {
+		return t.systemHTTP
+	}
+	return t.directHTTP
+}
+
 // EffectiveMode returns the currently preferred transport mode ("direct" or "system")
 // or "auto" if no connection has succeeded yet in auto mode.
 func (t *Transport) EffectiveMode() string {

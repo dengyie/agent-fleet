@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -28,6 +29,12 @@ import (
 
 func TestDaemonRunOnceHeartbeatAndWSCommands(t *testing.T) {
 	dir := t.TempDir()
+	t.Setenv("AGF_CLAUDE_HOME", filepath.Join(dir, "claude-home"))
+	t.Setenv("AGF_CODEX_HOME", filepath.Join(dir, "codex-home"))
+	t.Setenv("AGF_HERMES_HOME", filepath.Join(dir, "hermes-home"))
+	t.Setenv("AGF_ZCODE_HOME", filepath.Join(dir, "zcode-home"))
+	t.Setenv("AGF_AGY_SLOTS_DIR", filepath.Join(dir, "agy-slots"))
+	t.Setenv("AGF_AGY_NATIVE_HOME", filepath.Join(dir, "agy-native"))
 	nodePub, nodePriv, err := protocol.GenerateKeyPair()
 	if err != nil {
 		t.Fatalf("GenerateKeyPair node: %v", err)
@@ -163,20 +170,31 @@ func TestDaemonRunOnceHeartbeatAndWSCommands(t *testing.T) {
 			wsDone <- err
 			return
 		}
-		_, rpcRespRaw, err := conn.Read(ctx)
-		if err != nil {
-			wsDone <- err
-			return
-		}
-		rpcRespFrame, err := protocol.DecodeFrame(rpcRespRaw)
-		if err != nil || rpcRespFrame.Type != protocol.FrameRPCResponse || rpcRespFrame.ID != "rpc-1" {
-			wsDone <- err
-			return
-		}
-		rpcResp, err := protocol.DecodePayload[protocol.RPCResponse](rpcRespFrame)
-		if err != nil || !rpcResp.OK {
-			wsDone <- err
-			return
+		for {
+			_, rpcRespRaw, err := conn.Read(ctx)
+			if err != nil {
+				wsDone <- err
+				return
+			}
+			rpcRespFrame, err := protocol.DecodeFrame(rpcRespRaw)
+			if err != nil {
+				wsDone <- err
+				return
+			}
+			if rpcRespFrame.Type == protocol.FrameSessionSync || rpcRespFrame.Type == protocol.FrameHeartbeat {
+				continue
+			}
+			if rpcRespFrame.Type != protocol.FrameRPCResponse || rpcRespFrame.ID != "rpc-1" {
+				t.Errorf("unexpected frame while waiting for rpc response: %s (%s)", rpcRespFrame.Type, rpcRespFrame.ID)
+				wsDone <- err
+				return
+			}
+			rpcResp, err := protocol.DecodePayload[protocol.RPCResponse](rpcRespFrame)
+			if err != nil || !rpcResp.OK {
+				wsDone <- err
+				return
+			}
+			break
 		}
 		wsDone <- nil
 	})
@@ -509,4 +527,295 @@ func doJSONRequest(t *testing.T, client *http.Client, method, url string, body a
 		t.Fatalf("read response: %v", err)
 	}
 	return resp.StatusCode, data
+}
+
+func TestMain(m *testing.M) {
+	if os.Getenv("GO_WANT_HELPER_PROCESS") == "1" {
+		runDaemonHelperProcess()
+		return
+	}
+	os.Exit(m.Run())
+}
+
+func runDaemonHelperProcess() {
+	lines := []map[string]any{
+		{
+			"type":       "system",
+			"subtype":    "init",
+			"session_id": "claude-daemon-native-1",
+			"model":      "claude-sonnet-4-5",
+		},
+		{
+			"type": "assistant",
+			"message": map[string]any{
+				"model": "claude-sonnet-4-5",
+				"content": []any{
+					map[string]any{"type": "text", "text": "Daemon turn complete with secret sk-1234567890abcdef123456"},
+				},
+				"usage": map[string]any{"input_tokens": 42, "output_tokens": 18},
+			},
+		},
+		{
+			"type":           "result",
+			"subtype":        "success",
+			"session_id":     "claude-daemon-native-1",
+			"result":         "Finished daemon turn",
+			"total_cost_usd": 0.002,
+			"usage":          map[string]any{"input_tokens": 42, "output_tokens": 18},
+		},
+	}
+	for _, line := range lines {
+		b, _ := json.Marshal(line)
+		_, _ = os.Stdout.Write(append(b, '\n'))
+	}
+	os.Exit(0)
+}
+
+func TestDaemonSessionStartStreamTurnAndSessionSync(t *testing.T) {
+	dir := t.TempDir()
+	projDir := filepath.Join(dir, "repo")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatalf("mkdir projDir: %v", err)
+	}
+	claudeHome := filepath.Join(dir, "claude-home")
+	claudeProjDir := filepath.Join(claudeHome, "projects", "repo")
+	if err := os.MkdirAll(claudeProjDir, 0o755); err != nil {
+		t.Fatalf("mkdir claudeProjDir: %v", err)
+	}
+	historyLine := `{"type":"user","sessionId":"hist-native-1","cwd":` + strconv.Quote(projDir) + `,"timestamp":"2026-12-07T08:00:00Z","message":{"role":"user","content":"hello from history"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(claudeProjDir, "hist-native-1.jsonl"), []byte(historyLine), 0o644); err != nil {
+		t.Fatalf("write history jsonl: %v", err)
+	}
+
+	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+	t.Setenv("AGF_CLAUDE_BIN", os.Args[0])
+	t.Setenv("AGF_CLAUDE_HOME", claudeHome)
+	t.Setenv("AGF_AGY_SLOTS_DIR", filepath.Join(dir, "agy-slots"))
+	t.Setenv("AGF_AGY_NATIVE_HOME", filepath.Join(dir, "agy-native"))
+	t.Setenv("AGF_CODEX_HOME", filepath.Join(dir, "codex-home"))
+	t.Setenv("AGF_HERMES_HOME", filepath.Join(dir, "hermes-home"))
+	t.Setenv("AGF_ZCODE_HOME", filepath.Join(dir, "zcode-home"))
+
+	nodePub, nodePriv, err := protocol.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair node: %v", err)
+	}
+	hubPub, hubPriv, err := protocol.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair hub: %v", err)
+	}
+
+	keyPath := filepath.Join(dir, "node.key")
+	if err := protocol.SavePrivateKey(keyPath, nodePriv); err != nil {
+		t.Fatalf("SavePrivateKey: %v", err)
+	}
+
+	nonces := protocol.NewNonceCache(protocol.DefaultNonceTTL, protocol.DefaultMaxNonces)
+	wsDone := make(chan error, 1)
+	var sawSync, sawStream, sawTurn bool
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/node/ws", func(w http.ResponseWriter, r *http.Request) {
+		if err := verifyRequestHandshake(r, nodePub, "node-agent-1", nonces); err != nil {
+			http.Error(w, err.Error(), http.StatusUnauthorized)
+			return
+		}
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			wsDone <- err
+			return
+		}
+		defer conn.CloseNow()
+
+		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+		defer cancel()
+
+		// Expect FrameHello with AGYSlots populated.
+		_, raw, err := conn.Read(ctx)
+		if err != nil {
+			wsDone <- err
+			return
+		}
+		helloFrame, err := protocol.DecodeFrame(raw)
+		if err != nil || helloFrame.Type != protocol.FrameHello {
+			wsDone <- err
+			return
+		}
+		hello, err := protocol.DecodePayload[protocol.HelloPayload](helloFrame)
+		if err != nil || len(hello.Telemetry.AGYSlots) != 10 {
+			t.Errorf("expected 10 AGYSlots in hello telemetry, got len=%d err=%v", len(hello.Telemetry.AGYSlots), err)
+		}
+
+		// Trigger session.start command using helper claude binary.
+		startArgs, _ := json.Marshal(protocol.SessionStartArgs{
+			SessionID: "sess-ws-1",
+			Engine:    protocol.EngineClaudeCode,
+			Project:   "repo",
+			Prompt:    "run test turn",
+		})
+		signedStart, err := protocol.SignCommand(hubPriv, protocol.CommandPayload{
+			CommandID: "cmd-start-1",
+			NodeID:    "node-agent-1",
+			SessionID: "sess-ws-1",
+			Action:    "session.start",
+			Args:      startArgs,
+			Nonce:     "nonce-start-1",
+			IssuedAt:  time.Now().UTC(),
+			ExpiresAt: time.Now().UTC().Add(time.Minute),
+		})
+		if err != nil {
+			wsDone <- err
+			return
+		}
+		startFrame, _ := protocol.NewFrame(protocol.FrameCommand, "f-start", signedStart)
+		startBytes, _ := protocol.EncodeFrame(startFrame)
+		if err := conn.Write(ctx, websocket.MessageText, startBytes); err != nil {
+			wsDone <- err
+			return
+		}
+
+		var gotResult bool
+		for !(sawSync && sawStream && sawTurn && gotResult) {
+			_, msg, err := conn.Read(ctx)
+			if err != nil {
+				wsDone <- err
+				return
+			}
+			f, err := protocol.DecodeFrame(msg)
+			if err != nil {
+				wsDone <- err
+				return
+			}
+			switch f.Type {
+			case protocol.FrameSessionSync:
+				sp, err := protocol.DecodePayload[protocol.SessionSyncPayload](f)
+				if err != nil {
+					wsDone <- err
+					return
+				}
+				if sp.NodeID == "node-agent-1" && len(sp.AGYSlots) == 10 {
+					sawSync = true
+				}
+			case protocol.FrameStreamEvent:
+				ev, err := protocol.DecodePayload[protocol.TranscriptEvent](f)
+				if err != nil {
+					wsDone <- err
+					return
+				}
+				if strings.Contains(string(ev.Payload), "sk-1234567890") {
+					t.Errorf("stream event was not redacted: %s", string(ev.Payload))
+				}
+				if ev.SessionID == "sess-ws-1" {
+					sawStream = true
+				}
+			case protocol.FrameTurnResult:
+				turn, err := protocol.DecodePayload[protocol.TurnDiffPayload](f)
+				if err != nil {
+					wsDone <- err
+					return
+				}
+				if turn.SessionID == "sess-ws-1" && turn.CommandID == "cmd-start-1" && turn.Status == "succeeded" {
+					sawTurn = true
+				}
+			case protocol.FrameCommandResult:
+				res, err := protocol.DecodePayload[protocol.CommandResult](f)
+				if err != nil {
+					wsDone <- err
+					return
+				}
+				if res.CommandID == "cmd-start-1" {
+					if res.Status != "succeeded" {
+						t.Errorf("expected succeeded command result, got %+v", res)
+					}
+					var out struct {
+						NativeID string `json:"native_id"`
+						WorkDir  string `json:"work_dir"`
+					}
+					if err := json.Unmarshal(res.Output, &out); err != nil || out.NativeID != "claude-daemon-native-1" || out.WorkDir == "" {
+						t.Errorf("unexpected command output: %s (err=%v)", string(res.Output), err)
+					}
+					gotResult = true
+				}
+			}
+		}
+
+		// Verify RPC session.read_history delegates to agentMgr.ReadHistory.
+		rpcFrame, _ := protocol.NewFrame(protocol.FrameRPCRequest, "rpc-hist-1", protocol.RPCRequest{
+			Method: "session.read_history",
+			Params: json.RawMessage(`{"session_id":"sess-ws-1","native_id":"hist-native-1","engine":"claude_code","limit":20}`),
+		})
+		rpcBytes, _ := protocol.EncodeFrame(rpcFrame)
+		if err := conn.Write(ctx, websocket.MessageText, rpcBytes); err != nil {
+			wsDone <- err
+			return
+		}
+		for {
+			_, msg, err := conn.Read(ctx)
+			if err != nil {
+				wsDone <- err
+				return
+			}
+			f, err := protocol.DecodeFrame(msg)
+			if err != nil {
+				wsDone <- err
+				return
+			}
+			if f.Type != protocol.FrameRPCResponse || f.ID != "rpc-hist-1" {
+				continue
+			}
+			resp, err := protocol.DecodePayload[protocol.RPCResponse](f)
+			if err != nil || !resp.OK {
+				t.Errorf("expected OK rpc response, got %+v err=%v", resp, err)
+				wsDone <- err
+				return
+			}
+			var hist protocol.ReadHistoryResponse
+			if err := json.Unmarshal(resp.Result, &hist); err != nil || len(hist.Events) != 1 {
+				t.Errorf("expected 1 historical event, got %s err=%v", string(resp.Result), err)
+			}
+			break
+		}
+		wsDone <- nil
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	cfg := &nodecfg.NodeConfig{
+		HubURL:         srv.URL,
+		NodeID:         "node-agent-1",
+		NodeName:       "agent-box",
+		PrivateKeyPath: keyPath,
+		HubPublicKey:   protocol.EncodePublicKey(hubPub),
+		Projects:       []nodecfg.ProjectConfig{{Name: "repo", Path: projDir}},
+		ProxyMode:      nodecfg.ProxyModeDirect,
+	}
+
+	d, err := daemon.New(cfg, "0.2.0-test")
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- d.Run(runCtx)
+	}()
+
+	select {
+	case err := <-wsDone:
+		if err != nil {
+			t.Fatalf("ws exchange failed: %v", err)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatalf("timed out waiting for ws exchange (sawSync=%v sawStream=%v sawTurn=%v)", sawSync, sawStream, sawTurn)
+	}
+
+	cancelRun()
+	if err := <-runErrCh; err != nil {
+		t.Fatalf("daemon.Run error: %v", err)
+	}
 }

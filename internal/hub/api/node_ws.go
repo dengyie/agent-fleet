@@ -198,25 +198,52 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 		if err := s.store.UpdateCommandStatus(ctx, res.CommandID, res.Status, res.ErrorCode, res.Message, res.Output, &finishedAt); err != nil && !errors.Is(err, store.ErrNotFound) {
 			s.logger.Warn("failed to update command result", "command_id", res.CommandID, "err", err)
 		}
+		cmd, cmdErr := s.store.GetCommand(ctx, res.CommandID)
 		sessionID := res.SessionID
-		if sessionID == "" {
-			if cmd, err := s.store.GetCommand(ctx, res.CommandID); err == nil {
-				sessionID = cmd.SessionID
-			}
+		if sessionID == "" && cmdErr == nil {
+			sessionID = cmd.SessionID
 		}
 		if sessionID != "" {
+			updatedNativeRef := false
+			if len(res.Output) > 0 {
+				var outRef struct {
+					NativeID string `json:"native_id"`
+					WorkDir  string `json:"work_dir"`
+				}
+				if json.Unmarshal(res.Output, &outRef) == nil && (outRef.NativeID != "" || outRef.WorkDir != "") {
+					if err := s.store.UpdateSessionNativeRef(ctx, sessionID, outRef.NativeID, outRef.WorkDir); err != nil {
+						if !errors.Is(err, store.ErrNotFound) {
+							s.logger.Warn("failed to update session native ref", "session_id", sessionID, "err", err)
+						}
+					} else {
+						updatedNativeRef = true
+					}
+				}
+			}
 			if sess, err := s.store.GetSession(ctx, sessionID); err == nil {
 				nextStatus := sess.Status
-				if cmd, cmdErr := s.store.GetCommand(ctx, res.CommandID); cmdErr == nil && cmd.Action == "session.stop" && res.Status == "succeeded" {
-					nextStatus = protocol.StatusIdle
+				shouldDrain := false
+				if res.Status == "succeeded" && cmdErr == nil {
+					switch cmd.Action {
+					case "session.start", "session.send":
+						nextStatus = protocol.StatusIdle
+						shouldDrain = true
+					case "session.stop":
+						nextStatus = protocol.StatusIdle
+					}
 				} else if res.Status == "failed" {
 					nextStatus = protocol.StatusError
 				}
 				if nextStatus != sess.Status {
 					_ = s.store.UpdateSessionStatus(ctx, sessionID, nextStatus, sess.LastSeq)
+				}
+				if nextStatus != sess.Status || updatedNativeRef {
 					if updatedSess, err := s.store.GetSession(ctx, sessionID); err == nil {
 						s.broker.Publish("session.updated", updatedSess)
 					}
+				}
+				if shouldDrain {
+					go s.drainPromptQueue(context.Background(), sessionID)
 				}
 			}
 		}
@@ -271,6 +298,7 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			if err != nil {
 				continue
 			}
+			prevStatus := sess.Status
 			nextStatus := sess.Status
 			if st, ok := statusBySession[sessID]; ok {
 				nextStatus = st
@@ -280,9 +308,129 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 					if updated, err := s.store.GetSession(ctx, sessID); err == nil {
 						s.broker.Publish("session.updated", updated)
 					}
+					if prevStatus == protocol.StatusRunning && nextStatus == protocol.StatusIdle {
+						go s.drainPromptQueue(context.Background(), sessID)
+					}
 				}
 			}
 		}
+
+	case protocol.FrameSessionSync:
+		syncPayload, err := protocol.DecodePayload[protocol.SessionSyncPayload](frame)
+		if err != nil {
+			s.logger.Warn("invalid session_sync frame", "node_id", nodeID, "err", err)
+			return
+		}
+		for _, entry := range syncPayload.Sessions {
+			sess, _, err := s.store.UpsertDiscoveredSession(ctx, nodeID, store.DiscoveredSessionInput{
+				NativeID:     entry.NativeID,
+				Engine:       entry.Engine,
+				Project:      entry.Project,
+				Title:        entry.Title,
+				Status:       entry.Status,
+				AccountSlot:  entry.AccountSlot,
+				WorkDir:      entry.WorkDir,
+				Capabilities: entry.Capabilities,
+				UpdatedAt:    entry.UpdatedAt,
+			})
+			if err != nil {
+				s.logger.Warn("failed to upsert discovered session", "node_id", nodeID, "native_id", entry.NativeID, "err", err)
+				continue
+			}
+			if len(entry.RecentEvents) > 0 {
+				var maxSeq int64
+				for i := range entry.RecentEvents {
+					if entry.RecentEvents[i].SessionID == "" || entry.RecentEvents[i].SessionID == entry.NativeID {
+						entry.RecentEvents[i].SessionID = sess.ID
+					}
+					if entry.RecentEvents[i].Seq > maxSeq {
+						maxSeq = entry.RecentEvents[i].Seq
+					}
+				}
+				if err := s.store.AppendCachedEvents(ctx, entry.RecentEvents); err != nil {
+					s.logger.Warn("failed to cache session_sync recent events", "session_id", sess.ID, "err", err)
+				} else if maxSeq > sess.LastSeq {
+					if err := s.store.UpdateSessionStatus(ctx, sess.ID, sess.Status, maxSeq); err == nil {
+						sess.LastSeq = maxSeq
+					}
+				}
+			}
+			s.broker.Publish("session.updated", sess)
+		}
+		if len(syncPayload.AGYSlots) > 0 {
+			if node, err := s.store.GetNode(ctx, nodeID); err == nil {
+				telemetry := node.Telemetry
+				telemetry.AGYSlots = syncPayload.AGYSlots
+				if err := s.store.UpdateNodeHeartbeat(ctx, nodeID, "online", telemetry, time.Now().UTC()); err != nil {
+					s.logger.Warn("failed to update agy_slots telemetry", "node_id", nodeID, "err", err)
+				} else {
+					s.publishNodeUpdated(nodeID)
+				}
+			} else {
+				s.publishNodeUpdated(nodeID)
+			}
+		}
+
+	case protocol.FrameTurnResult:
+		turn, err := protocol.DecodePayload[protocol.TurnDiffPayload](frame)
+		if err != nil {
+			s.logger.Warn("invalid turn_result frame", "node_id", nodeID, "err", err)
+			return
+		}
+		sessionID := turn.SessionID
+		if sessionID == "" && turn.CommandID != "" {
+			if cmd, cmdErr := s.store.GetCommand(ctx, turn.CommandID); cmdErr == nil {
+				sessionID = cmd.SessionID
+			}
+		}
+		files := turn.Files
+		if files == nil {
+			files = []protocol.DiffFileStat{}
+		}
+		diffStatBytes, err := json.Marshal(files)
+		if err != nil {
+			s.logger.Warn("failed to marshal turn diff files", "session_id", sessionID, "err", err)
+			return
+		}
+		saved, err := s.store.SaveTurnResult(ctx, store.TurnResultRecord{
+			ID:           turn.TurnID,
+			SessionID:    sessionID,
+			CommandID:    turn.CommandID,
+			TurnIndex:    turn.TurnIndex,
+			Status:       turn.Status,
+			Summary:      turn.Summary,
+			DiffStatJSON: diffStatBytes,
+			DiffPatch:    turn.DiffPatch,
+			TokensIn:     turn.TokensIn,
+			TokensOut:    turn.TokensOut,
+			CostUSD:      turn.CostUSD,
+			CreatedAt:    turn.CreatedAt,
+		})
+		if err != nil {
+			s.logger.Warn("failed to save turn result", "session_id", sessionID, "err", err)
+			return
+		}
+		s.broker.Publish("turn.completed", saved)
+
+	case protocol.FrameApprovalRequest:
+		req, err := protocol.DecodePayload[protocol.ApprovalRequestPayload](frame)
+		if err != nil {
+			s.logger.Warn("invalid approval_request frame", "node_id", nodeID, "err", err)
+			return
+		}
+		if req.NodeID == "" {
+			req.NodeID = nodeID
+		}
+		if req.SessionID != "" {
+			if sess, err := s.store.GetSession(ctx, req.SessionID); err == nil {
+				if err := s.store.UpdateSessionStatus(ctx, sess.ID, protocol.StatusWaitingApproval, sess.LastSeq); err == nil {
+					if updated, err := s.store.GetSession(ctx, sess.ID); err == nil {
+						s.broker.Publish("session.updated", updated)
+					}
+				}
+			}
+		}
+		s.broker.Publish("approval.requested", req)
 
 	case protocol.FrameRPCResponse:
 		resp, err := protocol.DecodePayload[protocol.RPCResponse](frame)

@@ -51,19 +51,21 @@ type ProjectRef struct {
 }
 
 type NodeTelemetry struct {
-	OS            string          `json:"os"`
-	Arch          string          `json:"arch"`
-	Hostname      string          `json:"hostname"`
-	CPUCores      int             `json:"cpu_cores"`
-	MemTotalBytes uint64          `json:"mem_total_bytes"`
-	MemUsedBytes  uint64          `json:"mem_used_bytes"`
-	DiskTotalBytes uint64         `json:"disk_total_bytes"`
-	DiskUsedBytes uint64          `json:"disk_used_bytes"`
-	Engines       map[Engine]bool `json:"engines"`
-	Projects      []string        `json:"projects"`
-	AgentVersion  string          `json:"agent_version"`
-	UptimeSeconds int64           `json:"uptime_seconds"`
-	CollectedAt   time.Time       `json:"collected_at"`
+	OS             string           `json:"os"`
+	Arch           string           `json:"arch"`
+	Hostname       string           `json:"hostname"`
+	CPUCores       int              `json:"cpu_cores"`
+	MemTotalBytes  uint64           `json:"mem_total_bytes"`
+	MemUsedBytes   uint64           `json:"mem_used_bytes"`
+	DiskTotalBytes uint64           `json:"disk_total_bytes"`
+	DiskUsedBytes  uint64           `json:"disk_used_bytes"`
+	Engines        map[Engine]bool  `json:"engines"`
+	Projects       []string         `json:"projects"`
+	AGYSlots       []AGYSlotSummary `json:"agy_slots,omitempty"`
+	GHStatus       *GHAuthStatus    `json:"gh_status,omitempty"`
+	AgentVersion   string           `json:"agent_version"`
+	UptimeSeconds  int64            `json:"uptime_seconds"`
+	CollectedAt    time.Time        `json:"collected_at"`
 }
 
 type SessionSummary struct {
@@ -139,11 +141,14 @@ type EnrollResponse struct {
 }
 
 type ReadHistoryRequest struct {
-	SessionID string `json:"session_id"`
-	NativeID  string `json:"native_id,omitempty"`
-	Engine    Engine `json:"engine"`
-	BeforeSeq int64  `json:"before_seq,omitempty"`
-	Limit     int    `json:"limit"`
+	SessionID   string `json:"session_id"`
+	NativeID    string `json:"native_id,omitempty"`
+	Engine      Engine `json:"engine"`
+	AccountSlot int    `json:"account_slot,omitempty"`
+	Project     string `json:"project,omitempty"`
+	WorkDir     string `json:"work_dir,omitempty"`
+	BeforeSeq   int64  `json:"before_seq,omitempty"`
+	Limit       int    `json:"limit"`
 }
 
 type ReadHistoryResponse struct {
@@ -151,4 +156,118 @@ type ReadHistoryResponse struct {
 	Events    []TranscriptEvent `json:"events"`
 	HasMore   bool              `json:"has_more"`
 	Error     string            `json:"error,omitempty"`
+}
+
+type SessionStartArgs struct {
+	SessionID   string `json:"session_id,omitempty"`
+	Engine      Engine `json:"engine"`
+	Project     string `json:"project,omitempty"`
+	Prompt      string `json:"prompt"`
+	UseWorktree bool   `json:"use_worktree,omitempty"`
+	AccountSlot int    `json:"account_slot,omitempty"`
+	Model       string `json:"model,omitempty"`
+	Effort      string `json:"effort,omitempty"`
+	Mode        string `json:"mode,omitempty"`
+}
+
+type SessionSendArgs struct {
+	SessionID   string `json:"session_id"`
+	NativeID    string `json:"native_id,omitempty"`
+	Engine      Engine `json:"engine"`
+	Project     string `json:"project,omitempty"`
+	Text        string `json:"text"`
+	AccountSlot int    `json:"account_slot,omitempty"`
+	WorkDir     string `json:"work_dir,omitempty"`
+}
+
+type SessionStopArgs struct {
+	SessionID string `json:"session_id"`
+	NativeID  string `json:"native_id,omitempty"`
+	Engine    Engine `json:"engine"`
+}
+
+type ApprovalDecisionArgs struct {
+	SessionID string `json:"session_id"`
+	RequestID string `json:"request_id"`
+	Approved  bool   `json:"approved"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+type SessionSyncEntry struct {
+	NativeID     string              `json:"native_id"`
+	Engine       Engine              `json:"engine"`
+	Project      string              `json:"project,omitempty"`
+	Title        string              `json:"title"`
+	Status       SessionStatus       `json:"status"`
+	AccountSlot  int                 `json:"account_slot,omitempty"`
+	WorkDir      string              `json:"work_dir,omitempty"`
+	Capabilities SessionCapabilities `json:"capabilities"`
+	UpdatedAt    time.Time           `json:"updated_at"`
+	RecentEvents []TranscriptEvent   `json:"recent_events,omitempty"`
+}
+
+type AGYSlotSummary struct {
+	Slot          int       `json:"slot"`
+	HomeDir       string    `json:"home_dir,omitempty"`
+	LoggedIn      bool      `json:"logged_in"`
+	AccountHint   string    `json:"account_hint,omitempty"`
+	LastCheckedAt time.Time `json:"last_checked_at"`
+}
+
+type GHAuthStatus struct {
+	Installed bool      `json:"installed"`
+	LoggedIn  bool      `json:"logged_in"`
+	Host      string    `json:"host,omitempty"`
+	Username  string    `json:"username,omitempty"`
+	Error     string    `json:"error,omitempty"`
+	CheckedAt time.Time `json:"checked_at"`
+}
+
+type SessionSyncPayload struct {
+	NodeID   string             `json:"node_id"`
+	Sessions []SessionSyncEntry `json:"sessions"`
+	AGYSlots []AGYSlotSummary   `json:"agy_slots,omitempty"`
+}
+
+type DiffFileStat struct {
+	Path      string `json:"path"`
+	Additions int    `json:"additions"`
+	Deletions int    `json:"deletions"`
+	Status    string `json:"status,omitempty"`
+}
+
+type TurnDiffPayload struct {
+	TurnID    string         `json:"turn_id"`
+	SessionID string         `json:"session_id"`
+	CommandID string         `json:"command_id,omitempty"`
+	TurnIndex int            `json:"turn_index"`
+	Status    string         `json:"status"`
+	Summary   string         `json:"summary,omitempty"`
+	Files     []DiffFileStat `json:"files,omitempty"`
+	DiffPatch string         `json:"diff_patch,omitempty"`
+	TokensIn  int64          `json:"tokens_in,omitempty"`
+	TokensOut int64          `json:"tokens_out,omitempty"`
+	CostUSD   float64        `json:"cost_usd,omitempty"`
+	Model     string         `json:"model,omitempty"`
+	CreatedAt time.Time      `json:"created_at"`
+}
+
+type ApprovalRequestPayload struct {
+	RequestID string          `json:"request_id"`
+	SessionID string          `json:"session_id"`
+	NodeID    string          `json:"node_id,omitempty"`
+	ToolName  string          `json:"tool_name"`
+	Summary   string          `json:"summary,omitempty"`
+	Input     json.RawMessage `json:"input,omitempty"`
+	CreatedAt time.Time       `json:"created_at"`
+}
+
+type ReleaseManifest struct {
+	Version     string    `json:"version"`
+	Target      string    `json:"target"`
+	SHA256      string    `json:"sha256"`
+	DownloadURL string    `json:"download_url"`
+	Signature   string    `json:"signature,omitempty"`
+	SizeBytes   int64     `json:"size_bytes"`
+	PublishedAt time.Time `json:"published_at"`
 }

@@ -5,10 +5,14 @@ import type {
   Engine,
   EnrollTokenResponse,
   NodeRecord,
+  PromptQueueItem,
+  ReviewComment,
+  SearchSessionsResponse,
   SendMessageResponse,
   SessionEventsResponse,
   SessionSummary,
   SystemInfoResponse,
+  TurnResult,
   UserInfo,
 } from "./types";
 
@@ -107,6 +111,13 @@ export const api = {
 
   listSessions: () => apiFetch<{ sessions: SessionSummary[] }>("/api/v1/sessions"),
 
+  searchSessions: (q: string, limit?: number) => {
+    const qs = new URLSearchParams();
+    qs.set("q", q);
+    if (limit !== undefined) qs.set("limit", String(limit));
+    return apiFetch<SearchSessionsResponse>(`/api/v1/sessions/search?${qs.toString()}`);
+  },
+
   createSession: (body: {
     node_id: string;
     engine: Engine;
@@ -114,6 +125,7 @@ export const api = {
     title?: string;
     prompt?: string;
     use_worktree?: boolean;
+    account_slot?: number;
   }) =>
     apiFetch<{ session: SessionSummary; command_id?: string }>("/api/v1/sessions", {
       method: "POST",
@@ -148,6 +160,115 @@ export const api = {
       {
         method: "POST",
         body: JSON.stringify({}),
+      }
+    ),
+
+  listQueue: (id: string) =>
+    apiFetch<{ items: PromptQueueItem[] }>(
+      `/api/v1/sessions/${encodeURIComponent(id)}/queue`
+    ),
+
+  enqueuePrompt: (id: string, prompt: string, position?: number) =>
+    apiFetch<{ item: PromptQueueItem }>(
+      `/api/v1/sessions/${encodeURIComponent(id)}/queue`,
+      {
+        method: "POST",
+        body: JSON.stringify(
+          position !== undefined ? { prompt, position } : { prompt }
+        ),
+      }
+    ),
+
+  updateQueueItem: (
+    id: string,
+    itemId: string,
+    patch: { status?: string; prompt?: string; position?: number }
+  ) =>
+    apiFetch<{ ok: boolean }>(
+      `/api/v1/sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(itemId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      }
+    ),
+
+  deleteQueueItem: (id: string, itemId: string) =>
+    apiFetch<{ ok: boolean }>(
+      `/api/v1/sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(itemId)}`,
+      {
+        method: "DELETE",
+      }
+    ),
+
+  listTurns: (id: string) =>
+    apiFetch<{ turns: TurnResult[] }>(
+      `/api/v1/sessions/${encodeURIComponent(id)}/turns`
+    ),
+
+  listComments: (id: string, status?: string) => {
+    const qs = new URLSearchParams();
+    if (status) qs.set("status", status);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiFetch<{ comments: ReviewComment[] }>(
+      `/api/v1/sessions/${encodeURIComponent(id)}/comments${suffix}`
+    );
+  },
+
+  createComment: (
+    id: string,
+    body: {
+      turn_id?: string;
+      file_path: string;
+      line_start?: number;
+      line_end?: number;
+      body: string;
+    }
+  ) =>
+    apiFetch<{ comment: ReviewComment }>(
+      `/api/v1/sessions/${encodeURIComponent(id)}/comments`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
+    ),
+
+  updateComment: (id: string, commentId: string, status: string) =>
+    apiFetch<{ ok: boolean; comment?: ReviewComment }>(
+      `/api/v1/sessions/${encodeURIComponent(id)}/comments/${encodeURIComponent(commentId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ status }),
+      }
+    ),
+
+  sendCommentsToQueue: (id: string, commentIds?: string[]) =>
+    apiFetch<{
+      ok?: boolean;
+      item?: PromptQueueItem;
+      queued_item?: PromptQueueItem;
+      count?: number;
+    }>(`/api/v1/sessions/${encodeURIComponent(id)}/comments/send-to-queue`, {
+      method: "POST",
+      body: JSON.stringify(
+        commentIds && commentIds.length > 0 ? { comment_ids: commentIds } : {}
+      ),
+    }),
+
+  approveSession: (
+    id: string,
+    requestId: string,
+    approved: boolean,
+    reason?: string
+  ) =>
+    apiFetch<{ ok: boolean; command_id?: string }>(
+      `/api/v1/sessions/${encodeURIComponent(id)}/approve`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          request_id: requestId,
+          approved,
+          ...(reason ? { reason } : {}),
+        }),
       }
     ),
 

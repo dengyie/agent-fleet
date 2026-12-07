@@ -34,6 +34,13 @@ func newRootCmd(info BuildInfo) *cobra.Command {
 		Short:         "Agent Fleet unified node daemon and CLI",
 		SilenceUsage:  true,
 		SilenceErrors: true,
+		Args:          cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) == 0 && isInteractiveTTY(os.Stdin, os.Stdout) {
+				return runInteractiveMenu(cmd, os.Stdin, os.Stdout, cfgPath, authPath, proxyMode, info)
+			}
+			return cmd.Help()
+		},
 	}
 
 	rootCmd.PersistentFlags().StringVar(&cfgPath, "config", config.DefaultConfigPath(), "path to node.yaml")
@@ -49,6 +56,12 @@ func newRootCmd(info BuildInfo) *cobra.Command {
 		newStatusCmd(&cfgPath, &authPath, &proxyMode),
 		newNodeCmd(&cfgPath),
 		newDoctorCmd(&cfgPath),
+		newAgyCmd(),
+		newClaudeCmd(),
+		newCodexCmd(),
+		newZCodeCmd(),
+		newHermesCmd(),
+		newUpgradeCmd(&cfgPath, &proxyMode, info.Version),
 		newVersionCmd(info),
 	)
 

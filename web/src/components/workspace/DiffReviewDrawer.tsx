@@ -1,0 +1,383 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { api } from "../../api/client";
+import type { DiffFileStat, ReviewComment, TurnResult } from "../../api/types";
+import { parseUnifiedDiff } from "../../utils/diffParser";
+import { formatRelativeTime } from "../../utils/format";
+import { CommentThread, type CommentItem } from "../ui/CommentThread";
+import { DiffViewer } from "../ui/DiffViewer";
+import { EmptyState } from "../ui/EmptyState";
+import { Tag } from "../ui/Tag";
+import { UiIcon } from "../ui/UiIcon";
+
+export interface DiffReviewDrawerProps {
+  sessionId: string;
+  currentUsername: string;
+  isOpen: boolean;
+  onClose: () => void;
+}
+
+function parseDiffStats(turn?: TurnResult | null): DiffFileStat[] {
+  if (!turn) return [];
+  const raw = turn.diff_stat ?? turn.diff_stat_json;
+  if (Array.isArray(raw)) return raw as DiffFileStat[];
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? (parsed as DiffFileStat[]) : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+export const DiffReviewDrawer: React.FC<DiffReviewDrawerProps> = ({
+  sessionId,
+  currentUsername,
+  isOpen,
+  onClose,
+}) => {
+  const queryClient = useQueryClient();
+  const [selectedTurnId, setSelectedTurnId] = useState<string>("");
+  const [filePath, setFilePath] = useState<string>("");
+  const [lineStart, setLineStart] = useState<string>("1");
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const turnsQuery = useQuery({
+    queryKey: ["session-turns", sessionId],
+    queryFn: () => api.listTurns(sessionId),
+    enabled: isOpen && Boolean(sessionId),
+  });
+
+  const commentsQuery = useQuery({
+    queryKey: ["session-comments", sessionId],
+    queryFn: () => api.listComments(sessionId),
+    enabled: isOpen && Boolean(sessionId),
+  });
+
+  const turns = useMemo(() => turnsQuery.data?.turns ?? [], [turnsQuery.data?.turns]);
+  const comments = useMemo(
+    () => commentsQuery.data?.comments ?? [],
+    [commentsQuery.data?.comments]
+  );
+
+  useEffect(() => {
+    setSelectedTurnId("");
+    setFilePath("");
+    setActionNotice(null);
+    setActionError(null);
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (turns.length === 0) return;
+    if (!selectedTurnId || !turns.some((t) => t.id === selectedTurnId)) {
+      setSelectedTurnId(turns[0].id);
+    }
+  }, [turns, selectedTurnId]);
+
+  const activeTurn = useMemo(
+    () => turns.find((t) => t.id === selectedTurnId) ?? turns[0] ?? null,
+    [turns, selectedTurnId]
+  );
+
+  const parsedFiles = useMemo(
+    () => parseUnifiedDiff(activeTurn?.diff_patch),
+    [activeTurn?.diff_patch]
+  );
+
+  const diffStats = useMemo(() => parseDiffStats(activeTurn), [activeTurn]);
+
+  const candidateFiles = useMemo(() => {
+    const names = new Set<string>();
+    for (const f of parsedFiles) {
+      if (f.filename) names.add(f.filename);
+    }
+    for (const s of diffStats) {
+      if (s.path) names.add(s.path);
+    }
+    return Array.from(names);
+  }, [parsedFiles, diffStats]);
+
+  useEffect(() => {
+    if (candidateFiles.length > 0 && !candidateFiles.includes(filePath)) {
+      setFilePath(candidateFiles[0]);
+    }
+  }, [candidateFiles, filePath]);
+
+  const createCommentMutation = useMutation({
+    mutationFn: (text: string) => {
+      const parsedLine = Math.max(1, Number.parseInt(lineStart, 10) || 1);
+      return api.createComment(sessionId, {
+        turn_id: activeTurn?.id,
+        file_path: filePath.trim() || "workspace",
+        line_start: parsedLine,
+        line_end: parsedLine,
+        body: text,
+      });
+    },
+    onSuccess: () => {
+      setActionError(null);
+      void queryClient.invalidateQueries({ queryKey: ["session-comments", sessionId] });
+    },
+    onError: (err) => {
+      setActionError(err instanceof Error ? err.message : "添加评审评论失败");
+    },
+  });
+
+  const updateCommentMutation = useMutation({
+    mutationFn: ({ commentId, status }: { commentId: string; status: string }) =>
+      api.updateComment(sessionId, commentId, status),
+    onSuccess: () => {
+      setActionError(null);
+      void queryClient.invalidateQueries({ queryKey: ["session-comments", sessionId] });
+    },
+    onError: (err) => {
+      setActionError(err instanceof Error ? err.message : "更新评论状态失败");
+    },
+  });
+
+  const sendToQueueMutation = useMutation({
+    mutationFn: (openIds: string[]) => api.sendCommentsToQueue(sessionId, openIds),
+    onSuccess: () => {
+      setActionError(null);
+      setActionNotice("已将未解决的评审意见送入 Prompt Queue");
+      void queryClient.invalidateQueries({ queryKey: ["session-comments", sessionId] });
+      void queryClient.invalidateQueries({ queryKey: ["session-queue", sessionId] });
+    },
+    onError: (err) => {
+      setActionError(err instanceof Error ? err.message : "送入队列失败");
+    },
+  });
+
+  const openCommentIds = useMemo(
+    () => comments.filter((c) => c.status === "open").map((c) => c.id),
+    [comments]
+  );
+
+  const commentById = useMemo(() => {
+    const map = new Map<string, ReviewComment>();
+    for (const c of comments) map.set(c.id, c);
+    return map;
+  }, [comments]);
+
+  const threadItems = useMemo<CommentItem[]>(() => {
+    const filtered = activeTurn
+      ? comments.filter((c) => !c.turn_id || c.turn_id === activeTurn.id)
+      : comments;
+    return filtered.map((c) => ({
+      id: c.id,
+      author: c.created_by || currentUsername || "Reviewer",
+      text: `[${c.file_path}:L${c.line_start}${c.line_end > c.line_start ? `-${c.line_end}` : ""}] ${
+        c.status === "sent" ? "(已入队) " : ""
+      }${c.body}`,
+      time: formatRelativeTime(c.created_at),
+      resolved: c.status === "resolved" || c.status === "sent",
+    }));
+  }, [comments, activeTurn, currentUsername]);
+
+  if (!isOpen) return null;
+
+  return (
+    <aside
+      aria-label="Diff 与代码评审"
+      className="flex h-full w-full lg:w-[440px] xl:w-[480px] shrink-0 flex-col border-l border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900"
+    >
+      {/* Header */}
+      <div className="flex items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 px-4 py-3 shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <UiIcon name="git-branch" size={15} className="text-indigo-500 shrink-0" />
+          <h2 className="text-xs font-bold text-zinc-900 dark:text-zinc-100 truncate">
+            Turn Diff & 代码评审
+          </h2>
+          {openCommentIds.length > 0 && (
+            <Tag label={`${openCommentIds.length} 待处理`} tone="amber" size="sm" />
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="关闭 Diff 抽屉"
+          className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200"
+        >
+          <UiIcon name="x" size={15} />
+        </button>
+      </div>
+
+      {/* Turn Selector */}
+      <div className="border-b border-zinc-100 dark:border-zinc-800 px-4 py-2.5 space-y-2 shrink-0 bg-zinc-50/60 dark:bg-zinc-950/40">
+        <div className="flex items-center gap-2">
+          <label
+            htmlFor="turn-select"
+            className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400 shrink-0"
+          >
+            轮次
+          </label>
+          <select
+            id="turn-select"
+            value={activeTurn?.id ?? ""}
+            onChange={(e) => setSelectedTurnId(e.target.value)}
+            disabled={turns.length === 0}
+            className="flex-1 min-w-0 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-800 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
+          >
+            {turns.length === 0 ? (
+              <option value="">暂无 Turn 记录</option>
+            ) : (
+              turns.map((t) => (
+                <option key={t.id} value={t.id}>
+                  Turn #{t.turn_index} · {t.status}
+                  {t.cost_usd > 0 ? ` · $${t.cost_usd.toFixed(4)}` : ""}
+                </option>
+              ))
+            )}
+          </select>
+        </div>
+
+        {activeTurn && (
+          <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
+            <span className="font-mono">
+              tokens: {activeTurn.tokens_in} in / {activeTurn.tokens_out} out
+            </span>
+            {activeTurn.summary && (
+              <span className="truncate max-w-full text-zinc-600 dark:text-zinc-300">
+                · {activeTurn.summary}
+              </span>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Scrollable Body: Diff + Comments */}
+      <div className="flex-1 overflow-y-auto px-4 py-3 space-y-4">
+        {turnsQuery.isLoading ? (
+          <div className="flex items-center justify-center gap-2 py-8 text-xs text-zinc-400">
+            <UiIcon name="loader" size={14} className="animate-spin" />
+            <span>加载 Turn Diff...</span>
+          </div>
+        ) : !activeTurn ? (
+          <EmptyState
+            icon="git-branch"
+            title="暂无 Turn 变更"
+            description="当 Agent 完成一轮任务后，此处将展示该轮次的代码 Diff 与变更统计。"
+          />
+        ) : parsedFiles.length > 0 ? (
+          <DiffViewer files={parsedFiles} />
+        ) : diffStats.length > 0 ? (
+          <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 divide-y divide-zinc-100 dark:divide-zinc-800">
+            {diffStats.map((st) => (
+              <div
+                key={st.path}
+                className="flex items-center justify-between gap-2 px-3 py-2 text-xs font-mono"
+              >
+                <span className="truncate text-zinc-700 dark:text-zinc-300">{st.path}</span>
+                <span className="shrink-0 space-x-2">
+                  <span className="text-emerald-600 dark:text-emerald-400">+{st.additions}</span>
+                  <span className="text-rose-600 dark:text-rose-400">-{st.deletions}</span>
+                </span>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800 p-4 text-center text-xs text-zinc-400">
+            Turn #{activeTurn.turn_index} 无代码 Diff 变更
+          </div>
+        )}
+
+        {/* Review Comments Section */}
+        <div className="border-t border-zinc-200 dark:border-zinc-800 pt-3 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-bold text-zinc-800 dark:text-zinc-200 flex items-center gap-1.5">
+              <UiIcon name="code" size={13} className="text-indigo-500" />
+              <span>评审批注 ({threadItems.length})</span>
+            </h3>
+            <button
+              type="button"
+              disabled={openCommentIds.length === 0 || sendToQueueMutation.isPending}
+              onClick={() => sendToQueueMutation.mutate(openCommentIds)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 px-2.5 py-1 text-[11px] font-semibold text-white transition-colors disabled:opacity-40"
+            >
+              {sendToQueueMutation.isPending ? (
+                <UiIcon name="loader" size={11} className="animate-spin" />
+              ) : (
+                <UiIcon name="send" size={11} />
+              )}
+              <span>一键送入 Prompt Queue</span>
+            </button>
+          </div>
+
+          {actionNotice && (
+            <div className="rounded-lg border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/30 px-2.5 py-1.5 text-[11px] text-emerald-700 dark:text-emerald-300">
+              {actionNotice}
+            </div>
+          )}
+          {actionError && (
+            <div className="rounded-lg border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300">
+              {actionError}
+            </div>
+          )}
+
+          {/* Target File + Line Inputs for New Comment */}
+          <div className="grid grid-cols-3 gap-2">
+            <div className="col-span-2">
+              {candidateFiles.length > 0 ? (
+                <select
+                  value={filePath}
+                  onChange={(e) => setFilePath(e.target.value)}
+                  aria-label="批注文件路径"
+                  className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2 py-1.5 text-[11px] font-mono text-zinc-800 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                >
+                  {candidateFiles.map((f) => (
+                    <option key={f} value={f}>
+                      {f}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  type="text"
+                  value={filePath}
+                  onChange={(e) => setFilePath(e.target.value)}
+                  placeholder="文件路径 (如 src/app.ts)"
+                  aria-label="批注文件路径"
+                  className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2 py-1.5 text-[11px] font-mono text-zinc-800 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                />
+              )}
+            </div>
+            <div>
+              <input
+                type="number"
+                min={1}
+                value={lineStart}
+                onChange={(e) => setLineStart(e.target.value)}
+                placeholder="行号"
+                aria-label="批注行号"
+                className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2 py-1.5 text-[11px] font-mono text-zinc-800 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <CommentThread
+            comments={threadItems}
+            placeholder="输入针对该文件与行号的修改意见..."
+            submitText="添加批注"
+            emptyText="暂无评审批注，可在上方选择文件与行号后发表意见。"
+            onSubmit={(text) => {
+              createCommentMutation.mutate(text);
+            }}
+            onResolve={(item) => {
+              const orig = commentById.get(String(item.id));
+              const nextStatus = orig?.status === "resolved" ? "open" : "resolved";
+              updateCommentMutation.mutate({
+                commentId: String(item.id),
+                status: nextStatus,
+              });
+            }}
+          />
+        </div>
+      </div>
+    </aside>
+  );
+};
+
+export default DiffReviewDrawer;

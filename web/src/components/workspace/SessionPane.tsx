@@ -1,0 +1,815 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { api } from "../../api/client";
+import type { NodeRecord, SessionSummary, TranscriptEvent } from "../../api/types";
+import { createClientToken, formatEngine } from "../../utils/format";
+import { AutoScrollAnchor } from "../ui/AutoScrollAnchor";
+import { ChatPromptInput } from "../ui/ChatPromptInput";
+import { DiffViewer, type DiffFile, type DiffLine } from "../ui/DiffViewer";
+import { EmptyState } from "../ui/EmptyState";
+import { StatusIndicator, type StatusType } from "../ui/StatusIndicator";
+import { StreamMarkdown } from "../ui/StreamMarkdown";
+import { Tag } from "../ui/Tag";
+import { ThinkingBlock } from "../ui/ThinkingBlock";
+import { ToolApprovalCard, type ToolApprovalStatus } from "../ui/ToolApprovalCard";
+import { ToolCallBadge } from "../ui/ToolCallBadge";
+import { UiIcon } from "../ui/UiIcon";
+import { PromptQueueBar } from "./PromptQueueBar";
+
+export interface SessionPaneProps {
+  session: SessionSummary | null;
+  node?: NodeRecord;
+  allSessions?: SessionSummary[];
+  paneLabel?: string;
+  isFocused?: boolean;
+  showFocusRing?: boolean;
+  diffDrawerOpen?: boolean;
+  onFocus?: () => void;
+  onSelectPaneSession?: (sessionId: string) => void;
+  onToggleDiffDrawer?: () => void;
+  onOpenMobileList?: () => void;
+  onNewSession: () => void;
+}
+
+function asRecord(val: unknown): Record<string, unknown> {
+  if (val && typeof val === "object" && !Array.isArray(val)) {
+    return val as Record<string, unknown>;
+  }
+  return {};
+}
+
+function extractText(payload: unknown): string {
+  if (typeof payload === "string") return payload;
+  const obj = asRecord(payload);
+  for (const key of ["text", "content", "delta", "message", "summary"]) {
+    if (typeof obj[key] === "string") return obj[key] as string;
+  }
+  if (Object.keys(obj).length > 0) {
+    try {
+      return JSON.stringify(obj, null, 2);
+    } catch {
+      return "";
+    }
+  }
+  return "";
+}
+
+function mergeEvents(older: TranscriptEvent[], latest: TranscriptEvent[]): TranscriptEvent[] {
+  const byKey = new Map<string, TranscriptEvent>();
+  for (const ev of [...older, ...latest]) {
+    const key = ev.event_id || `seq:${ev.seq}`;
+    byKey.set(key, ev);
+  }
+  return Array.from(byKey.values()).sort((a, b) => a.seq - b.seq);
+}
+
+type DisplayBlock =
+  | { kind: "user"; key: string; text: string; emittedAt: string }
+  | { kind: "assistant"; key: string; text: string; isDeltaStream: boolean; emittedAt: string }
+  | { kind: "thinking"; key: string; text: string; durationSeconds?: number }
+  | {
+      kind: "tool";
+      key: string;
+      name: string;
+      status: "running" | "success" | "error";
+      args?: Record<string, unknown> | string;
+      output?: unknown;
+      error?: string;
+    }
+  | {
+      kind: "approval";
+      key: string;
+      requestId: string;
+      toolName: string;
+      description?: string;
+      args?: Record<string, unknown> | string;
+      risk: "low" | "high";
+      status: ToolApprovalStatus;
+    }
+  | { kind: "diff"; key: string; filename?: string; lines?: DiffLine[]; files?: DiffFile[] }
+  | { kind: "status"; key: string; text: string; isError: boolean };
+
+function buildDisplayBlocks(events: TranscriptEvent[]): DisplayBlock[] {
+  const blocks: DisplayBlock[] = [];
+  const toolIndexByCallId = new Map<string, number>();
+
+  for (const ev of events) {
+    const obj = asRecord(ev.payload);
+    const key = ev.event_id || `seq-${ev.seq}`;
+
+    if (ev.kind === "user_message") {
+      blocks.push({
+        kind: "user",
+        key,
+        text: extractText(ev.payload),
+        emittedAt: ev.emitted_at,
+      });
+      continue;
+    }
+
+    if (ev.kind === "assistant_delta") {
+      const deltaText = extractText(ev.payload);
+      const prev = blocks[blocks.length - 1];
+      if (prev && prev.kind === "assistant" && prev.isDeltaStream) {
+        prev.text += deltaText;
+      } else {
+        blocks.push({
+          kind: "assistant",
+          key,
+          text: deltaText,
+          isDeltaStream: true,
+          emittedAt: ev.emitted_at,
+        });
+      }
+      continue;
+    }
+
+    if (ev.kind === "assistant_message") {
+      const fullText = extractText(ev.payload);
+      const prev = blocks[blocks.length - 1];
+      if (prev && prev.kind === "assistant" && prev.isDeltaStream) {
+        prev.text = fullText || prev.text;
+        prev.isDeltaStream = false;
+      } else {
+        blocks.push({
+          kind: "assistant",
+          key,
+          text: fullText,
+          isDeltaStream: false,
+          emittedAt: ev.emitted_at,
+        });
+      }
+      continue;
+    }
+
+    if (ev.kind === "thinking" || ev.kind === "reasoning") {
+      const durationSeconds =
+        typeof obj.duration_seconds === "number" ? obj.duration_seconds : undefined;
+      blocks.push({
+        kind: "thinking",
+        key,
+        text: extractText(ev.payload),
+        durationSeconds,
+      });
+      continue;
+    }
+
+    if (ev.kind === "approval_request" || ev.kind === "tool_approval") {
+      const requestId =
+        (typeof obj.request_id === "string" && obj.request_id) ||
+        (typeof obj.id === "string" && obj.id) ||
+        key;
+      const toolName =
+        (typeof obj.tool_name === "string" && obj.tool_name) ||
+        (typeof obj.name === "string" && obj.name) ||
+        "tool";
+      const risk = obj.risk === "high" ? "high" : "low";
+      const status: ToolApprovalStatus =
+        obj.status === "approved" || obj.status === "rejected" ? obj.status : "pending";
+      blocks.push({
+        kind: "approval",
+        key,
+        requestId,
+        toolName,
+        description:
+          (typeof obj.description === "string" && obj.description) ||
+          (typeof obj.summary === "string" ? obj.summary : undefined),
+        args: (obj.args ?? obj.arguments ?? obj.input) as Record<string, unknown> | string | undefined,
+        risk,
+        status,
+      });
+      continue;
+    }
+
+    if (ev.kind === "tool_call") {
+      const callId =
+        (typeof obj.call_id === "string" && obj.call_id) ||
+        (typeof obj.tool_call_id === "string" && obj.tool_call_id) ||
+        (typeof obj.id === "string" && obj.id) ||
+        "";
+      const name =
+        (typeof obj.name === "string" && obj.name) ||
+        (typeof obj.tool_name === "string" && obj.tool_name) ||
+        (typeof obj.tool === "string" && obj.tool) ||
+        "tool";
+      const rawStatus = obj.status;
+      const status: "running" | "success" | "error" =
+        rawStatus === "success" || rawStatus === "error" ? rawStatus : "running";
+      const idx = blocks.length;
+      if (callId) {
+        toolIndexByCallId.set(callId, idx);
+      }
+      blocks.push({
+        kind: "tool",
+        key,
+        name,
+        status,
+        args: (obj.args ?? obj.arguments ?? obj.input) as Record<string, unknown> | string | undefined,
+        output: obj.output ?? obj.result,
+        error: typeof obj.error === "string" ? obj.error : undefined,
+      });
+      continue;
+    }
+
+    if (ev.kind === "tool_result") {
+      const callId =
+        (typeof obj.call_id === "string" && obj.call_id) ||
+        (typeof obj.tool_call_id === "string" && obj.tool_call_id) ||
+        (typeof obj.id === "string" && obj.id) ||
+        "";
+      const errText = typeof obj.error === "string" ? obj.error : undefined;
+      const isError = Boolean(errText) || obj.is_error === true || obj.status === "error";
+      const output = obj.output ?? obj.result ?? (errText ? undefined : extractText(ev.payload));
+
+      if (callId && toolIndexByCallId.has(callId)) {
+        const target = blocks[toolIndexByCallId.get(callId)!];
+        if (target && target.kind === "tool") {
+          target.status = isError ? "error" : "success";
+          target.output = output;
+          if (errText) target.error = errText;
+          continue;
+        }
+      }
+
+      blocks.push({
+        kind: "tool",
+        key,
+        name:
+          (typeof obj.name === "string" && obj.name) ||
+          (typeof obj.tool_name === "string" && obj.tool_name) ||
+          "tool_result",
+        status: isError ? "error" : "success",
+        output,
+        error: errText,
+      });
+      continue;
+    }
+
+    if (ev.kind === "diff" && (Array.isArray(obj.files) || Array.isArray(obj.lines))) {
+      blocks.push({
+        kind: "diff",
+        key,
+        filename: typeof obj.filename === "string" ? obj.filename : undefined,
+        lines: Array.isArray(obj.lines) ? (obj.lines as DiffLine[]) : undefined,
+        files: Array.isArray(obj.files) ? (obj.files as DiffFile[]) : undefined,
+      });
+      continue;
+    }
+
+    if (ev.kind === "error" || ev.kind === "status") {
+      blocks.push({
+        kind: "status",
+        key,
+        text: extractText(ev.payload) || ev.kind,
+        isError: ev.kind === "error",
+      });
+      continue;
+    }
+
+    blocks.push({
+      kind: "status",
+      key,
+      text: `${ev.kind}: ${extractText(ev.payload)}`,
+      isError: false,
+    });
+  }
+
+  return blocks;
+}
+
+function mapSessionStatus(status: SessionSummary["status"]): {
+  indicator: StatusType;
+  label: string;
+} {
+  switch (status) {
+    case "running":
+      return { indicator: "busy", label: "运行中" };
+    case "waiting_approval":
+      return { indicator: "connecting", label: "待审批" };
+    case "error":
+      return { indicator: "error", label: "异常" };
+    case "archived":
+      return { indicator: "offline", label: "已归档" };
+    case "idle":
+    default:
+      return { indicator: "online", label: "就绪" };
+  }
+}
+
+export const SessionPane: React.FC<SessionPaneProps> = ({
+  session,
+  node,
+  allSessions,
+  paneLabel,
+  isFocused = false,
+  showFocusRing = false,
+  diffDrawerOpen = false,
+  onFocus,
+  onSelectPaneSession,
+  onToggleDiffDrawer,
+  onOpenMobileList,
+  onNewSession,
+}) => {
+  const queryClient = useQueryClient();
+  const sessionId = session?.id ?? null;
+
+  const [promptText, setPromptText] = useState("");
+  const [composerError, setComposerError] = useState<string | null>(null);
+  const [approvalOverrides, setApprovalOverrides] = useState<Record<string, ToolApprovalStatus>>({});
+  const [olderEvents, setOlderEvents] = useState<TranscriptEvent[]>([]);
+  const [olderHasMore, setOlderHasMore] = useState<boolean | null>(null);
+  const [noMoreColdHistory, setNoMoreColdHistory] = useState(false);
+  const [coldSourceNote, setColdSourceNote] = useState<string | undefined>(undefined);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+
+  useEffect(() => {
+    setOlderEvents([]);
+    setOlderHasMore(null);
+    setNoMoreColdHistory(false);
+    setColdSourceNote(undefined);
+    setComposerError(null);
+    setApprovalOverrides({});
+  }, [sessionId]);
+
+  const eventsQuery = useQuery({
+    queryKey: ["session-events", sessionId],
+    queryFn: () => api.getSessionEvents(sessionId!, { limit: 100 }),
+    enabled: Boolean(sessionId),
+  });
+
+  const mergedEvents = useMemo(
+    () => mergeEvents(olderEvents, eventsQuery.data?.events ?? []),
+    [olderEvents, eventsQuery.data?.events]
+  );
+
+  const displayBlocks = useMemo(() => buildDisplayBlocks(mergedEvents), [mergedEvents]);
+
+  const hasMoreHistory =
+    olderHasMore !== null ? olderHasMore : (eventsQuery.data?.has_more ?? false);
+  const canLoadOlder =
+    mergedEvents.length > 0 && (hasMoreHistory || !noMoreColdHistory);
+  const activeColdSource = coldSourceNote || eventsQuery.data?.cold_source;
+
+  const handleLoadOlder = async () => {
+    if (!sessionId || loadingOlder || mergedEvents.length === 0) return;
+    const earliestSeq = mergedEvents[0].seq;
+    setLoadingOlder(true);
+    try {
+      const res = await api.getSessionEvents(sessionId, {
+        limit: 100,
+        before_seq: earliestSeq,
+      });
+      const existingIds = new Set(mergedEvents.map((e) => e.event_id || `seq:${e.seq}`));
+      const newlyFetched = res.events.filter(
+        (e) => !existingIds.has(e.event_id || `seq:${e.seq}`)
+      );
+      setOlderEvents((prev) => mergeEvents(res.events, prev));
+      setOlderHasMore(res.has_more);
+      if (!res.has_more && newlyFetched.length === 0) {
+        setNoMoreColdHistory(true);
+      }
+      if (res.cold_source) setColdSourceNote(res.cold_source);
+    } catch (err) {
+      setComposerError(err instanceof Error ? err.message : "加载更早历史失败");
+    } finally {
+      setLoadingOlder(false);
+    }
+  };
+
+  const sendMutation = useMutation({
+    mutationFn: ({ id, text }: { id: string; text: string }) =>
+      api.sendSessionMessage(id, text, createClientToken()),
+    onSuccess: () => {
+      setPromptText("");
+      setComposerError(null);
+      if (sessionId) {
+        void queryClient.invalidateQueries({ queryKey: ["session-events", sessionId] });
+        void queryClient.invalidateQueries({ queryKey: ["session-queue", sessionId] });
+      }
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+    },
+    onError: (err) => {
+      setComposerError(err instanceof Error ? err.message : "发送消息失败");
+    },
+  });
+
+  const stopMutation = useMutation({
+    mutationFn: (id: string) => api.stopSession(id),
+    onSuccess: () => {
+      if (sessionId) {
+        void queryClient.invalidateQueries({ queryKey: ["session-events", sessionId] });
+      }
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+    },
+    onError: (err) => {
+      setComposerError(err instanceof Error ? err.message : "停止会话失败");
+    },
+  });
+
+  const approveMutation = useMutation({
+    mutationFn: ({
+      id,
+      requestId,
+      approved,
+      reason,
+    }: {
+      id: string;
+      requestId: string;
+      approved: boolean;
+      reason?: string;
+    }) => api.approveSession(id, requestId, approved, reason),
+    onSuccess: () => {
+      setComposerError(null);
+      if (sessionId) {
+        void queryClient.invalidateQueries({ queryKey: ["session-events", sessionId] });
+      }
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+    },
+    onError: (err) => {
+      setComposerError(err instanceof Error ? err.message : "提交审批结果失败");
+    },
+  });
+
+  const handleApprovalDecision = (
+    blockKey: string,
+    requestId: string,
+    decision: "approved" | "rejected"
+  ) => {
+    if (!sessionId) return;
+    setApprovalOverrides((prev) => ({ ...prev, [blockKey]: decision }));
+    approveMutation.mutate({
+      id: sessionId,
+      requestId,
+      approved: decision === "approved",
+    });
+  };
+
+  const hasPendingApprovalBlock = displayBlocks.some(
+    (b) => b.kind === "approval" && (approvalOverrides[b.key] ?? b.status) === "pending"
+  );
+
+  if (!session) {
+    return (
+      <div
+        onClick={onFocus}
+        className={`flex flex-1 flex-col items-center justify-center p-6 min-w-0 h-full bg-white dark:bg-zinc-900 ${
+          showFocusRing && isFocused ? "ring-2 ring-inset ring-indigo-500/40" : ""
+        }`}
+      >
+        {onOpenMobileList && (
+          <div className="lg:hidden mb-4">
+            <button
+              type="button"
+              onClick={onOpenMobileList}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 px-3 py-1.5 text-xs font-medium"
+            >
+              <UiIcon name="layers" size={14} />
+              <span>打开会话列表</span>
+            </button>
+          </div>
+        )}
+        <EmptyState
+          icon="terminal"
+          title={paneLabel ? `${paneLabel} · 未选择会话` : "尚未选择工作台会话"}
+          description="在左侧选择一个现有会话，或点击下方按钮在任意在线节点上启动新的 Agent 对话。"
+          actionLabel="新建对话"
+          onAction={onNewSession}
+        />
+      </div>
+    );
+  }
+
+  const sessionStatusInfo = mapSessionStatus(session.status);
+  const isNativeTerminal = session.source === "native_agent" && Boolean(session.native_id);
+
+  return (
+    <div
+      onClick={onFocus}
+      className={`flex flex-1 flex-col min-w-0 h-full bg-white dark:bg-zinc-900 ${
+        showFocusRing && isFocused ? "ring-2 ring-inset ring-indigo-500/35" : ""
+      }`}
+    >
+      {/* Active Session Header */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 px-4 py-2.5 shrink-0 bg-white/95 dark:bg-zinc-900/95">
+        <div className="flex items-center gap-2.5 min-w-0">
+          {onOpenMobileList && (
+            <button
+              type="button"
+              onClick={onOpenMobileList}
+              className="lg:hidden rounded-lg border border-zinc-200 dark:border-zinc-700 p-1.5 text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+              title="会话列表"
+            >
+              <UiIcon name="layers" size={15} />
+            </button>
+          )}
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              {paneLabel && (
+                <span className="rounded bg-zinc-100 dark:bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-zinc-500">
+                  {paneLabel}
+                </span>
+              )}
+              <h1 className="text-sm font-bold text-zinc-900 dark:text-zinc-100 truncate max-w-md">
+                {session.title || formatEngine(session.engine)}
+              </h1>
+              <StatusIndicator
+                status={sessionStatusInfo.indicator}
+                label={sessionStatusInfo.label}
+              />
+              {isNativeTerminal && (
+                <Tag label="本地终端 · 可接管" tone="amber" size="sm" icon="terminal" />
+              )}
+            </div>
+            <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
+              <span className="rounded bg-zinc-100 dark:bg-zinc-800 px-1.5 py-0.5 font-mono text-zinc-700 dark:text-zinc-300">
+                {formatEngine(session.engine)}
+              </span>
+              {session.engine === "agy" && session.account_slot ? (
+                <span className="rounded bg-indigo-50 dark:bg-indigo-950/50 px-1.5 py-0.5 font-mono text-[10px] text-indigo-600 dark:text-indigo-300">
+                  Slot #{session.account_slot}
+                </span>
+              ) : null}
+              {node && (
+                <span className="inline-flex items-center gap-1">
+                  <UiIcon name="cpu" size={11} />
+                  {node.name}
+                </span>
+              )}
+              {(session.work_dir || session.project) && (
+                <span className="font-mono truncate max-w-[220px]" title={session.work_dir || session.project}>
+                  {session.work_dir || session.project}
+                </span>
+              )}
+              <span className="inline-flex items-center gap-1">
+                <UiIcon name="git-branch" size={11} />
+                {session.use_worktree ? "git worktree" : "原目录"}
+              </span>
+              {activeColdSource && (
+                <span className="rounded bg-amber-50 dark:bg-amber-950/40 px-1.5 py-0.5 text-amber-700 dark:text-amber-300">
+                  冷源: {activeColdSource}
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          {allSessions && allSessions.length > 1 && onSelectPaneSession && (
+            <select
+              value={session.id}
+              onChange={(e) => onSelectPaneSession(e.target.value)}
+              aria-label="切换窗格会话"
+              className="hidden sm:block max-w-[160px] rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2 py-1 text-[11px] text-zinc-700 dark:text-zinc-200 focus:border-indigo-500 focus:outline-none"
+            >
+              {allSessions.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.title || formatEngine(s.engine)}
+                </option>
+              ))}
+            </select>
+          )}
+
+          {onToggleDiffDrawer && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleDiffDrawer();
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                diffDrawerOpen
+                  ? "border-indigo-500 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300"
+                  : "border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+              }`}
+            >
+              <UiIcon name="git-branch" size={13} />
+              <span>Diff & 评审</span>
+            </button>
+          )}
+
+          {session.status === "running" && session.capabilities?.stop && (
+            <button
+              type="button"
+              disabled={stopMutation.isPending}
+              onClick={() => stopMutation.mutate(session.id)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/40 px-3 py-1.5 text-xs font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-950/70 transition-colors disabled:opacity-50"
+            >
+              <UiIcon name="square" size={12} />
+              <span>停止任务</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Native Local Terminal Takeover Banner */}
+      {isNativeTerminal && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200/70 dark:border-amber-800/50 bg-amber-50/70 dark:bg-amber-950/25 px-4 py-2 text-xs text-amber-800 dark:text-amber-300 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <UiIcon name="terminal" size={14} className="shrink-0 text-amber-600 dark:text-amber-400" />
+            <span className="truncate">
+              正在接管本地终端会话 — 在此发送消息将直接续写该原生终端会话（Native ID:{" "}
+              <code className="font-mono text-[11px]">{session.native_id}</code>
+              {session.work_dir ? ` · ${session.work_dir}` : ""}）
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* Transcript Stream */}
+      <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-6">
+        <div className="mx-auto max-w-4xl space-y-4">
+          {canLoadOlder && (
+            <div className="flex justify-center pb-2">
+              <button
+                type="button"
+                disabled={loadingOlder}
+                onClick={() => void handleLoadOlder()}
+                className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800/80 px-4 py-1.5 text-xs font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors disabled:opacity-50"
+              >
+                {loadingOlder ? (
+                  <UiIcon name="loader" size={13} className="animate-spin" />
+                ) : (
+                  <UiIcon name="chevron-up" size={13} />
+                )}
+                <span>{loadingOlder ? "加载中..." : "加载更早历史"}</span>
+              </button>
+            </div>
+          )}
+
+          {eventsQuery.isLoading ? (
+            <div className="flex items-center justify-center gap-2 py-12 text-xs text-zinc-400">
+              <UiIcon name="loader" size={16} className="animate-spin" />
+              <span>正在加载对话事件流...</span>
+            </div>
+          ) : displayBlocks.length === 0 ? (
+            <EmptyState
+              icon="sparkles"
+              title="对话已就绪"
+              description="在下方输入指令，消息将通过签名命令通道派发至目标节点。"
+            />
+          ) : (
+            displayBlocks.map((block, idx) => {
+              const isLast = idx === displayBlocks.length - 1;
+              const isRunning = session.status === "running";
+
+              if (block.kind === "user") {
+                return (
+                  <div key={block.key} className="flex justify-end">
+                    <div className="max-w-[82%] rounded-2xl rounded-tr-sm bg-indigo-600 px-4 py-2.5 text-sm text-white shadow-sm whitespace-pre-wrap break-words">
+                      {block.text}
+                    </div>
+                  </div>
+                );
+              }
+
+              if (block.kind === "assistant") {
+                return (
+                  <div
+                    key={block.key}
+                    className="rounded-2xl border border-zinc-100 dark:border-zinc-800/80 bg-zinc-50/50 dark:bg-zinc-950/30 px-4 py-3"
+                  >
+                    <StreamMarkdown
+                      content={block.text}
+                      isStreaming={isLast && isRunning && block.isDeltaStream}
+                    />
+                  </div>
+                );
+              }
+
+              if (block.kind === "thinking") {
+                return (
+                  <ThinkingBlock
+                    key={block.key}
+                    content={block.text}
+                    isThinking={isLast && isRunning}
+                    durationSeconds={block.durationSeconds}
+                  />
+                );
+              }
+
+              if (block.kind === "tool") {
+                return (
+                  <ToolCallBadge
+                    key={block.key}
+                    name={block.name}
+                    status={block.status}
+                    args={block.args}
+                    output={block.output}
+                    error={block.error}
+                  />
+                );
+              }
+
+              if (block.kind === "approval") {
+                const effectiveStatus = approvalOverrides[block.key] ?? block.status;
+                return (
+                  <ToolApprovalCard
+                    key={block.key}
+                    toolName={block.toolName}
+                    description={block.description}
+                    args={block.args}
+                    risk={block.risk}
+                    status={effectiveStatus}
+                    onApprove={() =>
+                      handleApprovalDecision(block.key, block.requestId, "approved")
+                    }
+                    onReject={() =>
+                      handleApprovalDecision(block.key, block.requestId, "rejected")
+                    }
+                  />
+                );
+              }
+
+              if (block.kind === "diff") {
+                return (
+                  <DiffViewer
+                    key={block.key}
+                    filename={block.filename}
+                    lines={block.lines}
+                    files={block.files}
+                  />
+                );
+              }
+
+              return (
+                <div
+                  key={block.key}
+                  className={`flex items-start gap-2 rounded-xl border px-3.5 py-2 text-xs ${
+                    block.isError
+                      ? "border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300"
+                      : "border-zinc-200/80 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 text-zinc-500 dark:text-zinc-400"
+                  }`}
+                >
+                  <UiIcon
+                    name={block.isError ? "alert-triangle" : "info"}
+                    size={14}
+                    className="shrink-0 mt-0.5"
+                  />
+                  <span className="whitespace-pre-wrap break-words">{block.text}</span>
+                </div>
+              );
+            })
+          )}
+
+          {session.status === "waiting_approval" && !hasPendingApprovalBlock && (
+            <ToolApprovalCard
+              toolName="待人工审批的操作"
+              description="当前会话处于 waiting_approval 状态，请确认是否批准继续执行。"
+              risk="high"
+              status={approvalOverrides["__session_pending__"] ?? "pending"}
+              onApprove={() =>
+                handleApprovalDecision("__session_pending__", "latest", "approved")
+              }
+              onReject={() =>
+                handleApprovalDecision("__session_pending__", "latest", "rejected")
+              }
+            />
+          )}
+
+          <AutoScrollAnchor isStreaming={session.status === "running"} />
+        </div>
+      </div>
+
+      {/* Composer & Prompt Queue Bar */}
+      <div className="border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-4 py-3 shrink-0">
+        {composerError && (
+          <div className="mx-auto mb-2 max-w-4xl flex items-center gap-1.5 text-xs text-rose-600 dark:text-rose-400">
+            <UiIcon name="alert-triangle" size={13} />
+            <span>{composerError}</span>
+          </div>
+        )}
+
+        <PromptQueueBar
+          sessionId={session.id}
+          sessionStatus={session.status}
+          readOnly={session.capabilities?.read_only}
+        />
+
+        <ChatPromptInput
+          value={promptText}
+          onChange={setPromptText}
+          onSubmit={() => {
+            const trimmed = promptText.trim();
+            if (!trimmed || !sessionId) return;
+            sendMutation.mutate({ id: sessionId, text: trimmed });
+          }}
+          onStop={() => {
+            if (sessionId) stopMutation.mutate(sessionId);
+          }}
+          isGenerating={session.status === "running"}
+          disabled={session.capabilities?.read_only || sendMutation.isPending}
+          allowAttachments={false}
+          placeholder={
+            session.capabilities?.read_only
+              ? "当前会话为只读模式"
+              : session.status === "running"
+                ? "任务运行中，输入指令将自动加入 Prompt Queue..."
+                : "输入指令发送给 Agent... (Enter 发送，Shift+Enter 换行)"
+          }
+        />
+      </div>
+    </div>
+  );
+};
+
+export default SessionPane;

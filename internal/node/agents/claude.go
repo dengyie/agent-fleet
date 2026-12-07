@@ -1,0 +1,465 @@
+package agents
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/dengyie/agent-fleet/internal/node/config"
+	"github.com/dengyie/agent-fleet/internal/protocol"
+)
+
+// ClaudeAdapter executes and inspects local Claude Code CLI sessions.
+type ClaudeAdapter struct{}
+
+// NewClaudeAdapter constructs a ClaudeAdapter.
+func NewClaudeAdapter() *ClaudeAdapter {
+	return &ClaudeAdapter{}
+}
+
+func (a *ClaudeAdapter) Engine() protocol.Engine {
+	return protocol.EngineClaudeCode
+}
+
+func (a *ClaudeAdapter) Available() bool {
+	return commandAvailable(resolveBinary("AGF_CLAUDE_BIN", "claude"))
+}
+
+func (a *ClaudeAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit EventEmitter) (RunResult, error) {
+	bin := resolveBinary("AGF_CLAUDE_BIN", "claude")
+	args := []string{"-p", "--verbose", "--output-format", "stream-json"}
+	if strings.TrimSpace(opts.NativeID) != "" {
+		args = append(args, "--resume", opts.NativeID)
+	}
+	if strings.TrimSpace(opts.Model) != "" {
+		args = append(args, "--model", opts.Model)
+	}
+	args = append(args, opts.Prompt)
+
+	res := RunResult{
+		NativeID: opts.NativeID,
+		WorkDir:  opts.WorkDir,
+		Model:    opts.Model,
+	}
+
+	var seq int64
+	nextSeq := func() int64 {
+		seq++
+		return seq
+	}
+
+	_, err := streamCLI(ctx, bin, args, opts.WorkDir, nil, func(line []byte) {
+		var obj map[string]any
+		if uerr := json.Unmarshal(line, &obj); uerr != nil {
+			return
+		}
+		if sid := extractString(obj, "session_id", "sessionId"); sid != "" {
+			res.NativeID = sid
+		}
+		if model := extractString(obj, "model"); model != "" {
+			res.Model = model
+		}
+
+		evType := extractString(obj, "type")
+		ts := parseTimestampAny(obj["timestamp"])
+		switch evType {
+		case "system":
+			if emit != nil {
+				emit(newTranscriptEvent(opts.SessionID, nextSeq(), "status", map[string]any{
+					"status":     "running",
+					"subtype":    extractString(obj, "subtype"),
+					"session_id": res.NativeID,
+					"model":      res.Model,
+				}, ts))
+			}
+
+		case "stream_event":
+			a.handleStreamEvent(opts.SessionID, obj, ts, nextSeq, emit)
+
+		case "assistant":
+			a.handleAssistantMessage(opts.SessionID, obj, ts, &res, nextSeq, emit)
+
+		case "user":
+			a.handleUserMessage(opts.SessionID, obj, ts, nextSeq, emit)
+
+		case "result":
+			if summary := extractString(obj, "result", "summary"); summary != "" {
+				res.Summary = summary
+			}
+			if cost := extractFloat64(obj, "total_cost_usd", "cost_usd"); cost > 0 {
+				res.CostUSD = cost
+			}
+			if usage, ok := obj["usage"].(map[string]any); ok {
+				if in := extractInt64(usage, "input_tokens", "tokens_in"); in > 0 {
+					res.TokensIn = in + extractInt64(usage, "cache_read_input_tokens") + extractInt64(usage, "cache_creation_input_tokens")
+				}
+				if out := extractInt64(usage, "output_tokens", "tokens_out"); out > 0 {
+					res.TokensOut = out
+				}
+			}
+			if emit != nil {
+				emit(newTranscriptEvent(opts.SessionID, nextSeq(), "status", map[string]any{
+					"status":   "completed",
+					"subtype":  extractString(obj, "subtype"),
+					"is_error": obj["is_error"],
+				}, ts))
+			}
+
+		case "assistant_delta", "assistant_message", "thinking", "tool_call", "tool_result", "status", "error":
+			if evType == "assistant_message" {
+				if txt := extractString(obj, "text"); txt != "" {
+					res.Summary = txt
+				}
+			}
+			if emit != nil {
+				emit(newTranscriptEvent(opts.SessionID, nextSeq(), evType, obj, ts))
+			}
+		}
+	})
+
+	if err != nil {
+		return res, err
+	}
+	return res, nil
+}
+
+func (a *ClaudeAdapter) handleStreamEvent(sessionID string, obj map[string]any, ts time.Time, nextSeq func() int64, emit EventEmitter) {
+	if emit == nil {
+		return
+	}
+	ev, ok := obj["event"].(map[string]any)
+	if !ok {
+		return
+	}
+	delta, ok := ev["delta"].(map[string]any)
+	if !ok {
+		return
+	}
+	switch extractString(delta, "type") {
+	case "text_delta":
+		if text := extractString(delta, "text"); text != "" {
+			emit(newTranscriptEvent(sessionID, nextSeq(), "assistant_delta", map[string]any{"text": text}, ts))
+		}
+	case "thinking_delta":
+		if text := extractString(delta, "thinking", "text"); text != "" {
+			emit(newTranscriptEvent(sessionID, nextSeq(), "thinking", map[string]any{"text": text}, ts))
+		}
+	}
+}
+
+func (a *ClaudeAdapter) handleAssistantMessage(sessionID string, obj map[string]any, ts time.Time, res *RunResult, nextSeq func() int64, emit EventEmitter) {
+	msg, ok := obj["message"].(map[string]any)
+	if !ok {
+		return
+	}
+	if model := extractString(msg, "model"); model != "" {
+		res.Model = model
+	}
+	if usage, ok := msg["usage"].(map[string]any); ok {
+		if in := extractInt64(usage, "input_tokens"); in > 0 {
+			res.TokensIn += in
+		}
+		if out := extractInt64(usage, "output_tokens"); out > 0 {
+			res.TokensOut += out
+		}
+	}
+
+	contents, ok := msg["content"].([]any)
+	if !ok {
+		if txt := extractString(msg, "content"); txt != "" {
+			res.Summary = txt
+			if emit != nil {
+				emit(newTranscriptEvent(sessionID, nextSeq(), "assistant_message", map[string]any{"text": txt}, ts))
+			}
+		}
+		return
+	}
+
+	for _, rawItem := range contents {
+		item, ok := rawItem.(map[string]any)
+		if !ok {
+			continue
+		}
+		switch extractString(item, "type") {
+		case "text":
+			if txt := extractString(item, "text"); txt != "" {
+				res.Summary = txt
+				if emit != nil {
+					emit(newTranscriptEvent(sessionID, nextSeq(), "assistant_message", map[string]any{"text": txt}, ts))
+				}
+			}
+		case "thinking":
+			if txt := extractString(item, "thinking", "text"); txt != "" && emit != nil {
+				emit(newTranscriptEvent(sessionID, nextSeq(), "thinking", map[string]any{"text": txt}, ts))
+			}
+		case "tool_use":
+			if emit != nil {
+				emit(newTranscriptEvent(sessionID, nextSeq(), "tool_call", map[string]any{
+					"call_id":   extractString(item, "id"),
+					"tool_name": extractString(item, "name"),
+					"arguments": item["input"],
+				}, ts))
+			}
+		}
+	}
+}
+
+func (a *ClaudeAdapter) handleUserMessage(sessionID string, obj map[string]any, ts time.Time, nextSeq func() int64, emit EventEmitter) {
+	if emit == nil {
+		return
+	}
+	msg, ok := obj["message"].(map[string]any)
+	if !ok {
+		return
+	}
+	contents, ok := msg["content"].([]any)
+	if !ok {
+		return
+	}
+	for _, rawItem := range contents {
+		item, ok := rawItem.(map[string]any)
+		if !ok {
+			continue
+		}
+		if extractString(item, "type") == "tool_result" {
+			emit(newTranscriptEvent(sessionID, nextSeq(), "tool_result", map[string]any{
+				"call_id":  extractString(item, "tool_use_id"),
+				"result":   item["content"],
+				"is_error": item["is_error"],
+			}, ts))
+		}
+	}
+}
+
+func (a *ClaudeAdapter) DiscoverSessions(ctx context.Context, projects []config.ProjectConfig) ([]protocol.SessionSyncEntry, error) {
+	projectsRoot := filepath.Join(resolveHomeDir("AGF_CLAUDE_HOME", ".claude"), "projects")
+	if _, err := os.Stat(projectsRoot); err != nil {
+		return nil, nil
+	}
+
+	var entries []protocol.SessionSyncEntry
+	seen := make(map[string]struct{})
+
+	_ = filepath.WalkDir(projectsRoot, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || ctx.Err() != nil {
+			return nil
+		}
+		if d.IsDir() || filepath.Ext(d.Name()) != ".jsonl" {
+			return nil
+		}
+		entry, ok := parseClaudeSessionFile(path, projects)
+		if !ok {
+			return nil
+		}
+		if _, dup := seen[entry.NativeID]; dup {
+			return nil
+		}
+		seen[entry.NativeID] = struct{}{}
+		entries = append(entries, entry)
+		return nil
+	})
+
+	return entries, nil
+}
+
+func (a *ClaudeAdapter) ReadHistory(ctx context.Context, req protocol.ReadHistoryRequest, projectDir string) (protocol.ReadHistoryResponse, error) {
+	if strings.TrimSpace(req.NativeID) == "" {
+		return protocol.ReadHistoryResponse{SessionID: req.SessionID, Events: []protocol.TranscriptEvent{}}, nil
+	}
+	projectsRoot := filepath.Join(resolveHomeDir("AGF_CLAUDE_HOME", ".claude"), "projects")
+	path := findJSONLByNativeID(ctx, projectsRoot, req.NativeID, "sessionId", "session_id")
+	if path == "" {
+		return protocol.ReadHistoryResponse{}, fmt.Errorf("claude session %q not found", req.NativeID)
+	}
+
+	sessionID := req.SessionID
+	if sessionID == "" {
+		sessionID = req.NativeID
+	}
+	_, _, _, events := parseClaudeEvents(path, sessionID)
+	return paginateEvents(sessionID, events, req.BeforeSeq, req.Limit), nil
+}
+
+func parseClaudeSessionFile(path string, projects []config.ProjectConfig) (protocol.SessionSyncEntry, bool) {
+	stem := strings.TrimSuffix(filepath.Base(path), ".jsonl")
+	nativeID, workDir, title, events := parseClaudeEvents(path, stem)
+	if nativeID == "" {
+		nativeID = stem
+	}
+	if nativeID == "" || len(events) == 0 && title == "" {
+		return protocol.SessionSyncEntry{}, false
+	}
+
+	var updatedAt time.Time
+	if len(events) > 0 {
+		updatedAt = events[len(events)-1].EmittedAt
+	}
+	if updatedAt.IsZero() {
+		if info, err := os.Stat(path); err == nil {
+			updatedAt = info.ModTime().UTC()
+		}
+	}
+	if title == "" {
+		title = "Claude session " + nativeID
+	}
+
+	return protocol.SessionSyncEntry{
+		NativeID: nativeID,
+		Engine:   protocol.EngineClaudeCode,
+		Project:  matchProjectForWorkDir(workDir, projects),
+		Title:    truncateTitle(protocol.RedactText(title), 120),
+		Status:   protocol.StatusIdle,
+		WorkDir:  workDir,
+		Capabilities: protocol.SessionCapabilities{
+			Send:       true,
+			Stop:       true,
+			DiffReview: true,
+		},
+		UpdatedAt:    updatedAt,
+		RecentEvents: tailEvents(events, 10),
+	}, true
+}
+
+func parseClaudeEvents(path, sessionID string) (nativeID, workDir, title string, events []protocol.TranscriptEvent) {
+	var seq int64
+	_ = readJSONLLines(path, func(_ int, obj map[string]any) {
+		if nativeID == "" {
+			nativeID = extractString(obj, "sessionId", "session_id")
+		}
+		if workDir == "" {
+			workDir = extractString(obj, "cwd", "work_dir")
+		}
+		if title == "" {
+			if s := extractString(obj, "summary"); s != "" {
+				title = s
+			}
+		}
+		ts := parseTimestampAny(obj["timestamp"])
+		typ := extractString(obj, "type")
+
+		switch typ {
+		case "user":
+			msg, _ := obj["message"].(map[string]any)
+			if msg == nil {
+				return
+			}
+			if txt := extractString(msg, "content"); txt != "" {
+				if title == "" {
+					title = txt
+				}
+				seq++
+				events = append(events, newHistoricalEvent(sessionID, seq, "user_message", map[string]any{"text": txt}, ts))
+				return
+			}
+			if contents, ok := msg["content"].([]any); ok {
+				for _, raw := range contents {
+					item, _ := raw.(map[string]any)
+					if item == nil {
+						continue
+					}
+					switch extractString(item, "type") {
+					case "text":
+						if txt := extractString(item, "text"); txt != "" {
+							if title == "" {
+								title = txt
+							}
+							seq++
+							events = append(events, newHistoricalEvent(sessionID, seq, "user_message", map[string]any{"text": txt}, ts))
+						}
+					case "tool_result":
+						seq++
+						events = append(events, newHistoricalEvent(sessionID, seq, "tool_result", map[string]any{
+							"call_id":  extractString(item, "tool_use_id"),
+							"result":   item["content"],
+							"is_error": item["is_error"],
+						}, ts))
+					}
+				}
+			}
+
+		case "assistant":
+			msg, _ := obj["message"].(map[string]any)
+			if msg == nil {
+				return
+			}
+			if txt := extractString(msg, "content"); txt != "" {
+				seq++
+				events = append(events, newHistoricalEvent(sessionID, seq, "assistant_message", map[string]any{"text": txt}, ts))
+				return
+			}
+			if contents, ok := msg["content"].([]any); ok {
+				for _, raw := range contents {
+					item, _ := raw.(map[string]any)
+					if item == nil {
+						continue
+					}
+					switch extractString(item, "type") {
+					case "text":
+						if txt := extractString(item, "text"); txt != "" {
+							seq++
+							events = append(events, newHistoricalEvent(sessionID, seq, "assistant_message", map[string]any{"text": txt}, ts))
+						}
+					case "thinking":
+						if txt := extractString(item, "thinking", "text"); txt != "" {
+							seq++
+							events = append(events, newHistoricalEvent(sessionID, seq, "thinking", map[string]any{"text": txt}, ts))
+						}
+					case "tool_use":
+						seq++
+						events = append(events, newHistoricalEvent(sessionID, seq, "tool_call", map[string]any{
+							"call_id":   extractString(item, "id"),
+							"tool_name": extractString(item, "name"),
+							"arguments": item["input"],
+						}, ts))
+					}
+				}
+			}
+		}
+	})
+	return nativeID, workDir, title, events
+}
+
+func findJSONLByNativeID(ctx context.Context, root, nativeID string, idKeys ...string) string {
+	if _, err := os.Stat(root); err != nil {
+		return ""
+	}
+	var match string
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || ctx.Err() != nil || match != "" {
+			return nil
+		}
+		if d.IsDir() || filepath.Ext(d.Name()) != ".jsonl" {
+			return nil
+		}
+		stem := strings.TrimSuffix(d.Name(), ".jsonl")
+		if stem == nativeID || strings.Contains(stem, nativeID) {
+			match = path
+			return fs.SkipAll
+		}
+		var found bool
+		_ = readJSONLLines(path, func(lineNum int, obj map[string]any) {
+			if found || lineNum > 10 {
+				return
+			}
+			if extractString(obj, idKeys...) == nativeID {
+				found = true
+			}
+			if payload, ok := obj["payload"].(map[string]any); ok {
+				if extractString(payload, idKeys...) == nativeID {
+					found = true
+				}
+			}
+		})
+		if found {
+			match = path
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return match
+}

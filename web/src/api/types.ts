@@ -40,6 +40,14 @@ export interface CliApproveResponse {
   state: string;
 }
 
+export interface AGYSlotSummary {
+  slot: number;
+  home_dir?: string;
+  logged_in: boolean;
+  account_hint?: string;
+  last_checked_at: string;
+}
+
 export interface NodeTelemetry {
   os: string;
   arch: string;
@@ -51,6 +59,7 @@ export interface NodeTelemetry {
   disk_used_bytes: number;
   engines: Record<string, boolean>;
   projects: string[];
+  agy_slots?: AGYSlotSummary[];
   agent_version: string;
   uptime_seconds?: number;
   collected_at?: string;
@@ -87,6 +96,7 @@ export interface SessionSummary {
   engine: Engine;
   project?: string;
   native_id?: string;
+  work_dir?: string;
   account_slot?: number;
   title: string;
   status: SessionStatus;
@@ -110,10 +120,64 @@ export interface SessionEventsResponse {
   cold_source?: string;
 }
 
+export interface PromptQueueItem {
+  id: string;
+  session_id: string;
+  position: number;
+  prompt: string;
+  status: string;
+  created_by?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DiffFileStat {
+  path: string;
+  additions: number;
+  deletions: number;
+  status?: string;
+}
+
+export interface TurnResult {
+  id: string;
+  session_id: string;
+  command_id?: string;
+  turn_index: number;
+  status: string;
+  summary: string;
+  diff_stat_json?: DiffFileStat[] | unknown;
+  diff_stat?: DiffFileStat[] | unknown;
+  diff_patch?: string;
+  tokens_in: number;
+  tokens_out: number;
+  cost_usd: number;
+  created_at: string;
+}
+
+export interface ReviewComment {
+  id: string;
+  session_id: string;
+  turn_id?: string;
+  file_path: string;
+  line_start: number;
+  line_end: number;
+  body: string;
+  status: string;
+  sent_queue_id?: string;
+  created_by?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SearchSessionsResponse {
+  events: TranscriptEvent[];
+  sessions?: SessionSummary[];
+}
+
 export interface SendMessageResponse {
   status: string;
   command_id?: string;
-  queued_item?: unknown;
+  queued_item?: PromptQueueItem;
 }
 
 export interface SystemInfoResponse {

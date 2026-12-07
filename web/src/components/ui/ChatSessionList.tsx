@@ -7,6 +7,8 @@ export interface ChatSessionItem {
   timeLabel?: string;
   /** Optional group label (e.g. "Today", "Previous 7 days"); sessions without one go to "Recent". */
   group?: string;
+  /** Optional status/source badge rendered under the title. */
+  badge?: React.ReactNode;
 }
 
 export interface ChatSessionUser {
@@ -118,6 +120,7 @@ export const ChatSessionList: React.FC<ChatSessionListProps> = ({
                             <span className="flex-1 min-w-0">
                               <span className="block truncate font-medium">{s.title}</span>
                               {s.timeLabel && <span className="block text-[11px] text-zinc-400">{s.timeLabel}</span>}
+                              {s.badge && <span className="mt-1 flex flex-wrap items-center gap-1">{s.badge}</span>}
                             </span>
                             {onDelete && (
                               <button

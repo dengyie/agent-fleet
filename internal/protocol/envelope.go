@@ -15,10 +15,13 @@ const (
 	FrameCommandAck    FrameType = "command_ack"
 	FrameCommandResult FrameType = "command_result"
 	FrameStreamEvent   FrameType = "stream_event"
-	FrameRPCRequest    FrameType = "rpc_request"
-	FrameRPCResponse   FrameType = "rpc_response"
-	FramePing          FrameType = "ping"
-	FramePong          FrameType = "pong"
+	FrameRPCRequest      FrameType = "rpc_request"
+	FrameRPCResponse     FrameType = "rpc_response"
+	FramePing            FrameType = "ping"
+	FramePong            FrameType = "pong"
+	FrameSessionSync     FrameType = "session_sync"
+	FrameTurnResult      FrameType = "turn_result"
+	FrameApprovalRequest FrameType = "approval_request"
 )
 
 type Frame struct {

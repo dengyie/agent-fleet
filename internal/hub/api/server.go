@@ -63,6 +63,7 @@ type Server struct {
 
 	msgTokenMu sync.Mutex
 	msgTokens  map[string]sendMessageResponse
+	drainLocks sync.Map
 }
 
 // NewServer constructs a configured HTTP/WS API Server and registers all routes.
@@ -146,6 +147,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/v1/nodes", authWrap(s.handleListNodes))
 	s.mux.Handle("GET /api/v1/nodes/{id}", authWrap(s.handleGetNode))
 	s.mux.Handle("POST /api/v1/nodes/enroll-token", adminWrap(s.handleCreateEnrollToken))
+	s.mux.Handle("POST /api/v1/nodes/{id}/upgrade", adminWrap(s.handleUpgradeNode))
 	s.mux.Handle("DELETE /api/v1/nodes/{id}", adminWrap(s.handleDeleteNode))
 
 	// Operator session & search endpoints.
@@ -160,6 +162,21 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("PATCH /api/v1/sessions/{id}/queue/{itemId}", authWrap(s.handleUpdateQueueItem))
 	s.mux.Handle("DELETE /api/v1/sessions/{id}/queue/{itemId}", authWrap(s.handleDeleteQueueItem))
 	s.mux.Handle("POST /api/v1/sessions/{id}/stop", authWrap(s.handleStopSession))
+	s.mux.Handle("GET /api/v1/sessions/{id}/turns", authWrap(s.handleListTurns))
+	s.mux.Handle("GET /api/v1/sessions/{id}/comments", authWrap(s.handleListComments))
+	s.mux.Handle("POST /api/v1/sessions/{id}/comments", authWrap(s.handleCreateComment))
+	s.mux.Handle("PATCH /api/v1/sessions/{id}/comments/{commentId}", authWrap(s.handleUpdateComment))
+	s.mux.Handle("POST /api/v1/sessions/{id}/comments/send-to-queue", authWrap(s.handleSendCommentsToQueue))
+	s.mux.Handle("POST /api/v1/sessions/{id}/approve", authWrap(s.handleApproveSession))
+
+	// Provider account management (admin-only).
+	s.mux.Handle("GET /api/v1/provider-accounts", adminWrap(s.handleListProviderAccounts))
+	s.mux.Handle("POST /api/v1/provider-accounts", adminWrap(s.handleUpsertProviderAccount))
+	s.mux.Handle("DELETE /api/v1/provider-accounts/{id}", adminWrap(s.handleDeleteProviderAccount))
+
+	// Signed agf release distribution endpoints.
+	s.mux.HandleFunc("GET /api/v1/releases/agf/{target}/manifest.json", s.handleReleaseManifest)
+	s.mux.HandleFunc("GET /api/v1/releases/agf/{target}/binary", s.handleReleaseBinary)
 
 	// System info and realtime SSE stream.
 	s.mux.Handle("GET /api/v1/system/info", authWrap(s.handleSystemInfo))
