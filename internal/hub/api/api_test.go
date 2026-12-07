@@ -732,8 +732,32 @@ func TestNodeEnrollWSSignedCommandsColdHistoryAndSSE(t *testing.T) {
 		t.Fatal("timed out waiting for session.stop command")
 	}
 
-	// Give the command_result handler a moment to transition session status back to idle.
-	time.Sleep(50 * time.Millisecond)
+	// Poll until the async command_result handler transitions session status back to idle.
+	idleDeadline := time.After(3 * time.Second)
+	idleTicker := time.NewTicker(20 * time.Millisecond)
+	defer idleTicker.Stop()
+	var lastStatus protocol.SessionStatus
+	for {
+		resp, data = doJSONReq(t, env.client, http.MethodGet, env.srv.URL+"/api/v1/sessions/"+createSessOut.Session.ID, nil, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("get session status=%d body=%s", resp.StatusCode, data)
+		}
+		var sessOut struct {
+			Session store.SessionRecord `json:"session"`
+		}
+		if err := json.Unmarshal(data, &sessOut); err != nil {
+			t.Fatalf("unmarshal session: %v", err)
+		}
+		lastStatus = sessOut.Session.Status
+		if lastStatus == protocol.StatusIdle {
+			break
+		}
+		select {
+		case <-idleDeadline:
+			t.Fatalf("timed out waiting for session status to reach idle; last status=%q", lastStatus)
+		case <-idleTicker.C:
+		}
+	}
 
 	// Now session is idle -> POST /messages dispatches signed session.send and is idempotent on client_token.
 	resp, data = doJSONReq(t, env.client, http.MethodPost, env.srv.URL+"/api/v1/sessions/"+createSessOut.Session.ID+"/messages", map[string]string{
