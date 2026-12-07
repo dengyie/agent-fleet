@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -55,13 +56,16 @@ func (m *mockDispatcher) DispatchSessionMessage(_ context.Context, sessionID, te
 }
 
 type mockWorkflowCreator struct {
+	mu    sync.Mutex
 	calls int32
 	last  string
 }
 
 func (m *mockWorkflowCreator) CreateQuickJob(_ context.Context, title, nodeID, engine, project, prompt string) (string, error) {
 	atomic.AddInt32(&m.calls, 1)
+	m.mu.Lock()
 	m.last = fmt.Sprintf("%s|%s|%s|%s|%s", title, nodeID, engine, project, prompt)
+	m.mu.Unlock()
 	return "job-quick-1", nil
 }
 
@@ -576,8 +580,8 @@ func TestCronParserAndSchedulerOverlapGuard(t *testing.T) {
 		t.Fatalf("timed out waiting for first Tick to finish")
 	}
 
-	if sched.IsActive(schSlow.ID) {
-		t.Fatalf("expected slow schedule to be inactive after completion")
+	if sched.IsActive(schSlow.ID) || sched.IsActive(schWF.ID) {
+		t.Fatalf("expected schedules to be inactive after completion")
 	}
 	if got := atomic.LoadInt32(&wfMock.calls); got != 1 {
 		t.Fatalf("expected 1 workflow execution, got %d", got)

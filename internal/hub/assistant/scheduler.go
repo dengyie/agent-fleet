@@ -296,11 +296,26 @@ func (s *Scheduler) Tick(ctx context.Context, now time.Time) error {
 		return errors.New("scheduler store is not configured")
 	}
 	nowUTC := now.UTC()
+
+	// Hold s.mu across ListDueSchedules and active reservation so a concurrent Tick
+	// cannot read a stale due row before MarkScheduleRun commits and clears active.
+	s.mu.Lock()
 	due, err := s.store.ListDueSchedules(ctx, nowUTC)
 	if err != nil {
+		s.mu.Unlock()
 		return fmt.Errorf("list due schedules: %w", err)
 	}
-	if len(due) == 0 {
+	toRun := make([]store.ScheduleRecord, 0, len(due))
+	for _, sch := range due {
+		if s.active[sch.ID] {
+			continue
+		}
+		s.active[sch.ID] = true
+		toRun = append(toRun, sch)
+	}
+	s.mu.Unlock()
+
+	if len(toRun) == 0 {
 		return nil
 	}
 
@@ -310,15 +325,7 @@ func (s *Scheduler) Tick(ctx context.Context, now time.Time) error {
 		errs []error
 	)
 
-	for _, sch := range due {
-		s.mu.Lock()
-		if s.active[sch.ID] {
-			s.mu.Unlock()
-			continue
-		}
-		s.active[sch.ID] = true
-		s.mu.Unlock()
-
+	for _, sch := range toRun {
 		wg.Add(1)
 		go func(rec store.ScheduleRecord) {
 			defer func() {
