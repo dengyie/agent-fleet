@@ -20,10 +20,13 @@ import (
 )
 
 const (
-	agyMinSlot       = 1
-	agyMaxSlot       = 10
-	agyMaxBlobBytes  = 2 << 20
-	agyMaxProtoField = 65536
+	agyMinSlot                 = 1
+	agyMaxSlot                 = 10
+	agyMaxBlobBytes            = 2 << 20
+	agyMaxSummaryPayloadBytes  = 256 << 10
+	agyMaxSummaryMetadataBytes = 64 << 10
+	agyMaxSummarySteps         = 12
+	agyMaxProtoField           = 65536
 )
 
 var agyUUIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$`)
@@ -50,6 +53,7 @@ var agySkipDirs = map[string]bool{
 	"presence":     true,
 	"updater":      true,
 	"bin":          true,
+	"crashes":      true,
 }
 
 // AGYSlotsRoot returns the base directory holding isolated AGY account slot homes.
@@ -644,7 +648,7 @@ func sqliteReadOnlyURI(path string) string {
 
 func projectAGYSQLiteSummary(path string, slot int, projects []config.ProjectConfig) (protocol.SessionSyncEntry, bool) {
 	stem := strings.TrimSuffix(filepath.Base(path), ".db")
-	title, status, events, err := readAGYSQLiteEvents(path, stem)
+	title, status, events, err := readAGYSQLiteSummary(path, stem)
 	if err != nil {
 		return protocol.SessionSyncEntry{}, false
 	}
@@ -692,41 +696,48 @@ func projectAGYSQLiteSummary(path string, slot int, projects []config.ProjectCon
 	}, true
 }
 
-func readAGYSQLiteEvents(path, sessionID string) (string, protocol.SessionStatus, []protocol.TranscriptEvent, error) {
+func openValidatedAGYSQLite(path string) (*sql.DB, string, error) {
 	stem := strings.TrimSuffix(filepath.Base(path), ".db")
 	if !agyUUIDPattern.MatchString(stem) {
-		return "", protocol.StatusIdle, nil, errors.New("agy_identity_invalid")
+		return nil, "", errors.New("agy_identity_invalid")
 	}
 
 	db, err := sql.Open("sqlite", sqliteReadOnlyURI(path))
 	if err != nil {
-		return "", protocol.StatusIdle, nil, err
+		return nil, "", err
 	}
-	defer db.Close()
-
 	_, _ = db.Exec("PRAGMA query_only = ON")
 
 	metaRows, err := db.Query("SELECT cascade_id FROM trajectory_meta LIMIT 2")
 	if err != nil {
-		return "", protocol.StatusIdle, nil, fmt.Errorf("agy_schema_unsupported: %w", err)
+		db.Close()
+		return nil, "", fmt.Errorf("agy_schema_unsupported: %w", err)
 	}
 	var ids []string
 	for metaRows.Next() {
 		var cid string
 		if scanErr := metaRows.Scan(&cid); scanErr != nil {
 			metaRows.Close()
-			return "", protocol.StatusIdle, nil, scanErr
+			db.Close()
+			return nil, "", scanErr
 		}
 		ids = append(ids, cid)
 	}
+	if err := metaRows.Err(); err != nil {
+		metaRows.Close()
+		db.Close()
+		return nil, "", err
+	}
 	metaRows.Close()
 	if len(ids) != 1 || ids[0] != stem {
-		return "", protocol.StatusIdle, nil, errors.New("agy_identity_invalid")
+		db.Close()
+		return nil, "", errors.New("agy_identity_invalid")
 	}
 
 	schemaRows, err := db.Query("PRAGMA table_info(steps)")
 	if err != nil {
-		return "", protocol.StatusIdle, nil, fmt.Errorf("agy_schema_unsupported: %w", err)
+		db.Close()
+		return nil, "", fmt.Errorf("agy_schema_unsupported: %w", err)
 	}
 	hasIdxPK := false
 	colCount := 0
@@ -743,10 +754,100 @@ func readAGYSQLiteEvents(path, sessionID string) (string, protocol.SessionStatus
 			}
 		}
 	}
+	if err := schemaRows.Err(); err != nil {
+		schemaRows.Close()
+		db.Close()
+		return nil, "", err
+	}
 	schemaRows.Close()
 	if colCount > 128 || !hasIdxPK {
-		return "", protocol.StatusIdle, nil, errors.New("agy_schema_unsupported")
+		db.Close()
+		return nil, "", errors.New("agy_schema_unsupported")
 	}
+
+	return db, stem, nil
+}
+
+type agySQLiteStepRow struct {
+	idx      int64
+	stepType uint64
+	status   uint64
+	payload  []byte
+	metadata []byte
+}
+
+func readAGYSQLiteSummary(path, sessionID string) (string, protocol.SessionStatus, []protocol.TranscriptEvent, error) {
+	db, stem, err := openValidatedAGYSQLite(path)
+	if err != nil {
+		return "", protocol.StatusIdle, nil, err
+	}
+	defer db.Close()
+
+	var hasActive int
+	if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM steps WHERE status NOT IN (3,4,5,6,7,12))").Scan(&hasActive); err != nil {
+		return "", protocol.StatusIdle, nil, err
+	}
+	sessionStatus := protocol.StatusIdle
+	if hasActive != 0 {
+		sessionStatus = protocol.StatusRunning
+	}
+
+	rows, err := db.Query(
+		"SELECT idx, step_type, status, CASE WHEN length(step_payload) <= ? THEN step_payload ELSE NULL END, CASE WHEN length(metadata) <= ? THEN metadata ELSE NULL END, step_format FROM steps ORDER BY idx DESC LIMIT ?",
+		agyMaxSummaryPayloadBytes, agyMaxSummaryMetadataBytes, agyMaxSummarySteps,
+	)
+	if err != nil {
+		return "", protocol.StatusIdle, nil, err
+	}
+	defer rows.Close()
+
+	tail := make([]agySQLiteStepRow, 0, agyMaxSummarySteps)
+	for rows.Next() {
+		var row agySQLiteStepRow
+		var stepFormat int64
+		if scanErr := rows.Scan(&row.idx, &row.stepType, &row.status, &row.payload, &row.metadata, &stepFormat); scanErr != nil {
+			return "", protocol.StatusIdle, nil, scanErr
+		}
+		if row.idx < 0 || stepFormat != 0 {
+			return "", protocol.StatusIdle, nil, errors.New("agy_step_invalid")
+		}
+		tail = append(tail, row)
+	}
+	if err := rows.Err(); err != nil {
+		return "", protocol.StatusIdle, nil, err
+	}
+
+	for l, r := 0, len(tail)-1; l < r; l, r = l+1, r-1 {
+		tail[l], tail[r] = tail[r], tail[l]
+	}
+
+	var events []protocol.TranscriptEvent
+	var seq int64
+	for _, row := range tail {
+		if row.payload == nil {
+			continue
+		}
+		projected, projErr := projectAGYStep(sessionID, stem, row.idx, row.stepType, row.status, row.payload, row.metadata)
+		if projErr != nil {
+			return "", protocol.StatusIdle, nil, projErr
+		}
+		for _, ev := range projected {
+			seq++
+			ev.Seq = seq
+			events = append(events, ev)
+		}
+	}
+
+	title := readAGYSummaryTitle(path, stem)
+	return title, sessionStatus, events, nil
+}
+
+func readAGYSQLiteEvents(path, sessionID string) (string, protocol.SessionStatus, []protocol.TranscriptEvent, error) {
+	db, stem, err := openValidatedAGYSQLite(path)
+	if err != nil {
+		return "", protocol.StatusIdle, nil, err
+	}
+	defer db.Close()
 
 	rows, err := db.Query(
 		"SELECT idx, step_type, status, substr(step_payload, 1, ?), substr(metadata, 1, ?), step_format FROM steps ORDER BY idx",
@@ -784,6 +885,9 @@ func readAGYSQLiteEvents(path, sessionID string) (string, protocol.SessionStatus
 			ev.Seq = seq
 			events = append(events, ev)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", protocol.StatusIdle, nil, err
 	}
 
 	title := readAGYSummaryTitle(path, stem)

@@ -440,8 +440,8 @@ func TestAGYAdapterFailoverAndPinnedNoRotate(t *testing.T) {
 }
 
 func TestSyncIntervalAndDiscoverStatCache(t *testing.T) {
-	if defaultSyncInterval != 30*time.Second {
-		t.Fatalf("defaultSyncInterval = %v, want 30s", defaultSyncInterval)
+	if defaultSyncInterval != 60*time.Second {
+		t.Fatalf("defaultSyncInterval = %v, want 60s", defaultSyncInterval)
 	}
 
 	claudeHome := t.TempDir()

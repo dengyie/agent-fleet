@@ -2,6 +2,7 @@ package agents
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -405,5 +406,149 @@ func TestSyncOnceTruncatesOversizedPayload(t *testing.T) {
 	}
 	if !summary.Truncated || !strings.Contains(summary.Preview, "[REDACTED]") {
 		t.Fatalf("unexpected truncated payload summary: %+v", summary)
+	}
+}
+
+func TestProjectAGYSQLiteSummaryBoundedTailAndOversizedBlob(t *testing.T) {
+	dir := t.TempDir()
+	convID := uuid.NewString()
+	dbPath := filepath.Join(dir, convID+".db")
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	_, err = db.Exec(`
+		CREATE TABLE trajectory_meta (cascade_id TEXT PRIMARY KEY);
+		CREATE TABLE steps (
+			idx INTEGER PRIMARY KEY,
+			step_type INTEGER NOT NULL,
+			status INTEGER NOT NULL,
+			step_payload BLOB NOT NULL,
+			metadata BLOB NOT NULL,
+			step_format INTEGER NOT NULL
+		);
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO trajectory_meta (cascade_id) VALUES (?)`, convID); err != nil {
+		t.Fatal(err)
+	}
+
+	tsMeta := pbBytesField(1, pbJoin(pbVarintField(1, 1796630400), pbVarintField(2, 0)))
+	oversizedMeta := pbJoin(tsMeta, pbBytesField(99, []byte(strings.Repeat("m", 70*1024))))
+
+	for idx := 0; idx < 50; idx++ {
+		stepType := 15
+		var payload []byte
+		meta := tsMeta
+
+		switch idx {
+		case 0:
+			stepType = 14
+			payload = pbJoin(
+				pbVarintField(1, 14),
+				pbVarintField(4, 3),
+				pbBytesField(19, pbBytesField(2, []byte("early-user-0"))),
+			)
+		case 45:
+			// >256 KiB payload must be skipped cleanly by readAGYSQLiteSummary without failing.
+			payload = pbJoin(
+				pbVarintField(1, 15),
+				pbVarintField(4, 3),
+				pbBytesField(20, pbBytesField(8, []byte(strings.Repeat("z", 300*1024)))),
+			)
+		case 46:
+			// >64 KiB metadata becomes NULL in summary query; projecting with nil metadata must succeed.
+			meta = oversizedMeta
+			payload = pbJoin(
+				pbVarintField(1, 15),
+				pbVarintField(4, 3),
+				pbBytesField(20, pbBytesField(8, []byte("step-msg-46"))),
+			)
+		case 48:
+			stepType = 14
+			payload = pbJoin(
+				pbVarintField(1, 14),
+				pbVarintField(4, 3),
+				pbBytesField(19, pbBytesField(2, []byte("tail-user-48"))),
+			)
+		case 49:
+			payload = pbJoin(
+				pbVarintField(1, 15),
+				pbVarintField(4, 3),
+				pbBytesField(20, pbBytesField(8, []byte("tail-assistant-49"))),
+			)
+		default:
+			payload = pbJoin(
+				pbVarintField(1, 15),
+				pbVarintField(4, 3),
+				pbBytesField(20, pbBytesField(8, []byte(fmt.Sprintf("step-msg-%d", idx)))),
+			)
+		}
+
+		if _, err := db.Exec(
+			`INSERT INTO steps (idx, step_type, status, step_payload, metadata, step_format) VALUES (?, ?, ?, ?, ?, 0)`,
+			idx, stepType, 3, payload, meta,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	entry, ok := projectAGYSQLiteSummary(dbPath, 0, nil)
+	if !ok {
+		t.Fatal("expected projectAGYSQLiteSummary to succeed")
+	}
+	if entry.NativeID != convID {
+		t.Fatalf("NativeID = %q, want %q", entry.NativeID, convID)
+	}
+	if entry.Status != protocol.StatusIdle {
+		t.Fatalf("Status = %q, want idle", entry.Status)
+	}
+	if entry.Title != "tail-user-48" {
+		t.Fatalf("Title = %q, want %q (from tail user_message)", entry.Title, "tail-user-48")
+	}
+	if len(entry.RecentEvents) == 0 || len(entry.RecentEvents) > 10 {
+		t.Fatalf("expected 1..10 recent events, got %d", len(entry.RecentEvents))
+	}
+
+	var texts []string
+	for _, ev := range entry.RecentEvents {
+		var body map[string]any
+		if json.Unmarshal(ev.Payload, &body) == nil {
+			if txt := extractString(body, "text"); txt != "" {
+				texts = append(texts, txt)
+			}
+		}
+	}
+	joined := strings.Join(texts, "\n")
+	if strings.Contains(joined, "early-user-0") || strings.Contains(joined, "step-msg-10") {
+		t.Fatalf("expected early steps outside 12-step tail to be excluded, got:\n%s", joined)
+	}
+	if strings.Contains(joined, strings.Repeat("z", 100)) {
+		t.Fatal("expected oversized step 45 payload to be skipped")
+	}
+	if !strings.Contains(joined, "step-msg-46") {
+		t.Fatalf("expected step-msg-46 (with nil oversized metadata) to project cleanly, got:\n%s", joined)
+	}
+	idx48 := strings.Index(joined, "tail-user-48")
+	idx49 := strings.Index(joined, "tail-assistant-49")
+	if idx48 < 0 || idx49 < 0 || idx48 >= idx49 {
+		t.Fatalf("expected ascending tail events tail-user-48 before tail-assistant-49, got:\n%s", joined)
+	}
+
+	// Mark an earlier step (outside the 12-step tail) as active (status=2) -> must report StatusRunning.
+	if _, err := db.Exec(`UPDATE steps SET status = 2 WHERE idx = 2`); err != nil {
+		t.Fatal(err)
+	}
+	runningEntry, ok := projectAGYSQLiteSummary(dbPath, 0, nil)
+	if !ok {
+		t.Fatal("expected projectAGYSQLiteSummary to succeed with active head step")
+	}
+	if runningEntry.Status != protocol.StatusRunning {
+		t.Fatalf("Status = %q, want %q when active step exists", runningEntry.Status, protocol.StatusRunning)
 	}
 }

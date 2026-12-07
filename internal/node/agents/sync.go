@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	defaultSyncInterval      = 30 * time.Second
+	defaultSyncInterval      = 60 * time.Second
 	maxSessionParseEntries   = 16384
 	maxSyncEventPayloadBytes = 8 * 1024
 	syncPayloadPreviewBytes  = 512
