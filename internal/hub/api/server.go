@@ -23,6 +23,9 @@ import (
 	"github.com/dengyie/agent-fleet/internal/hub/auth"
 	"github.com/dengyie/agent-fleet/internal/hub/config"
 	hubcrypto "github.com/dengyie/agent-fleet/internal/hub/crypto"
+	"github.com/dengyie/agent-fleet/internal/hub/mcp"
+	"github.com/dengyie/agent-fleet/internal/hub/monitor"
+	"github.com/dengyie/agent-fleet/internal/hub/muse"
 	"github.com/dengyie/agent-fleet/internal/hub/realtime"
 	"github.com/dengyie/agent-fleet/internal/hub/store"
 	"github.com/dengyie/agent-fleet/internal/hub/workflow"
@@ -51,6 +54,10 @@ type ServerDependencies struct {
 	Artifacts  *artifacts.Store
 	Workflow   *workflow.Engine
 	Assistant  *assistant.Service
+	Muse       *muse.Service
+	Monitor    *monitor.Manager
+	Notifier   *monitor.Notifier
+	MCP        *mcp.Service
 	BuildInfo  BuildInfo
 	Logger     *slog.Logger
 }
@@ -67,6 +74,10 @@ type Server struct {
 	artifacts  *artifacts.Store
 	workflow   *workflow.Engine
 	assistant  *assistant.Service
+	muse       *muse.Service
+	monitor    *monitor.Manager
+	notifier   *monitor.Notifier
+	mcp        *mcp.Service
 	nonceCache *protocol.NonceCache
 	buildInfo  BuildInfo
 	logger     *slog.Logger
@@ -125,6 +136,10 @@ func NewServer(deps ServerDependencies) (*Server, error) {
 		artifacts:  deps.Artifacts,
 		workflow:   deps.Workflow,
 		assistant:  deps.Assistant,
+		muse:       deps.Muse,
+		monitor:    deps.Monitor,
+		notifier:   deps.Notifier,
+		mcp:        deps.MCP,
 		nonceCache: protocol.NewNonceCache(protocol.DefaultNonceTTL, protocol.DefaultMaxNonces),
 		buildInfo:  deps.BuildInfo,
 		logger:     deps.Logger,
@@ -141,6 +156,31 @@ func NewServer(deps ServerDependencies) (*Server, error) {
 			Dispatcher: s,
 			Workflows:  s,
 		})
+	}
+	if s.keyRing != nil {
+		if s.muse == nil {
+			s.muse = muse.NewService(s.store, s.keyRing, s.broker)
+		}
+		if s.notifier == nil {
+			s.notifier = monitor.NewNotifier(monitor.NotifierConfig{
+				Store:   s.store,
+				KeyRing: s.keyRing,
+			})
+		}
+		if s.monitor == nil {
+			s.monitor = monitor.NewManager(monitor.ManagerConfig{
+				Store:     s.store,
+				KeyRing:   s.keyRing,
+				Broker:    s.broker,
+				Notifier:  s.notifier,
+				Inspector: s,
+			})
+		}
+		if s.mcp == nil {
+			s.mcp = mcp.NewService(s.store, s.keyRing)
+		}
+	} else if s.mcp == nil {
+		s.mcp = mcp.NewService(s.store, nil)
 	}
 	s.registerRoutes()
 	return s, nil
@@ -159,6 +199,26 @@ func (s *Server) SetWorkflow(w *workflow.Engine) {
 // SetAssistant sets the assistant service used by assistant HTTP handlers.
 func (s *Server) SetAssistant(a *assistant.Service) {
 	s.assistant = a
+}
+
+// SetMuse sets the Muse service used by Muse HTTP handlers.
+func (s *Server) SetMuse(m *muse.Service) {
+	s.muse = m
+}
+
+// SetMonitor sets the monitor manager used by service monitoring HTTP and WS handlers.
+func (s *Server) SetMonitor(m *monitor.Manager) {
+	s.monitor = m
+}
+
+// SetNotifier sets the monitor notifier used by notification test HTTP handlers.
+func (s *Server) SetNotifier(n *monitor.Notifier) {
+	s.notifier = n
+}
+
+// SetMCP sets the MCP service used by MCP HTTP handlers.
+func (s *Server) SetMCP(m *mcp.Service) {
+	s.mcp = m
 }
 
 // DispatchStep implements workflow.Dispatcher by delegating to DispatchWorkflowStep.
@@ -450,6 +510,42 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/v1/artifacts", authWrap(s.handleUploadArtifact))
 	s.mux.Handle("GET /api/v1/artifacts/{id}/preview", authWrap(s.handlePreviewArtifact))
 	s.mux.Handle("GET /api/v1/artifacts/{id}/download", authWrap(s.handleDownloadArtifact))
+
+	// Phase 3 Muse integration endpoints.
+	s.mux.Handle("GET /api/v1/muse/accounts", authWrap(s.handleListMuseAccounts))
+	s.mux.Handle("POST /api/v1/muse/accounts", authWrap(s.handleUpsertMuseAccount))
+	s.mux.Handle("PATCH /api/v1/muse/accounts/{id}", authWrap(s.handleUpdateMuseAccount))
+	s.mux.Handle("DELETE /api/v1/muse/accounts/{id}", authWrap(s.handleDeleteMuseAccount))
+	s.mux.Handle("GET /api/v1/muse/accounts/{id}/sessions", authWrap(s.handleListMuseSessions))
+	s.mux.Handle("POST /api/v1/muse/accounts/{id}/sessions/{sid}/messages", authWrap(s.handleSendMuseMessage))
+	s.mux.Handle("POST /api/v1/muse/accounts/{id}/sessions/{sid}/stop", authWrap(s.handleStopMuseSession))
+	s.mux.Handle("GET /api/v1/muse/accounts/{id}/approvals", authWrap(s.handleListMuseApprovals))
+	s.mux.Handle("POST /api/v1/muse/accounts/{id}/approvals/{aid}", authWrap(s.handleDecideMuseApproval))
+	s.mux.Handle("GET /api/v1/muse/accounts/{id}/browser/screenshot", authWrap(s.handleGetMuseScreenshot))
+
+	// Phase 3 Service Monitor, Incidents, Alerting, and Komari endpoints.
+	s.mux.Handle("GET /api/v1/services", authWrap(s.handleListServices))
+	s.mux.Handle("POST /api/v1/services", authWrap(s.handleCreateService))
+	s.mux.Handle("PATCH /api/v1/services/{id}", authWrap(s.handleUpdateService))
+	s.mux.Handle("DELETE /api/v1/services/{id}", authWrap(s.handleDeleteService))
+	s.mux.Handle("POST /api/v1/services/{id}/check", authWrap(s.handleCheckService))
+	s.mux.Handle("POST /api/v1/services/{id}/action", authWrap(s.handleServiceAction))
+	s.mux.Handle("GET /api/v1/incidents", authWrap(s.handleListIncidents))
+	s.mux.Handle("POST /api/v1/incidents/{id}/resolve", authWrap(s.handleResolveIncident))
+	s.mux.Handle("GET /api/v1/settings/notifications", adminWrap(s.handleGetNotificationSettings))
+	s.mux.Handle("PUT /api/v1/settings/notifications", adminWrap(s.handlePutNotificationSettings))
+	s.mux.Handle("POST /api/v1/settings/notifications/test", adminWrap(s.handleTestNotificationSettings))
+	s.mux.Handle("GET /api/v1/settings/komari", adminWrap(s.handleGetKomariSettings))
+	s.mux.Handle("PUT /api/v1/settings/komari", adminWrap(s.handlePutKomariSettings))
+	s.mux.Handle("GET /api/v1/monitor/komari/summary", authWrap(s.handleGetKomariSummary))
+
+	// Phase 3 Usage Analytics and MCP endpoints.
+	s.mux.Handle("GET /api/v1/usage/summary", authWrap(s.handleGetUsageSummary))
+	s.mux.Handle("GET /api/v1/mcp/connectors", authWrap(s.handleListMCPConnectors))
+	s.mux.Handle("POST /api/v1/mcp/connectors", adminWrap(s.handleUpsertMCPConnector))
+	s.mux.Handle("DELETE /api/v1/mcp/connectors/{id}", adminWrap(s.handleDeleteMCPConnector))
+	s.mux.Handle("POST /api/v1/mcp/connectors/{id}/probe", adminWrap(s.handleProbeMCPConnector))
+	s.mux.Handle("POST /api/v1/mcp", authWrap(s.handleMCPJSONRPC))
 
 	// Signed agf release distribution endpoints.
 	s.mux.HandleFunc("GET /api/v1/releases/agf/{target}/manifest.json", s.handleReleaseManifest)

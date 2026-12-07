@@ -173,6 +173,33 @@ export function useFleetSSE(enabled: boolean): StatusType {
       }
     };
 
+    const onMuseUpdated = (ev: MessageEvent<string>) => {
+      let accountId: string | undefined;
+      try {
+        const parsed = JSON.parse(ev.data) as { account_id?: string; id?: string };
+        accountId = parsed.account_id ?? parsed.id;
+      } catch {
+        accountId = undefined;
+      }
+      void queryClient.invalidateQueries({ queryKey: ["muse-accounts"] });
+      if (accountId) {
+        void queryClient.invalidateQueries({ queryKey: ["muse-sessions", accountId] });
+        void queryClient.invalidateQueries({ queryKey: ["muse-approvals", accountId] });
+      } else {
+        void queryClient.invalidateQueries({ queryKey: ["muse-sessions"] });
+        void queryClient.invalidateQueries({ queryKey: ["muse-approvals"] });
+      }
+    };
+
+    const onServiceUpdated = () => {
+      void queryClient.invalidateQueries({ queryKey: ["services"] });
+    };
+
+    const onIncidentUpdated = () => {
+      void queryClient.invalidateQueries({ queryKey: ["incidents"] });
+      void queryClient.invalidateQueries({ queryKey: ["services"] });
+    };
+
     source.addEventListener("open", onOpen);
     source.addEventListener("error", onError);
     source.addEventListener("node.updated", onNodeUpdated as EventListener);
@@ -185,6 +212,9 @@ export function useFleetSSE(enabled: boolean): StatusType {
     source.addEventListener("command.updated", onCommandUpdated as EventListener);
     source.addEventListener("assistant.event", onAssistantEvent as EventListener);
     source.addEventListener("workflow.updated", onWorkflowUpdated as EventListener);
+    source.addEventListener("muse.updated", onMuseUpdated as EventListener);
+    source.addEventListener("service.updated", onServiceUpdated as EventListener);
+    source.addEventListener("incident.updated", onIncidentUpdated as EventListener);
 
     return () => {
       source.removeEventListener("open", onOpen);
@@ -199,6 +229,9 @@ export function useFleetSSE(enabled: boolean): StatusType {
       source.removeEventListener("command.updated", onCommandUpdated as EventListener);
       source.removeEventListener("assistant.event", onAssistantEvent as EventListener);
       source.removeEventListener("workflow.updated", onWorkflowUpdated as EventListener);
+      source.removeEventListener("muse.updated", onMuseUpdated as EventListener);
+      source.removeEventListener("service.updated", onServiceUpdated as EventListener);
+      source.removeEventListener("incident.updated", onIncidentUpdated as EventListener);
       source.close();
     };
   }, [enabled, queryClient]);

@@ -113,10 +113,23 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 		cancel()
 		s.nodeHub.Unregister(node.ID, nc)
 		if !s.nodeHub.IsOnline(node.ID) {
-			if err := s.store.SetNodeStatus(context.Background(), node.ID, "offline"); err != nil && !errors.Is(err, store.ErrNotFound) {
-				s.logger.Warn("failed to mark node offline", "node_id", node.ID, "err", err)
+			setErr := s.store.SetNodeStatus(context.Background(), node.ID, "offline")
+			if setErr != nil && !errors.Is(setErr, store.ErrNotFound) {
+				s.logger.Warn("failed to mark node offline", "node_id", node.ID, "err", setErr)
 			}
 			s.publishNodeUpdated(node.ID)
+			if s.monitor != nil && setErr == nil {
+				offlineNode := node
+				offlineNode.Status = "offline"
+				if latest, getErr := s.store.GetNode(context.Background(), node.ID); getErr == nil {
+					offlineNode = latest
+				}
+				go func(n store.NodeRecord) {
+					notifyCtx, notifyCancel := context.WithTimeout(context.Background(), 15*time.Second)
+					defer notifyCancel()
+					_ = s.monitor.NotifyNodeOffline(notifyCtx, n)
+				}(offlineNode)
+			}
 		}
 	}()
 
@@ -414,6 +427,29 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 		if err != nil {
 			s.logger.Warn("failed to save turn result", "session_id", sessionID, "err", err)
 			return
+		}
+		if turn.TokensIn > 0 || turn.TokensOut > 0 || turn.CostUSD > 0 {
+			provider := ""
+			if sessionID != "" {
+				if sess, sessErr := s.store.GetSession(ctx, sessionID); sessErr == nil {
+					provider = string(sess.Engine)
+				}
+			}
+			if provider == "" {
+				provider = "unknown"
+			}
+			if usageErr := s.store.RecordUsage(ctx, store.UsageRecord{
+				SessionID:  sessionID,
+				NodeID:     nodeID,
+				Provider:   provider,
+				Model:      turn.Model,
+				TokensIn:   turn.TokensIn,
+				TokensOut:  turn.TokensOut,
+				CostUSD:    turn.CostUSD,
+				RecordedAt: turn.CreatedAt,
+			}); usageErr != nil {
+				s.logger.Warn("failed to record turn usage", "session_id", sessionID, "err", usageErr)
+			}
 		}
 		s.broker.Publish("turn.completed", saved)
 

@@ -588,6 +588,44 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 		}
 	case "workflow.run_step":
 		return d.runWorkflowStep(ctx, sc, cmd)
+	case "service.inspect":
+		var args ServiceActionArgs
+		if len(cmd.Args) > 0 {
+			if err := json.Unmarshal(cmd.Args, &args); err != nil {
+				return invalidArgsResult("invalid service.inspect args", err)
+			}
+		}
+		out, err := InspectService(ctx, args)
+		if err != nil {
+			return protocol.CommandResult{
+				Status:    "failed",
+				ErrorCode: "service_inspect_failed",
+				Message:   err.Error(),
+			}
+		}
+		return protocol.CommandResult{
+			Status: "succeeded",
+			Output: out,
+		}
+	case "service.restart":
+		var args ServiceActionArgs
+		if len(cmd.Args) > 0 {
+			if err := json.Unmarshal(cmd.Args, &args); err != nil {
+				return invalidArgsResult("invalid service.restart args", err)
+			}
+		}
+		out, err := RestartService(ctx, args)
+		if err != nil {
+			return protocol.CommandResult{
+				Status:    "failed",
+				ErrorCode: "service_restart_failed",
+				Message:   err.Error(),
+			}
+		}
+		return protocol.CommandResult{
+			Status: "succeeded",
+			Output: out,
+		}
 	default:
 		return protocol.CommandResult{
 			Status:    "failed",
@@ -919,6 +957,20 @@ func (d *Daemon) handleRPC(ctx context.Context, sc *sessionConn, frameID string,
 			resp = protocol.RPCResponse{OK: false, Error: protocol.RedactText(err.Error())}
 		} else {
 			out, _ := json.Marshal(hist)
+			resp = protocol.RPCResponse{OK: true, Result: protocol.RedactJSON(out)}
+		}
+	case "service.inspect":
+		var args ServiceActionArgs
+		if len(req.Params) > 0 {
+			if err := json.Unmarshal(req.Params, &args); err != nil {
+				resp = protocol.RPCResponse{OK: false, Error: protocol.RedactText(err.Error())}
+				break
+			}
+		}
+		out, err := InspectService(ctx, args)
+		if err != nil {
+			resp = protocol.RPCResponse{OK: false, Error: protocol.RedactText(err.Error())}
+		} else {
 			resp = protocol.RPCResponse{OK: true, Result: protocol.RedactJSON(out)}
 		}
 	default:

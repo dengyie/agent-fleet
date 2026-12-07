@@ -9,18 +9,30 @@ import type {
   CreateWorkflowRequest,
   Engine,
   EnrollTokenResponse,
+  IncidentRecord,
+  KomariConfig,
+  KomariSummary,
+  MCPConnector,
   MemoryRecord,
   ModelProfile,
+  MuseAccount,
+  MuseApproval,
+  MuseSession,
   NodeRecord,
+  NodeUpgradeResponse,
+  NotificationSettings,
   PromptQueueItem,
   ReviewComment,
   ScheduleRecord,
   SearchSessionsResponse,
   SendMessageResponse,
+  ServiceMeta,
+  ServiceRecord,
   SessionEventsResponse,
   SessionSummary,
   SystemInfoResponse,
   TurnResult,
+  UsageSummaryReport,
   UserInfo,
   WorkflowJob,
   WorkflowStep,
@@ -122,6 +134,15 @@ export const api = {
     apiFetch<{ ok: boolean }>(`/api/v1/nodes/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
+
+  upgradeNode: (nodeId: string, target?: string) =>
+    apiFetch<NodeUpgradeResponse>(
+      `/api/v1/nodes/${encodeURIComponent(nodeId)}/upgrade`,
+      {
+        method: "POST",
+        body: JSON.stringify(target ? { target } : {}),
+      }
+    ),
 
   listSessions: () => apiFetch<{ sessions: SessionSummary[] }>("/api/v1/sessions"),
 
@@ -494,4 +515,283 @@ export const api = {
 
   artifactDownloadUrl: (id: string) =>
     `/api/v1/artifacts/${encodeURIComponent(id)}/download`,
+
+  // --- Muse ---
+  listMuseAccounts: () =>
+    apiFetch<{ accounts: MuseAccount[] }>("/api/v1/muse/accounts"),
+
+  upsertMuseAccount: (body: {
+    name: string;
+    provider?: string;
+    cookie: string;
+    auto_approve?: boolean;
+    base_url?: string;
+  }) =>
+    apiFetch<{ account: MuseAccount }>("/api/v1/muse/accounts", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  updateMuseAccount: (
+    id: string,
+    patch: { auto_approve?: boolean; base_url?: string; status?: string }
+  ) =>
+    apiFetch<{ ok?: boolean; account?: MuseAccount }>(
+      `/api/v1/muse/accounts/${encodeURIComponent(id)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      }
+    ),
+
+  deleteMuseAccount: (id: string) =>
+    apiFetch<{ ok: boolean }>(
+      `/api/v1/muse/accounts/${encodeURIComponent(id)}`,
+      {
+        method: "DELETE",
+      }
+    ),
+
+  listMuseSessions: (accountId: string) =>
+    apiFetch<{ sessions: MuseSession[] }>(
+      `/api/v1/muse/accounts/${encodeURIComponent(accountId)}/sessions`
+    ),
+
+  sendMuseMessage: (
+    accountId: string,
+    sessionId: string,
+    text: string,
+    clientToken?: string
+  ) =>
+    apiFetch<Record<string, unknown>>(
+      `/api/v1/muse/accounts/${encodeURIComponent(accountId)}/sessions/${encodeURIComponent(sessionId)}/messages`,
+      {
+        method: "POST",
+        body: JSON.stringify(
+          clientToken ? { text, client_token: clientToken } : { text }
+        ),
+      }
+    ),
+
+  stopMuseSession: (accountId: string, sessionId: string) =>
+    apiFetch<{ ok: boolean }>(
+      `/api/v1/muse/accounts/${encodeURIComponent(accountId)}/sessions/${encodeURIComponent(sessionId)}/stop`,
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      }
+    ),
+
+  listMuseApprovals: (accountId: string) =>
+    apiFetch<{ approvals: MuseApproval[] }>(
+      `/api/v1/muse/accounts/${encodeURIComponent(accountId)}/approvals`
+    ),
+
+  decideMuseApproval: (
+    accountId: string,
+    approvalId: string,
+    approved: boolean
+  ) =>
+    apiFetch<{ ok: boolean }>(
+      `/api/v1/muse/accounts/${encodeURIComponent(accountId)}/approvals/${encodeURIComponent(approvalId)}/decide`,
+      {
+        method: "POST",
+        body: JSON.stringify({ approved }),
+      }
+    ),
+
+  museScreenshotUrl: (accountId: string, cacheBust?: number) =>
+    `/api/v1/muse/accounts/${encodeURIComponent(accountId)}/screenshot${
+      cacheBust !== undefined ? `?t=${cacheBust}` : ""
+    }`,
+
+  // --- Services & Incidents ---
+  listServices: (nodeId?: string) => {
+    const qs = new URLSearchParams();
+    if (nodeId) qs.set("node_id", nodeId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiFetch<{ services: ServiceRecord[] }>(`/api/v1/services${suffix}`);
+  },
+
+  createService: (body: {
+    node_id: string;
+    name: string;
+    kind: string;
+    target: string;
+    meta?: Partial<ServiceMeta>;
+  }) =>
+    apiFetch<{ service: ServiceRecord }>("/api/v1/services", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  updateService: (
+    id: string,
+    patch: {
+      node_id?: string;
+      name?: string;
+      kind?: string;
+      target?: string;
+      meta?: Partial<ServiceMeta>;
+    }
+  ) =>
+    apiFetch<{ ok?: boolean; service?: ServiceRecord }>(
+      `/api/v1/services/${encodeURIComponent(id)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      }
+    ),
+
+  deleteService: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/v1/services/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+
+  checkService: (id: string) =>
+    apiFetch<{ service: ServiceRecord }>(
+      `/api/v1/services/${encodeURIComponent(id)}/check`,
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      }
+    ),
+
+  serviceAction: (
+    id: string,
+    action: "inspect" | "restart",
+    serviceName?: string,
+    scope?: string
+  ) =>
+    apiFetch<{
+      ok?: boolean;
+      command_id?: string;
+      state?: string;
+      output?: string;
+      [key: string]: unknown;
+    }>(`/api/v1/services/${encodeURIComponent(id)}/action`, {
+      method: "POST",
+      body: JSON.stringify({
+        action,
+        ...(serviceName ? { service_name: serviceName } : {}),
+        ...(scope ? { scope } : {}),
+      }),
+    }),
+
+  listIncidents: (status?: string, limit?: number) => {
+    const qs = new URLSearchParams();
+    if (status) qs.set("status", status);
+    if (limit !== undefined) qs.set("limit", String(limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiFetch<{ incidents: IncidentRecord[] }>(`/api/v1/incidents${suffix}`);
+  },
+
+  resolveIncident: (id: string) =>
+    apiFetch<{ ok: boolean; incident?: IncidentRecord }>(
+      `/api/v1/incidents/${encodeURIComponent(id)}/resolve`,
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      }
+    ),
+
+  // --- Notifications & Komari ---
+  getNotifications: async (): Promise<NotificationSettings> => {
+    const res = await apiFetch<
+      NotificationSettings | { settings: NotificationSettings }
+    >("/api/v1/settings/notifications");
+    return "settings" in res && res.settings ? res.settings : (res as NotificationSettings);
+  },
+
+  saveNotifications: async (
+    cfg: NotificationSettings
+  ): Promise<NotificationSettings> => {
+    const res = await apiFetch<
+      NotificationSettings | { settings: NotificationSettings }
+    >("/api/v1/settings/notifications", {
+      method: "PUT",
+      body: JSON.stringify(cfg),
+    });
+    return "settings" in res && res.settings ? res.settings : (res as NotificationSettings);
+  },
+
+  testNotifications: () =>
+    apiFetch<{ ok: boolean; message?: string }>(
+      "/api/v1/settings/notifications/test",
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      }
+    ),
+
+  getKomari: async (): Promise<KomariConfig> => {
+    const res = await apiFetch<KomariConfig | { komari?: KomariConfig; config?: KomariConfig }>(
+      "/api/v1/settings/komari"
+    );
+    if ("komari" in res && res.komari) return res.komari;
+    if ("config" in res && res.config) return res.config;
+    return res as KomariConfig;
+  },
+
+  saveKomari: async (cfg: KomariConfig): Promise<KomariConfig> => {
+    const res = await apiFetch<KomariConfig | { komari?: KomariConfig; config?: KomariConfig }>(
+      "/api/v1/settings/komari",
+      {
+        method: "PUT",
+        body: JSON.stringify(cfg),
+      }
+    );
+    if ("komari" in res && res.komari) return res.komari;
+    if ("config" in res && res.config) return res.config;
+    return res as KomariConfig;
+  },
+
+  getKomariSummary: async (): Promise<KomariSummary> => {
+    const res = await apiFetch<KomariSummary | { summary: KomariSummary }>(
+      "/api/v1/monitor/komari/summary"
+    );
+    return "summary" in res && res.summary ? res.summary : (res as KomariSummary);
+  },
+
+  // --- MCP & Usage ---
+  listMCPConnectors: () =>
+    apiFetch<{ connectors: MCPConnector[] }>("/api/v1/mcp/connectors"),
+
+  upsertMCPConnector: (body: {
+    id?: string;
+    name: string;
+    url: string;
+    headers?: Record<string, string>;
+    enabled: boolean;
+  }) =>
+    apiFetch<{ connector: MCPConnector }>("/api/v1/mcp/connectors", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  deleteMCPConnector: (id: string) =>
+    apiFetch<{ ok: boolean }>(
+      `/api/v1/mcp/connectors/${encodeURIComponent(id)}`,
+      {
+        method: "DELETE",
+      }
+    ),
+
+  probeMCPConnector: (id: string) =>
+    apiFetch<{ connector: MCPConnector; error?: string }>(
+      `/api/v1/mcp/connectors/${encodeURIComponent(id)}/probe`,
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      }
+    ),
+
+  getUsageSummary: async (days = 30): Promise<UsageSummaryReport> => {
+    const res = await apiFetch<
+      UsageSummaryReport | { summary?: UsageSummaryReport; report?: UsageSummaryReport }
+    >(`/api/v1/usage/summary?days=${encodeURIComponent(String(days))}`);
+    if ("summary" in res && res.summary) return res.summary;
+    if ("report" in res && res.report) return res.report;
+    return res as UsageSummaryReport;
+  },
 };

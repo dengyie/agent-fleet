@@ -56,6 +56,14 @@ func CollectTelemetry(ctx context.Context, cfg *config.NodeConfig, agentVersion 
 		}
 	}
 
+	probeBase := ctx
+	if probeBase == nil {
+		probeBase = context.Background()
+	}
+	probeCtx, cancel := context.WithTimeout(probeBase, 2*time.Second)
+	defer cancel()
+	ghStatus := ProbeGHAuthStatus(probeCtx)
+
 	return protocol.NodeTelemetry{
 		OS:             runtime.GOOS,
 		Arch:           runtime.GOARCH,
@@ -68,6 +76,7 @@ func CollectTelemetry(ctx context.Context, cfg *config.NodeConfig, agentVersion 
 		Engines:        engines,
 		Projects:       projects,
 		AGYSlots:       agents.ListAGYSlots(),
+		GHStatus:       ghStatus,
 		AgentVersion:   agentVersion,
 		UptimeSeconds:  uptime,
 		CollectedAt:    time.Now().UTC(),

@@ -1,0 +1,183 @@
+package api
+
+import (
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/dengyie/agent-fleet/internal/hub/auth"
+	"github.com/dengyie/agent-fleet/internal/hub/mcp"
+	"github.com/dengyie/agent-fleet/internal/hub/store"
+)
+
+func (s *Server) handleGetUsageSummary(w http.ResponseWriter, r *http.Request) {
+	days := 30
+	if raw := strings.TrimSpace(r.URL.Query().Get("days")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 {
+			writeError(w, http.StatusBadRequest, "invalid_request", "days must be a positive integer")
+			return
+		}
+		if n > 3650 {
+			n = 3650
+		}
+		days = n
+	}
+
+	summary, err := s.store.GetUsageSummary(r.Context(), days)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to query usage summary")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"summary": summary,
+	})
+}
+
+func (s *Server) handleListMCPConnectors(w http.ResponseWriter, r *http.Request) {
+	if s.mcp == nil {
+		writeError(w, http.StatusServiceUnavailable, "mcp_unavailable", "mcp service is not configured")
+		return
+	}
+	connectors, err := s.mcp.ListConnectors(r.Context(), true)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to list mcp connectors")
+		return
+	}
+	if connectors == nil {
+		connectors = []mcp.ConnectorConfig{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"connectors": connectors,
+	})
+}
+
+func (s *Server) handleUpsertMCPConnector(w http.ResponseWriter, r *http.Request) {
+	if s.mcp == nil {
+		writeError(w, http.StatusServiceUnavailable, "mcp_unavailable", "mcp service is not configured")
+		return
+	}
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+
+	var req mcp.ConnectorConfig
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
+		return
+	}
+
+	saved, err := s.mcp.UpsertConnector(r.Context(), req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+
+	masked := mcp.MaskConnector(saved)
+	s.recordAudit(r.Context(), r, &p.User, "mcp.connector.upsert", "mcp_connector", masked.ID, map[string]any{
+		"name":    masked.Name,
+		"url":     masked.URL,
+		"enabled": masked.Enabled,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"connector": masked,
+	})
+}
+
+func (s *Server) handleDeleteMCPConnector(w http.ResponseWriter, r *http.Request) {
+	if s.mcp == nil {
+		writeError(w, http.StatusServiceUnavailable, "mcp_unavailable", "mcp service is not configured")
+		return
+	}
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "connector id is required")
+		return
+	}
+
+	if err := s.mcp.DeleteConnector(r.Context(), id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "mcp connector not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to delete mcp connector")
+		return
+	}
+
+	s.recordAudit(r.Context(), r, &p.User, "mcp.connector.delete", "mcp_connector", id, nil)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleProbeMCPConnector(w http.ResponseWriter, r *http.Request) {
+	if s.mcp == nil {
+		writeError(w, http.StatusServiceUnavailable, "mcp_unavailable", "mcp service is not configured")
+		return
+	}
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "connector id is required")
+		return
+	}
+
+	cfg, probeErr := s.mcp.ProbeConnector(r.Context(), id)
+	if errors.Is(probeErr, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "mcp connector not found")
+		return
+	}
+	if cfg.ID == "" && probeErr != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to probe mcp connector: "+probeErr.Error())
+		return
+	}
+
+	masked := mcp.MaskConnector(cfg)
+	s.recordAudit(r.Context(), r, &p.User, "mcp.connector.probe", "mcp_connector", id, map[string]any{
+		"last_status":      masked.LastStatus,
+		"last_tools_count": masked.LastToolsCount,
+	})
+	resp := map[string]any{
+		"connector": masked,
+	}
+	if probeErr != nil {
+		resp["probe_error"] = probeErr.Error()
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleMCPJSONRPC(w http.ResponseWriter, r *http.Request) {
+	if s.mcp == nil {
+		writeError(w, http.StatusServiceUnavailable, "mcp_unavailable", "mcp service is not configured")
+		return
+	}
+	if r.Body == nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "request body is required")
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxJSONBodyBytes))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "failed to read request body")
+		return
+	}
+
+	status, payload := s.mcp.HandleJSONRPC(r.Context(), body)
+	if status == http.StatusNoContent || payload == nil {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	writeJSON(w, status, payload)
+}

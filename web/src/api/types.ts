@@ -48,6 +48,15 @@ export interface AGYSlotSummary {
   last_checked_at: string;
 }
 
+export interface GHAuthStatus {
+  installed: boolean;
+  logged_in: boolean;
+  host?: string;
+  username?: string;
+  error?: string;
+  checked_at: string;
+}
+
 export interface NodeTelemetry {
   os: string;
   arch: string;
@@ -60,6 +69,7 @@ export interface NodeTelemetry {
   engines: Record<string, boolean>;
   projects: string[];
   agy_slots?: AGYSlotSummary[];
+  gh_status?: GHAuthStatus;
   agent_version: string;
   uptime_seconds?: number;
   collected_at?: string;
@@ -339,4 +349,172 @@ export interface ArtifactPreviewResponse {
   artifact: ArtifactRecord;
   content: string;
   truncated: boolean;
+}
+
+// --- Phase 3: Muse, Service Health & Incidents, Notifications, Komari, MCP, Usage ---
+
+export interface NodeUpgradeResponse {
+  ok: boolean;
+  command_id: string;
+  dispatched: boolean;
+  target: string;
+  manifest_url: string;
+}
+
+export interface MuseAccount {
+  id: string;
+  name: string;
+  provider: string;
+  status: string;
+  auto_approve: boolean;
+  base_url: string;
+  updated_at: string;
+}
+
+export interface MuseSideChat {
+  session_id: string;
+  title?: string;
+  activity_state?: string;
+  activity_at?: string;
+  peer_id?: string;
+}
+
+export interface MuseBrowserInfo {
+  active: boolean;
+  status?: string;
+  display_status?: string;
+  url?: string;
+  title?: string;
+  screenshot_url?: string;
+}
+
+export interface MuseSession {
+  session_id: string;
+  title: string;
+  activity_state: string;
+  activity_at?: string;
+  updated_at?: string;
+  side_chats?: MuseSideChat[];
+  browser?: MuseBrowserInfo;
+}
+
+export interface MuseApproval {
+  approval_id: string;
+  session_id?: string;
+  message_revision: number;
+  status: string;
+  tool_name?: string;
+  title?: string;
+  description?: string;
+}
+
+export interface ServiceDimensions {
+  host_reachability: string;
+  process_state: string;
+  application_health: string;
+  external_availability: string;
+  overall_status: string;
+}
+
+export interface ServiceMeta {
+  dimensions?: ServiceDimensions;
+  http_code?: number;
+  latency_ms?: number;
+  last_error?: string;
+  external_url?: string;
+  process_name?: string;
+  process_state?: string;
+  komari_node?: string;
+  checked_at?: string;
+}
+
+export interface ServiceRecord {
+  id: string;
+  node_id: string;
+  name: string;
+  kind: string;
+  target: string;
+  status: string;
+  meta?: ServiceMeta;
+  last_checked_at?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface IncidentRecord {
+  id: string;
+  service_id?: string;
+  node_id?: string;
+  severity: string;
+  title: string;
+  summary?: string;
+  status: string;
+  opened_at: string;
+  resolved_at?: string;
+}
+
+export interface NotificationSettings {
+  telegram_bot_token: string;
+  telegram_chat_id: string;
+  webhook_url: string;
+  notify_on_incident: boolean;
+  notify_on_resolve: boolean;
+  notify_on_node_offline: boolean;
+}
+
+export interface KomariConfig {
+  enabled: boolean;
+  base_url: string;
+  api_token: string;
+}
+
+export interface KomariNode {
+  uuid?: string;
+  name: string;
+  region?: string;
+  os?: string;
+  online: boolean;
+  cpu_usage?: number;
+  mem_used_bytes?: number;
+  mem_total_bytes?: number;
+  updated_at?: string;
+}
+
+export interface KomariSummary {
+  enabled: boolean;
+  total_nodes: number;
+  online_nodes: number;
+  nodes: KomariNode[];
+  fetched_at?: string;
+}
+
+export interface MCPConnector {
+  id: string;
+  name: string;
+  url: string;
+  headers?: Record<string, string>;
+  enabled: boolean;
+  last_status?: string;
+  last_tools_count: number;
+  last_checked_at?: string;
+}
+
+export interface UsageBucket {
+  key: string;
+  requests: number;
+  tokens_in: number;
+  tokens_out: number;
+  cost_usd: number;
+}
+
+export interface UsageSummaryReport {
+  days: number;
+  total_requests: number;
+  total_tokens_in: number;
+  total_tokens_out: number;
+  total_cost_usd: number;
+  by_date: UsageBucket[];
+  by_node: UsageBucket[];
+  by_provider: UsageBucket[];
+  by_model: UsageBucket[];
 }

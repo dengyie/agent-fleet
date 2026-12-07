@@ -17,6 +17,9 @@ import (
 	"github.com/dengyie/agent-fleet/internal/hub/assistant"
 	"github.com/dengyie/agent-fleet/internal/hub/config"
 	hubcrypto "github.com/dengyie/agent-fleet/internal/hub/crypto"
+	"github.com/dengyie/agent-fleet/internal/hub/mcp"
+	"github.com/dengyie/agent-fleet/internal/hub/monitor"
+	"github.com/dengyie/agent-fleet/internal/hub/muse"
 	"github.com/dengyie/agent-fleet/internal/hub/realtime"
 	"github.com/dengyie/agent-fleet/internal/hub/store"
 	"github.com/dengyie/agent-fleet/internal/hub/workflow"
@@ -41,6 +44,10 @@ type App struct {
 	workflow      *workflow.Engine
 	assistant     *assistant.Service
 	scheduler     *assistant.Scheduler
+	muse          *muse.Service
+	monitor       *monitor.Manager
+	notifier      *monitor.Notifier
+	mcp           *mcp.Service
 	server        *api.Server
 	httpServer    *http.Server
 	logger        *slog.Logger
@@ -91,6 +98,12 @@ func NewApp(cfg *config.Config, buildInfo api.BuildInfo, logger *slog.Logger) (*
 	broker := realtime.NewBroker()
 	nodeHub := realtime.NewNodeHub()
 	artifactStore := artifacts.NewStore(cfgCopy.ArtifactsDir, st, artifacts.DefaultMaxBytes)
+	museService := muse.NewService(st, kr, broker)
+	notifier := monitor.NewNotifier(monitor.NotifierConfig{
+		Store:   st,
+		KeyRing: kr,
+	})
+	mcpService := mcp.NewService(st, kr)
 
 	srv, err := api.NewServer(api.ServerDependencies{
 		Config:     &cfgCopy,
@@ -101,6 +114,9 @@ func NewApp(cfg *config.Config, buildInfo api.BuildInfo, logger *slog.Logger) (*
 		NodeHub:    nodeHub,
 		Broker:     broker,
 		Artifacts:  artifactStore,
+		Muse:       museService,
+		Notifier:   notifier,
+		MCP:        mcpService,
 		BuildInfo:  buildInfo,
 		Logger:     logger,
 	})
@@ -115,8 +131,16 @@ func NewApp(cfg *config.Config, buildInfo api.BuildInfo, logger *slog.Logger) (*
 		Dispatcher: srv,
 		Workflows:  srv,
 	})
+	monitorManager := monitor.NewManager(monitor.ManagerConfig{
+		Store:     st,
+		KeyRing:   kr,
+		Broker:    broker,
+		Notifier:  notifier,
+		Inspector: srv,
+	})
 	srv.SetWorkflow(workflowEngine)
 	srv.SetAssistant(assistantService)
+	srv.SetMonitor(monitorManager)
 
 	scheduler := assistant.NewScheduler(assistant.SchedulerConfig{
 		Store:       st,
@@ -144,6 +168,10 @@ func NewApp(cfg *config.Config, buildInfo api.BuildInfo, logger *slog.Logger) (*
 		workflow:      workflowEngine,
 		assistant:     assistantService,
 		scheduler:     scheduler,
+		muse:          museService,
+		monitor:       monitorManager,
+		notifier:      notifier,
+		mcp:           mcpService,
 		server:        srv,
 		httpServer:    httpSrv,
 		logger:        logger,
@@ -177,6 +205,15 @@ func (a *App) Assistant() *assistant.Service { return a.assistant }
 // Scheduler returns the Hub cron scheduler.
 func (a *App) Scheduler() *assistant.Scheduler { return a.scheduler }
 
+// Muse returns the Hub Muse integration service.
+func (a *App) Muse() *muse.Service { return a.muse }
+
+// Monitor returns the Hub service health monitor manager.
+func (a *App) Monitor() *monitor.Manager { return a.monitor }
+
+// MCP returns the Hub MCP server and connector service.
+func (a *App) MCP() *mcp.Service { return a.mcp }
+
 // Run starts background cache eviction and serves HTTP/WebSocket traffic until ctx is canceled.
 func (a *App) Run(ctx context.Context) error {
 	ln, err := net.Listen("tcp", a.cfg.Listen)
@@ -193,6 +230,16 @@ func (a *App) Run(ctx context.Context) error {
 				a.logger.Warn("assistant scheduler stopped", "err", schedErr)
 			}
 		}()
+	}
+	if a.monitor != nil {
+		go func() {
+			if monErr := a.monitor.Run(maintCtx); monErr != nil && !errors.Is(monErr, context.Canceled) {
+				a.logger.Warn("monitor manager stopped", "err", monErr)
+			}
+		}()
+	}
+	if a.muse != nil {
+		go a.muse.RunAutoApprovalWorker(maintCtx, 5*time.Second)
 	}
 
 	errCh := make(chan error, 1)

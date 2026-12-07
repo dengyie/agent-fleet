@@ -3,24 +3,38 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
 import type {
+  AGYSlotSummary,
+  KomariConfig,
+  MCPConnector,
   MemoryRecord,
   ModelProfile,
   ModelProvider,
+  NotificationSettings,
   ScheduleAction,
   ScheduleRecord,
+  UsageBucket,
   UserInfo,
 } from "../api/types";
 import AgentScheduleEditor, {
   type ScheduleFrequency,
 } from "../components/ui/AgentScheduleEditor";
+import { DataTable, type DataTableColumn } from "../components/ui/DataTable";
+import McpConnectPanel, {
+  type McpClientTab,
+} from "../components/ui/McpConnectPanel";
 import {
   SettingsPanel,
   type SettingsItem,
   type SettingsSection,
 } from "../components/ui/SettingsPanel";
+import StatCard from "../components/ui/StatCard";
 import { StatusIndicator } from "../components/ui/StatusIndicator";
 import { Tabs } from "../components/ui/Tabs";
 import { Tag } from "../components/ui/Tag";
+import TokenCostBreakdown, {
+  type TokenCostSegment,
+  type TokenUsageRow,
+} from "../components/ui/TokenCostBreakdown";
 import { UiIcon } from "../components/ui/UiIcon";
 import { formatBytes, formatEngine, formatRelativeTime } from "../utils/format";
 
@@ -28,13 +42,49 @@ export interface SettingsPageProps {
   user: UserInfo;
 }
 
-type SettingsTabId = "models" | "automation" | "system";
+type SettingsTabId =
+  | "models"
+  | "agy"
+  | "automation"
+  | "mcp"
+  | "notifications"
+  | "usage"
+  | "system";
+
+const VALID_TABS: SettingsTabId[] = [
+  "models",
+  "agy",
+  "automation",
+  "mcp",
+  "notifications",
+  "usage",
+  "system",
+];
+
+const AGY_SLOTS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as const;
 
 const SCHEDULE_FREQUENCIES: ScheduleFrequency[] = [
   { id: "hourly", label: "每小时", expression: "0 * * * *" },
   { id: "daily", label: "每天", expression: "0 9 * * *" },
   { id: "weekdays", label: "工作日", expression: "0 9 * * 1-5" },
   { id: "weekly", label: "每周一", expression: "0 9 * * 1" },
+];
+
+const USAGE_COLUMNS: DataTableColumn[] = [
+  { key: "key", label: "维度标识", align: "left" },
+  { key: "requests", label: "请求次数", align: "right" },
+  { key: "tokens_in", label: "输入 Tokens", align: "right" },
+  { key: "tokens_out", label: "输出 Tokens", align: "right" },
+  { key: "cost_usd", label: "费用 (USD)", align: "right" },
+];
+
+const GH_TABLE_COLUMNS: DataTableColumn[] = [
+  { key: "node", label: "节点名称", align: "left" },
+  { key: "status", label: "节点状态", align: "left" },
+  { key: "installed", label: "gh CLI", align: "left" },
+  { key: "auth", label: "登录账号", align: "left" },
+  { key: "host", label: "GitHub Host", align: "left" },
+  { key: "checked", label: "检测时间", align: "right" },
 ];
 
 function deriveCron(freq: ScheduleFrequency, timeStr: string): string {
@@ -64,14 +114,37 @@ function maskKeyPreview(key: string): string {
   return `***${key.slice(-4)}`;
 }
 
+function formatUsd(val: number): string {
+  if (val >= 100) return `$${val.toFixed(0)}`;
+  if (val >= 1) return `$${val.toFixed(2)}`;
+  return `$${val.toFixed(4)}`;
+}
+
+function parseHeadersText(raw: string): Record<string, string> | undefined {
+  const lines = raw
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return undefined;
+  const out: Record<string, string> = {};
+  for (const line of lines) {
+    const idx = line.indexOf(":");
+    if (idx <= 0) continue;
+    const k = line.slice(0, idx).trim();
+    const v = line.slice(idx + 1).trim();
+    if (k && v) out[k] = v;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
 
   const initialTab = ((): SettingsTabId => {
-    const raw = searchParams.get("tab");
-    if (raw === "models" || raw === "automation" || raw === "system") return raw;
+    const raw = searchParams.get("tab") as SettingsTabId | null;
+    if (raw && VALID_TABS.includes(raw)) return raw;
     return "models";
   })();
 
@@ -79,8 +152,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
   const [activeSection, setActiveSection] = useState("account");
 
   useEffect(() => {
-    const raw = searchParams.get("tab");
-    if (raw === "models" || raw === "automation" || raw === "system") {
+    const raw = searchParams.get("tab") as SettingsTabId | null;
+    if (raw && VALID_TABS.includes(raw)) {
       setActiveTab(raw);
     }
   }, [searchParams]);
@@ -200,7 +273,65 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
     saveModelsMutation.mutate(next);
   };
 
-  // --- Tab 2: Memories & Schedules state ---
+  // --- Shared Nodes Query (AGY Slots, MCP/GH table, Schedules, System) ---
+  const nodesQuery = useQuery({
+    queryKey: ["nodes"],
+    queryFn: api.listNodes,
+  });
+
+  const nodes = useMemo(
+    () => nodesQuery.data?.nodes ?? [],
+    [nodesQuery.data?.nodes]
+  );
+
+  // --- Tab 2: AGY 1-10 Slots state ---
+  const [agyHintCopied, setAgyHintCopied] = useState(false);
+
+  const agyAggregated = useMemo(() => {
+    const onlineNodes = nodes.filter((n) => n.status === "online");
+    return AGY_SLOTS.map((slotNum) => {
+      const entries: {
+        nodeId: string;
+        nodeName: string;
+        online: boolean;
+        slot: AGYSlotSummary;
+      }[] = [];
+      for (const n of nodes) {
+        const match = (n.telemetry?.agy_slots ?? []).find(
+          (s) => s.slot === slotNum
+        );
+        if (match) {
+          entries.push({
+            nodeId: n.id,
+            nodeName: n.name,
+            online: n.status === "online",
+            slot: match,
+          });
+        }
+      }
+      const loggedInOnline = entries.filter(
+        (e) => e.online && e.slot.logged_in
+      ).length;
+      const loggedInTotal = entries.filter((e) => e.slot.logged_in).length;
+      const hints = Array.from(
+        new Set(
+          entries
+            .map((e) => e.slot.account_hint)
+            .filter((h): h is string => Boolean(h))
+        )
+      );
+      return {
+        slot: slotNum,
+        onlineNodeCount: onlineNodes.length,
+        loggedInOnline,
+        loggedInTotal,
+        hints,
+        entries,
+      };
+    });
+  }, [nodes]);
+
+  // --- Tab 3: Memories & Schedules state ---
   const [memoryScopeFilter, setMemoryScopeFilter] = useState("");
   const [memorySearch, setMemorySearch] = useState("");
   const [memScope, setMemScope] = useState("global");
@@ -363,21 +494,345 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
     },
   });
 
-  // --- Tab 3: System & Cache state (preserved) ---
+  // --- Tab 4: MCP & GitHub state ---
+  const origin =
+    typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:8790";
+  const mcpEndpointUrl = `${origin}/api/v1/mcp`;
+  const [mcpUrlCopied, setMcpUrlCopied] = useState(false);
+
+  const mcpClients = useMemo<McpClientTab[]>(
+    () => [
+      {
+        id: "claude",
+        label: "Claude Desktop / Code",
+        mark: "◆",
+        steps: [
+          "打开 Claude Desktop 或 Claude Code 的 MCP 配置文件（claude_desktop_config.json / .mcp.json）。",
+          `添加只读 HTTP MCP 端点：${mcpEndpointUrl}（仅暴露 fleet_list_* 只读工具）。`,
+          "保存配置并重启客户端即可查询节点、会话、服务与告警状态。",
+        ],
+        snippet: JSON.stringify(
+          {
+            mcpServers: {
+              "agent-fleet": {
+                type: "http",
+                url: mcpEndpointUrl,
+              },
+            },
+          },
+          null,
+          2
+        ),
+      },
+      {
+        id: "cursor",
+        label: "Cursor",
+        mark: "▸",
+        steps: [
+          "在 Cursor Settings → Features → MCP Servers 中点击 Add new MCP server。",
+          `选择 HTTP / Streamable HTTP 类型，填入 URL: ${mcpEndpointUrl}。`,
+          "保存后即可在 Cursor Chat 中只读检索 Fleet 状态。",
+        ],
+        snippet: JSON.stringify(
+          {
+            mcpServers: {
+              "agent-fleet": {
+                url: mcpEndpointUrl,
+              },
+            },
+          },
+          null,
+          2
+        ),
+      },
+      {
+        id: "curl",
+        label: "JSON-RPC 调试",
+        mark: "⌘",
+        steps: [
+          "Hub MCP 端点实现标准 JSON-RPC 2.0（initialize / tools/list / tools/call）。",
+          "需要随请求携带已认证控制平面 Cookie 或授权头。",
+        ],
+        snippet: `curl -X POST "${mcpEndpointUrl}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`,
+      },
+    ],
+    [mcpEndpointUrl]
+  );
+
+  const mcpQuery = useQuery({
+    queryKey: ["mcp-connectors"],
+    queryFn: api.listMCPConnectors,
+  });
+
+  const connectors = useMemo<MCPConnector[]>(
+    () => mcpQuery.data?.connectors ?? [],
+    [mcpQuery.data?.connectors]
+  );
+
+  const [editingConnectorId, setEditingConnectorId] = useState<string | null>(null);
+  const [connName, setConnName] = useState("");
+  const [connUrl, setConnUrl] = useState("");
+  const [connHeadersText, setConnHeadersText] = useState("");
+  const [connEnabled, setConnEnabled] = useState(true);
+  const [connError, setConnError] = useState<string | null>(null);
+  const [connNotice, setConnNotice] = useState<string | null>(null);
+
+  const resetConnectorForm = () => {
+    setEditingConnectorId(null);
+    setConnName("");
+    setConnUrl("");
+    setConnHeadersText("");
+    setConnEnabled(true);
+    setConnError(null);
+  };
+
+  const startEditConnector = (c: MCPConnector) => {
+    setEditingConnectorId(c.id);
+    setConnName(c.name);
+    setConnUrl(c.url);
+    setConnEnabled(c.enabled);
+    const hdrLines = Object.entries(c.headers ?? {}).map(
+      ([k, v]) => `${k}: ${v}`
+    );
+    setConnHeadersText(hdrLines.join("\n"));
+    setConnError(null);
+    setConnNotice(null);
+  };
+
+  const upsertConnectorMutation = useMutation({
+    mutationFn: () => {
+      if (!connName.trim()) throw new Error("请输入连接器名称");
+      if (!connUrl.trim()) throw new Error("请输入 MCP HTTP Endpoint URL");
+      return api.upsertMCPConnector({
+        id: editingConnectorId || undefined,
+        name: connName.trim(),
+        url: connUrl.trim(),
+        headers: parseHeadersText(connHeadersText),
+        enabled: connEnabled,
+      });
+    },
+    onSuccess: () => {
+      setConnError(null);
+      setConnNotice("MCP 连接器已加密保存");
+      resetConnectorForm();
+      void queryClient.invalidateQueries({ queryKey: ["mcp-connectors"] });
+    },
+    onError: (err) => {
+      setConnError(err instanceof Error ? err.message : "保存 MCP 连接器失败");
+    },
+  });
+
+  const deleteConnectorMutation = useMutation({
+    mutationFn: (id: string) => api.deleteMCPConnector(id),
+    onSuccess: () => {
+      setConnError(null);
+      void queryClient.invalidateQueries({ queryKey: ["mcp-connectors"] });
+    },
+    onError: (err) => {
+      setConnError(err instanceof Error ? err.message : "删除连接器失败");
+    },
+  });
+
+  const probeConnectorMutation = useMutation({
+    mutationFn: (id: string) => api.probeMCPConnector(id),
+    onSuccess: (res) => {
+      setConnError(res.error || null);
+      if (!res.error) {
+        setConnNotice(
+          `探测成功：${res.connector.name} 可用工具数 ${res.connector.last_tools_count}`
+        );
+      }
+      void queryClient.invalidateQueries({ queryKey: ["mcp-connectors"] });
+    },
+    onError: (err) => {
+      setConnError(err instanceof Error ? err.message : "探测 MCP 连接器失败");
+    },
+  });
+
+  const ghRows = useMemo(
+    () =>
+      nodes.map((n) => {
+        const gh = n.telemetry?.gh_status;
+        return {
+          node: n.name,
+          status: n.status,
+          installed: gh ? (gh.installed ? "已安装" : "未安装") : "未上报",
+          auth: gh?.logged_in
+            ? gh.username || "已登录"
+            : gh?.installed
+              ? gh.error || "未登录"
+              : "-",
+          host: gh?.host || "-",
+          checked: gh?.checked_at ? formatRelativeTime(gh.checked_at) : "-",
+        };
+      }),
+    [nodes]
+  );
+
+  // --- Tab 5: Notifications & Komari state ---
+  const notificationsQuery = useQuery({
+    queryKey: ["settings-notifications"],
+    queryFn: api.getNotifications,
+  });
+
+  const komariQuery = useQuery({
+    queryKey: ["settings-komari"],
+    queryFn: api.getKomari,
+  });
+
+  const [notifForm, setNotifForm] = useState<NotificationSettings>({
+    telegram_bot_token: "",
+    telegram_chat_id: "",
+    webhook_url: "",
+    notify_on_incident: true,
+    notify_on_resolve: true,
+    notify_on_node_offline: true,
+  });
+  const [showTgToken, setShowTgToken] = useState(false);
+  const [notifNotice, setNotifNotice] = useState<string | null>(null);
+  const [notifError, setNotifError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!notificationsQuery.data) return;
+    setNotifForm({
+      telegram_bot_token: notificationsQuery.data.telegram_bot_token ?? "",
+      telegram_chat_id: notificationsQuery.data.telegram_chat_id ?? "",
+      webhook_url: notificationsQuery.data.webhook_url ?? "",
+      notify_on_incident: notificationsQuery.data.notify_on_incident ?? true,
+      notify_on_resolve: notificationsQuery.data.notify_on_resolve ?? true,
+      notify_on_node_offline:
+        notificationsQuery.data.notify_on_node_offline ?? true,
+    });
+  }, [notificationsQuery.data]);
+
+  const saveNotifMutation = useMutation({
+    mutationFn: () => api.saveNotifications(notifForm),
+    onSuccess: () => {
+      setNotifError(null);
+      setNotifNotice("告警通知配置已加密保存");
+      void queryClient.invalidateQueries({ queryKey: ["settings-notifications"] });
+    },
+    onError: (err) => {
+      setNotifError(err instanceof Error ? err.message : "保存告警通知失败");
+    },
+  });
+
+  const testNotifMutation = useMutation({
+    mutationFn: api.testNotifications,
+    onSuccess: (res) => {
+      setNotifError(null);
+      setNotifNotice(res.message || "测试通知已发送，请检查 Telegram / Webhook 接收端");
+    },
+    onError: (err) => {
+      setNotifError(err instanceof Error ? err.message : "发送测试通知失败");
+    },
+  });
+
+  const [komariForm, setKomariForm] = useState<KomariConfig>({
+    enabled: false,
+    base_url: "",
+    api_token: "",
+  });
+  const [showKomariToken, setShowKomariToken] = useState(false);
+  const [komariNotice, setKomariNotice] = useState<string | null>(null);
+  const [komariError, setKomariError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!komariQuery.data) return;
+    setKomariForm({
+      enabled: Boolean(komariQuery.data.enabled),
+      base_url: komariQuery.data.base_url ?? "",
+      api_token: komariQuery.data.api_token ?? "",
+    });
+  }, [komariQuery.data]);
+
+  const saveKomariMutation = useMutation({
+    mutationFn: () => api.saveKomari(komariForm),
+    onSuccess: () => {
+      setKomariError(null);
+      setKomariNotice("Komari 配置已保存");
+      void queryClient.invalidateQueries({ queryKey: ["settings-komari"] });
+      void queryClient.invalidateQueries({ queryKey: ["komari-summary"] });
+    },
+    onError: (err) => {
+      setKomariError(err instanceof Error ? err.message : "保存 Komari 配置失败");
+    },
+  });
+
+  // --- Tab 6: Usage Analytics state ---
+  const [usageDays, setUsageDays] = useState<number>(30);
+  const [usageDim, setUsageDim] = useState<
+    "by_model" | "by_provider" | "by_node" | "by_date"
+  >("by_model");
+
+  const usageQuery = useQuery({
+    queryKey: ["usage-summary", usageDays],
+    queryFn: () => api.getUsageSummary(usageDays),
+  });
+
+  const usageReport = usageQuery.data;
+
+  const costSegments = useMemo<TokenCostSegment[]>(() => {
+    if (!usageReport) return [];
+    const source =
+      usageReport.by_provider.length > 0
+        ? usageReport.by_provider
+        : usageReport.by_model;
+    return source.map((b) => ({
+      id: b.key || "unknown",
+      label: b.key || "(unknown)",
+      amountUsd: b.cost_usd,
+    }));
+  }, [usageReport]);
+
+  const tokenUsageRows = useMemo<TokenUsageRow[]>(() => {
+    if (!usageReport) return [];
+    const totalTokens =
+      usageReport.total_tokens_in + usageReport.total_tokens_out;
+    return usageReport.by_model.slice(0, 8).map((b) => {
+      const tokens = b.tokens_in + b.tokens_out;
+      const percent =
+        totalTokens > 0 ? Math.round((tokens / totalTokens) * 100) : 0;
+      return {
+        id: b.key || "unknown",
+        label: b.key || "(unknown)",
+        tokens,
+        percent,
+      };
+    });
+  }, [usageReport]);
+
+  const activeUsageBuckets = useMemo<UsageBucket[]>(() => {
+    if (!usageReport) return [];
+    return usageReport[usageDim] ?? [];
+  }, [usageReport, usageDim]);
+
+  const usageTableRows = useMemo(
+    () =>
+      activeUsageBuckets.map((b) => ({
+        key: b.key || "(hub / local)",
+        requests: b.requests.toLocaleString("en-US"),
+        tokens_in: b.tokens_in.toLocaleString("en-US"),
+        tokens_out: b.tokens_out.toLocaleString("en-US"),
+        cost_usd: formatUsd(b.cost_usd),
+      })),
+    [activeUsageBuckets]
+  );
+
+  const dailyCostTrend = useMemo(
+    () => (usageReport?.by_date ?? []).map((b) => b.cost_usd),
+    [usageReport]
+  );
+  const dailyReqTrend = useMemo(
+    () => (usageReport?.by_date ?? []).map((b) => b.requests),
+    [usageReport]
+  );
+
+  // --- Tab 7: System & Cache state (preserved) ---
   const systemQuery = useQuery({
     queryKey: ["system-info"],
     queryFn: api.getSystemInfo,
   });
-
-  const nodesQuery = useQuery({
-    queryKey: ["nodes"],
-    queryFn: api.listNodes,
-  });
-
-  const nodes = useMemo(
-    () => nodesQuery.data?.nodes ?? [],
-    [nodesQuery.data?.nodes]
-  );
 
   const logoutMutation = useMutation({
     mutationFn: api.authLogout,
@@ -523,14 +978,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
 
   return (
     <div className="h-full overflow-y-auto p-4 sm:p-6">
-      <div className="mx-auto max-w-5xl space-y-5">
+      <div className="mx-auto max-w-6xl space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h1 className="text-lg font-bold text-zinc-900 dark:text-zinc-100">
               控制平面设置
             </h1>
             <p className="text-xs text-zinc-500 dark:text-zinc-400">
-              管理主助手模型源、全局记忆、定时调度任务与 Hub 缓存策略
+              统一管理主助手模型源、AGY 账号槽位、记忆定时、MCP/GitHub、告警通知、用量账单与系统缓存
             </p>
           </div>
           {systemQuery.isFetching && (
@@ -552,10 +1007,31 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
               badge: models.length,
             },
             {
+              id: "agy",
+              label: "AGY 1–10 账号位",
+              icon: "users",
+            },
+            {
               id: "automation",
               label: "记忆与定时 (Memories & Schedules)",
               icon: "calendar",
               badge: memories.length + schedules.length,
+            },
+            {
+              id: "mcp",
+              label: "MCP 与 GitHub",
+              icon: "git-branch",
+              badge: connectors.length,
+            },
+            {
+              id: "notifications",
+              label: "告警通知 (Notifications & Komari)",
+              icon: "bell",
+            },
+            {
+              id: "usage",
+              label: "用量统计 (Usage Analytics)",
+              icon: "trending-up",
             },
             {
               id: "system",
@@ -568,7 +1044,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
         {/* Tab 1: Models */}
         {activeTab === "models" && (
           <div className="grid grid-cols-1 lg:grid-cols-5 gap-5">
-            {/* Existing Model Profiles */}
             <div className="lg:col-span-3 space-y-3">
               <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-3">
                 <div className="flex items-center justify-between">
@@ -656,7 +1131,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
               </div>
             </div>
 
-            {/* Add / Edit Model Form */}
             <div className="lg:col-span-2">
               <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-3">
                 <div className="flex items-center justify-between">
@@ -834,10 +1308,157 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
           </div>
         )}
 
-        {/* Tab 2: Memories & Schedules */}
+        {/* Tab 2: AGY 1-10 Slots */}
+        {activeTab === "agy" && (
+          <div className="space-y-5">
+            <div className="rounded-2xl border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/60 dark:bg-indigo-950/20 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <UiIcon
+                    name="terminal"
+                    size={15}
+                    className="text-indigo-600 dark:text-indigo-400"
+                  />
+                  <h2 className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
+                    AGY 原生账号槽位登录指引
+                  </h2>
+                </div>
+                <p className="text-xs text-zinc-600 dark:text-zinc-300">
+                  在目标节点终端执行{" "}
+                  <code className="rounded bg-zinc-900 px-1.5 py-0.5 font-mono text-[11px] text-zinc-100">
+                    agf agy login -N
+                  </code>{" "}
+                  （N 为 1–10 槽位号）完成独立 HOME 登录，节点心跳将自动同步各槽位在线状态。
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard.writeText("agf agy login -N");
+                  setAgyHintCopied(true);
+                  setTimeout(() => setAgyHintCopied(false), 1800);
+                }}
+                className="shrink-0 inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-white dark:bg-zinc-900 px-3 py-1.5 text-xs font-medium text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50"
+              >
+                <UiIcon name={agyHintCopied ? "check" : "copy"} size={13} />
+                <span>{agyHintCopied ? "已复制命令" : "复制 agf agy login -N"}</span>
+              </button>
+            </div>
+
+            {/* Aggregated 1-10 Slot Overview */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+              {agyAggregated.map((item) => (
+                <div
+                  key={item.slot}
+                  className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-3.5 shadow-sm space-y-2"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-mono text-xs font-bold text-zinc-900 dark:text-zinc-100">
+                      Slot #{item.slot}
+                    </span>
+                    <Tag
+                      size="sm"
+                      tone={item.loggedInOnline > 0 ? "emerald" : "neutral"}
+                      label={
+                        item.loggedInOnline > 0
+                          ? `${item.loggedInOnline} 在线可用`
+                          : "未登录"
+                      }
+                    />
+                  </div>
+                  <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                    在线节点命中: {item.loggedInOnline} / {item.onlineNodeCount}
+                    {item.loggedInTotal > item.loggedInOnline
+                      ? ` (含离线 ${item.loggedInTotal - item.loggedInOnline})`
+                      : ""}
+                  </div>
+                  {item.hints.length > 0 ? (
+                    <div className="text-[11px] font-mono text-zinc-700 dark:text-zinc-300 truncate">
+                      {item.hints.join(", ")}
+                    </div>
+                  ) : (
+                    <div className="text-[11px] font-mono text-zinc-400">
+                      agf agy login -{item.slot}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            {/* Per-Node Matrix */}
+            <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-3">
+              <h3 className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
+                节点维度 AGY 槽位矩阵 ({nodes.length} 节点)
+              </h3>
+              {nodes.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800 py-6 text-center text-xs text-zinc-400">
+                  暂无接入计算节点
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {nodes.map((node) => {
+                    const slotMap = new Map<number, AGYSlotSummary>();
+                    for (const s of node.telemetry?.agy_slots ?? []) {
+                      slotMap.set(s.slot, s);
+                    }
+                    return (
+                      <div
+                        key={node.id}
+                        className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/60 dark:bg-zinc-950/40 p-3 space-y-2"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <StatusIndicator
+                              status={
+                                node.status === "online" ? "online" : "offline"
+                              }
+                              label={node.status === "online" ? "在线" : "离线"}
+                            />
+                            <span className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
+                              {node.name}
+                            </span>
+                          </div>
+                          <span className="text-[11px] font-mono text-zinc-400">
+                            {node.telemetry?.os}/{node.telemetry?.arch}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-5 sm:grid-cols-10 gap-1.5">
+                          {AGY_SLOTS.map((slotNum) => {
+                            const s = slotMap.get(slotNum);
+                            const ok = Boolean(s?.logged_in);
+                            return (
+                              <div
+                                key={slotNum}
+                                title={
+                                  s
+                                    ? `${s.logged_in ? "已登录" : "未登录"}${
+                                        s.account_hint ? ` (${s.account_hint})` : ""
+                                      }`
+                                    : "未探测"
+                                }
+                                className={`rounded-lg border px-2 py-1 text-center font-mono text-[10.5px] ${
+                                  ok
+                                    ? "border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 font-semibold"
+                                    : "border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-400"
+                                }`}
+                              >
+                                #{slotNum}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Tab 3: Memories & Schedules */}
         {activeTab === "automation" && (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-            {/* Memories CRUD */}
             <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-4">
               <div className="flex items-center justify-between gap-2">
                 <div>
@@ -993,7 +1614,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
               </div>
             </div>
 
-            {/* Schedules CRUD + AgentScheduleEditor */}
             <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-4">
               <div className="flex items-center justify-between">
                 <div>
@@ -1183,7 +1803,619 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
           </div>
         )}
 
-        {/* Tab 3: System & Cache (preserved) */}
+        {/* Tab 4: MCP & GitHub */}
+        {activeTab === "mcp" && (
+          <div className="space-y-5">
+            {/* Outbound Read-Only MCP Endpoint */}
+            <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
+                    Hub 对外只读 MCP 端点 (/api/v1/mcp)
+                  </h2>
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                    内置 fleet_list_nodes · fleet_list_sessions · fleet_list_services · fleet_list_incidents 只读工具
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <code className="rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1 font-mono text-[11px] text-zinc-800 dark:text-zinc-200">
+                    {mcpEndpointUrl}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(mcpEndpointUrl);
+                      setMcpUrlCopied(true);
+                      setTimeout(() => setMcpUrlCopied(false), 1600);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 px-2.5 py-1 text-[11px] font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800"
+                  >
+                    <UiIcon name={mcpUrlCopied ? "check" : "copy"} size={12} />
+                    <span>{mcpUrlCopied ? "已复制" : "复制 URL"}</span>
+                  </button>
+                </div>
+              </div>
+
+              <McpConnectPanel
+                title="客户端接入指南"
+                description="将 Agent Fleet Hub 的只读 MCP Server 挂载至外部 AI IDE 或桌面助手。"
+                clients={mcpClients}
+                onCopy={(client) => {
+                  if (client.snippet) {
+                    void navigator.clipboard.writeText(client.snippet);
+                  }
+                }}
+              />
+            </div>
+
+            {/* External MCP Connectors CRUD + Probe */}
+            <div className="grid grid-cols-1 lg:grid-cols-5 gap-5">
+              <div className="lg:col-span-3 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-3">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
+                    外部 MCP 连接器 ({connectors.length})
+                  </h2>
+                  {mcpQuery.isFetching && (
+                    <UiIcon
+                      name="loader"
+                      size={13}
+                      className="animate-spin text-zinc-400"
+                    />
+                  )}
+                </div>
+
+                {connNotice && (
+                  <div className="rounded-xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/30 px-3 py-2 text-[11px] text-emerald-700 dark:text-emerald-300">
+                    {connNotice}
+                  </div>
+                )}
+
+                {connectors.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800 py-6 text-center text-xs text-zinc-400">
+                    暂未配置外部 MCP 连接器，可在右侧新增 HTTP JSON-RPC MCP 端点
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    {connectors.map((c) => {
+                      const statusOk = c.last_status === "ok";
+                      return (
+                        <div
+                          key={c.id}
+                          className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/50 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                        >
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
+                                {c.name}
+                              </span>
+                              <Tag
+                                size="sm"
+                                tone={c.enabled ? "emerald" : "neutral"}
+                                label={c.enabled ? "启用" : "停用"}
+                              />
+                              {c.last_status && (
+                                <Tag
+                                  size="sm"
+                                  tone={statusOk ? "emerald" : "rose"}
+                                  label={
+                                    statusOk
+                                      ? `OK (${c.last_tools_count} tools)`
+                                      : c.last_status
+                                  }
+                                />
+                              )}
+                            </div>
+                            <div className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                              {c.url}
+                            </div>
+                            {c.last_checked_at && (
+                              <div className="text-[10.5px] text-zinc-400">
+                                上次探测: {formatRelativeTime(c.last_checked_at)}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              disabled={probeConnectorMutation.isPending}
+                              onClick={() => probeConnectorMutation.mutate(c.id)}
+                              className="rounded-lg bg-indigo-600 hover:bg-indigo-500 px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
+                            >
+                              探测
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => startEditConnector(c)}
+                              className="rounded-lg border border-zinc-200 dark:border-zinc-700 px-2.5 py-1 text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40"
+                            >
+                              编辑
+                            </button>
+                            <button
+                              type="button"
+                              disabled={deleteConnectorMutation.isPending}
+                              onClick={() => deleteConnectorMutation.mutate(c.id)}
+                              className="rounded-lg border border-rose-200 dark:border-rose-900/60 px-2 py-1 text-[11px] font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                            >
+                              删除
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="lg:col-span-2 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-3">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
+                    {editingConnectorId ? "编辑 MCP 连接器" : "新增外部 MCP 连接器"}
+                  </h2>
+                  {editingConnectorId && (
+                    <button
+                      type="button"
+                      onClick={resetConnectorForm}
+                      className="text-[11px] text-zinc-400 hover:text-zinc-700"
+                    >
+                      取消编辑
+                    </button>
+                  )}
+                </div>
+
+                {connError && (
+                  <div className="rounded-xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 px-3 py-2 text-[11px] text-rose-700 dark:text-rose-300">
+                    {connError}
+                  </div>
+                )}
+
+                <div className="space-y-2.5">
+                  <div>
+                    <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                      名称 *
+                    </label>
+                    <input
+                      type="text"
+                      value={connName}
+                      onChange={(e) => setConnName(e.target.value)}
+                      placeholder="例如：github-mcp"
+                      className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-1.5 text-xs text-zinc-900 dark:text-zinc-100"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                      Endpoint URL *
+                    </label>
+                    <input
+                      type="text"
+                      value={connUrl}
+                      onChange={(e) => setConnUrl(e.target.value)}
+                      placeholder="https://mcp.example.com/mcp"
+                      className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-900 dark:text-zinc-100"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                      自定义请求头（每行 Key: Value，AEAD 加密）
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={connHeadersText}
+                      onChange={(e) => setConnHeadersText(e.target.value)}
+                      placeholder="Authorization: Bearer xxx"
+                      className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-900 dark:text-zinc-100 resize-y"
+                    />
+                  </div>
+
+                  <label className="inline-flex items-center gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={connEnabled}
+                      onChange={(e) => setConnEnabled(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded border-zinc-300 text-indigo-600"
+                    />
+                    <span>启用连接器</span>
+                  </label>
+
+                  <button
+                    type="button"
+                    disabled={upsertConnectorMutation.isPending}
+                    onClick={() => upsertConnectorMutation.mutate()}
+                    className="w-full rounded-xl bg-indigo-600 hover:bg-indigo-500 px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
+                  >
+                    {editingConnectorId ? "保存连接器" : "添加连接器"}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Node gh CLI Auth Status Table */}
+            <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-3">
+              <div>
+                <h2 className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
+                  节点 GitHub CLI (`gh`) 认证状态总览
+                </h2>
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                  由各节点 `agf daemon` 周期探测上报（自动脱敏所有 Token）
+                </p>
+              </div>
+              <DataTable
+                columns={GH_TABLE_COLUMNS}
+                rows={ghRows}
+                emptyText="暂无节点遥测记录"
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Tab 5: Notifications & Komari */}
+        {activeTab === "notifications" && (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            {/* Telegram & Webhook Notification Settings */}
+            <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-4">
+              <div>
+                <h2 className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
+                  告警通知渠道 (Telegram & Webhook)
+                </h2>
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                  凭据采用 Hub AEAD 密钥加密落盘，支持故障触发、恢复与节点离线推送
+                </p>
+              </div>
+
+              {notifError && (
+                <div className="rounded-xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+                  {notifError}
+                </div>
+              )}
+              {notifNotice && (
+                <div className="rounded-xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/30 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+                  {notifNotice}
+                </div>
+              )}
+
+              <div className="space-y-3">
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-[11px] font-medium text-zinc-600 dark:text-zinc-400">
+                      Telegram Bot Token
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setShowTgToken((v) => !v)}
+                      className="text-[10.5px] text-indigo-500 hover:underline"
+                    >
+                      {showTgToken ? "隐藏" : "显示"}
+                    </button>
+                  </div>
+                  <input
+                    type={showTgToken ? "text" : "password"}
+                    value={notifForm.telegram_bot_token}
+                    onChange={(e) =>
+                      setNotifForm((p) => ({
+                        ...p,
+                        telegram_bot_token: e.target.value,
+                      }))
+                    }
+                    placeholder="123456:ABC-DEF..."
+                    className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-900 dark:text-zinc-100"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                    Telegram Chat ID
+                  </label>
+                  <input
+                    type="text"
+                    value={notifForm.telegram_chat_id}
+                    onChange={(e) =>
+                      setNotifForm((p) => ({
+                        ...p,
+                        telegram_chat_id: e.target.value,
+                      }))
+                    }
+                    placeholder="-1001234567890"
+                    className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-900 dark:text-zinc-100"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                    Webhook URL (可选，接收 AlertEvent JSON POST)
+                  </label>
+                  <input
+                    type="text"
+                    value={notifForm.webhook_url}
+                    onChange={(e) =>
+                      setNotifForm((p) => ({ ...p, webhook_url: e.target.value }))
+                    }
+                    placeholder="https://hooks.example.com/alerts"
+                    className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-900 dark:text-zinc-100"
+                  />
+                </div>
+
+                <div className="space-y-2 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/40 p-3">
+                  <label className="flex items-center gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={notifForm.notify_on_incident}
+                      onChange={(e) =>
+                        setNotifForm((p) => ({
+                          ...p,
+                          notify_on_incident: e.target.checked,
+                        }))
+                      }
+                      className="h-3.5 w-3.5 rounded border-zinc-300 text-indigo-600"
+                    />
+                    <span>服务连续故障触发 Incident 时通知 (notify_on_incident)</span>
+                  </label>
+                  <label className="flex items-center gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={notifForm.notify_on_resolve}
+                      onChange={(e) =>
+                        setNotifForm((p) => ({
+                          ...p,
+                          notify_on_resolve: e.target.checked,
+                        }))
+                      }
+                      className="h-3.5 w-3.5 rounded border-zinc-300 text-indigo-600"
+                    />
+                    <span>服务恢复且 Incident 自动关闭时通知 (notify_on_resolve)</span>
+                  </label>
+                  <label className="flex items-center gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={notifForm.notify_on_node_offline}
+                      onChange={(e) =>
+                        setNotifForm((p) => ({
+                          ...p,
+                          notify_on_node_offline: e.target.checked,
+                        }))
+                      }
+                      className="h-3.5 w-3.5 rounded border-zinc-300 text-indigo-600"
+                    />
+                    <span>计算节点离线时通知 (notify_on_node_offline)</span>
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={saveNotifMutation.isPending}
+                    onClick={() => saveNotifMutation.mutate()}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
+                  >
+                    {saveNotifMutation.isPending && (
+                      <UiIcon name="loader" size={13} className="animate-spin" />
+                    )}
+                    <span>保存通知配置</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={testNotifMutation.isPending}
+                    onClick={() => testNotifMutation.mutate()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3.5 py-2 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:opacity-50"
+                  >
+                    <UiIcon name="send" size={13} />
+                    <span>发送测试通知</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Komari External Monitor Settings */}
+            <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-4">
+              <div>
+                <h2 className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
+                  Komari 外部探针集成 (Read-Only)
+                </h2>
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                  连接 Komari `/api/public` 或 `/api/nodes` 接口，辅助服务 4 维健康中的 `external_availability` 判定
+                </p>
+              </div>
+
+              {komariError && (
+                <div className="rounded-xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+                  {komariError}
+                </div>
+              )}
+              {komariNotice && (
+                <div className="rounded-xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/30 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+                  {komariNotice}
+                </div>
+              )}
+
+              <div className="space-y-3">
+                <label className="flex items-center gap-2 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/40 px-3 py-2.5 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={komariForm.enabled}
+                    onChange={(e) =>
+                      setKomariForm((p) => ({ ...p, enabled: e.target.checked }))
+                    }
+                    className="h-3.5 w-3.5 rounded border-zinc-300 text-indigo-600"
+                  />
+                  <span>启用 Komari 探针状态同步</span>
+                </label>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                    Komari Base URL
+                  </label>
+                  <input
+                    type="text"
+                    value={komariForm.base_url}
+                    onChange={(e) =>
+                      setKomariForm((p) => ({ ...p, base_url: e.target.value }))
+                    }
+                    placeholder="https://komari.example.com"
+                    className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-900 dark:text-zinc-100"
+                  />
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-[11px] font-medium text-zinc-600 dark:text-zinc-400">
+                      API Token (可选，Bearer 鉴权)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setShowKomariToken((v) => !v)}
+                      className="text-[10.5px] text-indigo-500 hover:underline"
+                    >
+                      {showKomariToken ? "隐藏" : "显示"}
+                    </button>
+                  </div>
+                  <input
+                    type={showKomariToken ? "text" : "password"}
+                    value={komariForm.api_token}
+                    onChange={(e) =>
+                      setKomariForm((p) => ({ ...p, api_token: e.target.value }))
+                    }
+                    placeholder="留空则请求 /api/public"
+                    className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-900 dark:text-zinc-100"
+                  />
+                </div>
+
+                <button
+                  type="button"
+                  disabled={saveKomariMutation.isPending}
+                  onClick={() => saveKomariMutation.mutate()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
+                >
+                  {saveKomariMutation.isPending && (
+                    <UiIcon name="loader" size={13} className="animate-spin" />
+                  )}
+                  <span>保存 Komari 配置</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Tab 6: Usage Analytics */}
+        {activeTab === "usage" && (
+          <div className="space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
+                  Token 与费用统计报表
+                </h2>
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                  聚合统计 Hub 主助手、工作流及节点 Turn 的模型消耗
+                </p>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {[7, 30, 90].map((d) => (
+                  <button
+                    key={d}
+                    type="button"
+                    onClick={() => setUsageDays(d)}
+                    className={`rounded-lg px-2.5 py-1 text-xs font-medium ${
+                      usageDays === d
+                        ? "bg-indigo-600 text-white"
+                        : "border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800"
+                    }`}
+                  >
+                    近 {d} 天
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* StatCards */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <StatCard
+                label={`总请求数 (${usageDays}d)`}
+                value={
+                  usageReport
+                    ? usageReport.total_requests.toLocaleString("en-US")
+                    : "-"
+                }
+                icon="zap"
+                trend={dailyReqTrend.length > 1 ? dailyReqTrend : undefined}
+              />
+              <StatCard
+                label={`输入 Tokens (${usageDays}d)`}
+                value={
+                  usageReport
+                    ? usageReport.total_tokens_in.toLocaleString("en-US")
+                    : "-"
+                }
+                icon="arrow-up"
+              />
+              <StatCard
+                label={`输出 Tokens (${usageDays}d)`}
+                value={
+                  usageReport
+                    ? usageReport.total_tokens_out.toLocaleString("en-US")
+                    : "-"
+                }
+                icon="arrow-down"
+              />
+              <StatCard
+                label={`总估算费用 (${usageDays}d)`}
+                value={
+                  usageReport ? formatUsd(usageReport.total_cost_usd) : "-"
+                }
+                icon="credit-card"
+                trend={dailyCostTrend.length > 1 ? dailyCostTrend : undefined}
+              />
+            </div>
+
+            {/* TokenCostBreakdown */}
+            <TokenCostBreakdown
+              title={`费用与模型 Token 分布（近 ${usageDays} 天）`}
+              segments={costSegments}
+              usageRows={tokenUsageRows}
+              spendUsed={usageReport?.total_cost_usd ?? 0}
+            />
+
+            {/* Dimensional DataTable */}
+            <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
+                  明细统计表
+                </h3>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      ["by_model", "按模型"],
+                      ["by_provider", "按服务商"],
+                      ["by_node", "按节点"],
+                      ["by_date", "按日期"],
+                    ] as const
+                  ).map(([dim, label]) => (
+                    <button
+                      key={dim}
+                      type="button"
+                      onClick={() => setUsageDim(dim)}
+                      className={`rounded-lg px-2.5 py-1 text-[11px] font-medium ${
+                        usageDim === dim
+                          ? "bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300"
+                          : "text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <DataTable
+                columns={USAGE_COLUMNS}
+                rows={usageTableRows}
+                emptyText="当前时间窗口内暂无用量记录"
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Tab 7: System & Cache (preserved) */}
         {activeTab === "system" && (
           <SettingsPanel
             sections={sections}
