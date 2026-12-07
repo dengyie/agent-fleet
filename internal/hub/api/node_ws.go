@@ -255,6 +255,11 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			"error_code": res.ErrorCode,
 			"message":    res.Message,
 		})
+		if s.workflow != nil {
+			if _, wfErr := s.workflow.OnCommandResult(ctx, res.CommandID, res.Status, res.Output, res.Message); wfErr != nil {
+				s.logger.Warn("workflow command result handling failed", "command_id", res.CommandID, "err", wfErr)
+			}
+		}
 
 	case protocol.FrameStreamEvent:
 		events, err := decodeStreamEvents(frame)

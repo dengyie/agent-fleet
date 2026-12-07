@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/dengyie/agent-fleet/internal/node/agents"
 	"github.com/dengyie/agent-fleet/internal/node/config"
+	"github.com/dengyie/agent-fleet/internal/node/sandbox"
 	"github.com/dengyie/agent-fleet/internal/node/updater"
 	"github.com/dengyie/agent-fleet/internal/protocol"
 	"github.com/google/uuid"
@@ -584,6 +586,8 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 			Status: "succeeded",
 			Output: out,
 		}
+	case "workflow.run_step":
+		return d.runWorkflowStep(ctx, sc, cmd)
 	default:
 		return protocol.CommandResult{
 			Status:    "failed",
@@ -646,6 +650,249 @@ func (d *Daemon) runAgentTurn(ctx context.Context, sc *sessionConn, commandID st
 		Status: "succeeded",
 		Output: out,
 	}
+}
+
+type workflowRunStepArgs struct {
+	JobID     string   `json:"job_id"`
+	StepID    string   `json:"step_id"`
+	StepKey   string   `json:"step_key"`
+	SessionID string   `json:"session_id,omitempty"`
+	Engine    string   `json:"engine,omitempty"`
+	Project   string   `json:"project,omitempty"`
+	WorkDir   string   `json:"work_dir,omitempty"`
+	Prompt    string   `json:"prompt,omitempty"`
+	Command   string   `json:"command,omitempty"`
+	Args      []string `json:"args,omitempty"`
+}
+
+func (d *Daemon) runWorkflowStep(ctx context.Context, sc *sessionConn, cmd protocol.CommandPayload) protocol.CommandResult {
+	var args workflowRunStepArgs
+	if len(cmd.Args) > 0 {
+		if err := json.Unmarshal(cmd.Args, &args); err != nil {
+			return invalidArgsResult("invalid workflow.run_step args", err)
+		}
+	}
+
+	sessionID := strings.TrimSpace(args.SessionID)
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(cmd.SessionID)
+	}
+
+	if command := strings.TrimSpace(args.Command); command != "" {
+		return d.runWorkflowSandboxStep(ctx, args, command)
+	}
+
+	hasSessionID := sessionID != ""
+	var diffStat []protocol.DiffFileStat
+
+	emit := func(ev protocol.TranscriptEvent) {
+		if !hasSessionID || sc == nil {
+			return
+		}
+		if err := sc.sendFrame(ctx, protocol.FrameStreamEvent, uuid.NewString(), ev); err != nil && ctx.Err() == nil {
+			d.logger.Warn("failed to send workflow stream_event", "session_id", sessionID, "err", err)
+		}
+	}
+	onTurn := func(turn protocol.TurnDiffPayload) {
+		diffStat = turn.Files
+		if !hasSessionID || sc == nil {
+			return
+		}
+		if turn.CommandID == "" {
+			turn.CommandID = cmd.CommandID
+		}
+		if err := sc.sendFrame(ctx, protocol.FrameTurnResult, uuid.NewString(), turn); err != nil && ctx.Err() == nil {
+			d.logger.Warn("failed to send workflow turn_result", "session_id", sessionID, "err", err)
+		}
+	}
+
+	res, err := d.agentMgr.RunTurn(ctx, agents.RunOptions{
+		SessionID: sessionID,
+		Engine:    protocol.Engine(strings.TrimSpace(args.Engine)),
+		Project:   strings.TrimSpace(args.Project),
+		WorkDir:   strings.TrimSpace(args.WorkDir),
+		Prompt:    args.Prompt,
+		CommandID: cmd.CommandID,
+	}, emit, onTurn)
+
+	if diffStat == nil {
+		diffStat = []protocol.DiffFileStat{}
+	}
+	exitCode := 0
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			exitCode = -1
+		} else {
+			exitCode = 1
+		}
+	}
+
+	out, _ := json.Marshal(map[string]any{
+		"job_id":    args.JobID,
+		"step_id":   args.StepID,
+		"step_key":  args.StepKey,
+		"native_id": res.NativeID,
+		"work_dir":  res.WorkDir,
+		"summary":   res.Summary,
+		"exit_code": exitCode,
+		"diff_stat": diffStat,
+	})
+	out = protocol.RedactJSON(out)
+
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return protocol.CommandResult{
+				Status:    "cancelled",
+				ErrorCode: "cancelled",
+				Message:   err.Error(),
+				Output:    out,
+			}
+		}
+		errCode := "agent_failed"
+		if errors.Is(err, config.ErrProjectNotAllowed) {
+			errCode = "project_not_allowed"
+		}
+		return protocol.CommandResult{
+			Status:    "failed",
+			ErrorCode: errCode,
+			Message:   err.Error(),
+			Output:    out,
+		}
+	}
+
+	return protocol.CommandResult{
+		Status: "succeeded",
+		Output: out,
+	}
+}
+
+func (d *Daemon) runWorkflowSandboxStep(ctx context.Context, args workflowRunStepArgs, command string) protocol.CommandResult {
+	workDir, err := d.resolveWorkflowProjectDir(args.Project, args.WorkDir)
+	if err != nil {
+		errCode := "invalid_args"
+		if errors.Is(err, config.ErrProjectNotAllowed) {
+			errCode = "project_not_allowed"
+		}
+		return protocol.CommandResult{
+			Status:    "failed",
+			ErrorCode: errCode,
+			Message:   err.Error(),
+		}
+	}
+
+	sbRes, runErr := sandbox.Run(ctx, sandbox.Options{
+		WorkDir: workDir,
+		Command: command,
+		Args:    args.Args,
+	})
+
+	diffCtx, diffCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	diffFiles, _, _ := agents.CaptureTurnDiff(diffCtx, workDir)
+	diffCancel()
+	if diffFiles == nil {
+		diffFiles = []protocol.DiffFileStat{}
+	}
+
+	summary := buildSandboxSummary(sbRes, runErr)
+	out, _ := json.Marshal(map[string]any{
+		"job_id":         args.JobID,
+		"step_id":        args.StepID,
+		"step_key":       args.StepKey,
+		"summary":        protocol.RedactText(summary),
+		"exit_code":      sbRes.ExitCode,
+		"stdout":         sbRes.Stdout,
+		"stderr":         sbRes.Stderr,
+		"timed_out":      sbRes.TimedOut,
+		"sandboxed_with": sbRes.SandboxedWith,
+		"diff_stat":      diffFiles,
+	})
+	out = protocol.RedactJSON(out)
+
+	if runErr != nil {
+		if errors.Is(runErr, context.Canceled) {
+			return protocol.CommandResult{
+				Status:    "cancelled",
+				ErrorCode: "cancelled",
+				Message:   runErr.Error(),
+				Output:    out,
+			}
+		}
+		return protocol.CommandResult{
+			Status:    "failed",
+			ErrorCode: "sandbox_failed",
+			Message:   runErr.Error(),
+			Output:    out,
+		}
+	}
+	if sbRes.TimedOut {
+		return protocol.CommandResult{
+			Status:    "failed",
+			ErrorCode: "timeout",
+			Message:   "command timed out",
+			Output:    out,
+		}
+	}
+	if sbRes.ExitCode != 0 {
+		return protocol.CommandResult{
+			Status:    "failed",
+			ErrorCode: "exit_nonzero",
+			Message:   fmt.Sprintf("command exited with code %d", sbRes.ExitCode),
+			Output:    out,
+		}
+	}
+	return protocol.CommandResult{
+		Status: "succeeded",
+		Output: out,
+	}
+}
+
+func (d *Daemon) resolveWorkflowProjectDir(project, workDir string) (string, error) {
+	if strings.TrimSpace(project) != "" {
+		return d.cfg.ResolveProject(project)
+	}
+	if strings.TrimSpace(workDir) != "" {
+		absWork, err := filepath.Abs(filepath.Clean(workDir))
+		if err != nil {
+			return "", fmt.Errorf("resolve work_dir %q: %w", workDir, err)
+		}
+		for _, p := range d.cfg.Projects {
+			projDir, err := d.cfg.ResolveProject(p.Name)
+			if err != nil {
+				continue
+			}
+			rel, relErr := filepath.Rel(projDir, absWork)
+			if relErr == nil && (rel == "." || (!strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel))) {
+				return absWork, nil
+			}
+		}
+		return "", fmt.Errorf("%w: work_dir %q does not match any allowlisted project", config.ErrProjectNotAllowed, workDir)
+	}
+	return d.cfg.ResolveProject("")
+}
+
+func buildSandboxSummary(res sandbox.Result, runErr error) string {
+	if runErr != nil {
+		return runErr.Error()
+	}
+	if res.TimedOut {
+		return "command timed out"
+	}
+	if res.ExitCode != 0 {
+		if errOut := strings.TrimSpace(res.Stderr); errOut != "" {
+			return errOut
+		}
+		if out := strings.TrimSpace(res.Stdout); out != "" {
+			return out
+		}
+		return fmt.Sprintf("command exited with code %d", res.ExitCode)
+	}
+	if out := strings.TrimSpace(res.Stdout); out != "" {
+		return out
+	}
+	if errOut := strings.TrimSpace(res.Stderr); errOut != "" {
+		return errOut
+	}
+	return "command succeeded"
 }
 
 func invalidArgsResult(prefix string, err error) protocol.CommandResult {

@@ -14,13 +14,13 @@ func TestPhase1MigrationColumnsAndSessionDiscovery(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
 
-	// Verify v2 migration version and new columns exist.
+	// Verify v2+ migration version and new columns exist.
 	var ver int
 	if err := s.reader.QueryRowContext(ctx, "PRAGMA user_version").Scan(&ver); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if ver != 2 {
-		t.Fatalf("expected core user_version 2, got %d", ver)
+	if ver < 2 {
+		t.Fatalf("expected core user_version >= 2, got %d", ver)
 	}
 
 	node, err := s.UpsertNode(ctx, NodeRecord{

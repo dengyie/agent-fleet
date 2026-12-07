@@ -26,6 +26,12 @@ export interface SessionSidebarProps {
   nodes: NodeRecord[];
   activeSessionId: string | null;
   user: UserInfo;
+  mode?: "sessions" | "assistant";
+  onModeChange?: (mode: "sessions" | "assistant") => void;
+  assistantSessions?: SessionSummary[];
+  activeAssistantSessionId?: string | null;
+  onSelectAssistantSession?: (sessionId: string) => void;
+  onNewAssistantSession?: () => void;
   onSelectSession: (sessionId: string) => void;
   onNewSession: () => void;
   onOpenSettings: () => void;
@@ -47,6 +53,12 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
   nodes,
   activeSessionId,
   user,
+  mode = "sessions",
+  onModeChange,
+  assistantSessions = [],
+  activeAssistantSessionId = null,
+  onSelectAssistantSession,
+  onNewAssistantSession,
   onSelectSession,
   onNewSession,
   onOpenSettings,
@@ -181,16 +193,90 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
     });
   }, [filteredSessions, nodeById]);
 
+  const assistantSessionItems = useMemo<ChatSessionItem[]>(() => {
+    return assistantSessions.map((s) => ({
+      id: s.id,
+      title: s.title || "Hub Assistant",
+      timeLabel: formatRelativeTime(s.updated_at),
+      group: "主助手对话",
+      badge: <Tag label="Hub 主助手" tone="indigo" size="sm" icon="sparkles" />,
+    }));
+  }, [assistantSessions]);
+
   return (
     <div className="flex h-full flex-col gap-2 p-3 bg-zinc-50/70 dark:bg-zinc-950/60 border-r border-zinc-200 dark:border-zinc-800">
-      <button
-        type="button"
-        onClick={onNewSession}
-        className="flex items-center justify-center gap-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-3 py-2 text-xs font-semibold text-white shadow-sm transition-colors"
-      >
-        <UiIcon name="plus" size={14} />
-        <span>新建对话</span>
-      </button>
+      {onModeChange && (
+        <div
+          role="tablist"
+          aria-label="工作台模式切换"
+          className="grid grid-cols-2 gap-1 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-1"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "sessions"}
+            onClick={() => onModeChange("sessions")}
+            className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] font-semibold transition-colors ${
+              mode === "sessions"
+                ? "bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 shadow-sm"
+                : "text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100"
+            }`}
+          >
+            <UiIcon name="terminal" size={12} />
+            <span>节点会话</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "assistant"}
+            onClick={() => onModeChange("assistant")}
+            className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] font-semibold transition-colors ${
+              mode === "assistant"
+                ? "bg-indigo-600 text-white shadow-sm"
+                : "text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100"
+            }`}
+          >
+            <UiIcon name="sparkles" size={12} />
+            <span>主助手</span>
+          </button>
+        </div>
+      )}
+
+      {mode === "assistant" ? (
+        <>
+          <button
+            type="button"
+            onClick={onNewAssistantSession}
+            className="flex items-center justify-center gap-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-3 py-2 text-xs font-semibold text-white shadow-sm transition-colors"
+          >
+            <UiIcon name="plus" size={14} />
+            <span>新建主助手对话</span>
+          </button>
+
+          <ChatSessionList
+            sessions={assistantSessionItems}
+            activeId={activeAssistantSessionId}
+            onSelect={(item) => onSelectAssistantSession?.(String(item.id))}
+            title="主助手会话"
+            emptyText="暂无主助手对话，点击上方按钮新建"
+            user={{
+              name: user.display_name || user.username,
+              email: `@${user.username}`,
+            }}
+            onUserClick={onOpenSettings}
+            className="flex-1 !w-full min-h-0"
+          />
+        </>
+      ) : (
+        <>
+          <button
+            type="button"
+            onClick={onNewSession}
+            className="flex items-center justify-center gap-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-3 py-2 text-xs font-semibold text-white shadow-sm transition-colors"
+          >
+            <UiIcon name="plus" size={14} />
+            <span>新建对话</span>
+          </button>
 
       {/* FTS5 Search Input + Quick Jump */}
       <div className="relative">
@@ -320,6 +406,8 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
         onUserClick={onOpenSettings}
         className="flex-1 !w-full min-h-0"
       />
+        </>
+      )}
     </div>
   );
 };

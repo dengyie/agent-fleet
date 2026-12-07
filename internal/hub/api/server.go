@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -17,12 +18,16 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/dengyie/agent-fleet/internal/hub/artifacts"
+	"github.com/dengyie/agent-fleet/internal/hub/assistant"
 	"github.com/dengyie/agent-fleet/internal/hub/auth"
 	"github.com/dengyie/agent-fleet/internal/hub/config"
 	hubcrypto "github.com/dengyie/agent-fleet/internal/hub/crypto"
 	"github.com/dengyie/agent-fleet/internal/hub/realtime"
 	"github.com/dengyie/agent-fleet/internal/hub/store"
+	"github.com/dengyie/agent-fleet/internal/hub/workflow"
 	"github.com/dengyie/agent-fleet/internal/protocol"
+	"github.com/google/uuid"
 )
 
 const maxJSONBodyBytes = 1 << 20 // 1 MiB
@@ -43,6 +48,9 @@ type ServerDependencies struct {
 	HubPubKey  ed25519.PublicKey
 	NodeHub    *realtime.NodeHub
 	Broker     *realtime.Broker
+	Artifacts  *artifacts.Store
+	Workflow   *workflow.Engine
+	Assistant  *assistant.Service
 	BuildInfo  BuildInfo
 	Logger     *slog.Logger
 }
@@ -56,6 +64,9 @@ type Server struct {
 	hubPubKey  ed25519.PublicKey
 	nodeHub    *realtime.NodeHub
 	broker     *realtime.Broker
+	artifacts  *artifacts.Store
+	workflow   *workflow.Engine
+	assistant  *assistant.Service
 	nonceCache *protocol.NonceCache
 	buildInfo  BuildInfo
 	logger     *slog.Logger
@@ -93,6 +104,16 @@ func NewServer(deps ServerDependencies) (*Server, error) {
 		deps.BuildInfo.Commit = "none"
 	}
 
+	if deps.Artifacts == nil {
+		artDir := strings.TrimSpace(deps.Config.ArtifactsDir)
+		if artDir == "" && strings.TrimSpace(deps.Config.DataDir) != "" {
+			artDir = filepath.Join(deps.Config.DataDir, "artifacts")
+		}
+		if artDir != "" {
+			deps.Artifacts = artifacts.NewStore(artDir, deps.Store, artifacts.DefaultMaxBytes)
+		}
+	}
+
 	s := &Server{
 		cfg:        deps.Config,
 		store:      deps.Store,
@@ -101,14 +122,239 @@ func NewServer(deps ServerDependencies) (*Server, error) {
 		hubPubKey:  deps.HubPubKey,
 		nodeHub:    deps.NodeHub,
 		broker:     deps.Broker,
+		artifacts:  deps.Artifacts,
+		workflow:   deps.Workflow,
+		assistant:  deps.Assistant,
 		nonceCache: protocol.NewNonceCache(protocol.DefaultNonceTTL, protocol.DefaultMaxNonces),
 		buildInfo:  deps.BuildInfo,
 		logger:     deps.Logger,
 		mux:        http.NewServeMux(),
 		msgTokens:  make(map[string]sendMessageResponse),
 	}
+	if s.workflow == nil {
+		s.workflow = workflow.NewEngine(s.store, s, s.broker)
+	}
+	if s.assistant == nil {
+		s.assistant = assistant.NewService(assistant.ServiceConfig{
+			Store:      s.store,
+			KeyRing:    s.keyRing,
+			Dispatcher: s,
+			Workflows:  s,
+		})
+	}
 	s.registerRoutes()
 	return s, nil
+}
+
+// SetArtifacts sets the artifact store used by artifact HTTP handlers.
+func (s *Server) SetArtifacts(a *artifacts.Store) {
+	s.artifacts = a
+}
+
+// SetWorkflow sets the workflow engine used by workflow HTTP and WebSocket handlers.
+func (s *Server) SetWorkflow(w *workflow.Engine) {
+	s.workflow = w
+}
+
+// SetAssistant sets the assistant service used by assistant HTTP handlers.
+func (s *Server) SetAssistant(a *assistant.Service) {
+	s.assistant = a
+}
+
+// DispatchStep implements workflow.Dispatcher by delegating to DispatchWorkflowStep.
+func (s *Server) DispatchStep(ctx context.Context, job store.JobRecord, step store.JobStepRecord, promptWithContext string) (string, error) {
+	return s.DispatchWorkflowStep(ctx, job, step, promptWithContext)
+}
+
+// DispatchWorkflowStep persists and dispatches a signed workflow.run_step command to the target node.
+func (s *Server) DispatchWorkflowStep(ctx context.Context, job store.JobRecord, step store.JobStepRecord, promptWithContext string) (string, error) {
+	nodeID := strings.TrimSpace(step.NodeID)
+	if nodeID == "" {
+		nodeID = strings.TrimSpace(job.NodeID)
+	}
+	if nodeID == "" {
+		return "", errors.New("workflow step requires target node_id")
+	}
+	if _, err := s.store.GetNode(ctx, nodeID); err != nil {
+		return "", fmt.Errorf("target node %q: %w", nodeID, err)
+	}
+
+	stepArgs := map[string]any{
+		"job_id":   job.ID,
+		"step_id":  step.ID,
+		"step_key": step.StepKey,
+		"engine":   step.Engine,
+		"project":  step.Project,
+		"prompt":   promptWithContext,
+	}
+	if job.SessionID != "" {
+		stepArgs["session_id"] = job.SessionID
+	}
+	argsBytes, err := json.Marshal(stepArgs)
+	if err != nil {
+		return "", fmt.Errorf("marshal workflow.run_step args: %w", err)
+	}
+
+	cmdRec, _, err := s.store.CreateOrGetCommand(ctx, store.CommandRecord{
+		ClientToken: "wf-step-" + step.ID + "-" + uuid.NewString(),
+		NodeID:      nodeID,
+		SessionID:   job.SessionID,
+		Action:      "workflow.run_step",
+		Args:        argsBytes,
+		Status:      "pending",
+		CreatedBy:   job.CreatedBy,
+	})
+	if err != nil {
+		return "", err
+	}
+
+	s.tryDispatchCommandCtx(ctx, cmdRec)
+	return cmdRec.ID, nil
+}
+
+// CreateQuickJob implements assistant.WorkflowCreator by creating and starting a single-task workflow job.
+func (s *Server) CreateQuickJob(ctx context.Context, title, nodeID, engine, project, prompt string) (string, error) {
+	if s.workflow == nil {
+		return "", errors.New("workflow engine is not configured")
+	}
+	job, _, err := s.workflow.CreateAndStartJob(ctx, workflow.CreateJobRequest{
+		Title:   title,
+		Kind:    workflow.KindTask,
+		NodeID:  nodeID,
+		Engine:  engine,
+		Project: project,
+		Prompt:  prompt,
+	})
+	if err != nil {
+		return "", err
+	}
+	return job.ID, nil
+}
+
+// DispatchSessionMessage implements assistant.CommandDispatcher by sending or queueing an instruction to an agent session.
+func (s *Server) DispatchSessionMessage(ctx context.Context, sessionID, text string) (string, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	text = strings.TrimSpace(text)
+	if sessionID == "" {
+		return "", errors.New("session_id is required")
+	}
+	if text == "" {
+		return "", errors.New("text is required")
+	}
+
+	sess, err := s.store.GetSession(ctx, sessionID)
+	if err != nil {
+		return "", err
+	}
+	if sess.Status == protocol.StatusRunning {
+		item, err := s.store.EnqueuePrompt(ctx, store.PromptQueueItem{
+			SessionID: sess.ID,
+			Prompt:    text,
+			Status:    "queued",
+		})
+		if err != nil {
+			return "", err
+		}
+		s.broker.Publish("session.updated", sess)
+		s.broker.Publish("queue.updated", map[string]any{
+			"session_id": sess.ID,
+			"item":       item,
+		})
+		return "queued:" + item.ID, nil
+	}
+	if sess.NodeID == "" {
+		return "", errors.New("session has no target node")
+	}
+
+	argsBytes, err := json.Marshal(protocol.SessionSendArgs{
+		SessionID:   sess.ID,
+		NativeID:    sess.NativeID,
+		Engine:      sess.Engine,
+		Project:     sess.Project,
+		Text:        text,
+		AccountSlot: sess.AccountSlot,
+		WorkDir:     sess.WorkDir,
+	})
+	if err != nil {
+		return "", err
+	}
+	cmdRec, _, err := s.store.CreateOrGetCommand(ctx, store.CommandRecord{
+		ClientToken: "asst-" + uuid.NewString(),
+		NodeID:      sess.NodeID,
+		SessionID:   sess.ID,
+		Action:      "session.send",
+		Args:        argsBytes,
+		Status:      "pending",
+	})
+	if err != nil {
+		return "", err
+	}
+
+	prevStatus := sess.Status
+	markedRunning := false
+	if s.nodeHub.IsOnline(sess.NodeID) && prevStatus != protocol.StatusRunning {
+		if err := s.store.UpdateSessionStatus(ctx, sess.ID, protocol.StatusRunning, sess.LastSeq); err == nil {
+			markedRunning = true
+			if updated, err := s.store.GetSession(ctx, sess.ID); err == nil {
+				s.broker.Publish("session.updated", updated)
+			}
+		}
+	}
+
+	dispatched := s.tryDispatchCommandCtx(ctx, cmdRec)
+	if !dispatched && markedRunning {
+		_ = s.store.UpdateSessionStatus(ctx, sess.ID, prevStatus, sess.LastSeq)
+		if updated, err := s.store.GetSession(ctx, sess.ID); err == nil {
+			s.broker.Publish("session.updated", updated)
+		}
+	}
+	return cmdRec.ID, nil
+}
+
+// DispatchNodeCommand implements assistant.NodeCommandDispatcher by signing and sending a command to nodeID.
+func (s *Server) DispatchNodeCommand(ctx context.Context, nodeID string, payload json.RawMessage) error {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return errors.New("node_id is required")
+	}
+	if _, err := s.store.GetNode(ctx, nodeID); err != nil {
+		return fmt.Errorf("target node %q: %w", nodeID, err)
+	}
+
+	var probe struct {
+		Action    string          `json:"action"`
+		SessionID string          `json:"session_id"`
+		Args      json.RawMessage `json:"args"`
+	}
+	if len(payload) > 0 {
+		if err := json.Unmarshal(payload, &probe); err != nil {
+			return fmt.Errorf("invalid node command payload: %w", err)
+		}
+	}
+	action := strings.TrimSpace(probe.Action)
+	if action == "" {
+		return errors.New("node_command payload requires action")
+	}
+	args := probe.Args
+	if len(args) == 0 {
+		args = payload
+	}
+
+	cmdRec, _, err := s.store.CreateOrGetCommand(ctx, store.CommandRecord{
+		ClientToken: "sched-" + uuid.NewString(),
+		NodeID:      nodeID,
+		SessionID:   strings.TrimSpace(probe.SessionID),
+		Action:      action,
+		Args:        args,
+		Status:      "pending",
+	})
+	if err != nil {
+		return err
+	}
+	if !s.tryDispatchCommandCtx(ctx, cmdRec) {
+		return fmt.Errorf("node %q is offline", nodeID)
+	}
+	return nil
 }
 
 // ServeHTTP implements http.Handler.
@@ -173,6 +419,37 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/v1/provider-accounts", adminWrap(s.handleListProviderAccounts))
 	s.mux.Handle("POST /api/v1/provider-accounts", adminWrap(s.handleUpsertProviderAccount))
 	s.mux.Handle("DELETE /api/v1/provider-accounts/{id}", adminWrap(s.handleDeleteProviderAccount))
+
+	// Phase 2 Hub Assistant, memories, schedules, and model settings endpoints.
+	s.mux.Handle("GET /api/v1/assistant/sessions", authWrap(s.handleListAssistantSessions))
+	s.mux.Handle("POST /api/v1/assistant/sessions", authWrap(s.handleCreateAssistantSession))
+	s.mux.Handle("GET /api/v1/assistant/sessions/{id}/messages", authWrap(s.handleListAssistantMessages))
+	s.mux.Handle("POST /api/v1/assistant/sessions/{id}/messages", authWrap(s.handleSendAssistantMessage))
+	s.mux.Handle("GET /api/v1/memories", authWrap(s.handleListMemories))
+	s.mux.Handle("POST /api/v1/memories", authWrap(s.handleUpsertMemory))
+	s.mux.Handle("PUT /api/v1/memories/{id}", authWrap(s.handleUpdateMemory))
+	s.mux.Handle("DELETE /api/v1/memories/{id}", authWrap(s.handleDeleteMemory))
+	s.mux.Handle("GET /api/v1/schedules", authWrap(s.handleListSchedules))
+	s.mux.Handle("POST /api/v1/schedules", authWrap(s.handleCreateSchedule))
+	s.mux.Handle("PATCH /api/v1/schedules/{id}", authWrap(s.handleUpdateSchedule))
+	s.mux.Handle("DELETE /api/v1/schedules/{id}", authWrap(s.handleDeleteSchedule))
+	s.mux.Handle("GET /api/v1/settings/models", authWrap(s.handleGetModelSettings))
+	s.mux.Handle("PUT /api/v1/settings/models", authWrap(s.handlePutModelSettings))
+
+	// Phase 2 Workflow orchestration endpoints.
+	s.mux.Handle("GET /api/v1/workflows", authWrap(s.handleListWorkflows))
+	s.mux.Handle("POST /api/v1/workflows", authWrap(s.handleCreateWorkflow))
+	s.mux.Handle("GET /api/v1/workflows/{id}", authWrap(s.handleGetWorkflow))
+	s.mux.Handle("POST /api/v1/workflows/{id}/accept", authWrap(s.handleAcceptWorkflow))
+	s.mux.Handle("POST /api/v1/workflows/{id}/reject", authWrap(s.handleRejectWorkflow))
+	s.mux.Handle("POST /api/v1/workflows/{id}/cancel", authWrap(s.handleCancelWorkflow))
+	s.mux.Handle("POST /api/v1/workflows/{id}/retry", authWrap(s.handleRetryWorkflow))
+
+	// Phase 2 Artifact endpoints.
+	s.mux.Handle("GET /api/v1/artifacts", authWrap(s.handleListArtifacts))
+	s.mux.Handle("POST /api/v1/artifacts", authWrap(s.handleUploadArtifact))
+	s.mux.Handle("GET /api/v1/artifacts/{id}/preview", authWrap(s.handlePreviewArtifact))
+	s.mux.Handle("GET /api/v1/artifacts/{id}/download", authWrap(s.handleDownloadArtifact))
 
 	// Signed agf release distribution endpoints.
 	s.mux.HandleFunc("GET /api/v1/releases/agf/{target}/manifest.json", s.handleReleaseManifest)

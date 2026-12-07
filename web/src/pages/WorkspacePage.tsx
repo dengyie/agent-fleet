@@ -1,10 +1,11 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
 import type { NodeRecord, SessionSummary, UserInfo } from "../api/types";
 import { UiIcon } from "../components/ui/UiIcon";
 import { DiffReviewDrawer } from "../components/workspace/DiffReviewDrawer";
+import { HubAssistantPane } from "../components/workspace/HubAssistantPane";
 import { NewSessionModal } from "../components/workspace/NewSessionModal";
 import { SessionPane } from "../components/workspace/SessionPane";
 import { SessionSidebar } from "../components/workspace/SessionSidebar";
@@ -15,8 +16,15 @@ export interface WorkspacePageProps {
 
 export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
 
+  const [sidebarMode, setSidebarMode] = useState<"sessions" | "assistant">(
+    searchParams.get("mode") === "assistant" ? "assistant" : "sessions"
+  );
+  const [activeAssistantId, setActiveAssistantId] = useState<string | null>(
+    searchParams.get("assistant")
+  );
   const [mobileListOpen, setMobileListOpen] = useState(false);
   const [newModalOpen, setNewModalOpen] = useState(false);
   const [splitMode, setSplitMode] = useState(false);
@@ -29,14 +37,38 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
     queryFn: api.listSessions,
   });
 
+  const assistantSessionsQuery = useQuery({
+    queryKey: ["assistant-sessions"],
+    queryFn: () => api.listAssistantSessions(50),
+  });
+
   const nodesQuery = useQuery({
     queryKey: ["nodes"],
     queryFn: api.listNodes,
   });
 
+  const createAssistantMutation = useMutation({
+    mutationFn: () => api.createAssistantSession({ title: "Hub 主助手对话" }),
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({ queryKey: ["assistant-sessions"] });
+      if (res.session?.id) {
+        setActiveAssistantId(res.session.id);
+        setSidebarMode("assistant");
+        setMobileListOpen(false);
+      }
+    },
+  });
+
   const sessions = useMemo(
-    () => sessionsQuery.data?.sessions ?? [],
+    () =>
+      (sessionsQuery.data?.sessions ?? []).filter(
+        (s) => s.source !== "assistant"
+      ),
     [sessionsQuery.data?.sessions]
+  );
+  const assistantSessions = useMemo(
+    () => assistantSessionsQuery.data?.sessions ?? [],
+    [assistantSessionsQuery.data?.sessions]
   );
   const nodes = useMemo(
     () => nodesQuery.data?.nodes ?? [],
@@ -86,10 +118,20 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
     );
   }, [splitMode, sessions, secondarySessionId, sessionById, primarySession]);
 
+  const activeAssistantSession = useMemo(() => {
+    if (assistantSessions.length === 0) return null;
+    if (activeAssistantId) {
+      const found = assistantSessions.find((s) => s.id === activeAssistantId);
+      if (found) return found;
+    }
+    return assistantSessions[0];
+  }, [assistantSessions, activeAssistantId]);
+
   const activePaneSession =
     splitMode && focusedPane === 1 ? secondarySession : primarySession;
 
   const handleSelectSession = (sessionId: string) => {
+    setSidebarMode("sessions");
     if (splitMode && focusedPane === 1) {
       setSecondarySessionId(sessionId);
     } else {
@@ -112,8 +154,21 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
       nodes={nodes}
       activeSessionId={activePaneSession?.id ?? null}
       user={user}
+      mode={sidebarMode}
+      onModeChange={(nextMode) => setSidebarMode(nextMode)}
+      assistantSessions={assistantSessions}
+      activeAssistantSessionId={activeAssistantSession?.id ?? null}
+      onSelectAssistantSession={(id) => {
+        setSidebarMode("assistant");
+        setActiveAssistantId(id);
+        setMobileListOpen(false);
+      }}
+      onNewAssistantSession={() => createAssistantMutation.mutate()}
       onSelectSession={handleSelectSession}
-      onNewSession={() => setNewModalOpen(true)}
+      onNewSession={() => {
+        setSidebarMode("sessions");
+        setNewModalOpen(true);
+      }}
       onOpenSettings={() => navigate("/settings")}
     />
   );
@@ -136,8 +191,15 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
         </div>
       )}
 
-      {/* Main Workspace Area: Multi-Pane Toolbar + Panes + Right Diff Drawer */}
-      <div className="flex flex-1 flex-col min-w-0 h-full overflow-hidden">
+      {/* Main Workspace Area: Hub Assistant OR Multi-Pane Agent Sessions */}
+      {sidebarMode === "assistant" ? (
+        <HubAssistantPane
+          session={activeAssistantSession}
+          onSessionCreated={(created) => setActiveAssistantId(created.id)}
+          onOpenMobileList={() => setMobileListOpen(true)}
+        />
+      ) : (
+        <div className="flex flex-1 flex-col min-w-0 h-full overflow-hidden">
         {/* Workspace Multi-Pane Control Bar */}
         <div className="flex items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-950/70 px-3 py-1.5 shrink-0">
           <div className="flex items-center gap-2 text-[11px] text-zinc-500 dark:text-zinc-400 min-w-0">
@@ -269,7 +331,8 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
             />
           )}
         </div>
-      </div>
+        </div>
+      )}
 
       {/* New Session Modal */}
       <NewSessionModal

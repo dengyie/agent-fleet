@@ -13,10 +13,13 @@ import (
 	"time"
 
 	"github.com/dengyie/agent-fleet/internal/hub/api"
+	"github.com/dengyie/agent-fleet/internal/hub/artifacts"
+	"github.com/dengyie/agent-fleet/internal/hub/assistant"
 	"github.com/dengyie/agent-fleet/internal/hub/config"
 	hubcrypto "github.com/dengyie/agent-fleet/internal/hub/crypto"
 	"github.com/dengyie/agent-fleet/internal/hub/realtime"
 	"github.com/dengyie/agent-fleet/internal/hub/store"
+	"github.com/dengyie/agent-fleet/internal/hub/workflow"
 	"github.com/dengyie/agent-fleet/internal/protocol"
 )
 
@@ -27,16 +30,20 @@ const (
 
 // App encapsulates the Hub runtime lifecycle (store, keyring, signing key, realtime broker, HTTP/WS server).
 type App struct {
-	cfg        *config.Config
-	store      *store.Store
-	keyRing    *hubcrypto.KeyRing
-	hubPubKey  ed25519.PublicKey
-	hubPrivKey ed25519.PrivateKey
-	nodeHub    *realtime.NodeHub
-	broker     *realtime.Broker
-	server     *api.Server
-	httpServer *http.Server
-	logger     *slog.Logger
+	cfg           *config.Config
+	store         *store.Store
+	keyRing       *hubcrypto.KeyRing
+	hubPubKey     ed25519.PublicKey
+	hubPrivKey    ed25519.PrivateKey
+	nodeHub       *realtime.NodeHub
+	broker        *realtime.Broker
+	artifactStore *artifacts.Store
+	workflow      *workflow.Engine
+	assistant     *assistant.Service
+	scheduler     *assistant.Scheduler
+	server        *api.Server
+	httpServer    *http.Server
+	logger        *slog.Logger
 }
 
 // NewApp initializes persistent Hub state and constructs the HTTP/WS server.
@@ -83,6 +90,7 @@ func NewApp(cfg *config.Config, buildInfo api.BuildInfo, logger *slog.Logger) (*
 
 	broker := realtime.NewBroker()
 	nodeHub := realtime.NewNodeHub()
+	artifactStore := artifacts.NewStore(cfgCopy.ArtifactsDir, st, artifacts.DefaultMaxBytes)
 
 	srv, err := api.NewServer(api.ServerDependencies{
 		Config:     &cfgCopy,
@@ -92,12 +100,30 @@ func NewApp(cfg *config.Config, buildInfo api.BuildInfo, logger *slog.Logger) (*
 		HubPubKey:  hubPub,
 		NodeHub:    nodeHub,
 		Broker:     broker,
+		Artifacts:  artifactStore,
 		BuildInfo:  buildInfo,
 		Logger:     logger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create api server: %w", err)
 	}
+
+	workflowEngine := workflow.NewEngine(st, srv, broker)
+	assistantService := assistant.NewService(assistant.ServiceConfig{
+		Store:      st,
+		KeyRing:    kr,
+		Dispatcher: srv,
+		Workflows:  srv,
+	})
+	srv.SetWorkflow(workflowEngine)
+	srv.SetAssistant(assistantService)
+
+	scheduler := assistant.NewScheduler(assistant.SchedulerConfig{
+		Store:       st,
+		Assistant:   assistantService,
+		Workflows:   srv,
+		NodeCommand: srv,
+	})
 
 	httpSrv := &http.Server{
 		Addr:              cfgCopy.Listen,
@@ -107,16 +133,20 @@ func NewApp(cfg *config.Config, buildInfo api.BuildInfo, logger *slog.Logger) (*
 
 	cleanupOnErr = false
 	return &App{
-		cfg:        &cfgCopy,
-		store:      st,
-		keyRing:    kr,
-		hubPubKey:  hubPub,
-		hubPrivKey: hubPriv,
-		nodeHub:    nodeHub,
-		broker:     broker,
-		server:     srv,
-		httpServer: httpSrv,
-		logger:     logger,
+		cfg:           &cfgCopy,
+		store:         st,
+		keyRing:       kr,
+		hubPubKey:     hubPub,
+		hubPrivKey:    hubPriv,
+		nodeHub:       nodeHub,
+		broker:        broker,
+		artifactStore: artifactStore,
+		workflow:      workflowEngine,
+		assistant:     assistantService,
+		scheduler:     scheduler,
+		server:        srv,
+		httpServer:    httpSrv,
+		logger:        logger,
 	}, nil
 }
 
@@ -135,6 +165,18 @@ func (a *App) Broker() *realtime.Broker { return a.broker }
 // HubPublicKey returns the Hub's Ed25519 public key.
 func (a *App) HubPublicKey() ed25519.PublicKey { return a.hubPubKey }
 
+// ArtifactStore returns the Hub's content-addressed artifact store.
+func (a *App) ArtifactStore() *artifacts.Store { return a.artifactStore }
+
+// Workflow returns the Hub's DAG workflow orchestration engine.
+func (a *App) Workflow() *workflow.Engine { return a.workflow }
+
+// Assistant returns the Hub Assistant LLM service.
+func (a *App) Assistant() *assistant.Service { return a.assistant }
+
+// Scheduler returns the Hub cron scheduler.
+func (a *App) Scheduler() *assistant.Scheduler { return a.scheduler }
+
 // Run starts background cache eviction and serves HTTP/WebSocket traffic until ctx is canceled.
 func (a *App) Run(ctx context.Context) error {
 	ln, err := net.Listen("tcp", a.cfg.Listen)
@@ -145,6 +187,13 @@ func (a *App) Run(ctx context.Context) error {
 	maintCtx, cancelMaint := context.WithCancel(ctx)
 	defer cancelMaint()
 	go a.maintenanceLoop(maintCtx)
+	if a.scheduler != nil {
+		go func() {
+			if schedErr := a.scheduler.Run(maintCtx); schedErr != nil && !errors.Is(schedErr, context.Canceled) {
+				a.logger.Warn("assistant scheduler stopped", "err", schedErr)
+			}
+		}()
+	}
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -223,5 +272,13 @@ func (a *App) runMaintenanceOnce(ctx context.Context) {
 		a.logger.Warn("expired user session cleanup failed", "err", err)
 	} else if expired > 0 {
 		a.logger.Info("cleaned expired user sessions", "deleted", expired)
+	}
+
+	if a.artifactStore != nil {
+		if removed, err := a.artifactStore.RunGC(evictCtx, time.Now().UTC()); err != nil {
+			a.logger.Warn("artifact GC failed", "err", err)
+		} else if removed > 0 {
+			a.logger.Info("cleaned expired artifact blobs", "removed", removed)
+		}
 	}
 }

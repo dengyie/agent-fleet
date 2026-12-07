@@ -39,6 +39,7 @@ type migration struct {
 var coreMigrations = []migration{
 	{version: 1, file: "migrations/001_init.sql"},
 	{version: 2, file: "migrations/002_phase1.sql"},
+	{version: 3, file: "migrations/003_phase2.sql"},
 }
 
 var cacheMigrations = []migration{

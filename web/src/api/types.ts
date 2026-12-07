@@ -194,3 +194,149 @@ export interface SystemInfoResponse {
     max_bytes: number;
   };
 }
+
+// --- Phase 2: Hub Assistant, Memories, Schedules, Models, Workflows, Artifacts ---
+
+export interface AssistantMessage {
+  id: string;
+  session_id: string;
+  role: "user" | "assistant" | "system" | "tool" | string;
+  content: string;
+  metadata?: {
+    provider?: string;
+    model?: string;
+    tokens_in?: number;
+    tokens_out?: number;
+    tool_calls?: number;
+    thinking?: string;
+    [key: string]: unknown;
+  };
+  created_at: string;
+}
+
+export interface AssistantChatResult {
+  message: AssistantMessage;
+  tokens_in: number;
+  tokens_out: number;
+  tool_calls: number;
+}
+
+export interface MemoryRecord {
+  id: string;
+  scope: string;
+  scope_id?: string;
+  key: string;
+  content: string;
+  tags?: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export type ScheduleAction = "assistant_prompt" | "workflow" | "node_command" | string;
+
+export interface ScheduleRecord {
+  id: string;
+  name: string;
+  cron_expr: string;
+  action: ScheduleAction;
+  payload?: Record<string, unknown>;
+  node_id?: string;
+  enabled: boolean;
+  last_run_at?: string;
+  next_run_at?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export type ModelProvider = "openai" | "anthropic";
+
+export interface ModelProfile {
+  id: string;
+  name: string;
+  provider: ModelProvider | string;
+  base_url: string;
+  api_key: string;
+  model: string;
+  max_tokens: number;
+  is_default: boolean;
+}
+
+export type WorkflowKind = "task" | "preset" | "dag";
+
+export interface WorkflowJob {
+  id: string;
+  title: string;
+  kind: WorkflowKind | string;
+  status: string;
+  execution_state: string;
+  validation_state: string;
+  acceptance_state: string;
+  node_id?: string;
+  session_id?: string;
+  payload?: unknown;
+  error?: string;
+  created_by?: string;
+  created_at: string;
+  updated_at: string;
+  finished_at?: string;
+}
+
+export interface WorkflowStep {
+  id: string;
+  job_id: string;
+  step_index: number;
+  step_key?: string;
+  name: string;
+  status: string;
+  node_id?: string;
+  engine?: string;
+  project?: string;
+  prompt?: string;
+  depends_on?: string[];
+  command_id?: string;
+  output?: unknown;
+  artifact_ids?: string[];
+  error?: string;
+  started_at?: string;
+  finished_at?: string;
+}
+
+export interface WorkflowStepSpec {
+  step_key: string;
+  name: string;
+  node_id?: string;
+  engine?: string;
+  project?: string;
+  prompt: string;
+  depends_on?: string[];
+}
+
+export interface CreateWorkflowRequest {
+  title: string;
+  kind: WorkflowKind;
+  preset?: string;
+  node_id?: string;
+  engine?: string;
+  project?: string;
+  prompt?: string;
+  steps?: WorkflowStepSpec[];
+}
+
+export interface ArtifactRecord {
+  id: string;
+  session_id?: string;
+  job_id?: string;
+  name: string;
+  mime_type: string;
+  size_bytes: number;
+  storage_path: string;
+  sha256: string;
+  created_at: string;
+  expires_at?: string;
+}
+
+export interface ArtifactPreviewResponse {
+  artifact: ArtifactRecord;
+  content: string;
+  truncated: boolean;
+}
