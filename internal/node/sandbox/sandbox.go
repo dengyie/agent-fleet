@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,6 +34,7 @@ type Options struct {
 	MemoryLimitMB  int
 	UseBwrap       bool
 	MaxOutputBytes int
+	OnChunk        func(stream, text string)
 }
 
 // Result captures the outcome and redacted outputs of a sandboxed process run.
@@ -97,8 +99,23 @@ func executeCmd(ctx context.Context, cmd *exec.Cmd, opts Options, hook startHook
 
 	stdout := newCappedWriter(opts.MaxOutputBytes)
 	stderr := newCappedWriter(opts.MaxOutputBytes)
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
+	var stdoutW io.Writer = stdout
+	var stderrW io.Writer = stderr
+	if opts.OnChunk != nil {
+		var cbMu sync.Mutex
+		emitChunk := func(stream, text string) {
+			if text == "" {
+				return
+			}
+			cbMu.Lock()
+			defer cbMu.Unlock()
+			opts.OnChunk(stream, text)
+		}
+		stdoutW = io.MultiWriter(stdout, newChunkEmitterWriter("stdout", opts.MaxOutputBytes, emitChunk))
+		stderrW = io.MultiWriter(stderr, newChunkEmitterWriter("stderr", opts.MaxOutputBytes, emitChunk))
+	}
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
 
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
@@ -210,4 +227,40 @@ func (w *cappedWriter) String() string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return string(w.buf)
+}
+
+type chunkEmitterWriter struct {
+	stream  string
+	limit   int
+	emitted int
+	emit    func(stream, text string)
+}
+
+func newChunkEmitterWriter(stream string, limit int, emit func(stream, text string)) *chunkEmitterWriter {
+	if limit < 0 {
+		limit = 0
+	}
+	return &chunkEmitterWriter{
+		stream: stream,
+		limit:  limit,
+		emit:   emit,
+	}
+}
+
+func (w *chunkEmitterWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if w.limit > 0 && w.emitted < w.limit {
+		rem := w.limit - w.emitted
+		chunk := p
+		if len(chunk) > rem {
+			chunk = chunk[:rem]
+		}
+		w.emitted += len(chunk)
+		if redacted := protocol.RedactText(string(chunk)); redacted != "" {
+			w.emit(w.stream, redacted)
+		}
+	}
+	return len(p), nil
 }

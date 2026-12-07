@@ -6,15 +6,18 @@ import type {
   CommandUpdateEvent,
   SessionEventsResponse,
   TranscriptEvent,
+  WorkflowStepLog,
 } from "./types";
 
 export type AssistantEventListener = (event: TranscriptEvent) => void;
 export type AGYLoginEventListener = (event: AGYLoginEvent) => void;
 export type CommandUpdateListener = (event: CommandUpdateEvent) => void;
+export type WorkflowStepLogListener = (log: WorkflowStepLog) => void;
 
 const assistantEventListeners = new Set<AssistantEventListener>();
 const agyLoginListeners = new Set<AGYLoginEventListener>();
 const commandUpdateListeners = new Set<CommandUpdateListener>();
+const workflowStepLogListeners = new Set<WorkflowStepLogListener>();
 
 export function subscribeAssistantEvents(listener: AssistantEventListener): () => void {
   assistantEventListeners.add(listener);
@@ -34,6 +37,13 @@ export function subscribeCommandUpdates(listener: CommandUpdateListener): () => 
   commandUpdateListeners.add(listener);
   return () => {
     commandUpdateListeners.delete(listener);
+  };
+}
+
+export function subscribeWorkflowStepLogs(listener: WorkflowStepLogListener): () => void {
+  workflowStepLogListeners.add(listener);
+  return () => {
+    workflowStepLogListeners.delete(listener);
   };
 }
 
@@ -144,6 +154,16 @@ export function useFleetSSE(enabled: boolean): StatusType {
       } else {
         void queryClient.invalidateQueries({ queryKey: ["session-comments"] });
       }
+    };
+
+    const onApprovalEvent = (ev: MessageEvent<string>) => {
+      const sessionId = extractSessionId(ev.data);
+      if (sessionId) {
+        void queryClient.invalidateQueries({ queryKey: ["session-approvals", sessionId] });
+      } else {
+        void queryClient.invalidateQueries({ queryKey: ["session-approvals"] });
+      }
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
     };
 
     const onSessionEvent = (ev: MessageEvent<string>) => {
@@ -329,10 +349,59 @@ export function useFleetSSE(enabled: boolean): StatusType {
       void queryClient.invalidateQueries({ queryKey: ["workflows"] });
       if (jobId) {
         void queryClient.invalidateQueries({ queryKey: ["workflow", jobId] });
+        void queryClient.invalidateQueries({ queryKey: ["workflow-logs", jobId] });
         void queryClient.invalidateQueries({ queryKey: ["artifacts", jobId] });
       } else {
         void queryClient.invalidateQueries({ queryKey: ["workflow"] });
+        void queryClient.invalidateQueries({ queryKey: ["workflow-logs"] });
       }
+    };
+
+    const onWorkflowStepLog = (ev: MessageEvent<string>) => {
+      let parsed: Partial<WorkflowStepLog> | null = null;
+      try {
+        parsed = JSON.parse(ev.data) as Partial<WorkflowStepLog>;
+      } catch {
+        parsed = null;
+      }
+      if (!parsed || typeof parsed.job_id !== "string" || !parsed.job_id) {
+        return;
+      }
+      const log: WorkflowStepLog = {
+        job_id: parsed.job_id,
+        step_id: typeof parsed.step_id === "string" ? parsed.step_id : "",
+        step_key: typeof parsed.step_key === "string" ? parsed.step_key : undefined,
+        command_id: typeof parsed.command_id === "string" ? parsed.command_id : undefined,
+        seq: typeof parsed.seq === "number" ? parsed.seq : 0,
+        stream: typeof parsed.stream === "string" ? parsed.stream : "info",
+        text: typeof parsed.text === "string" ? parsed.text : "",
+        emitted_at:
+          typeof parsed.emitted_at === "string" && parsed.emitted_at
+            ? parsed.emitted_at
+            : new Date().toISOString(),
+      };
+      for (const listener of workflowStepLogListeners) {
+        listener(log);
+      }
+      queryClient.setQueryData<{ job_id: string; logs: WorkflowStepLog[] }>(
+        ["workflow-logs", log.job_id],
+        (old) => {
+          if (!old) return old;
+          const existing = old.logs ?? [];
+          const dup = existing.some(
+            (item) =>
+              item.step_id === log.step_id &&
+              item.seq === log.seq &&
+              item.stream === log.stream &&
+              item.text === log.text
+          );
+          if (dup) return old;
+          return {
+            ...old,
+            logs: [...existing, log].slice(-1000),
+          };
+        }
+      );
     };
 
     const onMuseUpdated = (ev: MessageEvent<string>) => {
@@ -347,9 +416,11 @@ export function useFleetSSE(enabled: boolean): StatusType {
       if (accountId) {
         void queryClient.invalidateQueries({ queryKey: ["muse-sessions", accountId] });
         void queryClient.invalidateQueries({ queryKey: ["muse-approvals", accountId] });
+        void queryClient.invalidateQueries({ queryKey: ["muse-messages", accountId] });
       } else {
         void queryClient.invalidateQueries({ queryKey: ["muse-sessions"] });
         void queryClient.invalidateQueries({ queryKey: ["muse-approvals"] });
+        void queryClient.invalidateQueries({ queryKey: ["muse-messages"] });
       }
     };
 
@@ -370,11 +441,14 @@ export function useFleetSSE(enabled: boolean): StatusType {
     source.addEventListener("turn.updated", onTurnUpdated as EventListener);
     source.addEventListener("turn.completed", onTurnUpdated as EventListener);
     source.addEventListener("comment.updated", onCommentUpdated as EventListener);
+    source.addEventListener("approval.requested", onApprovalEvent as EventListener);
+    source.addEventListener("approval.decided", onApprovalEvent as EventListener);
     source.addEventListener("session.event", onSessionEvent as EventListener);
     source.addEventListener("command.updated", onCommandUpdated as EventListener);
     source.addEventListener("assistant.event", onAssistantEvent as EventListener);
     source.addEventListener("agy.login.event", onAGYLoginEvent as EventListener);
     source.addEventListener("workflow.updated", onWorkflowUpdated as EventListener);
+    source.addEventListener("workflow.step_log", onWorkflowStepLog as EventListener);
     source.addEventListener("muse.updated", onMuseUpdated as EventListener);
     source.addEventListener("service.updated", onServiceUpdated as EventListener);
     source.addEventListener("incident.updated", onIncidentUpdated as EventListener);
@@ -391,11 +465,14 @@ export function useFleetSSE(enabled: boolean): StatusType {
       source.removeEventListener("turn.updated", onTurnUpdated as EventListener);
       source.removeEventListener("turn.completed", onTurnUpdated as EventListener);
       source.removeEventListener("comment.updated", onCommentUpdated as EventListener);
+      source.removeEventListener("approval.requested", onApprovalEvent as EventListener);
+      source.removeEventListener("approval.decided", onApprovalEvent as EventListener);
       source.removeEventListener("session.event", onSessionEvent as EventListener);
       source.removeEventListener("command.updated", onCommandUpdated as EventListener);
       source.removeEventListener("assistant.event", onAssistantEvent as EventListener);
       source.removeEventListener("agy.login.event", onAGYLoginEvent as EventListener);
       source.removeEventListener("workflow.updated", onWorkflowUpdated as EventListener);
+      source.removeEventListener("workflow.step_log", onWorkflowStepLog as EventListener);
       source.removeEventListener("muse.updated", onMuseUpdated as EventListener);
       source.removeEventListener("service.updated", onServiceUpdated as EventListener);
       source.removeEventListener("incident.updated", onIncidentUpdated as EventListener);

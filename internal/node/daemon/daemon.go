@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -853,6 +854,19 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 }
 
 func (d *Daemon) runAgentTurn(ctx context.Context, sc *sessionConn, commandID string, opts agents.RunOptions) protocol.CommandResult {
+	if opts.OnApprovalRequest == nil && sc != nil {
+		opts.OnApprovalRequest = func(req protocol.ApprovalRequestPayload) {
+			if req.NodeID == "" {
+				req.NodeID = d.cfg.NodeID
+			}
+			if req.SessionID == "" {
+				req.SessionID = opts.SessionID
+			}
+			if err := sc.sendFrame(ctx, protocol.FrameApprovalRequest, uuid.NewString(), req); err != nil && ctx.Err() == nil {
+				d.logger.Warn("failed to send approval_request", "session_id", req.SessionID, "request_id", req.RequestID, "err", err)
+			}
+		}
+	}
 	emit := func(ev protocol.TranscriptEvent) {
 		if sc == nil {
 			return
@@ -900,6 +914,10 @@ func (d *Daemon) runAgentTurn(ctx context.Context, sc *sessionConn, commandID st
 		errCode := "agent_failed"
 		if errors.Is(err, config.ErrProjectNotAllowed) {
 			errCode = "project_not_allowed"
+		} else if errors.Is(err, agents.ErrApprovalDenied) {
+			errCode = "approval_denied"
+		} else if errors.Is(err, agents.ErrApprovalTimedOut) {
+			errCode = "approval_timed_out"
 		}
 		return protocol.CommandResult{
 			Status:    "failed",
@@ -957,13 +975,17 @@ func (d *Daemon) runWorkflowStep(ctx context.Context, sc *sessionConn, cmd proto
 	}
 
 	if command := strings.TrimSpace(args.Command); command != "" {
-		return d.runWorkflowSandboxStep(stepCtx, args, command)
+		return d.runWorkflowSandboxStep(stepCtx, sc, cmd.CommandID, args, command)
 	}
 
 	hasSessionID := sessionID != ""
 	var diffStat []protocol.DiffFileStat
+	var stepLogSeq atomic.Int64
 
 	emit := func(ev protocol.TranscriptEvent) {
+		if stream, text, ok := extractWorkflowStepLog(ev); ok {
+			d.emitWorkflowStepLog(ctx, sc, args, cmd.CommandID, stepLogSeq.Add(1), stream, text)
+		}
 		if !hasSessionID || sc == nil {
 			return
 		}
@@ -1029,6 +1051,10 @@ func (d *Daemon) runWorkflowStep(ctx context.Context, sc *sessionConn, cmd proto
 		errCode := "agent_failed"
 		if errors.Is(err, config.ErrProjectNotAllowed) {
 			errCode = "project_not_allowed"
+		} else if errors.Is(err, agents.ErrApprovalDenied) {
+			errCode = "approval_denied"
+		} else if errors.Is(err, agents.ErrApprovalTimedOut) {
+			errCode = "approval_timed_out"
 		}
 		return protocol.CommandResult{
 			Status:    "failed",
@@ -1044,7 +1070,7 @@ func (d *Daemon) runWorkflowStep(ctx context.Context, sc *sessionConn, cmd proto
 	}
 }
 
-func (d *Daemon) runWorkflowSandboxStep(ctx context.Context, args workflowRunStepArgs, command string) protocol.CommandResult {
+func (d *Daemon) runWorkflowSandboxStep(ctx context.Context, sc *sessionConn, commandID string, args workflowRunStepArgs, command string) protocol.CommandResult {
 	workDir, err := d.resolveWorkflowProjectDir(args.Project, args.WorkDir)
 	if err != nil {
 		errCode := "invalid_args"
@@ -1058,10 +1084,14 @@ func (d *Daemon) runWorkflowSandboxStep(ctx context.Context, args workflowRunSte
 		}
 	}
 
+	var stepLogSeq atomic.Int64
 	sbRes, runErr := sandbox.Run(ctx, sandbox.Options{
 		WorkDir: workDir,
 		Command: command,
 		Args:    args.Args,
+		OnChunk: func(stream, text string) {
+			d.emitWorkflowStepLog(ctx, sc, args, commandID, stepLogSeq.Add(1), stream, text)
+		},
 	})
 
 	diffCtx, diffCancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -1173,6 +1203,118 @@ func buildSandboxSummary(res sandbox.Result, runErr error) string {
 	return "command succeeded"
 }
 
+func (d *Daemon) emitWorkflowStepLog(
+	ctx context.Context,
+	sc *sessionConn,
+	args workflowRunStepArgs,
+	commandID string,
+	seq int64,
+	stream string,
+	text string,
+) {
+	if sc == nil {
+		return
+	}
+	redacted := protocol.RedactText(text)
+	if redacted == "" {
+		return
+	}
+	payload := protocol.WorkflowStepLogPayload{
+		JobID:     args.JobID,
+		StepID:    args.StepID,
+		StepKey:   args.StepKey,
+		CommandID: commandID,
+		Seq:       seq,
+		Stream:    stream,
+		Text:      redacted,
+		EmittedAt: time.Now().UTC(),
+	}
+	if err := sc.sendFrame(ctx, protocol.FrameWorkflowStepLog, uuid.NewString(), payload); err != nil && ctx.Err() == nil {
+		d.logger.Warn("failed to send workflow.step_log", "job_id", args.JobID, "step_id", args.StepID, "err", err)
+	}
+}
+
+func extractWorkflowStepLog(ev protocol.TranscriptEvent) (stream, text string, ok bool) {
+	var obj map[string]any
+	if len(ev.Payload) > 0 {
+		_ = json.Unmarshal(ev.Payload, &obj)
+	}
+	extractStr := func(keys ...string) string {
+		for _, k := range keys {
+			if v, exists := obj[k]; exists {
+				if s, isStr := v.(string); isStr && strings.TrimSpace(s) != "" {
+					return s
+				}
+			}
+		}
+		return ""
+	}
+	switch ev.Kind {
+	case "assistant_delta", "assistant_message":
+		txt := extractStr("text", "delta", "content")
+		if txt == "" {
+			return "", "", false
+		}
+		return "assistant", txt, true
+	case "tool_use", "tool_call":
+		toolName := extractStr("tool_name", "name", "tool")
+		if toolName == "" {
+			toolName = "tool"
+		}
+		var detail string
+		for _, k := range []string{"arguments", "input", "command"} {
+			if v, exists := obj[k]; exists && v != nil {
+				if s, isStr := v.(string); isStr {
+					detail = s
+				} else if b, merr := json.Marshal(v); merr == nil {
+					detail = string(b)
+				}
+				break
+			}
+		}
+		if detail != "" {
+			return "tool", fmt.Sprintf("%s: %s", toolName, detail), true
+		}
+		return "tool", toolName, true
+	case "tool_result":
+		var out string
+		for _, k := range []string{"result", "output", "content", "error"} {
+			if v, exists := obj[k]; exists && v != nil {
+				if s, isStr := v.(string); isStr {
+					out = s
+				} else if b, merr := json.Marshal(v); merr == nil {
+					out = string(b)
+				}
+				break
+			}
+		}
+		if out == "" {
+			out = "tool_result"
+		}
+		return "tool", out, true
+	case "error":
+		msg := extractStr("message", "error", "text")
+		if msg == "" && len(ev.Payload) > 0 {
+			msg = string(ev.Payload)
+		}
+		if msg == "" {
+			return "", "", false
+		}
+		return "stderr", msg, true
+	case "info":
+		msg := extractStr("message", "text", "status")
+		if msg == "" && len(ev.Payload) > 0 {
+			msg = string(ev.Payload)
+		}
+		if msg == "" {
+			return "", "", false
+		}
+		return "info", msg, true
+	default:
+		return "", "", false
+	}
+}
+
 func invalidArgsResult(prefix string, err error) protocol.CommandResult {
 	return protocol.CommandResult{
 		Status:    "failed",
@@ -1211,6 +1353,36 @@ func (d *Daemon) handleRPC(ctx context.Context, sc *sessionConn, frameID string,
 		if err != nil {
 			resp = protocol.RPCResponse{OK: false, Error: protocol.RedactText(err.Error())}
 		} else {
+			resp = protocol.RPCResponse{OK: true, Result: protocol.RedactJSON(out)}
+		}
+	case "fs.list_dir":
+		var args protocol.FSListDirRequest
+		if len(req.Params) > 0 {
+			if err := json.Unmarshal(req.Params, &args); err != nil {
+				resp = protocol.RPCResponse{OK: false, Error: protocol.RedactText(err.Error())}
+				break
+			}
+		}
+		res, err := agents.ListDir(d.cfg, args)
+		if err != nil {
+			resp = protocol.RPCResponse{OK: false, Error: protocol.RedactText(err.Error())}
+		} else {
+			out, _ := json.Marshal(res)
+			resp = protocol.RPCResponse{OK: true, Result: protocol.RedactJSON(out)}
+		}
+	case "fs.search_files":
+		var args protocol.FSSearchFilesRequest
+		if len(req.Params) > 0 {
+			if err := json.Unmarshal(req.Params, &args); err != nil {
+				resp = protocol.RPCResponse{OK: false, Error: protocol.RedactText(err.Error())}
+				break
+			}
+		}
+		res, err := agents.SearchFiles(d.cfg, args)
+		if err != nil {
+			resp = protocol.RPCResponse{OK: false, Error: protocol.RedactText(err.Error())}
+		} else {
+			out, _ := json.Marshal(res)
 			resp = protocol.RPCResponse{OK: true, Result: protocol.RedactJSON(out)}
 		}
 	default:

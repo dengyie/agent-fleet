@@ -13,6 +13,7 @@ import (
 
 	"github.com/dengyie/agent-fleet/internal/hub/realtime"
 	"github.com/dengyie/agent-fleet/internal/hub/store"
+	"github.com/dengyie/agent-fleet/internal/protocol"
 )
 
 type dispatchedCall struct {
@@ -680,5 +681,50 @@ func TestPresetDevReviewTestAccept_AndOperatorTransitions(t *testing.T) {
 	// Invalid job ID checks.
 	if _, err := eng.AcceptJob(ctx, "missing-job"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound on AcceptJob, got %v", err)
+	}
+}
+
+func TestStepLogBufferBoundsAndEviction(t *testing.T) {
+	_, _, _, eng, _ := setupTestEnv(t)
+
+	// Per-job cap at 1000 entries + secret redaction.
+	for i := 1; i <= 1050; i++ {
+		eng.AppendStepLog(protocol.WorkflowStepLogPayload{
+			JobID:  "job-cap",
+			StepID: "step-1",
+			Seq:    int64(i),
+			Stream: "stdout",
+			Text:   "line API_KEY=secret123456",
+		})
+	}
+	logs := eng.GetJobStepLogs("job-cap")
+	if len(logs) != maxStepLogsPerJob {
+		t.Fatalf("expected %d logs after cap, got %d", maxStepLogsPerJob, len(logs))
+	}
+	if logs[0].Seq != 51 || logs[len(logs)-1].Seq != 1050 {
+		t.Fatalf("expected ring slice [51..1050], got [%d..%d]", logs[0].Seq, logs[len(logs)-1].Seq)
+	}
+	if strings.Contains(logs[0].Text, "secret123456") || !strings.Contains(logs[0].Text, "[REDACTED]") {
+		t.Fatalf("expected secret redacted in step log, got %q", logs[0].Text)
+	}
+
+	// Cross-job cap at 64 jobs evicts oldest job buffers.
+	for j := 1; j <= 70; j++ {
+		eng.AppendStepLog(protocol.WorkflowStepLogPayload{
+			JobID:  fmt.Sprintf("evict-job-%02d", j),
+			StepID: "step-1",
+			Seq:    1,
+			Stream: "info",
+			Text:   "hello",
+		})
+	}
+	if got := eng.GetJobStepLogs("job-cap"); len(got) != 0 {
+		t.Fatalf("expected job-cap evicted after 70 newer jobs, got %d", len(got))
+	}
+	if got := eng.GetJobStepLogs("evict-job-06"); len(got) != 0 {
+		t.Fatalf("expected evict-job-06 evicted, got %d", len(got))
+	}
+	if got := eng.GetJobStepLogs("evict-job-70"); len(got) != 1 {
+		t.Fatalf("expected evict-job-70 retained, got %d", len(got))
 	}
 }

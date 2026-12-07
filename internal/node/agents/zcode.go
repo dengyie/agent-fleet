@@ -103,7 +103,7 @@ func (a *ZCodeAdapter) runViaCLI(ctx context.Context, opts RunOptions, emit Even
 		return seq
 	}
 
-	_, err := streamCLI(ctx, bin, args, opts.WorkDir, nil, func(line []byte) {
+	_, err := streamCLIWithStdin(ctx, bin, args, opts.WorkDir, nil, opts.shouldEnableStreamStdin(), func(line []byte, stdin io.Writer) {
 		var obj map[string]any
 		if uerr := json.Unmarshal(line, &obj); uerr != nil {
 			return
@@ -113,6 +113,9 @@ func (a *ZCodeAdapter) runViaCLI(ctx context.Context, opts RunOptions, emit Even
 		}
 		if model := extractString(obj, "model"); model != "" {
 			res.Model = model
+		}
+		if maybeHandleStreamApproval(ctx, opts, stdin, obj) {
+			return
 		}
 		if usage, ok := obj["usage"].(map[string]any); ok {
 			if in := extractInt64(usage, "input_tokens", "tokens_in"); in > 0 {

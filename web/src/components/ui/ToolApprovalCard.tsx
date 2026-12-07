@@ -9,6 +9,9 @@ export interface ToolApprovalCardProps {
   args?: Record<string, unknown> | string;
   risk?: "low" | "high";
   status?: ToolApprovalStatus;
+  approveLabel?: string;
+  rejectLabel?: string;
+  disabled?: boolean;
   onApprove?: () => void;
   onReject?: () => void;
   className?: string;
@@ -20,6 +23,9 @@ export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
   args,
   risk = "low",
   status = "pending",
+  approveLabel = "Approve",
+  rejectLabel = "Reject",
+  disabled = false,
   onApprove,
   onReject,
   className = "",
@@ -67,19 +73,21 @@ export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
           <>
             <button
               type="button"
+              disabled={disabled}
               onClick={onApprove}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium transition-colors"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium transition-colors disabled:opacity-50"
             >
-              <UiIcon name="check" size={13} />
-              Approve
+              <UiIcon name={disabled ? "loader" : "check"} size={13} className={disabled ? "animate-spin" : ""} />
+              {approveLabel}
             </button>
             <button
               type="button"
+              disabled={disabled}
               onClick={onReject}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-300 text-xs font-medium transition-colors"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-300 text-xs font-medium transition-colors disabled:opacity-50"
             >
               <UiIcon name="x" size={13} />
-              Reject
+              {rejectLabel}
             </button>
           </>
         ) : (

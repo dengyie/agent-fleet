@@ -1,12 +1,16 @@
 package api
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/dengyie/agent-fleet/internal/hub/auth"
+	"github.com/dengyie/agent-fleet/internal/hub/realtime"
 	"github.com/dengyie/agent-fleet/internal/hub/store"
 	"github.com/dengyie/agent-fleet/internal/protocol"
 	"github.com/google/uuid"
@@ -221,4 +225,83 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 	s.recordAudit(r.Context(), r, &p.User, "node.delete", "node", id, nil)
 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleListNodeFS(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "node id is required")
+		return
+	}
+	node, err := s.store.GetNode(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "node not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load node")
+		return
+	}
+
+	q := r.URL.Query()
+	rawInc := strings.TrimSpace(q.Get("include_files"))
+	includeFiles := rawInc == "1" || strings.EqualFold(rawInc, "true")
+	req := protocol.FSListDirRequest{
+		Path:         strings.TrimSpace(q.Get("path")),
+		IncludeFiles: includeFiles,
+		Limit:        clampQueryInt(q.Get("limit"), 150, 1, 300),
+	}
+	s.proxyNodeRPC(w, r, node.ID, "fs.list_dir", req, 10*time.Second, json.RawMessage(`{"path":"","roots":[],"entries":[]}`))
+}
+
+func (s *Server) proxyNodeRPC(w http.ResponseWriter, r *http.Request, nodeID, method string, params any, timeout time.Duration, emptyFallback json.RawMessage) {
+	resp, err := s.nodeHub.CallNode(r.Context(), nodeID, method, params, timeout)
+	if err != nil {
+		switch {
+		case errors.Is(err, realtime.ErrNodeOffline):
+			writeError(w, http.StatusServiceUnavailable, "node_offline", "target node is offline")
+		case errors.Is(err, realtime.ErrRPCTimeout), errors.Is(err, context.DeadlineExceeded):
+			writeError(w, http.StatusGatewayTimeout, "rpc_timeout", "node rpc timed out")
+		default:
+			writeError(w, http.StatusBadGateway, "rpc_error", err.Error())
+		}
+		return
+	}
+	if !resp.OK {
+		msg := strings.TrimSpace(resp.Error)
+		if msg == "" {
+			writeError(w, http.StatusBadGateway, "rpc_error", method+" failed")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "rpc_error", msg)
+		return
+	}
+	raw := resp.Result
+	if len(raw) == 0 {
+		raw = emptyFallback
+	}
+	if len(raw) == 0 {
+		raw = json.RawMessage(`{}`)
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
+
+func clampQueryInt(raw string, defaultVal, minVal, maxVal int) int {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return defaultVal
+	}
+	n, err := strconv.Atoi(trimmed)
+	if err != nil {
+		return defaultVal
+	}
+	if n < minVal {
+		return minVal
+	}
+	if n > maxVal {
+		return maxVal
+	}
+	return n
 }

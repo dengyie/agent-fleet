@@ -292,6 +292,17 @@ type WorkflowCancelStepArgs struct {
 	StepID    string `json:"step_id,omitempty"`
 }
 
+type WorkflowStepLogPayload struct {
+	JobID     string    `json:"job_id"`
+	StepID    string    `json:"step_id"`
+	StepKey   string    `json:"step_key,omitempty"`
+	CommandID string    `json:"command_id,omitempty"`
+	Seq       int64     `json:"seq"`
+	Stream    string    `json:"stream"` // stdout|stderr|assistant|tool|info
+	Text      string    `json:"text"`
+	EmittedAt time.Time `json:"emitted_at"`
+}
+
 type AGYSlotSummary struct {
 	Slot          int           `json:"slot"`
 	HomeDir       string        `json:"home_dir,omitempty"`
@@ -350,9 +361,53 @@ type ApprovalRequestPayload struct {
 	SessionID string          `json:"session_id"`
 	NodeID    string          `json:"node_id,omitempty"`
 	ToolName  string          `json:"tool_name"`
+	Tool      string          `json:"tool,omitempty"`
+	Command   string          `json:"command,omitempty"`
 	Summary   string          `json:"summary,omitempty"`
+	RiskLevel string          `json:"risk_level,omitempty"` // low|medium|high
 	Input     json.RawMessage `json:"input,omitempty"`
+	Args      json.RawMessage `json:"args,omitempty"`
 	CreatedAt time.Time       `json:"created_at"`
+}
+
+type FSListDirRequest struct {
+	Path         string `json:"path,omitempty"`
+	IncludeFiles bool   `json:"include_files,omitempty"`
+	Limit        int    `json:"limit,omitempty"`
+}
+
+type FSEntry struct {
+	Name       string    `json:"name"`
+	Path       string    `json:"path"`
+	IsDir      bool      `json:"is_dir"`
+	Size       int64     `json:"size"`
+	ModifiedAt time.Time `json:"modified_at,omitempty"`
+}
+
+type FSRoot struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+	Kind string `json:"kind"`
+}
+
+type FSListDirResponse struct {
+	Path      string    `json:"path"`
+	Parent    string    `json:"parent,omitempty"`
+	Roots     []FSRoot  `json:"roots"`
+	Entries   []FSEntry `json:"entries"`
+	Truncated bool      `json:"truncated,omitempty"`
+}
+
+type FSSearchFilesRequest struct {
+	WorkDir string `json:"work_dir,omitempty"`
+	Query   string `json:"query,omitempty"`
+	Limit   int    `json:"limit,omitempty"`
+}
+
+type FSSearchFilesResponse struct {
+	WorkDir   string   `json:"work_dir"`
+	Files     []string `json:"files"`
+	Truncated bool     `json:"truncated,omitempty"`
 }
 
 type ReleaseManifest struct {

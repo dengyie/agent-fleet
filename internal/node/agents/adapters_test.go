@@ -1,6 +1,7 @@
 package agents
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
 	"encoding/binary"
@@ -191,6 +192,37 @@ func runHelperProcess() {
 			"session_id": "agy-native-1",
 			"result":     "AGY done",
 			"usage":      map[string]any{"input_tokens": 90, "output_tokens": 40},
+		})
+	case "claude_permission":
+		fmtJSONLine(map[string]any{
+			"type":       "system",
+			"subtype":    "init",
+			"session_id": "claude-perm-1",
+			"model":      "claude-sonnet-4-5",
+		})
+		fmtJSONLine(map[string]any{
+			"type":       "permission_request",
+			"request_id": "perm-req-1",
+			"tool_name":  "Bash",
+			"command":    "rm -rf /tmp/demo sk-proj-secret1234567890abcdef",
+			"summary":    "Execute shell command",
+			"risk_level": "high",
+			"input":      map[string]any{"command": "echo ok"},
+		})
+		scanner := bufio.NewScanner(os.Stdin)
+		decisionLine := "{}"
+		if scanner.Scan() {
+			decisionLine = scanner.Text()
+		}
+		fmtJSONLine(map[string]any{
+			"type":   "assistant_message",
+			"text":   "decision=" + decisionLine,
+		})
+		fmtJSONLine(map[string]any{
+			"type":       "result",
+			"subtype":    "success",
+			"session_id": "claude-perm-1",
+			"result":     "done:" + decisionLine,
 		})
 	default:
 		runAGYControlHelper(mode, args)

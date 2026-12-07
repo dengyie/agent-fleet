@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../api/client";
 import type { PromptQueueItem, SessionStatus } from "../../api/types";
@@ -9,6 +9,7 @@ export interface PromptQueueBarProps {
   sessionId: string;
   sessionStatus: SessionStatus;
   readOnly?: boolean;
+  focusAddSignal?: number;
 }
 
 const STATUS_META: Record<string, { label: string; tone: TagTone }> = {
@@ -23,14 +24,25 @@ export const PromptQueueBar: React.FC<PromptQueueBarProps> = ({
   sessionId,
   sessionStatus,
   readOnly = false,
+  focusAddSignal = 0,
 }) => {
   const queryClient = useQueryClient();
+  const addInputRef = useRef<HTMLInputElement>(null);
   const [expanded, setExpanded] = useState(true);
   const [showAddInput, setShowAddInput] = useState(false);
   const [newPrompt, setNewPrompt] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
   const [queueError, setQueueError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (focusAddSignal <= 0 || readOnly) return;
+    setExpanded(true);
+    setShowAddInput(true);
+    requestAnimationFrame(() => {
+      addInputRef.current?.focus();
+    });
+  }, [focusAddSignal, readOnly]);
 
   const queueQuery = useQuery({
     queryKey: ["session-queue", sessionId],
@@ -163,6 +175,7 @@ export const PromptQueueBar: React.FC<PromptQueueBarProps> = ({
       {showAddInput && !readOnly && (
         <div className="flex items-center gap-2 border-t border-zinc-200/70 dark:border-zinc-800 px-3 py-2">
           <input
+            ref={addInputRef}
             type="text"
             value={newPrompt}
             onChange={(e) => setNewPrompt(e.target.value)}

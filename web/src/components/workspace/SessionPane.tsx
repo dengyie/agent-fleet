@@ -1,7 +1,12 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../api/client";
-import type { NodeRecord, SessionSummary, TranscriptEvent } from "../../api/types";
+import type {
+  NodeRecord,
+  PendingApproval,
+  SessionSummary,
+  TranscriptEvent,
+} from "../../api/types";
 import { createClientToken, formatEngine } from "../../utils/format";
 import { AutoScrollAnchor } from "../ui/AutoScrollAnchor";
 import { ChatPromptInput, type Attachment } from "../ui/ChatPromptInput";
@@ -296,6 +301,106 @@ function mapSessionStatus(status: SessionSummary["status"]): {
   }
 }
 
+interface SlashCommandItem {
+  command: string;
+  label: string;
+  description: string;
+  icon: "square" | "git-branch" | "cpu" | "sliders" | "lock" | "zap" | "layers" | "x";
+}
+
+const SLASH_COMMANDS: SlashCommandItem[] = [
+  {
+    command: "/stop",
+    label: "/stop",
+    description: "停止当前运行中的 Turn",
+    icon: "square",
+  },
+  {
+    command: "/diff",
+    label: "/diff",
+    description: "打开 Diff & 评审抽屉",
+    icon: "git-branch",
+  },
+  {
+    command: "/model ",
+    label: "/model <name>",
+    description: "设置下一条消息的 Model 覆盖",
+    icon: "cpu",
+  },
+  {
+    command: "/effort ",
+    label: "/effort <low|medium|high>",
+    description: "设置推理深度 Effort 覆盖",
+    icon: "sliders",
+  },
+  {
+    command: "/mode confirm",
+    label: "/mode confirm",
+    description: "切换运行模式为 confirm（高风险工具需审批）",
+    icon: "lock",
+  },
+  {
+    command: "/mode auto",
+    label: "/mode auto",
+    description: "切换运行模式为 auto（自动执行）",
+    icon: "zap",
+  },
+  {
+    command: "/mode plan",
+    label: "/mode plan",
+    description: "切换运行模式为 plan（只规划不修改）",
+    icon: "sliders",
+  },
+  {
+    command: "/queue",
+    label: "/queue",
+    description: "切换并聚焦 Prompt Queue 排队输入",
+    icon: "layers",
+  },
+  {
+    command: "/clear",
+    label: "/clear",
+    description: "清空当前输入框内容",
+    icon: "x",
+  },
+];
+
+interface MentionMatch {
+  query: string;
+  start: number;
+  end: number;
+}
+
+function detectMentionAtCursor(text: string, cursor: number): MentionMatch | null {
+  const safeCursor = Math.max(0, Math.min(cursor, text.length));
+  const before = text.slice(0, safeCursor);
+  const match = /(?:^|\s)@([^\s@]*)$/.exec(before);
+  if (!match) return null;
+  const query = match[1] ?? "";
+  const atIndex = before.lastIndexOf("@");
+  if (atIndex < 0) return null;
+  return {
+    query,
+    start: atIndex,
+    end: safeCursor,
+  };
+}
+
+function formatApprovalArgs(ap: PendingApproval): Record<string, unknown> | string | undefined {
+  const raw = ap.input ?? ap.args;
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw === "string") return raw.trim() || undefined;
+  if (typeof raw === "object" && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    return Object.keys(obj).length > 0 ? obj : undefined;
+  }
+  try {
+    return JSON.stringify(raw, null, 2);
+  } catch {
+    return String(raw);
+  }
+}
+
 export const SessionPane: React.FC<SessionPaneProps> = ({
   session,
   node,
@@ -312,8 +417,10 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
 }) => {
   const queryClient = useQueryClient();
   const sessionId = session?.id ?? null;
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
 
   const [promptText, setPromptText] = useState("");
+  const [cursorPos, setCursorPos] = useState(0);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [uploadingAttachment, setUploadingAttachment] = useState(false);
   const [modelOverride, setModelOverride] = useState("");
@@ -321,7 +428,15 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   const [modeOverride, setModeOverride] = useState("");
   const [runtimePanelOpen, setRuntimePanelOpen] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
+  const [approvalError, setApprovalError] = useState<string | null>(null);
+  const [pendingApprovalReqId, setPendingApprovalReqId] = useState<string | null>(null);
   const [approvalOverrides, setApprovalOverrides] = useState<Record<string, ToolApprovalStatus>>({});
+  const [queueFocusSignal, setQueueFocusSignal] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [slashActiveIndex, setSlashActiveIndex] = useState(0);
+  const [mentionDismissedToken, setMentionDismissedToken] = useState<string | null>(null);
+  const [debouncedMentionQuery, setDebouncedMentionQuery] = useState("");
+  const [mentionActiveIndex, setMentionActiveIndex] = useState(0);
   const [olderEvents, setOlderEvents] = useState<TranscriptEvent[]>([]);
   const [olderHasMore, setOlderHasMore] = useState<boolean | null>(null);
   const [noMoreColdHistory, setNoMoreColdHistory] = useState(false);
@@ -334,9 +449,13 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     setNoMoreColdHistory(false);
     setColdSourceNote(undefined);
     setComposerError(null);
+    setApprovalError(null);
+    setPendingApprovalReqId(null);
     setApprovalOverrides({});
     setAttachments([]);
     setRuntimePanelOpen(false);
+    setSlashDismissed(false);
+    setMentionDismissedToken(null);
   }, [sessionId]);
 
   useEffect(() => {
@@ -350,6 +469,74 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     queryFn: () => api.getSessionEvents(sessionId!, { limit: 100 }),
     enabled: Boolean(sessionId),
   });
+
+  const approvalsQuery = useQuery({
+    queryKey: ["session-approvals", sessionId],
+    queryFn: () => api.getSessionApprovals(sessionId!),
+    enabled: Boolean(sessionId),
+  });
+
+  const pendingApprovals = useMemo(
+    () => approvalsQuery.data?.approvals ?? [],
+    [approvalsQuery.data?.approvals]
+  );
+
+  // /slash command matching
+  const slashMatches = useMemo(() => {
+    if (!promptText.startsWith("/") || promptText.includes("\n") || slashDismissed) {
+      return [];
+    }
+    const lower = promptText.toLowerCase();
+    return SLASH_COMMANDS.filter((item) => item.command.toLowerCase().startsWith(lower));
+  }, [promptText, slashDismissed]);
+
+  const slashPopoverOpen = slashMatches.length > 0;
+
+  useEffect(() => {
+    setSlashActiveIndex(0);
+  }, [promptText]);
+
+  // @file mention matching & 200ms debounce
+  const hasWorkDir = Boolean(session?.work_dir?.trim());
+  const mentionMatch = useMemo(() => {
+    if (!hasWorkDir || slashPopoverOpen) return null;
+    return detectMentionAtCursor(promptText, cursorPos);
+  }, [hasWorkDir, slashPopoverOpen, promptText, cursorPos]);
+
+  const mentionToken = mentionMatch ? `${mentionMatch.start}:${mentionMatch.query}` : null;
+  const mentionPopoverCandidate =
+    Boolean(sessionId) &&
+    mentionMatch !== null &&
+    mentionToken !== mentionDismissedToken;
+
+  useEffect(() => {
+    if (!mentionPopoverCandidate || !mentionMatch) {
+      setDebouncedMentionQuery("");
+      return;
+    }
+    const timer = setTimeout(() => {
+      setDebouncedMentionQuery(mentionMatch.query);
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [mentionPopoverCandidate, mentionMatch]);
+
+  const fileSearchQuery = useQuery({
+    queryKey: ["session-files", sessionId, debouncedMentionQuery],
+    queryFn: () => api.searchSessionFiles(sessionId!, debouncedMentionQuery, 20),
+    enabled: Boolean(sessionId && hasWorkDir && mentionPopoverCandidate),
+    staleTime: 10_000,
+    retry: false,
+  });
+
+  const mentionFiles = useMemo(
+    () => fileSearchQuery.data?.files ?? [],
+    [fileSearchQuery.data?.files]
+  );
+  const mentionPopoverOpen = mentionPopoverCandidate;
+
+  useEffect(() => {
+    setMentionActiveIndex(0);
+  }, [mentionFiles.length, debouncedMentionQuery]);
 
   const mergedEvents = useMemo(
     () => mergeEvents(olderEvents, eventsQuery.data?.events ?? []),
@@ -479,16 +666,37 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
       requestId: string;
       approved: boolean;
       reason?: string;
-    }) => api.approveSession(id, requestId, approved, reason),
+    }) => {
+      setPendingApprovalReqId(requestId);
+      return api.approveSession(id, {
+        request_id: requestId,
+        decision: approved ? "approve" : "deny",
+        approved,
+        reason,
+      });
+    },
     onSuccess: () => {
+      setApprovalError(null);
       setComposerError(null);
+      setPendingApprovalReqId(null);
       if (sessionId) {
+        void queryClient.invalidateQueries({ queryKey: ["session-approvals", sessionId] });
         void queryClient.invalidateQueries({ queryKey: ["session-events", sessionId] });
       }
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
     },
-    onError: (err) => {
-      setComposerError(err instanceof Error ? err.message : "提交审批结果失败");
+    onError: (err, vars) => {
+      setPendingApprovalReqId(null);
+      setApprovalError(err instanceof Error ? err.message : "提交审批结果失败");
+      setApprovalOverrides((prev) => {
+        const next = { ...prev };
+        for (const k of Object.keys(next)) {
+          if (k === vars.requestId || k.includes(vars.requestId)) {
+            delete next[k];
+          }
+        }
+        return next;
+      });
     },
   });
 
@@ -498,6 +706,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     decision: "approved" | "rejected"
   ) => {
     if (!sessionId) return;
+    setApprovalError(null);
     setApprovalOverrides((prev) => ({ ...prev, [blockKey]: decision }));
     approveMutation.mutate({
       id: sessionId,
@@ -506,9 +715,226 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     });
   };
 
-  const hasPendingApprovalBlock = displayBlocks.some(
-    (b) => b.kind === "approval" && (approvalOverrides[b.key] ?? b.status) === "pending"
-  );
+  const handleSelectSlashCommand = (cmd: SlashCommandItem) => {
+    if (!session) return;
+    setSlashDismissed(false);
+    switch (cmd.command) {
+      case "/stop":
+        setPromptText("");
+        if (session.capabilities?.stop && session.status === "running") {
+          stopMutation.mutate(session.id);
+        }
+        break;
+      case "/diff":
+        setPromptText("");
+        if (onToggleDiffDrawer && !diffDrawerOpen) {
+          onToggleDiffDrawer();
+        } else if (onToggleDiffDrawer) {
+          onToggleDiffDrawer();
+        }
+        break;
+      case "/model ":
+        setPromptText("/model ");
+        setRuntimePanelOpen(true);
+        requestAnimationFrame(() => {
+          const el = composerRef.current;
+          if (el) {
+            el.focus();
+            el.setSelectionRange(7, 7);
+          }
+        });
+        break;
+      case "/effort ":
+        setPromptText("/effort ");
+        setRuntimePanelOpen(true);
+        requestAnimationFrame(() => {
+          const el = composerRef.current;
+          if (el) {
+            el.focus();
+            el.setSelectionRange(8, 8);
+          }
+        });
+        break;
+      case "/mode confirm":
+        setModeOverride("confirm");
+        setPromptText("");
+        break;
+      case "/mode auto":
+        setModeOverride("auto");
+        setPromptText("");
+        break;
+      case "/mode plan":
+        setModeOverride("plan");
+        setPromptText("");
+        break;
+      case "/queue":
+        setPromptText("");
+        setQueueFocusSignal((n) => n + 1);
+        break;
+      case "/clear":
+        setPromptText("");
+        setComposerError(null);
+        break;
+      default:
+        setPromptText(cmd.command);
+        break;
+    }
+  };
+
+  const handleSelectMentionFile = (relPath: string) => {
+    if (!mentionMatch) return;
+    const prefix = promptText.slice(0, mentionMatch.start);
+    const suffix = promptText.slice(mentionMatch.end);
+    const inserted = `@${relPath} `;
+    const nextText = `${prefix}${inserted}${suffix}`;
+    const nextCursor = prefix.length + inserted.length;
+    setPromptText(nextText);
+    setCursorPos(nextCursor);
+    setMentionDismissedToken(null);
+    requestAnimationFrame(() => {
+      const el = composerRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCursor, nextCursor);
+      }
+    });
+  };
+
+  const handleSubmitComposer = () => {
+    const trimmed = promptText.trim();
+    if ((!trimmed && attachments.length === 0) || !sessionId) return;
+
+    // Handle inline slash arguments if submitted directly (e.g., `/model claude-sonnet-4-5`)
+    if (trimmed.startsWith("/model ")) {
+      const val = trimmed.slice("/model ".length).trim();
+      if (val) {
+        setModelOverride(val);
+        setPromptText("");
+        setComposerError(null);
+        return;
+      }
+    }
+    if (trimmed.startsWith("/effort ")) {
+      const val = trimmed.slice("/effort ".length).trim();
+      if (val) {
+        setEffortOverride(val);
+        setPromptText("");
+        setComposerError(null);
+        return;
+      }
+    }
+    if (trimmed.startsWith("/mode ")) {
+      const val = trimmed.slice("/mode ".length).trim();
+      if (val) {
+        setModeOverride(val);
+        setPromptText("");
+        setComposerError(null);
+        return;
+      }
+    }
+    if (trimmed === "/clear") {
+      setPromptText("");
+      setComposerError(null);
+      return;
+    }
+    if (trimmed === "/stop") {
+      setPromptText("");
+      if (session?.capabilities?.stop && session.status === "running") {
+        stopMutation.mutate(sessionId);
+      }
+      return;
+    }
+    if (trimmed === "/diff") {
+      setPromptText("");
+      onToggleDiffDrawer?.();
+      return;
+    }
+    if (trimmed === "/queue") {
+      setPromptText("");
+      setQueueFocusSignal((n) => n + 1);
+      return;
+    }
+
+    const attachmentSuffix =
+      attachments.length > 0
+        ? `\n\n[Attached Artifacts]\n${attachments
+            .map(
+              (a) =>
+                `- ${a.name} (artifact:${a.id}${
+                  a.url ? `, ${window.location.origin}${a.url}` : ""
+                })`
+            )
+            .join("\n")}`
+        : "";
+    sendMutation.mutate({
+      id: sessionId,
+      text: `${trimmed}${attachmentSuffix}`.trim(),
+    });
+  };
+
+  const handleComposerKeyDown = (
+    e: React.KeyboardEvent<HTMLTextAreaElement>
+  ): boolean | void => {
+    if (slashPopoverOpen && slashMatches.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setSlashActiveIndex((idx) => (idx + 1) % slashMatches.length);
+        return true;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setSlashActiveIndex(
+          (idx) => (idx - 1 + slashMatches.length) % slashMatches.length
+        );
+        return true;
+      }
+      if (e.key === "Enter" || e.key === "Tab") {
+        if (e.nativeEvent.isComposing) return;
+        e.preventDefault();
+        const chosen = slashMatches[slashActiveIndex] ?? slashMatches[0];
+        if (chosen) handleSelectSlashCommand(chosen);
+        return true;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setSlashDismissed(true);
+        return true;
+      }
+    }
+
+    if (mentionPopoverOpen) {
+      if (e.key === "ArrowDown" && mentionFiles.length > 0) {
+        e.preventDefault();
+        setMentionActiveIndex((idx) => (idx + 1) % mentionFiles.length);
+        return true;
+      }
+      if (e.key === "ArrowUp" && mentionFiles.length > 0) {
+        e.preventDefault();
+        setMentionActiveIndex(
+          (idx) => (idx - 1 + mentionFiles.length) % mentionFiles.length
+        );
+        return true;
+      }
+      if ((e.key === "Enter" || e.key === "Tab") && mentionFiles.length > 0) {
+        if (e.nativeEvent.isComposing) return;
+        e.preventDefault();
+        const chosen = mentionFiles[mentionActiveIndex] ?? mentionFiles[0];
+        if (chosen) handleSelectMentionFile(chosen);
+        return true;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (mentionToken) setMentionDismissedToken(mentionToken);
+        return true;
+      }
+    }
+  };
+
+  const hasPendingApprovalBlock =
+    pendingApprovals.length > 0 ||
+    displayBlocks.some(
+      (b) => b.kind === "approval" && (approvalOverrides[b.key] ?? b.status) === "pending"
+    );
 
   if (!session) {
     return (
@@ -869,6 +1295,70 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
 
       {/* Composer & Prompt Queue Bar */}
       <div className="border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-4 py-3 shrink-0">
+        {/* Real-Time Pending Tool Approvals */}
+        {(pendingApprovals.length > 0 || approvalError) && (
+          <div className="mx-auto mb-2.5 max-w-4xl space-y-2">
+            {approvalError && (
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <UiIcon name="alert-triangle" size={13} className="shrink-0" />
+                  <span className="truncate">{approvalError}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setApprovalError(null)}
+                  className="rounded p-0.5 hover:bg-rose-100 dark:hover:bg-rose-900/40"
+                >
+                  <UiIcon name="x" size={12} />
+                </button>
+              </div>
+            )}
+
+            {pendingApprovals.length > 0 && (
+              <div className="max-h-72 overflow-y-auto space-y-2">
+                {pendingApprovals.map((ap) => {
+                  const descParts = [
+                    ap.risk_level === "medium" ? "[中等风险]" : "",
+                    ap.command ? `命令: ${ap.command}` : "",
+                    ap.summary || "",
+                  ].filter(Boolean);
+                  const isBusy =
+                    approveMutation.isPending && pendingApprovalReqId === ap.request_id;
+                  return (
+                    <ToolApprovalCard
+                      key={ap.request_id}
+                      toolName={ap.tool_name || ap.tool || "tool"}
+                      description={descParts.join(" · ") || "等待人工审批"}
+                      args={formatApprovalArgs(ap)}
+                      risk={ap.risk_level === "high" ? "high" : "low"}
+                      status="pending"
+                      approveLabel="批准"
+                      rejectLabel="拒绝"
+                      disabled={isBusy}
+                      onApprove={() => {
+                        setApprovalError(null);
+                        approveMutation.mutate({
+                          id: session.id,
+                          requestId: ap.request_id,
+                          approved: true,
+                        });
+                      }}
+                      onReject={() => {
+                        setApprovalError(null);
+                        approveMutation.mutate({
+                          id: session.id,
+                          requestId: ap.request_id,
+                          approved: false,
+                        });
+                      }}
+                    />
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
         {composerError && (
           <div className="mx-auto mb-2 max-w-4xl flex items-center gap-1.5 text-xs text-rose-600 dark:text-rose-400">
             <UiIcon name="alert-triangle" size={13} />
@@ -880,6 +1370,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
           sessionId={session.id}
           sessionStatus={session.status}
           readOnly={session.capabilities?.read_only}
+          focusAddSignal={queueFocusSignal}
         />
 
         {runtimePanelOpen && !session.capabilities?.read_only && (
@@ -931,27 +1422,15 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
         )}
 
         <ChatPromptInput
+          inputRef={composerRef}
           value={promptText}
-          onChange={setPromptText}
-          onSubmit={() => {
-            const trimmed = promptText.trim();
-            if ((!trimmed && attachments.length === 0) || !sessionId) return;
-            const attachmentSuffix =
-              attachments.length > 0
-                ? `\n\n[Attached Artifacts]\n${attachments
-                    .map(
-                      (a) =>
-                        `- ${a.name} (artifact:${a.id}${
-                          a.url ? `, ${window.location.origin}${a.url}` : ""
-                        })`
-                    )
-                    .join("\n")}`
-                : "";
-            sendMutation.mutate({
-              id: sessionId,
-              text: `${trimmed}${attachmentSuffix}`.trim(),
-            });
+          onChange={(nextVal) => {
+            setPromptText(nextVal);
+            setSlashDismissed(false);
           }}
+          onSelectionChange={(pos) => setCursorPos(pos)}
+          onKeyDown={handleComposerKeyDown}
+          onSubmit={handleSubmitComposer}
           onStop={() => {
             if (sessionId) stopMutation.mutate(sessionId);
           }}
@@ -965,6 +1444,107 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
           attachments={attachments}
           onAddAttachment={(file) => void handleAddAttachment(file)}
           onRemoveAttachment={handleRemoveAttachment}
+          topOverlay={
+            slashPopoverOpen ? (
+              <div
+                role="listbox"
+                aria-label="斜杠命令菜单"
+                className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-xl overflow-hidden"
+              >
+                <div className="flex items-center justify-between border-b border-zinc-100 dark:border-zinc-800 px-3 py-1.5 text-[10.5px] font-medium text-zinc-400">
+                  <span>斜杠命令 (↑↓ 选择，Enter / Tab 确认，Esc 关闭)</span>
+                  <span>{slashMatches.length}</span>
+                </div>
+                <div className="max-h-56 overflow-y-auto p-1">
+                  {slashMatches.map((cmd, idx) => {
+                    const active = idx === slashActiveIndex;
+                    return (
+                      <button
+                        key={cmd.command}
+                        type="button"
+                        onMouseEnter={() => setSlashActiveIndex(idx)}
+                        onClick={() => handleSelectSlashCommand(cmd)}
+                        className={`w-full flex items-center justify-between gap-3 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                          active
+                            ? "bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-200"
+                            : "text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800/60"
+                        }`}
+                      >
+                        <span className="flex items-center gap-2 min-w-0">
+                          <UiIcon
+                            name={cmd.icon}
+                            size={13}
+                            className={active ? "text-indigo-500" : "text-zinc-400"}
+                          />
+                          <span className="font-mono font-semibold shrink-0">
+                            {cmd.label}
+                          </span>
+                        </span>
+                        <span className="text-[11px] text-zinc-400 truncate">
+                          {cmd.description}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : mentionPopoverOpen ? (
+              <div
+                role="listbox"
+                aria-label="工作区文件提及补全"
+                className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-xl overflow-hidden"
+              >
+                <div className="flex items-center justify-between border-b border-zinc-100 dark:border-zinc-800 px-3 py-1.5 text-[10.5px] font-medium text-zinc-400">
+                  <span className="truncate">
+                    引用工作区文件 {mentionMatch?.query ? `@${mentionMatch.query}` : "@"}
+                  </span>
+                  {fileSearchQuery.isFetching ? (
+                    <UiIcon name="loader" size={12} className="animate-spin text-indigo-500" />
+                  ) : (
+                    <span>{mentionFiles.length} 项</span>
+                  )}
+                </div>
+                {fileSearchQuery.isError ? (
+                  <div className="px-3 py-2 text-[11px] text-rose-500">
+                    搜索文件失败：
+                    {fileSearchQuery.error instanceof Error
+                      ? fileSearchQuery.error.message
+                      : "节点离线或超时"}
+                  </div>
+                ) : mentionFiles.length === 0 ? (
+                  <div className="px-3 py-2.5 text-[11px] text-zinc-400">
+                    {fileSearchQuery.isFetching ? "正在搜索文件..." : "未找到匹配的文件"}
+                  </div>
+                ) : (
+                  <div className="max-h-56 overflow-y-auto p-1">
+                    {mentionFiles.map((filePath, idx) => {
+                      const active = idx === mentionActiveIndex;
+                      return (
+                        <button
+                          key={filePath}
+                          type="button"
+                          onMouseEnter={() => setMentionActiveIndex(idx)}
+                          onClick={() => handleSelectMentionFile(filePath)}
+                          className={`w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-mono text-[11.5px] transition-colors ${
+                            active
+                              ? "bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-200"
+                              : "text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800/60"
+                          }`}
+                        >
+                          <UiIcon
+                            name="code"
+                            size={12}
+                            className={active ? "text-indigo-500 shrink-0" : "text-zinc-400 shrink-0"}
+                          />
+                          <span className="truncate">{filePath}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ) : null
+          }
           placeholder={
             uploadingAttachment
               ? "正在上传附件产物..."
@@ -972,7 +1552,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                 ? "当前会话为只读模式"
                 : session.status === "running"
                   ? "任务运行中，输入指令将自动加入 Prompt Queue..."
-                  : "输入指令发送给 Agent... (Enter 发送，Shift+Enter 换行)"
+                  : "输入指令（支持 / 命令、@ 引用文件，Enter 发送）"
           }
         />
       </div>

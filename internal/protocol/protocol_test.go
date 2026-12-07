@@ -744,3 +744,83 @@ func TestV62ProtocolStatusesFramesAndArgs(t *testing.T) {
 		t.Fatalf("AGYLoginEventPayload mismatch:\n got: %+v\nwant: %+v", gotEv, loginEv)
 	}
 }
+
+func TestWave1ProtocolPayloads(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	stepLog := WorkflowStepLogPayload{
+		JobID:     "job-1",
+		StepID:    "step-1",
+		StepKey:   "build",
+		CommandID: "cmd-1",
+		Seq:       42,
+		Stream:    "stdout",
+		Text:      "building target",
+		EmittedAt: now,
+	}
+	f, err := NewFrame(FrameWorkflowStepLog, "log-1", stepLog)
+	if err != nil {
+		t.Fatalf("NewFrame FrameWorkflowStepLog: %v", err)
+	}
+	raw, err := EncodeFrame(f)
+	if err != nil {
+		t.Fatalf("EncodeFrame FrameWorkflowStepLog: %v", err)
+	}
+	decoded, err := DecodeFrame(raw)
+	if err != nil {
+		t.Fatalf("DecodeFrame FrameWorkflowStepLog: %v", err)
+	}
+	if decoded.Type != FrameWorkflowStepLog || decoded.ID != "log-1" {
+		t.Fatalf("unexpected decoded frame: %+v", decoded)
+	}
+	gotStepLog, err := DecodePayload[WorkflowStepLogPayload](decoded)
+	if err != nil {
+		t.Fatalf("DecodePayload WorkflowStepLogPayload: %v", err)
+	}
+	if !reflect.DeepEqual(gotStepLog, stepLog) {
+		t.Fatalf("WorkflowStepLogPayload mismatch:\n got: %+v\nwant: %+v", gotStepLog, stepLog)
+	}
+
+	assertJSONRoundtrip(t, "ApprovalRequestPayloadExtended", ApprovalRequestPayload{
+		RequestID: "req-ext-1",
+		SessionID: "sess-1",
+		NodeID:    "node-1",
+		ToolName:  "bash",
+		Tool:      "bash",
+		Command:   "rm -rf ./dist",
+		Summary:   "Clean dist",
+		RiskLevel: "medium",
+		Input:     json.RawMessage(`{"command":"rm -rf ./dist"}`),
+		Args:      json.RawMessage(`{"dry_run":false}`),
+		CreatedAt: now,
+	})
+
+	assertJSONRoundtrip(t, "FSListDirRequest", FSListDirRequest{
+		Path:         "/workspace",
+		IncludeFiles: true,
+		Limit:        100,
+	})
+	assertJSONRoundtrip(t, "FSListDirResponse", FSListDirResponse{
+		Path:   "/workspace/repo",
+		Parent: "/workspace",
+		Roots: []FSRoot{
+			{Name: "home", Path: "/home/user", Kind: "home"},
+			{Name: "projects", Path: "/workspace", Kind: "projects"},
+		},
+		Entries: []FSEntry{
+			{Name: "cmd", Path: "/workspace/repo/cmd", IsDir: true, Size: 0, ModifiedAt: now},
+			{Name: "go.mod", Path: "/workspace/repo/go.mod", IsDir: false, Size: 512, ModifiedAt: now},
+		},
+		Truncated: true,
+	})
+	assertJSONRoundtrip(t, "FSSearchFilesRequest", FSSearchFilesRequest{
+		WorkDir: "/workspace/repo",
+		Query:   "broker",
+		Limit:   50,
+	})
+	assertJSONRoundtrip(t, "FSSearchFilesResponse", FSSearchFilesResponse{
+		WorkDir:   "/workspace/repo",
+		Files:     []string{"internal/hub/realtime/broker.go", "internal/hub/realtime/broker_test.go"},
+		Truncated: false,
+	})
+}

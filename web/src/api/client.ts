@@ -12,6 +12,8 @@ import type {
   CreateWorkflowRequest,
   Engine,
   EnrollTokenResponse,
+  FSListDirResponse,
+  FSSearchFilesResponse,
   IncidentRecord,
   KomariConfig,
   KomariSummary,
@@ -20,11 +22,14 @@ import type {
   ModelProfile,
   MuseAccount,
   MuseApproval,
+  MuseHistoryPage,
   MuseSession,
   NodeRecord,
   NodeUpgradeResponse,
   NotificationSettings,
+  PendingApproval,
   PromptQueueItem,
+  ProviderAccountRecord,
   ReviewComment,
   ScheduleRecord,
   SearchSessionsResponse,
@@ -39,6 +44,7 @@ import type {
   UserInfo,
   WorkflowJob,
   WorkflowStep,
+  WorkflowStepLog,
 } from "./types";
 
 export class ApiError extends Error {
@@ -138,6 +144,22 @@ export const api = {
       method: "DELETE",
     }),
 
+  listNodeFS: (
+    nodeId: string,
+    params?: { path?: string; include_files?: boolean; limit?: number }
+  ) => {
+    const qs = new URLSearchParams();
+    if (params?.path) qs.set("path", params.path);
+    if (params?.include_files !== undefined) {
+      qs.set("include_files", params.include_files ? "1" : "0");
+    }
+    if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiFetch<FSListDirResponse>(
+      `/api/v1/nodes/${encodeURIComponent(nodeId)}/fs${suffix}`
+    );
+  },
+
   upgradeNode: (nodeId: string, target?: string) =>
     apiFetch<NodeUpgradeResponse>(
       `/api/v1/nodes/${encodeURIComponent(nodeId)}/upgrade`,
@@ -211,6 +233,7 @@ export const api = {
     node_id: string;
     engine: Engine;
     project: string;
+    work_dir?: string;
     title?: string;
     prompt?: string;
     use_worktree?: boolean;
@@ -224,6 +247,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+
+  searchSessionFiles: (sessionId: string, query: string, limit?: number) => {
+    const qs = new URLSearchParams();
+    if (query) qs.set("q", query);
+    if (limit !== undefined) qs.set("limit", String(limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiFetch<FSSearchFilesResponse>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/files${suffix}`
+    );
+  },
 
   getSessionEvents: (
     id: string,
@@ -366,23 +399,50 @@ export const api = {
       ),
     }),
 
+  getSessionApprovals: (sessionId: string) =>
+    apiFetch<{ approvals: PendingApproval[] }>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/approvals`
+    ),
+
   approveSession: (
     id: string,
-    requestId: string,
-    approved: boolean,
-    reason?: string
-  ) =>
-    apiFetch<{ ok: boolean; command_id?: string }>(
+    reqOrRequestId:
+      | {
+          request_id: string;
+          decision?: "approve" | "deny" | string;
+          approved?: boolean;
+          reason?: string;
+        }
+      | string,
+    approvedLegacy?: boolean,
+    reasonLegacy?: string
+  ) => {
+    const payload =
+      typeof reqOrRequestId === "string"
+        ? {
+            request_id: reqOrRequestId,
+            approved: Boolean(approvedLegacy),
+            decision: approvedLegacy ? "approve" : "deny",
+            ...(reasonLegacy ? { reason: reasonLegacy } : {}),
+          }
+        : {
+            request_id: reqOrRequestId.request_id,
+            ...(reqOrRequestId.decision !== undefined
+              ? { decision: reqOrRequestId.decision }
+              : {}),
+            ...(reqOrRequestId.approved !== undefined
+              ? { approved: reqOrRequestId.approved }
+              : {}),
+            ...(reqOrRequestId.reason ? { reason: reqOrRequestId.reason } : {}),
+          };
+    return apiFetch<{ ok: boolean; command_id?: string }>(
       `/api/v1/sessions/${encodeURIComponent(id)}/approve`,
       {
         method: "POST",
-        body: JSON.stringify({
-          request_id: requestId,
-          approved,
-          ...(reason ? { reason } : {}),
-        }),
+        body: JSON.stringify(payload),
       }
-    ),
+    );
+  },
 
   getSystemInfo: () => apiFetch<SystemInfoResponse>("/api/v1/system/info"),
 
@@ -557,6 +617,11 @@ export const api = {
       }
     ),
 
+  getWorkflowLogs: (jobId: string) =>
+    apiFetch<{ job_id: string; logs: WorkflowStepLog[] }>(
+      `/api/v1/workflows/${encodeURIComponent(jobId)}/logs`
+    ),
+
   // --- Artifacts ---
   listArtifacts: (params?: { job_id?: string; session_id?: string }) => {
     const qs = new URLSearchParams();
@@ -633,6 +698,22 @@ export const api = {
     apiFetch<{ sessions: MuseSession[] }>(
       `/api/v1/muse/accounts/${encodeURIComponent(accountId)}/sessions`
     ),
+
+  getMuseSessionMessages: (
+    accountId: string,
+    sessionId: string,
+    params?: { before_seq?: number; limit?: number }
+  ) => {
+    const qs = new URLSearchParams();
+    if (params?.before_seq !== undefined && params.before_seq > 0) {
+      qs.set("before_seq", String(params.before_seq));
+    }
+    if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiFetch<MuseHistoryPage>(
+      `/api/v1/muse/accounts/${encodeURIComponent(accountId)}/sessions/${encodeURIComponent(sessionId)}/messages${suffix}`
+    );
+  },
 
   sendMuseMessage: (
     accountId: string,
@@ -898,4 +979,36 @@ export const api = {
     if ("report" in res && res.report) return res.report;
     return res as UsageSummaryReport;
   },
+
+  // --- Provider Accounts (Admin) ---
+  listProviderAccounts: (provider?: string) => {
+    const qs = new URLSearchParams();
+    if (provider) qs.set("provider", provider);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiFetch<{ accounts: ProviderAccountRecord[] }>(
+      `/api/v1/provider-accounts${suffix}`
+    );
+  },
+
+  upsertProviderAccount: (req: {
+    id?: string;
+    provider: string;
+    label?: string;
+    slot: number;
+    credentials?: Record<string, unknown>;
+    metadata?: Record<string, unknown> | unknown;
+    status?: string;
+  }) =>
+    apiFetch<{ account: ProviderAccountRecord }>("/api/v1/provider-accounts", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+
+  deleteProviderAccount: (id: string) =>
+    apiFetch<{ ok: boolean }>(
+      `/api/v1/provider-accounts/${encodeURIComponent(id)}`,
+      {
+        method: "DELETE",
+      }
+    ),
 };

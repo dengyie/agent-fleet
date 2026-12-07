@@ -538,6 +538,11 @@ func TestMain(m *testing.M) {
 }
 
 func runDaemonHelperProcess() {
+	if len(os.Args) > 1 && os.Args[1] == "--sandbox-stream-test" {
+		_, _ = os.Stdout.WriteString("step stdout line 1 sk-proj-abcdefghijklmnopqrstuvwxyz123456\n")
+		_, _ = os.Stderr.WriteString("step stderr line 1 ghp_abcdefghijklmnopqrstuvwxyz123456\n")
+		os.Exit(0)
+	}
 	if os.Getenv("AGF_DAEMON_SLOW_STEP") == "1" {
 		_, _ = os.Stdout.WriteString(`{"type":"system","subtype":"init","session_id":"wf-slow-1"}` + "\n")
 		time.Sleep(15 * time.Second)

@@ -3,7 +3,11 @@ package api
 import (
 	"fmt"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
+
+	"github.com/dengyie/agent-fleet/internal/hub/realtime"
 )
 
 const sseKeepaliveInterval = 25 * time.Second
@@ -15,6 +19,8 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	filter, lastEventID := parseSSEStreamFilter(r)
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -23,8 +29,24 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprint(w, ": connected\n\n")
 	flusher.Flush()
 
-	_, ch, unsubscribe := s.broker.Subscribe()
+	_, ch, replay, unsubscribe := s.broker.SubscribeWithOptions(filter)
 	defer unsubscribe()
+
+	lastSentID := lastEventID
+	for _, ev := range replay {
+		if ev.ID != 0 && ev.ID <= lastSentID {
+			continue
+		}
+		if err := writeSSEFrame(w, ev); err != nil {
+			return
+		}
+		if ev.ID > lastSentID {
+			lastSentID = ev.ID
+		}
+	}
+	if len(replay) > 0 {
+		flusher.Flush()
+	}
 
 	ticker := time.NewTicker(sseKeepaliveInterval)
 	defer ticker.Stop()
@@ -37,9 +59,14 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
-			_, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, ev.Data)
-			if err != nil {
+			if ev.ID != 0 && ev.ID <= lastSentID {
+				continue
+			}
+			if err := writeSSEFrame(w, ev); err != nil {
 				return
+			}
+			if ev.ID > lastSentID {
+				lastSentID = ev.ID
 			}
 			flusher.Flush()
 		case <-ticker.C:
@@ -49,4 +76,50 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
+}
+
+func parseSSEStreamFilter(r *http.Request) (realtime.SubscribeFilter, uint64) {
+	q := r.URL.Query()
+
+	rawLastID := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+	if rawLastID == "" {
+		rawLastID = strings.TrimSpace(q.Get("last_event_id"))
+	}
+	var lastEventID uint64
+	if rawLastID != "" {
+		if parsed, err := strconv.ParseUint(rawLastID, 10, 64); err == nil {
+			lastEventID = parsed
+		}
+	}
+
+	var topics map[string]bool
+	if rawTopics := strings.TrimSpace(q.Get("topics")); rawTopics != "" {
+		parsed := make(map[string]bool)
+		for _, part := range strings.Split(rawTopics, ",") {
+			topic := strings.TrimSpace(part)
+			if topic != "" {
+				parsed[topic] = true
+			}
+		}
+		if len(parsed) > 0 {
+			topics = parsed
+		}
+	}
+
+	return realtime.SubscribeFilter{
+		Topics:      topics,
+		SessionID:   strings.TrimSpace(q.Get("session_id")),
+		NodeID:      strings.TrimSpace(q.Get("node_id")),
+		JobID:       strings.TrimSpace(q.Get("job_id")),
+		LastEventID: lastEventID,
+	}, lastEventID
+}
+
+func writeSSEFrame(w http.ResponseWriter, ev realtime.Event) error {
+	if ev.ID == 0 {
+		_, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, ev.Data)
+		return err
+	}
+	_, err := fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.ID, ev.Type, ev.Data)
+	return err
 }

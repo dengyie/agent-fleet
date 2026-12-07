@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"github.com/dengyie/agent-fleet/internal/hub/monitor"
 	"github.com/dengyie/agent-fleet/internal/hub/realtime"
 	"github.com/dengyie/agent-fleet/internal/hub/store"
+	"github.com/dengyie/agent-fleet/internal/protocol"
 	"github.com/google/uuid"
 )
 
@@ -133,6 +135,23 @@ type MuseApproval struct {
 	ToolName        string `json:"tool_name,omitempty"`
 	Title           string `json:"title,omitempty"`
 	Description     string `json:"description,omitempty"`
+}
+
+// MuseHistoryMessage represents a normalized message entry from a Muse session transcript.
+type MuseHistoryMessage struct {
+	Seq       int64            `json:"seq"`
+	Role      string           `json:"role"`
+	Text      string           `json:"text"`
+	Status    string           `json:"status,omitempty"`
+	Timestamp string           `json:"timestamp,omitempty"`
+	Cards     []map[string]any `json:"cards,omitempty"`
+}
+
+// MuseHistoryPage holds a paginated slice of Muse session history messages.
+type MuseHistoryPage struct {
+	Messages  []MuseHistoryMessage `json:"messages"`
+	HasMore   bool                 `json:"has_more"`
+	BeforeSeq int64                `json:"before_seq,omitempty"`
 }
 
 // Cookie represents a normalized HTTP cookie entry for Muse authentication.
@@ -654,6 +673,74 @@ func (s *Service) ListSessions(ctx context.Context, accountID string) ([]MuseSes
 		sessions = append(sessions, normalizeSession(m))
 	}
 	return sessions, nil
+}
+
+// GetSessionHistory fetches and normalizes paginated conversation history for sessionID.
+func (s *Service) GetSessionHistory(ctx context.Context, accountID, sessionID string, beforeSeq int64, limit int) (MuseHistoryPage, error) {
+	if !identifierRe.MatchString(sessionID) {
+		return MuseHistoryPage{}, fmt.Errorf("%w: invalid session id", ErrInvalidInput)
+	}
+	if limit <= 0 {
+		limit = 60
+	} else if limit > 100 {
+		limit = 100
+	}
+
+	client, err := s.getClient(ctx, accountID)
+	if err != nil {
+		return MuseHistoryPage{}, err
+	}
+
+	params := map[string]any{
+		"session_id":      sessionID,
+		"limit":           limit,
+		"transcript_mode": "messages",
+	}
+	if beforeSeq > 0 {
+		params["before_seq"] = beforeSeq
+	}
+
+	res, err := client.RequestJSON(ctx, http.MethodGet, "/chat/history", params, RequestOptions{
+		MaxResponseBytes: 512 * 1024,
+	})
+	if err != nil {
+		return MuseHistoryPage{}, err
+	}
+
+	rawList, _ := res["chat_events"].([]any)
+	if len(rawList) == 0 {
+		if msgs, ok := res["messages"].([]any); ok {
+			rawList = msgs
+		} else if evs, ok := res["events"].([]any); ok {
+			rawList = evs
+		}
+	}
+
+	messages := make([]MuseHistoryMessage, 0, len(rawList))
+	var minSeq int64
+	for _, item := range rawList {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		msg := normalizeHistoryMessage(m)
+		if msg.Seq > 0 && (minSeq == 0 || msg.Seq < minSeq) {
+			minSeq = msg.Seq
+		}
+		messages = append(messages, msg)
+	}
+
+	hasMore := extractBool(res, "has_more", "has_more_before")
+	nextBefore := extractInt64(res, "next_before_seq", "before_seq")
+	if nextBefore <= 0 {
+		nextBefore = minSeq
+	}
+
+	return MuseHistoryPage{
+		Messages:  messages,
+		HasMore:   hasMore,
+		BeforeSeq: nextBefore,
+	}, nil
 }
 
 // SendMessage dispatches a chat message to sessionID, deduplicating retries with the same clientToken.
@@ -1679,6 +1766,131 @@ func normalizeApproval(m map[string]any) MuseApproval {
 		Title:           stringVal(m, "title"),
 		Description:     firstNonEmpty(stringVal(m, "description"), stringVal(m, "reason")),
 	}
+}
+
+func normalizeHistoryMessage(m map[string]any) MuseHistoryMessage {
+	msg := MuseHistoryMessage{
+		Seq:       extractInt64(m, "seq", "sequence"),
+		Role:      extractString(m, "role", "sender"),
+		Text:      extractHistoryText(m),
+		Status:    extractString(m, "status"),
+		Timestamp: extractString(m, "created_at", "timestamp", "emitted_at"),
+		Cards:     extractCards(m),
+	}
+	return msg
+}
+
+func extractHistoryText(m map[string]any) string {
+	text := extractString(m, "text", "content", "message")
+	if text == "" && m != nil {
+		if blocks, ok := m["content"].([]any); ok {
+			var parts []string
+			for _, b := range blocks {
+				if bm, ok := b.(map[string]any); ok {
+					if t := extractString(bm, "text", "content"); t != "" {
+						parts = append(parts, t)
+					}
+				}
+			}
+			text = strings.Join(parts, "\n")
+		}
+	}
+	return protocol.RedactText(text)
+}
+
+func extractCards(m map[string]any) []map[string]any {
+	if m == nil {
+		return nil
+	}
+	rawCards, ok := m["cards"].([]any)
+	if !ok || len(rawCards) == 0 {
+		return nil
+	}
+	cards := make([]map[string]any, 0, len(rawCards))
+	for _, item := range rawCards {
+		cm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if redacted, ok := redactAnyValue(cm).(map[string]any); ok {
+			cards = append(cards, redacted)
+		}
+	}
+	if len(cards) == 0 {
+		return nil
+	}
+	return cards
+}
+
+func redactAnyValue(v any) any {
+	switch x := v.(type) {
+	case string:
+		return protocol.RedactText(x)
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = redactAnyValue(item)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = redactAnyValue(val)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func extractString(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v := stringVal(m, k); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func extractInt64(m map[string]any, keys ...string) int64 {
+	if m == nil {
+		return 0
+	}
+	for _, k := range keys {
+		v, ok := m[k]
+		if !ok || v == nil {
+			continue
+		}
+		switch n := v.(type) {
+		case float64:
+			return int64(n)
+		case int64:
+			return n
+		case int:
+			return int64(n)
+		case json.Number:
+			if parsed, err := n.Int64(); err == nil {
+				return parsed
+			}
+		case string:
+			if parsed, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64); err == nil {
+				return parsed
+			}
+		}
+	}
+	return 0
+}
+
+func extractBool(m map[string]any, keys ...string) bool {
+	if m == nil {
+		return false
+	}
+	for _, k := range keys {
+		if b, ok := m[k].(bool); ok {
+			return b
+		}
+	}
+	return false
 }
 
 func stringVal(m map[string]any, key string) string {

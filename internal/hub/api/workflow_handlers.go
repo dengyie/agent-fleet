@@ -9,6 +9,7 @@ import (
 	"github.com/dengyie/agent-fleet/internal/hub/auth"
 	"github.com/dengyie/agent-fleet/internal/hub/store"
 	"github.com/dengyie/agent-fleet/internal/hub/workflow"
+	"github.com/dengyie/agent-fleet/internal/protocol"
 )
 
 func (s *Server) handleListWorkflows(w http.ResponseWriter, r *http.Request) {
@@ -251,5 +252,26 @@ func (s *Server) handleRetryWorkflow(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"job":   job,
 		"steps": steps,
+	})
+}
+
+func (s *Server) handleGetWorkflowLogs(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if _, _, err := s.store.GetJob(r.Context(), id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "workflow job not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load workflow job")
+		return
+	}
+
+	logs := s.workflow.GetJobStepLogs(id)
+	if logs == nil {
+		logs = []protocol.WorkflowStepLogPayload{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"job_id": id,
+		"logs":   logs,
 	})
 }

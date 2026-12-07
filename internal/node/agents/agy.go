@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/url"
 	"os"
@@ -549,7 +550,7 @@ func (a *AGYAdapter) runSingleAGYAttempt(
 	}
 	var errDetail strings.Builder
 
-	_, runErr := streamCLI(ctx, bin, args, opts.WorkDir, env, func(line []byte) {
+	_, runErr := streamCLIWithStdin(ctx, bin, args, opts.WorkDir, env, opts.shouldEnableStreamStdin(), func(line []byte, stdin io.Writer) {
 		var obj map[string]any
 		if uerr := json.Unmarshal(line, &obj); uerr != nil {
 			return
@@ -559,6 +560,9 @@ func (a *AGYAdapter) runSingleAGYAttempt(
 		}
 		if model := extractString(obj, "model"); model != "" {
 			res.Model = model
+		}
+		if maybeHandleStreamApproval(ctx, opts, stdin, obj) {
+			return
 		}
 		if usage, ok := obj["usage"].(map[string]any); ok {
 			if in := extractInt64(usage, "input_tokens", "tokens_in"); in > 0 {

@@ -14,7 +14,8 @@ import (
 )
 
 const (
-	subscriberBufferSize = 128
+	subscriberBufferSize = 256
+	replayBufferSize     = 1024
 	defaultWriteTimeout  = 10 * time.Second
 	defaultRPCTimeout    = 10 * time.Second
 )
@@ -27,47 +28,238 @@ var (
 
 // Event represents a server-sent event broadcast to connected operator UIs.
 type Event struct {
-	Type string
-	Data json.RawMessage
+	ID        uint64
+	Type      string
+	Data      json.RawMessage
+	SessionID string
+	NodeID    string
+	JobID     string
 }
 
-// Broker fans out realtime Hub events to active SSE subscribers without blocking publishers.
+// SubscribeFilter constrains which realtime events are replayed and delivered to a subscriber.
+// Non-empty fields are combined with logical AND:
+//   - len(Topics) > 0: matches ev.Type when Topics[ev.Type] is true
+//   - SessionID != "": matches ev.SessionID == SessionID
+//   - NodeID != "": matches ev.NodeID == NodeID
+//   - JobID != "": matches ev.JobID == JobID
+//
+// When LastEventID > 0, SubscribeWithOptions replays buffered events with ID > LastEventID
+// that satisfy the filter before delivering live events.
+type SubscribeFilter struct {
+	Topics      map[string]bool
+	SessionID   string
+	NodeID      string
+	JobID       string
+	LastEventID uint64
+}
+
+func (f SubscribeFilter) matches(ev Event) bool {
+	if len(f.Topics) > 0 && !f.Topics[ev.Type] {
+		return false
+	}
+	if f.SessionID != "" && ev.SessionID != f.SessionID {
+		return false
+	}
+	if f.NodeID != "" && ev.NodeID != f.NodeID {
+		return false
+	}
+	if f.JobID != "" && ev.JobID != f.JobID {
+		return false
+	}
+	return true
+}
+
+func cloneSubscribeFilter(filter SubscribeFilter) SubscribeFilter {
+	if len(filter.Topics) == 0 {
+		filter.Topics = nil
+		return filter
+	}
+	cloned := make(map[string]bool, len(filter.Topics))
+	for k, v := range filter.Topics {
+		cloned[k] = v
+	}
+	filter.Topics = cloned
+	return filter
+}
+
+type brokerSubscriber struct {
+	id     string
+	ch     chan Event
+	filter SubscribeFilter
+}
+
+// Broker fans out realtime Hub events to active SSE subscribers without blocking publishers,
+// and retains a bounded replay buffer for Last-Event-ID resumption.
 type Broker struct {
-	mu   sync.RWMutex
-	subs map[string]chan Event
+	mu        sync.Mutex
+	nextID    uint64
+	ring      []Event
+	ringHead  int
+	ringCount int
+	subs      map[string]*brokerSubscriber
 }
 
 // NewBroker creates an empty SSE event broker.
 func NewBroker() *Broker {
 	return &Broker{
-		subs: make(map[string]chan Event),
+		ring: make([]Event, replayBufferSize),
+		subs: make(map[string]*brokerSubscriber),
 	}
 }
 
-// Subscribe registers a new SSE subscriber and returns its ID, receive channel, and cleanup function.
+func (b *Broker) ensureInitializedLocked() {
+	if len(b.ring) == 0 {
+		b.ring = make([]Event, replayBufferSize)
+	}
+	if b.subs == nil {
+		b.subs = make(map[string]*brokerSubscriber)
+	}
+}
+
+func (b *Broker) appendRingLocked(ev Event) {
+	capRing := len(b.ring)
+	if capRing == 0 {
+		return
+	}
+	if b.ringCount < capRing {
+		idx := (b.ringHead + b.ringCount) % capRing
+		b.ring[idx] = ev
+		b.ringCount++
+		return
+	}
+	b.ring[b.ringHead] = ev
+	b.ringHead = (b.ringHead + 1) % capRing
+}
+
+// Subscribe registers a new live SSE subscriber and returns its ID, receive channel, and cleanup function.
 func (b *Broker) Subscribe() (string, <-chan Event, func()) {
+	id, ch, _, unsub := b.SubscribeWithOptions(SubscribeFilter{})
+	return id, ch, unsub
+}
+
+// SubscribeWithOptions atomically registers a filtered SSE subscriber and returns any buffered
+// matching replay events newer than filter.LastEventID (when LastEventID > 0).
+func (b *Broker) SubscribeWithOptions(filter SubscribeFilter) (string, <-chan Event, []Event, func()) {
 	id := uuid.NewString()
 	ch := make(chan Event, subscriberBufferSize)
+	normalized := cloneSubscribeFilter(filter)
 
 	b.mu.Lock()
-	b.subs[id] = ch
+	b.ensureInitializedLocked()
+
+	var replay []Event
+	if normalized.LastEventID > 0 && b.ringCount > 0 {
+		capRing := len(b.ring)
+		for i := 0; i < b.ringCount; i++ {
+			ev := b.ring[(b.ringHead+i)%capRing]
+			if ev.ID > normalized.LastEventID && normalized.matches(ev) {
+				replay = append(replay, ev)
+			}
+		}
+	}
+
+	b.subs[id] = &brokerSubscriber{
+		id:     id,
+		ch:     ch,
+		filter: normalized,
+	}
 	b.mu.Unlock()
 
 	var once sync.Once
 	unsub := func() {
 		once.Do(func() {
 			b.mu.Lock()
-			if existing, ok := b.subs[id]; ok {
+			if sub, ok := b.subs[id]; ok {
 				delete(b.subs, id)
-				close(existing)
+				close(sub.ch)
 			}
 			b.mu.Unlock()
 		})
 	}
-	return id, ch, unsub
+	return id, ch, replay, unsub
 }
 
-// Publish broadcasts an event of eventType with JSON-marshaled payload to all subscribers.
+type eventRoutingMeta struct {
+	ID        string `json:"id"`
+	SessionID string `json:"session_id"`
+	NodeID    string `json:"node_id"`
+	JobID     string `json:"job_id"`
+	Event     *struct {
+		SessionID string `json:"session_id"`
+		NodeID    string `json:"node_id"`
+		JobID     string `json:"job_id"`
+	} `json:"event"`
+	Session *struct {
+		ID     string `json:"id"`
+		NodeID string `json:"node_id"`
+	} `json:"session"`
+	Job *struct {
+		ID        string `json:"id"`
+		NodeID    string `json:"node_id"`
+		SessionID string `json:"session_id"`
+	} `json:"job"`
+}
+
+func extractEventRoutingMeta(eventType string, raw json.RawMessage) (sessionID, nodeID, jobID string) {
+	if len(raw) == 0 {
+		return "", "", ""
+	}
+	var meta eventRoutingMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return "", "", ""
+	}
+	sessionID = meta.SessionID
+	nodeID = meta.NodeID
+	jobID = meta.JobID
+
+	if meta.Event != nil {
+		if sessionID == "" {
+			sessionID = meta.Event.SessionID
+		}
+		if nodeID == "" {
+			nodeID = meta.Event.NodeID
+		}
+		if jobID == "" {
+			jobID = meta.Event.JobID
+		}
+	}
+
+	switch eventType {
+	case "session.updated":
+		if sessionID == "" {
+			if meta.Session != nil && meta.Session.ID != "" {
+				sessionID = meta.Session.ID
+			} else if meta.ID != "" {
+				sessionID = meta.ID
+			}
+		}
+		if nodeID == "" && meta.Session != nil {
+			nodeID = meta.Session.NodeID
+		}
+	case "workflow.updated":
+		if meta.Job != nil {
+			if jobID == "" {
+				jobID = meta.Job.ID
+			}
+			if nodeID == "" {
+				nodeID = meta.Job.NodeID
+			}
+			if sessionID == "" {
+				sessionID = meta.Job.SessionID
+			}
+		} else if jobID == "" && meta.ID != "" {
+			jobID = meta.ID
+		}
+	case "node.updated":
+		if nodeID == "" && meta.ID != "" {
+			nodeID = meta.ID
+		}
+	}
+
+	return sessionID, nodeID, jobID
+}
+
+// Publish broadcasts an event of eventType with JSON-marshaled payload to matching subscribers.
 func (b *Broker) Publish(eventType string, payload any) {
 	if b == nil || eventType == "" {
 		return
@@ -90,24 +282,37 @@ func (b *Broker) Publish(eventType string, payload any) {
 		raw = encoded
 	}
 
-	ev := Event{
-		Type: eventType,
-		Data: raw,
-	}
+	sessionID, nodeID, jobID := extractEventRoutingMeta(eventType, raw)
 
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	for _, ch := range b.subs {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.ensureInitializedLocked()
+
+	b.nextID++
+	ev := Event{
+		ID:        b.nextID,
+		Type:      eventType,
+		Data:      raw,
+		SessionID: sessionID,
+		NodeID:    nodeID,
+		JobID:     jobID,
+	}
+	b.appendRingLocked(ev)
+
+	for _, sub := range b.subs {
+		if !sub.filter.matches(ev) {
+			continue
+		}
 		select {
-		case ch <- ev:
+		case sub.ch <- ev:
 		default:
 			// Drop oldest queued event when subscriber falls behind so publishers never stall.
 			select {
-			case <-ch:
+			case <-sub.ch:
 			default:
 			}
 			select {
-			case ch <- ev:
+			case sub.ch <- ev:
 			default:
 			}
 		}

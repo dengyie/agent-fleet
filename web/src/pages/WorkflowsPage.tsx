@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
+import { subscribeWorkflowStepLogs } from "../api/sse";
 import type {
   ArtifactRecord,
   NodeRecord,
   WorkflowJob,
   WorkflowStep,
+  WorkflowStepLog,
 } from "../api/types";
 import { AgentStepTimeline, type AgentStep } from "../components/ui/AgentStepTimeline";
 import { ArtifactCanvas } from "../components/ui/ArtifactCanvas";
@@ -17,6 +19,7 @@ import { StatusIndicator, type StatusType } from "../components/ui/StatusIndicat
 import { Tag, type TagTone } from "../components/ui/Tag";
 import { UiIcon } from "../components/ui/UiIcon";
 import { CreateWorkflowModal } from "../components/workflows/CreateWorkflowModal";
+import { WorkflowDagGraph } from "../components/workflows/WorkflowDagGraph";
 import { formatBytes, formatEngine, formatRelativeTime } from "../utils/format";
 
 type JobFilterTab = "all" | "running" | "pending_accept" | "failed";
@@ -232,6 +235,9 @@ export const WorkflowsPage: React.FC = () => {
 
   const [filterTab, setFilterTab] = useState<JobFilterTab>("all");
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
+  const [stepViewMode, setStepViewMode] = useState<"dag" | "timeline">("dag");
+  const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
+  const [liveStepLogs, setLiveStepLogs] = useState<WorkflowStepLog[]>([]);
   const [mobileListOpen, setMobileListOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [rejectOpen, setRejectOpen] = useState(false);
@@ -305,17 +311,60 @@ export const WorkflowsPage: React.FC = () => {
     enabled: Boolean(selectedJobId),
   });
 
+  const logsQuery = useQuery({
+    queryKey: ["workflow-logs", selectedJobId],
+    queryFn: () => api.getWorkflowLogs(selectedJobId!),
+    enabled: Boolean(selectedJobId),
+  });
+
   const artifactsQuery = useQuery({
     queryKey: ["artifacts", selectedJobId],
     queryFn: () => api.listArtifacts({ job_id: selectedJobId! }),
     enabled: Boolean(selectedJobId),
   });
 
+  useEffect(() => {
+    setSelectedStepId(null);
+    setLiveStepLogs([]);
+  }, [selectedJobId]);
+
+  useEffect(() => {
+    if (!selectedJobId) return;
+    return subscribeWorkflowStepLogs((log) => {
+      if (log.job_id !== selectedJobId) return;
+      setLiveStepLogs((prev) => {
+        const dup = prev.some(
+          (item) =>
+            item.step_id === log.step_id &&
+            item.seq === log.seq &&
+            item.stream === log.stream &&
+            item.text === log.text
+        );
+        if (dup) return prev;
+        return [...prev, log].slice(-1000);
+      });
+    });
+  }, [selectedJobId]);
+
   const activeJob = detailQuery.data?.job ?? jobs.find((j) => j.id === selectedJobId) ?? null;
   const activeSteps = useMemo(
     () => detailQuery.data?.steps ?? [],
     [detailQuery.data?.steps]
   );
+
+  useEffect(() => {
+    if (activeSteps.length > 0) {
+      setStepViewMode((prev) => (prev === "timeline" ? "timeline" : "dag"));
+    }
+  }, [selectedJobId, activeSteps.length]);
+
+  const stepById = useMemo(() => {
+    const map = new Map<string, WorkflowStep>();
+    for (const s of activeSteps) map.set(s.id, s);
+    return map;
+  }, [activeSteps]);
+
+  const selectedStep = selectedStepId ? stepById.get(selectedStepId) ?? null : null;
   const jobArtifacts = useMemo(() => {
     const fromArtifacts = artifactsQuery.data?.artifacts ?? [];
     if (fromArtifacts.length > 0) return fromArtifacts;
@@ -348,18 +397,69 @@ export const WorkflowsPage: React.FC = () => {
     });
   }, [activeSteps, nodeById]);
 
-  const logLines = useMemo(
-    () => (activeJob ? extractStepLogLines(activeJob, activeSteps) : []),
-    [activeJob, activeSteps]
-  );
+  const mergedStepLogs = useMemo(() => {
+    const fetched = logsQuery.data?.logs ?? [];
+    const seen = new Set<string>();
+    const combined: WorkflowStepLog[] = [];
+    for (const entry of [...fetched, ...liveStepLogs]) {
+      const k = `${entry.step_id}:${entry.seq}:${entry.stream}:${entry.text}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      combined.push(entry);
+    }
+    return combined.sort((a, b) => {
+      if (a.seq !== b.seq) return a.seq - b.seq;
+      return a.emitted_at.localeCompare(b.emitted_at);
+    });
+  }, [logsQuery.data?.logs, liveStepLogs]);
+
+  const logLines = useMemo<TailLogLine[]>(() => {
+    if (!activeJob) return [];
+    const filteredStepLogs = selectedStepId
+      ? mergedStepLogs.filter(
+          (l) =>
+            l.step_id === selectedStepId ||
+            (selectedStep?.step_key && l.step_key === selectedStep.step_key)
+        )
+      : mergedStepLogs;
+
+    if (filteredStepLogs.length > 0) {
+      return filteredStepLogs.map((l) => {
+        const matchedStep = stepById.get(l.step_id);
+        const src = l.step_key || matchedStep?.step_key || matchedStep?.name || l.step_id || "workflow";
+        const level: TailLogLine["level"] =
+          l.stream === "stderr"
+            ? "error"
+            : l.stream === "tool"
+              ? "warn"
+              : l.stream === "assistant"
+                ? "success"
+                : "info";
+        return {
+          ts: l.emitted_at ? new Date(l.emitted_at).toLocaleTimeString() : undefined,
+          level,
+          message: l.text,
+          source: src,
+        };
+      });
+    }
+
+    const fallbackSteps = selectedStepId
+      ? activeSteps.filter((s) => s.id === selectedStepId)
+      : activeSteps;
+    return extractStepLogLines(activeJob, fallbackSteps);
+  }, [activeJob, activeSteps, mergedStepLogs, selectedStepId, selectedStep, stepById]);
 
   const logSources = useMemo(() => {
     const set = new Set<string>(["workflow"]);
     for (const s of activeSteps) {
       set.add(s.step_key || s.name);
     }
+    for (const l of mergedStepLogs) {
+      if (l.step_key) set.add(l.step_key);
+    }
     return Array.from(set);
-  }, [activeSteps]);
+  }, [activeSteps, mergedStepLogs]);
 
   const changedFiles = useMemo(() => {
     const parsed = extractChangedFiles(activeSteps);
@@ -375,6 +475,7 @@ export const WorkflowsPage: React.FC = () => {
   const refreshJob = (jobId: string) => {
     void queryClient.invalidateQueries({ queryKey: ["workflows"] });
     void queryClient.invalidateQueries({ queryKey: ["workflow", jobId] });
+    void queryClient.invalidateQueries({ queryKey: ["workflow-logs", jobId] });
     void queryClient.invalidateQueries({ queryKey: ["artifacts", jobId] });
   };
 
@@ -810,22 +911,59 @@ export const WorkflowsPage: React.FC = () => {
 
             {/* Steps Timeline & Dependency Graph */}
             <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 sm:p-5 shadow-sm space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-xs font-bold text-zinc-900 dark:text-zinc-100 flex items-center gap-1.5">
-                  <UiIcon name="layers" size={14} className="text-indigo-500" />
+                  <UiIcon name="git-branch" size={14} className="text-indigo-500" />
                   <span>执行步骤与依赖编排 ({activeSteps.length})</span>
                 </h3>
-                {detailQuery.isFetching && (
-                  <UiIcon
-                    name="loader"
-                    size={13}
-                    className="animate-spin text-zinc-400"
-                  />
-                )}
+                <div className="flex items-center gap-2">
+                  {detailQuery.isFetching && (
+                    <UiIcon
+                      name="loader"
+                      size={13}
+                      className="animate-spin text-zinc-400"
+                    />
+                  )}
+                  {activeSteps.length > 0 && (
+                    <div className="inline-flex rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 p-0.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setStepViewMode("dag")}
+                        className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors ${
+                          stepViewMode === "dag"
+                            ? "bg-indigo-600 text-white"
+                            : "text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200"
+                        }`}
+                      >
+                        <UiIcon name="git-branch" size={11} />
+                        <span>DAG 拓扑图</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setStepViewMode("timeline")}
+                        className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors ${
+                          stepViewMode === "timeline"
+                            ? "bg-indigo-600 text-white"
+                            : "text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200"
+                        }`}
+                      >
+                        <UiIcon name="layers" size={11} />
+                        <span>时间轴</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
 
-              {timelineSteps.length === 0 ? (
+              {activeSteps.length === 0 ? (
                 <p className="text-xs text-zinc-400">暂无步骤记录</p>
+              ) : stepViewMode === "dag" ? (
+                <WorkflowDagGraph
+                  steps={activeSteps}
+                  nodes={nodes}
+                  selectedStepId={selectedStepId}
+                  onSelectStep={setSelectedStepId}
+                />
               ) : (
                 <AgentStepTimeline steps={timelineSteps} />
               )}
@@ -833,10 +971,48 @@ export const WorkflowsPage: React.FC = () => {
 
             {/* Live Execution Log Console */}
             <div className="space-y-2">
-              <h3 className="text-xs font-bold text-zinc-900 dark:text-zinc-100 flex items-center gap-1.5 px-1">
-                <UiIcon name="terminal" size={14} className="text-indigo-500" />
-                <span>步骤执行日志</span>
-              </h3>
+              <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                <div className="flex items-center gap-2">
+                  <h3 className="text-xs font-bold text-zinc-900 dark:text-zinc-100 flex items-center gap-1.5">
+                    <UiIcon name="terminal" size={14} className="text-indigo-500" />
+                    <span>实时步骤执行日志</span>
+                  </h3>
+                  {logsQuery.isFetching && (
+                    <UiIcon name="loader" size={12} className="animate-spin text-zinc-400" />
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedStepId(null)}
+                    className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium border transition-colors ${
+                      !selectedStepId
+                        ? "border-indigo-500 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300"
+                        : "border-zinc-200 dark:border-zinc-700 text-zinc-500 dark:text-zinc-400 hover:border-zinc-300"
+                    }`}
+                  >
+                    全部步骤
+                  </button>
+                  {selectedStep && (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-indigo-500 bg-indigo-600 px-2.5 py-0.5 text-[11px] font-medium text-white">
+                      <span>
+                        仅看:{" "}
+                        {selectedStep.step_key ||
+                          selectedStep.name ||
+                          `Step #${selectedStep.step_index + 1}`}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedStepId(null)}
+                        aria-label="显示全部步骤日志"
+                        className="rounded-full hover:bg-indigo-500 p-0.5"
+                      >
+                        <UiIcon name="x" size={10} />
+                      </button>
+                    </span>
+                  )}
+                </div>
+              </div>
               <LiveTailLogConsole
                 lines={logLines}
                 sources={logSources}

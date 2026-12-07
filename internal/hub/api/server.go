@@ -88,6 +88,9 @@ type Server struct {
 	msgTokens  map[string]sendMessageResponse
 	drainLocks *keyedLockMap
 	seqLocks   *keyedLockMap
+
+	approvalsMu      sync.RWMutex
+	pendingApprovals map[string]map[string]protocol.ApprovalRequestPayload
 }
 
 type keyedLockEntry struct {
@@ -182,9 +185,10 @@ func NewServer(deps ServerDependencies) (*Server, error) {
 		buildInfo:  deps.BuildInfo,
 		logger:     deps.Logger,
 		mux:        http.NewServeMux(),
-		msgTokens:  make(map[string]sendMessageResponse),
-		drainLocks: newKeyedLockMap(),
-		seqLocks:   newKeyedLockMap(),
+		msgTokens:        make(map[string]sendMessageResponse),
+		drainLocks:       newKeyedLockMap(),
+		seqLocks:         newKeyedLockMap(),
+		pendingApprovals: make(map[string]map[string]protocol.ApprovalRequestPayload),
 	}
 	if s.workflow == nil {
 		s.workflow = workflow.NewEngine(s.store, s, s.broker)
@@ -608,6 +612,7 @@ func (s *Server) registerRoutes() {
 	// Operator node endpoints.
 	s.mux.Handle("GET /api/v1/nodes", authWrap(s.handleListNodes))
 	s.mux.Handle("GET /api/v1/nodes/{id}", authWrap(s.handleGetNode))
+	s.mux.Handle("GET /api/v1/nodes/{id}/fs", authWrap(s.handleListNodeFS))
 	s.mux.Handle("POST /api/v1/nodes/enroll-token", adminWrap(s.handleCreateEnrollToken))
 	s.mux.Handle("POST /api/v1/nodes/{id}/upgrade", adminWrap(s.handleUpgradeNode))
 	s.mux.Handle("POST /api/v1/nodes/{id}/agy/refresh-quota", authWrap(s.handleRefreshNodeAGYQuota))
@@ -625,6 +630,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/v1/sessions/search", authWrap(s.handleSearchSessions))
 	s.mux.Handle("GET /api/v1/sessions/{id}", authWrap(s.handleGetSession))
 	s.mux.Handle("GET /api/v1/sessions/{id}/events", authWrap(s.handleGetSessionEvents))
+	s.mux.Handle("GET /api/v1/sessions/{id}/files", authWrap(s.handleSearchSessionFiles))
 	s.mux.Handle("POST /api/v1/sessions/{id}/messages", authWrap(s.handleSendSessionMessage))
 	s.mux.Handle("GET /api/v1/sessions/{id}/queue", authWrap(s.handleListQueue))
 	s.mux.Handle("POST /api/v1/sessions/{id}/queue", authWrap(s.handleEnqueuePrompt))
@@ -636,6 +642,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/v1/sessions/{id}/comments", authWrap(s.handleCreateComment))
 	s.mux.Handle("PATCH /api/v1/sessions/{id}/comments/{commentId}", authWrap(s.handleUpdateComment))
 	s.mux.Handle("POST /api/v1/sessions/{id}/comments/send-to-queue", authWrap(s.handleSendCommentsToQueue))
+	s.mux.Handle("GET /api/v1/sessions/{id}/approvals", authWrap(s.handleListSessionApprovals))
 	s.mux.Handle("POST /api/v1/sessions/{id}/approve", authWrap(s.handleApproveSession))
 
 	// Provider account management (admin-only).
@@ -663,6 +670,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/v1/workflows", authWrap(s.handleListWorkflows))
 	s.mux.Handle("POST /api/v1/workflows", authWrap(s.handleCreateWorkflow))
 	s.mux.Handle("GET /api/v1/workflows/{id}", authWrap(s.handleGetWorkflow))
+	s.mux.Handle("GET /api/v1/workflows/{id}/logs", authWrap(s.handleGetWorkflowLogs))
 	s.mux.Handle("POST /api/v1/workflows/{id}/accept", authWrap(s.handleAcceptWorkflow))
 	s.mux.Handle("POST /api/v1/workflows/{id}/reject", authWrap(s.handleRejectWorkflow))
 	s.mux.Handle("POST /api/v1/workflows/{id}/cancel", authWrap(s.handleCancelWorkflow))
@@ -680,6 +688,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("PATCH /api/v1/muse/accounts/{id}", authWrap(s.handleUpdateMuseAccount))
 	s.mux.Handle("DELETE /api/v1/muse/accounts/{id}", authWrap(s.handleDeleteMuseAccount))
 	s.mux.Handle("GET /api/v1/muse/accounts/{id}/sessions", authWrap(s.handleListMuseSessions))
+	s.mux.Handle("GET /api/v1/muse/accounts/{id}/sessions/{sid}/messages", authWrap(s.handleGetMuseSessionMessages))
 	s.mux.Handle("POST /api/v1/muse/accounts/{id}/sessions/{sid}/messages", authWrap(s.handleSendMuseMessage))
 	s.mux.Handle("POST /api/v1/muse/accounts/{id}/sessions/{sid}/stop", authWrap(s.handleStopMuseSession))
 	s.mux.Handle("GET /api/v1/muse/accounts/{id}/approvals", authWrap(s.handleListMuseApprovals))

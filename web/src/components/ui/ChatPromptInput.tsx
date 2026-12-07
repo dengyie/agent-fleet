@@ -29,6 +29,10 @@ export interface ChatPromptInputProps {
   onRemoveAttachment?: (id: string) => void;
   chips?: PromptChip[];
   onChipClick?: (chip: PromptChip) => void;
+  onKeyDown?: (e: KeyboardEvent<HTMLTextAreaElement>) => boolean | void;
+  onSelectionChange?: (selectionStart: number) => void;
+  inputRef?: React.RefObject<HTMLTextAreaElement | null>;
+  topOverlay?: React.ReactNode;
   className?: string;
 }
 
@@ -46,9 +50,14 @@ export const ChatPromptInput: React.FC<ChatPromptInputProps> = ({
   onRemoveAttachment,
   chips = [],
   onChipClick,
+  onKeyDown,
+  onSelectionChange,
+  inputRef,
+  topOverlay,
   className = "",
 }) => {
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const internalTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const textareaRef = inputRef ?? internalTextareaRef;
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Auto-resize textarea height based on content
@@ -58,9 +67,13 @@ export const ChatPromptInput: React.FC<ChatPromptInputProps> = ({
     textarea.style.height = "auto";
     const nextHeight = Math.min(textarea.scrollHeight, 240); // Max ~8 lines
     textarea.style.height = `${Math.max(nextHeight, 48)}px`;
-  }, [value]);
+  }, [value, textareaRef]);
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (onKeyDown) {
+      const handled = onKeyDown(e);
+      if (handled === true || e.defaultPrevented) return;
+    }
     if (e.key === "Enter" && !e.shiftKey) {
       if (e.nativeEvent.isComposing) return; // Ignore IME composition (Chinese/Japanese)
       e.preventDefault();
@@ -81,6 +94,11 @@ export const ChatPromptInput: React.FC<ChatPromptInputProps> = ({
     <div
       className={`relative w-full max-w-4xl mx-auto rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/90 shadow-sm focus-within:ring-2 focus-within:ring-zinc-900/10 dark:focus-within:ring-zinc-100/10 focus-within:border-zinc-400 dark:focus-within:border-zinc-600 transition-all ${className}`}
     >
+      {topOverlay && (
+        <div className="absolute bottom-full left-0 right-0 mb-2 z-30">
+          {topOverlay}
+        </div>
+      )}
       {/* Attachments Preview Area */}
       {attachments.length > 0 && (
         <div className="flex flex-wrap gap-2 p-3 pb-0">
@@ -136,7 +154,16 @@ export const ChatPromptInput: React.FC<ChatPromptInputProps> = ({
         <textarea
           ref={textareaRef}
           value={value}
-          onChange={(e) => onChange(e.target.value)}
+          onChange={(e) => {
+            onChange(e.target.value);
+            onSelectionChange?.(e.target.selectionStart ?? e.target.value.length);
+          }}
+          onClick={(e) =>
+            onSelectionChange?.(e.currentTarget.selectionStart ?? value.length)
+          }
+          onKeyUp={(e) =>
+            onSelectionChange?.(e.currentTarget.selectionStart ?? value.length)
+          }
           onKeyDown={handleKeyDown}
           placeholder={placeholder}
           disabled={disabled}

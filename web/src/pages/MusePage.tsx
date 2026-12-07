@@ -1,20 +1,102 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
-import type { MuseAccount, MuseApproval, MuseSession } from "../api/types";
+import type {
+  MuseAccount,
+  MuseApproval,
+  MuseHistoryMessage,
+  MuseSession,
+} from "../api/types";
 import ApprovalCard from "../components/ui/ApprovalCard";
 import { EmptyState } from "../components/ui/EmptyState";
 import { StatusIndicator } from "../components/ui/StatusIndicator";
-import { Tag } from "../components/ui/Tag";
+import { StreamMarkdown } from "../components/ui/StreamMarkdown";
+import { Tag, type TagTone } from "../components/ui/Tag";
 import { UiIcon } from "../components/ui/UiIcon";
 import { createClientToken, formatRelativeTime } from "../utils/format";
 
-interface SentLogEntry {
+interface OptimisticMuseMessage {
   id: string;
   sessionId: string;
   text: string;
-  status: string;
+  status: "sending" | "dispatched";
   at: string;
+  baselineMatchCount: number;
+}
+
+function mergeMuseMessages(
+  older: MuseHistoryMessage[],
+  latest: MuseHistoryMessage[]
+): MuseHistoryMessage[] {
+  const bySeq = new Map<number, MuseHistoryMessage>();
+  for (const m of [...older, ...latest]) {
+    bySeq.set(m.seq, m);
+  }
+  return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+}
+
+function roleTone(role: string): TagTone {
+  switch (role.toLowerCase()) {
+    case "user":
+      return "indigo";
+    case "assistant":
+      return "emerald";
+    case "tool":
+      return "amber";
+    default:
+      return "neutral";
+  }
+}
+
+function renderCardSummary(card: Record<string, unknown>, idx: number): React.ReactNode {
+  const title =
+    (typeof card.title === "string" && card.title) ||
+    (typeof card.name === "string" && card.name) ||
+    (typeof card.type === "string" && card.type) ||
+    (typeof card.kind === "string" && card.kind) ||
+    `Activity #${idx + 1}`;
+  const status = typeof card.status === "string" ? card.status : undefined;
+  const summary =
+    (typeof card.summary === "string" && card.summary) ||
+    (typeof card.description === "string" && card.description) ||
+    (typeof card.message === "string" && card.message) ||
+    (typeof card.url === "string" && card.url) ||
+    "";
+
+  const extraEntries = Object.entries(card).filter(
+    ([k, v]) =>
+      !["title", "name", "type", "kind", "status", "summary", "description", "message"].includes(k) &&
+      v !== undefined &&
+      v !== null &&
+      v !== ""
+  );
+
+  return (
+    <div
+      key={idx}
+      className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950/70 px-3 py-2 text-[11px] space-y-1"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-semibold text-zinc-800 dark:text-zinc-200 flex items-center gap-1.5 min-w-0 truncate">
+          <UiIcon name="zap" size={11} className="text-amber-500 shrink-0" />
+          <span className="truncate">{title}</span>
+        </span>
+        {status && <Tag size="sm" tone="sky" label={status} />}
+      </div>
+      {summary && (
+        <div className="text-zinc-600 dark:text-zinc-400 break-words">{summary}</div>
+      )}
+      {extraEntries.length > 0 && (
+        <div className="flex flex-wrap gap-x-3 gap-y-0.5 font-mono text-[10px] text-zinc-500 dark:text-zinc-400">
+          {extraEntries.slice(0, 4).map(([k, v]) => (
+            <span key={k} className="truncate max-w-xs">
+              {k}: {typeof v === "string" ? v : JSON.stringify(v)}
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export const MusePage: React.FC = () => {
@@ -34,9 +116,12 @@ export const MusePage: React.FC = () => {
   const [formAutoApprove, setFormAutoApprove] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
-  // Composer & browser preview state
+  // Composer, remote history & browser preview state
   const [messageText, setMessageText] = useState("");
-  const [sentLog, setSentLog] = useState<SentLogEntry[]>([]);
+  const [optimisticMsgs, setOptimisticMsgs] = useState<OptimisticMuseMessage[]>([]);
+  const [olderMessages, setOlderMessages] = useState<MuseHistoryMessage[]>([]);
+  const [olderHasMore, setOlderHasMore] = useState<boolean | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const [screenshotTs, setScreenshotTs] = useState<number>(() => Date.now());
   const [screenshotError, setScreenshotError] = useState(false);
 
@@ -76,6 +161,68 @@ export const MusePage: React.FC = () => {
     queryFn: () => api.listMuseApprovals(selectedAccountId),
     enabled: Boolean(selectedAccountId),
   });
+
+  const historyQuery = useQuery({
+    queryKey: ["muse-messages", selectedAccountId, selectedSessionId],
+    queryFn: () =>
+      api.getMuseSessionMessages(selectedAccountId, selectedSessionId, {
+        limit: 30,
+      }),
+    enabled: Boolean(selectedAccountId && selectedSessionId),
+  });
+
+  useEffect(() => {
+    setOlderMessages([]);
+    setOlderHasMore(null);
+  }, [selectedAccountId, selectedSessionId]);
+
+  const mergedHistoryMessages = useMemo(
+    () => mergeMuseMessages(olderMessages, historyQuery.data?.messages ?? []),
+    [olderMessages, historyQuery.data?.messages]
+  );
+
+  const hasMoreHistory =
+    olderHasMore !== null ? olderHasMore : (historyQuery.data?.has_more ?? false);
+
+  const activeOptimisticMessages = useMemo(() => {
+    const forSession = optimisticMsgs.filter((m) => m.sessionId === selectedSessionId);
+    if (forSession.length === 0) return [];
+    const countByText = new Map<string, number>();
+    for (const remote of mergedHistoryMessages) {
+      if (remote.role.toLowerCase() === "user") {
+        const key = remote.text.trim();
+        countByText.set(key, (countByText.get(key) ?? 0) + 1);
+      }
+    }
+    return forSession.filter((opt) => {
+      const currentMatches = countByText.get(opt.text.trim()) ?? 0;
+      return currentMatches <= opt.baselineMatchCount;
+    });
+  }, [optimisticMsgs, selectedSessionId, mergedHistoryMessages]);
+
+  const handleLoadOlderHistory = async () => {
+    if (!selectedAccountId || !selectedSessionId || loadingOlder || mergedHistoryMessages.length === 0) {
+      return;
+    }
+    const beforeSeq =
+      historyQuery.data?.before_seq && historyQuery.data.before_seq > 0 && olderMessages.length === 0
+        ? historyQuery.data.before_seq
+        : mergedHistoryMessages[0].seq;
+    setLoadingOlder(true);
+    setActionError(null);
+    try {
+      const page = await api.getMuseSessionMessages(selectedAccountId, selectedSessionId, {
+        before_seq: beforeSeq,
+        limit: 30,
+      });
+      setOlderMessages((prev) => mergeMuseMessages(page.messages ?? [], prev));
+      setOlderHasMore(page.has_more);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "加载更早消息失败");
+    } finally {
+      setLoadingOlder(false);
+    }
+  };
 
   const sessions = useMemo<MuseSession[]>(
     () => sessionsQuery.data?.sessions ?? [],
@@ -213,25 +360,45 @@ export const MusePage: React.FC = () => {
         createClientToken()
       );
     },
-    onSuccess: () => {
-      const sent = messageText.trim();
+    onMutate: () => {
+      const trimmed = messageText.trim();
+      if (!trimmed || !selectedSessionId) return undefined;
+      const optId = createClientToken();
+      const baselineMatchCount = mergedHistoryMessages.filter(
+        (m) => m.role.toLowerCase() === "user" && m.text.trim() === trimmed
+      ).length;
+      setOptimisticMsgs((prev) => [
+        ...prev.slice(-19),
+        {
+          id: optId,
+          sessionId: selectedSessionId,
+          text: trimmed,
+          status: "sending",
+          at: new Date().toISOString(),
+          baselineMatchCount,
+        },
+      ]);
+      return { optId };
+    },
+    onSuccess: (_res, _vars, ctx) => {
       setActionError(null);
       setMessageText("");
-      setSentLog((prev) => [
-        {
-          id: createClientToken(),
-          sessionId: selectedSessionId,
-          text: sent,
-          status: "已派发",
-          at: new Date().toISOString(),
-        },
-        ...prev.slice(0, 19),
-      ]);
+      if (ctx?.optId) {
+        setOptimisticMsgs((prev) =>
+          prev.map((m) => (m.id === ctx.optId ? { ...m, status: "dispatched" } : m))
+        );
+      }
       void queryClient.invalidateQueries({
         queryKey: ["muse-sessions", selectedAccountId],
       });
+      void queryClient.invalidateQueries({
+        queryKey: ["muse-messages", selectedAccountId, selectedSessionId],
+      });
     },
-    onError: (err) => {
+    onError: (err, _vars, ctx) => {
+      if (ctx?.optId) {
+        setOptimisticMsgs((prev) => prev.filter((m) => m.id !== ctx.optId));
+      }
       setActionError(err instanceof Error ? err.message : "发送 Muse 消息失败");
     },
   });
@@ -691,30 +858,150 @@ export const MusePage: React.FC = () => {
                       <span>发送指令</span>
                     </button>
                   </div>
+                </section>
 
-                  {sentLog.length > 0 && (
-                    <div className="border-t border-zinc-100 dark:border-zinc-800 pt-3 space-y-1.5">
-                      <div className="text-[10.5px] font-semibold text-zinc-400 uppercase tracking-wider">
-                        近期派发记录
-                      </div>
-                      <div className="max-h-36 overflow-y-auto space-y-1.5">
-                        {sentLog.map((entry) => (
+                {/* Remote Conversation Timeline */}
+                <section className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <h3 className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
+                        远端会话消息记录 ({mergedHistoryMessages.length + activeOptimisticMessages.length})
+                      </h3>
+                      {historyQuery.isFetching && (
+                        <UiIcon
+                          name="loader"
+                          size={12}
+                          className="animate-spin text-zinc-400"
+                        />
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {hasMoreHistory && (
+                        <button
+                          type="button"
+                          disabled={loadingOlder || !selectedSessionId}
+                          onClick={() => void handleLoadOlderHistory()}
+                          className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 px-2.5 py-1 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:opacity-50"
+                        >
+                          {loadingOlder ? (
+                            <UiIcon name="loader" size={11} className="animate-spin" />
+                          ) : (
+                            <UiIcon name="chevron-up" size={11} />
+                          )}
+                          <span>{loadingOlder ? "加载中..." : "加载更早消息"}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={!selectedSessionId || historyQuery.isFetching}
+                        onClick={() => void historyQuery.refetch()}
+                        className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 px-2.5 py-1 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:opacity-50"
+                      >
+                        <UiIcon name="refresh" size={11} />
+                        <span>刷新消息</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {!selectedSessionId ? (
+                    <div className="rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800 py-8 text-center text-xs text-zinc-400">
+                      请先选择一个 Muse 会话查看远端历史消息
+                    </div>
+                  ) : historyQuery.isLoading ? (
+                    <div className="flex items-center justify-center gap-2 py-8 text-xs text-zinc-400">
+                      <UiIcon name="loader" size={14} className="animate-spin" />
+                      <span>正在同步远端会话历史...</span>
+                    </div>
+                  ) : historyQuery.isError ? (
+                    <div className="rounded-xl border border-rose-200 dark:border-rose-900/50 bg-rose-50/70 dark:bg-rose-950/20 p-3 text-xs text-rose-700 dark:text-rose-300">
+                      加载远端历史失败：
+                      {historyQuery.error instanceof Error
+                        ? historyQuery.error.message
+                        : "未知错误"}
+                    </div>
+                  ) : mergedHistoryMessages.length === 0 && activeOptimisticMessages.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800 py-8 text-center text-xs text-zinc-400">
+                      当前 Muse 会话暂无消息记录
+                    </div>
+                  ) : (
+                    <div className="max-h-[460px] overflow-y-auto space-y-3 pr-1">
+                      {mergedHistoryMessages.map((msg) => {
+                        const isUser = msg.role.toLowerCase() === "user";
+                        return (
                           <div
-                            key={entry.id}
-                            className="flex items-start justify-between gap-2 rounded-lg bg-zinc-50 dark:bg-zinc-950/60 px-2.5 py-1.5 text-[11px]"
+                            key={`seq-${msg.seq}`}
+                            className={`rounded-xl border p-3 space-y-2 ${
+                              isUser
+                                ? "border-indigo-200/80 dark:border-indigo-900/60 bg-indigo-50/50 dark:bg-indigo-950/25"
+                                : "border-zinc-200 dark:border-zinc-800 bg-zinc-50/50 dark:bg-zinc-950/40"
+                            }`}
                           >
-                            <div className="min-w-0">
-                              <span className="font-mono text-[10px] text-zinc-400 mr-1.5">
-                                [{entry.sessionId.slice(0, 8)}]
-                              </span>
-                              <span className="text-zinc-700 dark:text-zinc-300 break-words">
-                                {entry.text}
-                              </span>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5">
+                                <Tag
+                                  size="sm"
+                                  tone={roleTone(msg.role)}
+                                  label={msg.role}
+                                />
+                                {msg.status && (
+                                  <Tag size="sm" tone="neutral" label={msg.status} />
+                                )}
+                                <span className="font-mono text-[10px] text-zinc-400">
+                                  #{msg.seq}
+                                </span>
+                              </div>
+                              {msg.timestamp && (
+                                <span className="text-[10.5px] text-zinc-400">
+                                  {formatRelativeTime(msg.timestamp)}
+                                </span>
+                              )}
                             </div>
-                            <Tag size="sm" tone="emerald" label={entry.status} />
+
+                            {msg.text && (
+                              isUser ? (
+                                <div className="text-xs text-zinc-800 dark:text-zinc-200 whitespace-pre-wrap break-words leading-relaxed">
+                                  {msg.text}
+                                </div>
+                              ) : (
+                                <StreamMarkdown
+                                  content={msg.text}
+                                  isStreaming={msg.status === "streaming" || msg.status === "running"}
+                                />
+                              )
+                            )}
+
+                            {msg.cards && msg.cards.length > 0 && (
+                              <div className="space-y-1.5 pt-1">
+                                {msg.cards.map((card, idx) => renderCardSummary(card, idx))}
+                              </div>
+                            )}
                           </div>
-                        ))}
-                      </div>
+                        );
+                      })}
+
+                      {activeOptimisticMessages.map((opt) => (
+                        <div
+                          key={opt.id}
+                          className="rounded-xl border border-indigo-300/80 dark:border-indigo-800/70 bg-indigo-50/70 dark:bg-indigo-950/35 p-3 space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5">
+                              <Tag size="sm" tone="indigo" label="user" />
+                              <Tag
+                                size="sm"
+                                tone={opt.status === "sending" ? "amber" : "emerald"}
+                                label={opt.status === "sending" ? "发送中..." : "已派发 · 等待同步"}
+                              />
+                            </div>
+                            <span className="text-[10.5px] text-zinc-400">
+                              {formatRelativeTime(opt.at)}
+                            </span>
+                          </div>
+                          <div className="text-xs text-zinc-800 dark:text-zinc-200 whitespace-pre-wrap break-words">
+                            {opt.text}
+                          </div>
+                        </div>
+                      ))}
                     </div>
                   )}
                 </section>

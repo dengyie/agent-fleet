@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -54,7 +55,7 @@ func (a *CodexAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit Ev
 		return seq
 	}
 
-	_, err := streamCLI(ctx, bin, args, opts.WorkDir, nil, func(line []byte) {
+	_, err := streamCLIWithStdin(ctx, bin, args, opts.WorkDir, nil, opts.shouldEnableStreamStdin(), func(line []byte, stdin io.Writer) {
 		var obj map[string]any
 		if uerr := json.Unmarshal(line, &obj); uerr != nil {
 			return
@@ -64,6 +65,9 @@ func (a *CodexAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit Ev
 		}
 		if model := extractString(obj, "model"); model != "" {
 			res.Model = model
+		}
+		if maybeHandleStreamApproval(ctx, opts, stdin, obj) {
+			return
 		}
 
 		evType := extractString(obj, "type")

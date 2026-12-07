@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -53,7 +54,7 @@ func (a *ClaudeAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit E
 		return seq
 	}
 
-	_, err := streamCLI(ctx, bin, args, opts.WorkDir, nil, func(line []byte) {
+	_, err := streamCLIWithStdin(ctx, bin, args, opts.WorkDir, nil, opts.shouldEnableStreamStdin(), func(line []byte, stdin io.Writer) {
 		var obj map[string]any
 		if uerr := json.Unmarshal(line, &obj); uerr != nil {
 			return
@@ -63,6 +64,9 @@ func (a *ClaudeAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit E
 		}
 		if model := extractString(obj, "model"); model != "" {
 			res.Model = model
+		}
+		if maybeHandleStreamApproval(ctx, opts, stdin, obj) {
+			return
 		}
 
 		evType := extractString(obj, "type")

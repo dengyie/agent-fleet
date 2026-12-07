@@ -252,6 +252,9 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 				if nextStatus != sess.Status {
 					_ = s.store.UpdateSessionStatus(ctx, sessionID, nextStatus, sess.LastSeq)
 				}
+				if nextStatus == protocol.StatusIdle || nextStatus == protocol.StatusError || nextStatus == protocol.StatusStopped {
+					s.clearPendingApprovals(sessionID)
+				}
 				if nextStatus != sess.Status || updatedNativeRef {
 					if updatedSess, err := s.store.GetSession(ctx, sessionID); err == nil {
 						s.broker.Publish("session.updated", updatedSess)
@@ -339,6 +342,9 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 					}
 				}
 			}
+			if sess.Status == protocol.StatusIdle || sess.Status == protocol.StatusError || sess.Status == protocol.StatusStopped {
+				s.clearPendingApprovals(sess.ID)
+			}
 			s.broker.Publish("session.updated", sess)
 		}
 		if len(syncPayload.AGYSlots) > 0 {
@@ -394,6 +400,9 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			s.logger.Warn("failed to save turn result", "session_id", sessionID, "err", err)
 			return
 		}
+		if sessionID != "" {
+			s.clearPendingApprovals(sessionID)
+		}
 		if sessionID != "" && turn.AccountSlot > 0 {
 			if err := s.store.UpdateSessionSlot(ctx, sessionID, turn.AccountSlot); err != nil {
 				if !errors.Is(err, store.ErrNotFound) {
@@ -437,6 +446,18 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 		if req.NodeID == "" {
 			req.NodeID = nodeID
 		}
+		if req.CreatedAt.IsZero() {
+			req.CreatedAt = time.Now().UTC()
+		}
+		req.Command = protocol.RedactText(req.Command)
+		req.Summary = protocol.RedactText(req.Summary)
+		if len(req.Input) > 0 {
+			req.Input = protocol.RedactJSON(req.Input)
+		}
+		if len(req.Args) > 0 {
+			req.Args = protocol.RedactJSON(req.Args)
+		}
+		s.addPendingApproval(req)
 		if req.SessionID != "" {
 			if sess, err := s.store.GetSession(ctx, req.SessionID); err == nil {
 				if err := s.store.UpdateSessionStatus(ctx, sess.ID, protocol.StatusWaitingApproval, sess.LastSeq); err == nil {
@@ -447,6 +468,21 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			}
 		}
 		s.broker.Publish("approval.requested", req)
+
+	case protocol.FrameWorkflowStepLog:
+		ev, err := protocol.DecodePayload[protocol.WorkflowStepLogPayload](frame)
+		if err != nil {
+			s.logger.Warn("invalid workflow.step_log frame", "node_id", nodeID, "err", err)
+			return
+		}
+		if ev.EmittedAt.IsZero() {
+			ev.EmittedAt = time.Now().UTC()
+		}
+		ev.Text = protocol.RedactText(ev.Text)
+		if s.workflow != nil {
+			s.workflow.AppendStepLog(ev)
+		}
+		s.broker.Publish("workflow.step_log", ev)
 
 	case protocol.FrameAGYLoginEvent:
 		ev, err := protocol.DecodePayload[protocol.AGYLoginEventPayload](frame)
@@ -592,6 +628,9 @@ func (s *Server) handleStreamEventsBatch(ctx context.Context, nodeID string, eve
 		}
 		if maxSeq > sess.LastSeq || nextStatus != sess.Status {
 			if err := s.store.UpdateSessionStatus(ctx, sessID, nextStatus, maxSeq); err == nil {
+				if nextStatus == protocol.StatusIdle || nextStatus == protocol.StatusError || nextStatus == protocol.StatusStopped {
+					s.clearPendingApprovals(sessID)
+				}
 				if updated, err := s.store.GetSession(ctx, sessID); err == nil {
 					updatedSessions = append(updatedSessions, updated)
 				}

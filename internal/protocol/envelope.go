@@ -23,6 +23,7 @@ const (
 	FrameTurnResult      FrameType = "turn_result"
 	FrameApprovalRequest FrameType = "approval_request"
 	FrameAGYLoginEvent   FrameType = "agy.login.event"
+	FrameWorkflowStepLog FrameType = "workflow.step_log"
 )
 
 type Frame struct {

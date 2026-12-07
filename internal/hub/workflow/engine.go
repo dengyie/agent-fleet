@@ -11,6 +11,7 @@ import (
 
 	"github.com/dengyie/agent-fleet/internal/hub/realtime"
 	"github.com/dengyie/agent-fleet/internal/hub/store"
+	"github.com/dengyie/agent-fleet/internal/protocol"
 )
 
 const (
@@ -19,6 +20,9 @@ const (
 	KindDAG    = "dag"
 
 	PresetDevReviewTestAccept = "dev-review-test-accept"
+
+	maxLoggedJobs     = 64
+	maxStepLogsPerJob = 1000
 )
 
 // Dispatcher sends an executable workflow step to a target node/session and returns the tracking command ID.
@@ -70,6 +74,10 @@ type Engine struct {
 
 	locksMu  sync.Mutex
 	jobLocks map[string]*jobLockEntry
+
+	logMu        sync.RWMutex
+	stepLogs     map[string][]protocol.WorkflowStepLogPayload
+	stepLogOrder []string
 }
 
 // NewEngine constructs a workflow Engine backed by db, dispatcher, and realtime broker.
@@ -79,7 +87,69 @@ func NewEngine(db *store.Store, dispatcher Dispatcher, broker *realtime.Broker) 
 		dispatcher: dispatcher,
 		broker:     broker,
 		jobLocks:   make(map[string]*jobLockEntry),
+		stepLogs:   make(map[string][]protocol.WorkflowStepLogPayload),
 	}
+}
+
+// AppendStepLog stores a bounded per-job workflow step log entry in memory (max 1000 entries/job across 64 jobs).
+func (e *Engine) AppendStepLog(ev protocol.WorkflowStepLogPayload) {
+	if e == nil {
+		return
+	}
+	jobID := strings.TrimSpace(ev.JobID)
+	if jobID == "" {
+		return
+	}
+	ev.JobID = jobID
+	if ev.EmittedAt.IsZero() {
+		ev.EmittedAt = time.Now().UTC()
+	}
+	ev.Text = protocol.RedactText(ev.Text)
+
+	e.logMu.Lock()
+	defer e.logMu.Unlock()
+
+	if e.stepLogs == nil {
+		e.stepLogs = make(map[string][]protocol.WorkflowStepLogPayload)
+	}
+	if _, exists := e.stepLogs[jobID]; !exists {
+		for len(e.stepLogOrder) >= maxLoggedJobs {
+			oldest := e.stepLogOrder[0]
+			e.stepLogOrder = e.stepLogOrder[1:]
+			delete(e.stepLogs, oldest)
+		}
+		e.stepLogOrder = append(e.stepLogOrder, jobID)
+	}
+
+	logs := e.stepLogs[jobID]
+	if len(logs) >= maxStepLogsPerJob {
+		keep := maxStepLogsPerJob - 1
+		copy(logs, logs[len(logs)-keep:])
+		logs = logs[:keep]
+	}
+	logs = append(logs, ev)
+	e.stepLogs[jobID] = logs
+}
+
+// GetJobStepLogs returns a snapshot copy of buffered step logs for jobID.
+func (e *Engine) GetJobStepLogs(jobID string) []protocol.WorkflowStepLogPayload {
+	if e == nil {
+		return []protocol.WorkflowStepLogPayload{}
+	}
+	jobID = strings.TrimSpace(jobID)
+	if jobID == "" {
+		return []protocol.WorkflowStepLogPayload{}
+	}
+	e.logMu.RLock()
+	logs := e.stepLogs[jobID]
+	if len(logs) == 0 {
+		e.logMu.RUnlock()
+		return []protocol.WorkflowStepLogPayload{}
+	}
+	out := make([]protocol.WorkflowStepLogPayload, len(logs))
+	copy(out, logs)
+	e.logMu.RUnlock()
+	return out
 }
 
 func (e *Engine) lockJob(jobID string) func() {

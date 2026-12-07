@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/dengyie/agent-fleet/internal/hub/auth"
@@ -189,6 +190,39 @@ func (s *Server) handleListMuseSessions(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"sessions": sessions,
 	})
+}
+
+func (s *Server) handleGetMuseSessionMessages(w http.ResponseWriter, r *http.Request) {
+	if s.muse == nil {
+		writeError(w, http.StatusServiceUnavailable, "muse_unavailable", "muse service is not configured")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	sid := strings.TrimSpace(r.PathValue("sid"))
+
+	q := r.URL.Query()
+	var beforeSeq int64
+	if rawBefore := strings.TrimSpace(q.Get("before_seq")); rawBefore != "" {
+		if parsed, err := strconv.ParseInt(rawBefore, 10, 64); err == nil && parsed > 0 {
+			beforeSeq = parsed
+		}
+	}
+	var limit int
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		if parsed, err := strconv.Atoi(rawLimit); err == nil && parsed > 0 {
+			limit = parsed
+		}
+	}
+
+	page, err := s.muse.GetSessionHistory(r.Context(), id, sid, beforeSeq, limit)
+	if err != nil {
+		writeMuseError(w, err, "failed to load muse session history")
+		return
+	}
+	if page.Messages == nil {
+		page.Messages = []muse.MuseHistoryMessage{}
+	}
+	writeJSON(w, http.StatusOK, page)
 }
 
 func (s *Server) handleSendMuseMessage(w http.ResponseWriter, r *http.Request) {

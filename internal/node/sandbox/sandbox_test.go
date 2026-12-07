@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -223,5 +224,51 @@ func TestRunValidation(t *testing.T) {
 				t.Fatalf("Run(%s) expected error, got nil", tc.name)
 			}
 		})
+	}
+}
+
+func TestRunOnChunkStreamingAndRedaction(t *testing.T) {
+	opts := helperOpts(t.TempDir(), "normal")
+	var mu sync.Mutex
+	var chunks []string
+	var streams []string
+	opts.OnChunk = func(stream, text string) {
+		mu.Lock()
+		defer mu.Unlock()
+		streams = append(streams, stream)
+		chunks = append(chunks, text)
+	}
+
+	res, err := Run(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if res.ExitCode != 0 {
+		t.Fatalf("ExitCode = %d, want 0", res.ExitCode)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	joined := strings.Join(chunks, "")
+	if !strings.Contains(joined, "hello stdout [REDACTED]") {
+		t.Fatalf("expected redacted stdout chunk, got %q", joined)
+	}
+	if !strings.Contains(joined, "hello stderr [REDACTED]") {
+		t.Fatalf("expected redacted stderr chunk, got %q", joined)
+	}
+	if strings.Contains(joined, "sk-proj-") || strings.Contains(joined, "ghp_") {
+		t.Fatalf("OnChunk leaked secret: %q", joined)
+	}
+	var sawOut, sawErr bool
+	for _, s := range streams {
+		if s == "stdout" {
+			sawOut = true
+		}
+		if s == "stderr" {
+			sawErr = true
+		}
+	}
+	if !sawOut || !sawErr {
+		t.Fatalf("expected both stdout and stderr streams, got %v", streams)
 	}
 }

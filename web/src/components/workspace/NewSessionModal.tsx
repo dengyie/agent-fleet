@@ -13,6 +13,7 @@ import {
 } from "../agy/agyUtils";
 import { Tag } from "../ui/Tag";
 import { UiIcon } from "../ui/UiIcon";
+import { RemoteDirBrowser } from "./RemoteDirBrowser";
 
 export interface NewSessionModalProps {
   isOpen: boolean;
@@ -33,6 +34,8 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const [selectedEngine, setSelectedEngine] = useState<Engine>("claude_code");
   const [selectedProject, setSelectedProject] = useState("");
   const [customProject, setCustomProject] = useState("");
+  const [workDir, setWorkDir] = useState("");
+  const [showDirBrowser, setShowDirBrowser] = useState(false);
   const [accountSlot, setAccountSlot] = useState<number | undefined>(undefined);
   const [agyMode, setAgyMode] = useState<"slot" | "group">("slot");
   const [rotationGroup, setRotationGroup] = useState("");
@@ -130,6 +133,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
         node_id: selectedNodeId,
         engine: selectedEngine,
         project: finalProject,
+        work_dir: workDir.trim() || undefined,
         title: sessionTitle.trim() || undefined,
         prompt: initialPrompt.trim() || undefined,
         use_worktree: useWorktree,
@@ -152,6 +156,8 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setCreateError(null);
       setSessionTitle("");
       setInitialPrompt("");
+      setWorkDir("");
+      setShowDirBrowser(false);
       setModelName("");
       setEffortLevel("");
       setRunMode("");
@@ -231,6 +237,8 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                 const nextNode = nodeById.get(nextId);
                 const nextProjects = nextNode?.telemetry?.projects ?? [];
                 setSelectedProject(nextProjects[0] || "__custom__");
+                setWorkDir("");
+                setShowDirBrowser(false);
                 setAccountSlot(undefined);
                 setRotationGroup("");
               }}
@@ -249,11 +257,26 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
             </select>
           </div>
 
-          {/* Project Selector */}
-          <div>
-            <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
-              项目目录
-            </label>
+          {/* Project & Remote Dir Browser Selector */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                项目目录 / 工作路径
+              </label>
+              <button
+                type="button"
+                disabled={!selectedNodeId}
+                onClick={() => setShowDirBrowser((v) => !v)}
+                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-40 ${
+                  showDirBrowser
+                    ? "border-indigo-500 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300"
+                    : "border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 text-zinc-600 dark:text-zinc-300 hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-400"
+                }`}
+              >
+                <UiIcon name="folder" size={12} />
+                <span>{showDirBrowser ? "收起远端目录" : "浏览远端目录"}</span>
+              </button>
+            </div>
             {modalProjects.length > 0 && (
               <select
                 value={selectedProject}
@@ -274,7 +297,52 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                 value={customProject}
                 onChange={(e) => setCustomProject(e.target.value)}
                 placeholder="输入授权项目名或路径"
-                className="mt-2 w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 text-xs text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 text-xs text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
+              />
+            )}
+            {workDir && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-indigo-200/80 dark:border-indigo-900/60 bg-indigo-50/50 dark:bg-indigo-950/30 px-2.5 py-1.5 text-[11px]">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <UiIcon name="folder" size={12} className="shrink-0 text-indigo-500" />
+                  <span className="text-zinc-500 dark:text-zinc-400 shrink-0">work_dir:</span>
+                  <span className="font-mono text-zinc-800 dark:text-zinc-200 truncate" title={workDir}>
+                    {workDir}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setWorkDir("")}
+                  title="清除 work_dir"
+                  className="rounded p-0.5 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+                >
+                  <UiIcon name="x" size={12} />
+                </button>
+              </div>
+            )}
+            {showDirBrowser && selectedNodeId && (
+              <RemoteDirBrowser
+                nodeId={selectedNodeId}
+                initialPath={workDir}
+                onClose={() => setShowDirBrowser(false)}
+                onSelect={(selectedPath, rootName) => {
+                  setWorkDir(selectedPath);
+                  const matched = rootName
+                    ? modalProjects.find(
+                        (p) => p === rootName || p.toLowerCase() === rootName.toLowerCase()
+                      )
+                    : undefined;
+                  if (matched) {
+                    setSelectedProject(matched);
+                  } else if (modalProjects.includes(selectedPath)) {
+                    setSelectedProject(selectedPath);
+                  } else if (modalProjects.length > 0) {
+                    setSelectedProject("__custom__");
+                    setCustomProject(rootName || selectedPath);
+                  } else {
+                    setCustomProject(rootName || selectedPath);
+                  }
+                  setShowDirBrowser(false);
+                }}
               />
             )}
           </div>

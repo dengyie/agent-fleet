@@ -790,3 +790,114 @@ func TestMuseSSRFBlocked(t *testing.T) {
 		}
 	}
 }
+
+func TestMuseSessionHistoryPaginationAndRedaction(t *testing.T) {
+	_, _, _, svc, _ := openTestEnv(t)
+	ctx := context.Background()
+
+	var lastQuery string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/chat/history", func(w http.ResponseWriter, r *http.Request) {
+		lastQuery = r.URL.RawQuery
+		q := r.URL.Query()
+		if q.Get("session_id") != "sess-hist-1" || q.Get("transcript_mode") != "messages" {
+			http.Error(w, "bad params", http.StatusBadRequest)
+			return
+		}
+		if q.Get("before_seq") == "10" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"result": map[string]any{
+					"messages": []any{
+						map[string]any{
+							"sequence":  float64(5),
+							"sender":    "user",
+							"content":   "older prompt with ghp_1234567890abcdefghij12345",
+							"timestamp": "2026-12-07T08:00:00Z",
+						},
+					},
+					"has_more_before": false,
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok": true,
+			"result": map[string]any{
+				"chat_events": []any{
+					map[string]any{
+						"seq":        float64(10),
+						"role":       "user",
+						"text":       "hello API_KEY=supersecret999",
+						"status":     "done",
+						"created_at": "2026-12-07T09:00:00Z",
+					},
+					map[string]any{
+						"seq":        float64(11),
+						"role":       "assistant",
+						"text":       "reply with sk-proj-secret1234567890abcd",
+						"created_at": "2026-12-07T09:00:05Z",
+						"cards": []any{
+							map[string]any{
+								"type":  "tool",
+								"title": "Bearer secret_token_abcdef",
+							},
+						},
+					},
+				},
+				"has_more": true,
+			},
+		})
+	})
+
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	acc, err := svc.AddOrUpdateAccount(ctx, "hist-acct", "muse", "hatch_sess=hist-cookie", AccountConfig{
+		BaseURL: ts.URL,
+	})
+	if err != nil {
+		t.Fatalf("AddOrUpdateAccount: %v", err)
+	}
+
+	// Invalid session id rejected.
+	if _, err := svc.GetSessionHistory(ctx, acc.ID, "../bad", 0, 10); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for invalid session id, got %v", err)
+	}
+
+	// First page: default limit (0 -> 60) and limit > 100 clamped to 100; before_seq omitted when 0.
+	page1, err := svc.GetSessionHistory(ctx, acc.ID, "sess-hist-1", 0, 500)
+	if err != nil {
+		t.Fatalf("GetSessionHistory(1): %v", err)
+	}
+	if !strings.Contains(lastQuery, "limit=100") || strings.Contains(lastQuery, "before_seq=") {
+		t.Fatalf("unexpected query params: %q", lastQuery)
+	}
+	if !page1.HasMore || page1.BeforeSeq != 10 || len(page1.Messages) != 2 {
+		t.Fatalf("unexpected page1: %+v", page1)
+	}
+	if strings.Contains(page1.Messages[0].Text, "supersecret999") || !strings.Contains(page1.Messages[0].Text, "[REDACTED]") {
+		t.Fatalf("expected secret redacted in msg 0: %q", page1.Messages[0].Text)
+	}
+	if strings.Contains(page1.Messages[1].Text, "secret1234567890abcd") || !strings.Contains(page1.Messages[1].Text, "[REDACTED]") {
+		t.Fatalf("expected secret redacted in msg 1: %q", page1.Messages[1].Text)
+	}
+	if len(page1.Messages[1].Cards) != 1 || strings.Contains(page1.Messages[1].Cards[0]["title"].(string), "secret_token_abcdef") {
+		t.Fatalf("expected card secret redacted: %+v", page1.Messages[1].Cards)
+	}
+
+	// Second page with before_seq=10 and fallback fields.
+	page2, err := svc.GetSessionHistory(ctx, acc.ID, "sess-hist-1", page1.BeforeSeq, 0)
+	if err != nil {
+		t.Fatalf("GetSessionHistory(2): %v", err)
+	}
+	if !strings.Contains(lastQuery, "before_seq=10") || !strings.Contains(lastQuery, "limit=60") {
+		t.Fatalf("unexpected page2 query params: %q", lastQuery)
+	}
+	if page2.HasMore || page2.BeforeSeq != 5 || len(page2.Messages) != 1 {
+		t.Fatalf("unexpected page2: %+v", page2)
+	}
+	if page2.Messages[0].Role != "user" || strings.Contains(page2.Messages[0].Text, "ghp_") {
+		t.Fatalf("unexpected page2 message: %+v", page2.Messages[0])
+	}
+}

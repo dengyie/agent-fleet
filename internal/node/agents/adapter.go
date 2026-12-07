@@ -35,6 +35,12 @@ const (
 	discoveryHeadBytes     = 64 * 1024
 	discoveryTailBytes     = 128 * 1024
 	maxTurnCountEntries    = 1024
+	defaultApprovalTimeout = 5 * time.Minute
+)
+
+var (
+	ErrApprovalDenied   = errors.New("tool execution denied by operator")
+	ErrApprovalTimedOut = errors.New("tool approval timed out")
 )
 
 // EventEmitter receives redacted transcript events produced during a turn.
@@ -45,21 +51,35 @@ type TurnCallback func(protocol.TurnDiffPayload)
 
 // RunOptions describes a single agent turn execution request.
 type RunOptions struct {
-	SessionID     string
-	NativeID      string
-	Engine        protocol.Engine
-	Project       string
-	ProjectDir    string
-	WorkDir       string
-	Prompt        string
-	UseWorktree   bool
-	AccountSlot   int
-	RotationGroup string
-	Model         string
-	Effort        string
-	Mode          string
-	StartSeq      int64
-	CommandID     string
+	SessionID                  string
+	NativeID                   string
+	Engine                     protocol.Engine
+	Project                    string
+	ProjectDir                 string
+	WorkDir                    string
+	Prompt                     string
+	UseWorktree                bool
+	AccountSlot                int
+	RotationGroup              string
+	Model                      string
+	Effort                     string
+	Mode                       string
+	StartSeq                   int64
+	CommandID                  string
+	EnableBidirectionalControl bool
+	OnApprovalRequest          func(protocol.ApprovalRequestPayload)
+	RequestApproval            func(ctx context.Context, req protocol.ApprovalRequestPayload) (protocol.ApprovalDecisionArgs, error)
+}
+
+func (o RunOptions) shouldEnableStreamStdin() bool {
+	if o.RequestApproval == nil {
+		return false
+	}
+	if o.EnableBidirectionalControl {
+		return true
+	}
+	envVal := strings.TrimSpace(os.Getenv("AGF_STREAM_STDIN"))
+	return envVal == "1" || strings.EqualFold(envVal, "true")
 }
 
 // RunResult holds the summary and accounting metrics returned by an adapter turn.
@@ -283,6 +303,88 @@ func (m *Manager) RunTurn(ctx context.Context, opts RunOptions, emit EventEmitte
 		}
 		ev.Payload = protocol.RedactJSON(ev.Payload)
 		emit(ev)
+	}
+
+	if resolvedOpts.RequestApproval == nil && opts.OnApprovalRequest != nil {
+		onReq := opts.OnApprovalRequest
+		resolvedOpts.RequestApproval = func(reqCtx context.Context, req protocol.ApprovalRequestPayload) (protocol.ApprovalDecisionArgs, error) {
+			if strings.TrimSpace(req.RequestID) == "" {
+				req.RequestID = uuid.NewString()
+			}
+			req.SessionID = resolvedOpts.SessionID
+			if req.ToolName == "" && req.Tool != "" {
+				req.ToolName = req.Tool
+			}
+			if req.Tool == "" && req.ToolName != "" {
+				req.Tool = req.ToolName
+			}
+			req.Command = protocol.RedactText(req.Command)
+			req.Summary = protocol.RedactText(req.Summary)
+			if len(req.Input) > 0 {
+				req.Input = protocol.RedactJSON(req.Input)
+			}
+			if len(req.Args) > 0 {
+				req.Args = protocol.RedactJSON(req.Args)
+			}
+			if req.CreatedAt.IsZero() {
+				req.CreatedAt = time.Now().UTC()
+			}
+
+			ch, cleanup := m.RegisterPendingApproval(resolvedOpts.SessionID, req.RequestID)
+			defer cleanup()
+
+			onReq(req)
+
+			timer := time.NewTimer(defaultApprovalTimeout)
+			defer timer.Stop()
+
+			var reqDone <-chan struct{}
+			if reqCtx != nil {
+				reqDone = reqCtx.Done()
+			}
+
+			select {
+			case dec := <-ch:
+				return dec, nil
+			case <-reqDone:
+				return protocol.ApprovalDecisionArgs{}, reqCtx.Err()
+			case <-runCtx.Done():
+				return protocol.ApprovalDecisionArgs{}, runCtx.Err()
+			case <-timer.C:
+				return protocol.ApprovalDecisionArgs{}, ErrApprovalTimedOut
+			}
+		}
+	}
+
+	if (strings.EqualFold(strings.TrimSpace(resolvedOpts.Mode), "confirm") ||
+		strings.EqualFold(strings.TrimSpace(resolvedOpts.Mode), "ask")) &&
+		resolvedOpts.RequestApproval != nil {
+		dec, appErr := resolvedOpts.RequestApproval(runCtx, protocol.ApprovalRequestPayload{
+			ToolName:  string(resolvedOpts.Engine),
+			Tool:      string(resolvedOpts.Engine),
+			Command:   truncateTitle(resolvedOpts.Prompt, 240),
+			RiskLevel: "medium",
+			Summary:   "Confirm mode: approve prompt execution",
+		})
+		if appErr != nil || !isApprovalApproved(dec) {
+			reason := strings.TrimSpace(dec.Reason)
+			if appErr != nil {
+				reason = appErr.Error()
+			} else if reason == "" {
+				reason = ErrApprovalDenied.Error()
+			}
+			safeEmit(newTranscriptEvent(resolvedOpts.SessionID, 0, "info", map[string]any{
+				"message": protocol.RedactText(reason),
+				"status":  "denied",
+			}, time.Now().UTC()))
+			safeEmit(newTranscriptEvent(resolvedOpts.SessionID, 0, "status", map[string]any{
+				"status": string(protocol.StatusIdle),
+			}, time.Now().UTC()))
+			if appErr != nil {
+				return RunResult{WorkDir: resolvedOpts.WorkDir}, appErr
+			}
+			return RunResult{WorkDir: resolvedOpts.WorkDir}, ErrApprovalDenied
+		}
 	}
 
 	res, runErr := adapter.StartOrSend(runCtx, resolvedOpts, safeEmit)
@@ -630,9 +732,156 @@ func isManagedWorktreeForProject(workDir, projectName, projDir string) bool {
 	return false
 }
 
+func isApprovalApproved(dec protocol.ApprovalDecisionArgs) bool {
+	if dec.Approved {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(dec.Reason)) {
+	case "approve", "approved", "allow", "allow_once", "yes":
+		return true
+	case "deny", "denied", "reject", "no":
+		return false
+	default:
+		return false
+	}
+}
+
+func maybeHandleStreamApproval(ctx context.Context, opts RunOptions, stdin io.Writer, rawObj map[string]any) bool {
+	if len(rawObj) == 0 {
+		return false
+	}
+	evType := strings.ToLower(strings.TrimSpace(extractString(rawObj, "type", "event")))
+	switch evType {
+	case "permission_request", "approval_request", "control_request", "exec_approval_request", "approval_required":
+	default:
+		return false
+	}
+	if opts.RequestApproval == nil {
+		return false
+	}
+
+	reqObj := rawObj
+	if nested, ok := rawObj["request"].(map[string]any); ok && nested != nil {
+		reqObj = nested
+	} else if nested, ok := rawObj["payload"].(map[string]any); ok && nested != nil {
+		reqObj = nested
+	}
+
+	requestID := extractString(rawObj, "request_id", "requestId", "id", "call_id")
+	if requestID == "" {
+		requestID = extractString(reqObj, "request_id", "requestId", "id", "call_id")
+	}
+	if requestID == "" {
+		requestID = uuid.NewString()
+	}
+
+	tool := extractString(reqObj, "tool", "tool_name", "name")
+	if tool == "" {
+		tool = extractString(rawObj, "tool", "tool_name", "name")
+	}
+	if tool == "" {
+		tool = string(opts.Engine)
+	}
+
+	command := extractString(reqObj, "command", "cmd")
+	if command == "" {
+		command = extractString(rawObj, "command", "cmd")
+	}
+
+	var argsRaw json.RawMessage
+	for _, candidate := range []any{reqObj["args"], reqObj["input"], reqObj["arguments"], rawObj["args"], rawObj["input"], rawObj["arguments"]} {
+		if candidate == nil {
+			continue
+		}
+		if raw, merr := json.Marshal(candidate); merr == nil && len(raw) > 0 && string(raw) != "null" {
+			argsRaw = protocol.RedactJSON(raw)
+			if command == "" {
+				if argMap, ok := candidate.(map[string]any); ok {
+					command = extractString(argMap, "command", "cmd", "path", "file_path")
+				}
+			}
+			break
+		}
+	}
+
+	summary := extractString(reqObj, "summary", "message", "description", "reason")
+	if summary == "" {
+		summary = extractString(rawObj, "summary", "message", "description", "reason")
+	}
+	if summary == "" {
+		if command != "" {
+			summary = fmt.Sprintf("Approve %s: %s", tool, truncateTitle(command, 160))
+		} else {
+			summary = fmt.Sprintf("Approve %s tool execution", tool)
+		}
+	}
+
+	riskLevel := strings.ToLower(strings.TrimSpace(extractString(reqObj, "risk_level", "riskLevel", "risk")))
+	if riskLevel == "" {
+		riskLevel = strings.ToLower(strings.TrimSpace(extractString(rawObj, "risk_level", "riskLevel", "risk")))
+	}
+	switch riskLevel {
+	case "low", "medium", "high":
+	default:
+		riskLevel = "medium"
+	}
+
+	req := protocol.ApprovalRequestPayload{
+		RequestID: requestID,
+		SessionID: opts.SessionID,
+		ToolName:  tool,
+		Tool:      tool,
+		Command:   protocol.RedactText(command),
+		Summary:   protocol.RedactText(summary),
+		RiskLevel: riskLevel,
+		Input:     argsRaw,
+		Args:      argsRaw,
+	}
+
+	dec, err := opts.RequestApproval(ctx, req)
+	approved := err == nil && isApprovalApproved(dec)
+	decision := "deny"
+	if approved {
+		decision = "allow"
+	}
+
+	if stdin != nil {
+		respBytes, merr := json.Marshal(map[string]any{
+			"type":       "approval_decision",
+			"request_id": req.RequestID,
+			"decision":   decision,
+			"approved":   approved,
+			"reason":     protocol.RedactText(dec.Reason),
+		})
+		if merr == nil {
+			_, _ = stdin.Write(append(respBytes, '\n'))
+		}
+	}
+	return true
+}
+
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (lw *lockedWriter) Write(p []byte) (int, error) {
+	lw.mu.Lock()
+	defer lw.mu.Unlock()
+	return lw.w.Write(p)
+}
+
 // streamCLI executes a CLI binary, feeding each trimmed non-empty stdout line to onLine.
 // Uses bufio.Reader so arbitrarily large JSON lines never trigger bufio.ErrTooLong.
 func streamCLI(ctx context.Context, bin string, args []string, workDir string, env []string, onLine func(line []byte)) (string, error) {
+	return streamCLIWithStdin(ctx, bin, args, workDir, env, false, func(line []byte, _ io.Writer) {
+		if onLine != nil {
+			onLine(line)
+		}
+	})
+}
+
+func streamCLIWithStdin(ctx context.Context, bin string, args []string, workDir string, env []string, enableStdin bool, onLine func(line []byte, stdin io.Writer)) (string, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
 	if workDir != "" {
 		cmd.Dir = workDir
@@ -641,8 +890,22 @@ func streamCLI(ctx context.Context, bin string, args []string, workDir string, e
 		cmd.Env = env
 	}
 
+	var stdinPipe io.WriteCloser
+	var stdinWriter io.Writer
+	if enableStdin {
+		sp, err := cmd.StdinPipe()
+		if err != nil {
+			return "", fmt.Errorf("stdin pipe: %w", err)
+		}
+		stdinPipe = sp
+		stdinWriter = &lockedWriter{w: sp}
+	}
+
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		if stdinPipe != nil {
+			_ = stdinPipe.Close()
+		}
 		return "", fmt.Errorf("stdout pipe: %w", err)
 	}
 	var stderrBuf cappedBuffer
@@ -650,6 +913,9 @@ func streamCLI(ctx context.Context, bin string, args []string, workDir string, e
 	cmd.Stderr = &stderrBuf
 
 	if err := cmd.Start(); err != nil {
+		if stdinPipe != nil {
+			_ = stdinPipe.Close()
+		}
 		return "", fmt.Errorf("start %s: %w", bin, err)
 	}
 
@@ -658,9 +924,12 @@ func streamCLI(ctx context.Context, bin string, args []string, workDir string, e
 		line, readErr := reader.ReadBytes('\n')
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) > 0 && onLine != nil {
-			onLine(trimmed)
+			onLine(trimmed, stdinWriter)
 		}
 		if readErr != nil {
+			if stdinPipe != nil {
+				_ = stdinPipe.Close()
+			}
 			if !errors.Is(readErr, io.EOF) {
 				_ = cmd.Wait()
 				return stderrBuf.String(), fmt.Errorf("read %s stdout: %w", bin, readErr)
@@ -669,6 +938,9 @@ func streamCLI(ctx context.Context, bin string, args []string, workDir string, e
 		}
 	}
 
+	if stdinPipe != nil {
+		_ = stdinPipe.Close()
+	}
 	if err := cmd.Wait(); err != nil {
 		errText := strings.TrimSpace(stderrBuf.String())
 		if errText != "" {

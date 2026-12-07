@@ -599,3 +599,84 @@ export interface CommandStatusResponse {
   message?: string;
   output?: unknown;
 }
+
+// --- Wave 3: Approvals, Remote FS, Workflow Step Logs, Muse History, Provider Accounts ---
+
+export interface PendingApproval {
+  request_id: string;
+  session_id: string;
+  node_id?: string;
+  tool_name: string;
+  tool?: string;
+  command?: string;
+  summary?: string;
+  risk_level?: "low" | "medium" | "high" | string;
+  input?: unknown;
+  args?: unknown;
+  created_at: string;
+}
+
+export interface FSEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+  modified_at?: string;
+}
+
+export interface FSRoot {
+  name: string;
+  path: string;
+  kind: string;
+}
+
+export interface FSListDirResponse {
+  path: string;
+  parent?: string;
+  roots: FSRoot[];
+  entries: FSEntry[];
+  truncated?: boolean;
+}
+
+export interface FSSearchFilesResponse {
+  work_dir: string;
+  files: string[];
+  truncated?: boolean;
+}
+
+export interface WorkflowStepLog {
+  job_id: string;
+  step_id: string;
+  step_key?: string;
+  command_id?: string;
+  seq: number;
+  stream: "stdout" | "stderr" | "assistant" | "tool" | "info" | string;
+  text: string;
+  emitted_at: string;
+}
+
+export interface MuseHistoryMessage {
+  seq: number;
+  role: string;
+  text: string;
+  status?: string;
+  timestamp?: string;
+  cards?: Record<string, unknown>[];
+}
+
+export interface MuseHistoryPage {
+  messages: MuseHistoryMessage[];
+  has_more: boolean;
+  before_seq?: number;
+}
+
+export interface ProviderAccountRecord {
+  id: string;
+  provider: string;
+  label: string;
+  slot: number;
+  metadata?: Record<string, unknown> | unknown;
+  status: string;
+  created_at: string;
+  updated_at: string;
+}

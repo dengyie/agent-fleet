@@ -944,6 +944,7 @@ func (s *Server) handleStopSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.clearPendingApprovals(sess.ID)
 	if sess.NodeID == "" {
 		_ = s.store.UpdateSessionStatus(r.Context(), sess.ID, protocol.StatusIdle, sess.LastSeq)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -1057,4 +1058,37 @@ func (s *Server) handleGetCommand(w http.ResponseWriter, r *http.Request) {
 		"message":    cmd.Message,
 		"output":     decodedOutput,
 	})
+}
+
+func (s *Server) handleSearchSessionFiles(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	sess, err := s.store.GetSession(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "session not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load session")
+		return
+	}
+	if strings.TrimSpace(sess.NodeID) == "" {
+		writeError(w, http.StatusBadRequest, "missing_node", "session has no target node")
+		return
+	}
+	if strings.TrimSpace(sess.WorkDir) == "" {
+		writeJSON(w, http.StatusOK, protocol.FSSearchFilesResponse{
+			WorkDir:   "",
+			Files:     []string{},
+			Truncated: false,
+		})
+		return
+	}
+
+	q := r.URL.Query()
+	req := protocol.FSSearchFilesRequest{
+		WorkDir: sess.WorkDir,
+		Query:   strings.TrimSpace(q.Get("q")),
+		Limit:   clampQueryInt(q.Get("limit"), 30, 1, 100),
+	}
+	s.proxyNodeRPC(w, r, sess.NodeID, "fs.search_files", req, 5*time.Second, json.RawMessage(`{"work_dir":"","files":[],"truncated":false}`))
 }

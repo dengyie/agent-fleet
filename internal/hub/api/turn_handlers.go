@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -327,6 +328,111 @@ func formatReviewPrompt(comments []store.ReviewCommentRecord) string {
 	return b.String()
 }
 
+func (s *Server) addPendingApproval(req protocol.ApprovalRequestPayload) {
+	if req.SessionID == "" || req.RequestID == "" {
+		return
+	}
+	s.approvalsMu.Lock()
+	defer s.approvalsMu.Unlock()
+	if s.pendingApprovals == nil {
+		s.pendingApprovals = make(map[string]map[string]protocol.ApprovalRequestPayload)
+	}
+	byReq, ok := s.pendingApprovals[req.SessionID]
+	if !ok {
+		byReq = make(map[string]protocol.ApprovalRequestPayload)
+		s.pendingApprovals[req.SessionID] = byReq
+	}
+	byReq[req.RequestID] = req
+}
+
+func (s *Server) removePendingApproval(sessionID, requestID string) int {
+	if sessionID == "" || requestID == "" {
+		return 0
+	}
+	s.approvalsMu.Lock()
+	defer s.approvalsMu.Unlock()
+	byReq := s.pendingApprovals[sessionID]
+	if byReq == nil {
+		return 0
+	}
+	delete(byReq, requestID)
+	if len(byReq) == 0 {
+		delete(s.pendingApprovals, sessionID)
+		return 0
+	}
+	return len(byReq)
+}
+
+func (s *Server) clearPendingApprovals(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	s.approvalsMu.Lock()
+	delete(s.pendingApprovals, sessionID)
+	s.approvalsMu.Unlock()
+}
+
+func (s *Server) listPendingApprovals(sessionID string) []protocol.ApprovalRequestPayload {
+	s.approvalsMu.RLock()
+	byReq := s.pendingApprovals[sessionID]
+	if len(byReq) == 0 {
+		s.approvalsMu.RUnlock()
+		return []protocol.ApprovalRequestPayload{}
+	}
+	out := make([]protocol.ApprovalRequestPayload, 0, len(byReq))
+	for _, req := range byReq {
+		out = append(out, req)
+	}
+	s.approvalsMu.RUnlock()
+
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].RequestID < out[j].RequestID
+	})
+	return out
+}
+
+func resolveApprovalDecision(approvedPtr *bool, decision string) (bool, string, error) {
+	d := strings.ToLower(strings.TrimSpace(decision))
+	if approvedPtr != nil {
+		approved := *approvedPtr
+		if d != "" {
+			return approved, d, nil
+		}
+		if approved {
+			return true, "approve", nil
+		}
+		return false, "deny", nil
+	}
+	switch d {
+	case "approve", "approved", "allow", "allow_once", "yes":
+		return true, d, nil
+	case "deny", "denied", "reject", "rejected", "no":
+		return false, d, nil
+	case "":
+		return false, "deny", nil
+	default:
+		return false, "", fmt.Errorf("unsupported approval decision %q", decision)
+	}
+}
+
+func (s *Server) handleListSessionApprovals(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if _, err := s.store.GetSession(r.Context(), id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "session not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load session")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"approvals": s.listPendingApprovals(id),
+	})
+}
+
 func (s *Server) handleApproveSession(w http.ResponseWriter, r *http.Request) {
 	p, ok := auth.PrincipalFromContext(r.Context())
 	if !ok {
@@ -351,7 +457,8 @@ func (s *Server) handleApproveSession(w http.ResponseWriter, r *http.Request) {
 
 	var req struct {
 		RequestID string `json:"request_id"`
-		Approved  bool   `json:"approved"`
+		Approved  *bool  `json:"approved"`
+		Decision  string `json:"decision"`
 		Reason    string `json:"reason"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
@@ -364,11 +471,16 @@ func (s *Server) handleApproveSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "request_id is required")
 		return
 	}
+	approved, decisionStr, err := resolveApprovalDecision(req.Approved, req.Decision)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
 
 	argsBytes, _ := json.Marshal(protocol.ApprovalDecisionArgs{
 		SessionID: sess.ID,
 		RequestID: req.RequestID,
-		Approved:  req.Approved,
+		Approved:  approved,
 		Reason:    req.Reason,
 	})
 	cmdRec, _, err := s.store.CreateOrGetCommand(r.Context(), store.CommandRecord{
@@ -385,11 +497,27 @@ func (s *Server) handleApproveSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	remaining := s.removePendingApproval(sess.ID, req.RequestID)
+	s.broker.Publish("approval.decided", map[string]any{
+		"session_id": sess.ID,
+		"request_id": req.RequestID,
+		"decision":   decisionStr,
+		"approved":   approved,
+	})
+	if approved && remaining == 0 {
+		if err := s.store.UpdateSessionStatus(r.Context(), sess.ID, protocol.StatusRunning, sess.LastSeq); err == nil {
+			if updated, getErr := s.store.GetSession(r.Context(), sess.ID); getErr == nil {
+				s.broker.Publish("session.updated", updated)
+			}
+		}
+	}
+
 	s.tryDispatchCommand(r, cmdRec)
 	s.recordAudit(r.Context(), r, &p.User, "session.approve", "session", sess.ID, map[string]any{
 		"command_id": cmdRec.ID,
 		"request_id": req.RequestID,
-		"approved":   req.Approved,
+		"approved":   approved,
+		"decision":   decisionStr,
 	})
 
 	writeJSON(w, http.StatusOK, map[string]any{
