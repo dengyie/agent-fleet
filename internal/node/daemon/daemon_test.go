@@ -538,6 +538,16 @@ func TestMain(m *testing.M) {
 }
 
 func runDaemonHelperProcess() {
+	if os.Getenv("AGF_DAEMON_SLOW_STEP") == "1" {
+		_, _ = os.Stdout.WriteString(`{"type":"system","subtype":"init","session_id":"wf-slow-1"}` + "\n")
+		time.Sleep(15 * time.Second)
+		os.Exit(0)
+	}
+	if os.Getenv("AGF_DAEMON_LOGIN_HELPER") == "1" {
+		_, _ = os.Stdout.WriteString("Open URL: https://accounts.google.com/o/oauth2/v2/auth?client_id=daemon-test&state=xyz\n")
+		time.Sleep(15 * time.Second)
+		os.Exit(0)
+	}
 	for i := 1; i < len(os.Args)-1; i++ {
 		if os.Args[i] == "usage" && os.Args[i+1] == "--json" {
 			_, _ = os.Stdout.WriteString(`{"conversation_id":"","status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini 4 Neon","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.80,"reset_time":"2026-12-12T21:54:13Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.90,"reset_time":"2026-12-07T16:57:22Z"}]},{"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":0.75,"reset_time":"2026-12-09T00:53:56Z"},{"id":"3p-5h","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}` + "\n")
@@ -666,8 +676,8 @@ func TestDaemonSessionStartStreamTurnAndSessionSync(t *testing.T) {
 			return
 		}
 		hello, err := protocol.DecodePayload[protocol.HelloPayload](helloFrame)
-		if err != nil || len(hello.Telemetry.AGYSlots) != 10 {
-			t.Errorf("expected 10 AGYSlots in hello telemetry, got len=%d err=%v", len(hello.Telemetry.AGYSlots), err)
+		if err != nil || len(hello.Telemetry.AGYSlots) != 11 {
+			t.Errorf("expected 11 AGYSlots (0..10) in hello telemetry, got len=%d err=%v", len(hello.Telemetry.AGYSlots), err)
 		}
 
 		// Trigger session.start command using helper claude binary.
@@ -717,7 +727,7 @@ func TestDaemonSessionStartStreamTurnAndSessionSync(t *testing.T) {
 					wsDone <- err
 					return
 				}
-				if sp.NodeID == "node-agent-1" && len(sp.AGYSlots) == 10 {
+				if sp.NodeID == "node-agent-1" && len(sp.AGYSlots) == 11 {
 					sawSync = true
 				}
 			case protocol.FrameStreamEvent:

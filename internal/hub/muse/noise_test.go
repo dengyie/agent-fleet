@@ -24,6 +24,7 @@ import (
 
 	"github.com/coder/websocket"
 	hubcrypto "github.com/dengyie/agent-fleet/internal/hub/crypto"
+	"github.com/dengyie/agent-fleet/internal/hub/monitor"
 	"github.com/dengyie/agent-fleet/internal/hub/realtime"
 	"github.com/dengyie/agent-fleet/internal/hub/store"
 	_ "modernc.org/sqlite"
@@ -45,6 +46,7 @@ func openTestEnv(t *testing.T) (*store.Store, *hubcrypto.KeyRing, *realtime.Brok
 	}
 	broker := realtime.NewBroker()
 	svc := NewService(st, kr, broker)
+	svc.SetAllowPrivateForTest(true)
 	return st, kr, broker, svc, dir
 }
 
@@ -767,5 +769,24 @@ func TestRunAutoApprovalWorker(t *testing.T) {
 	}
 	if action != "muse.auto_approve" || targetType != "muse_approval" || targetID != "ap-auto-1" || !strings.Contains(detail, accAuto.ID) {
 		t.Fatalf("unexpected audit_log row: action=%q targetType=%q targetID=%q detail=%s", action, targetType, targetID, detail)
+	}
+}
+
+func TestMuseSSRFBlocked(t *testing.T) {
+	st, kr, broker, _, _ := openTestEnv(t)
+	prodSvc := NewService(st, kr, broker) // allowPrivate == false
+	ctx := context.Background()
+
+	for _, badURL := range []string{
+		"http://169.254.169.254/latest/meta-data/",
+		"http://127.0.0.1:9001",
+		"http://10.0.0.1:8080",
+	} {
+		_, err := prodSvc.AddOrUpdateAccount(ctx, "ssrf-acct", "muse", "hatch_sess=abc", AccountConfig{
+			BaseURL: badURL,
+		})
+		if !errors.Is(err, ErrInvalidConfig) || !errors.Is(err, monitor.ErrSSRFBlocked) {
+			t.Fatalf("expected ErrInvalidConfig+ErrSSRFBlocked for %q, got %v", badURL, err)
+		}
 	}
 }

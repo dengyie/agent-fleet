@@ -14,33 +14,41 @@ import (
 )
 
 type SessionRecord struct {
-	ID           string                       `json:"id"`
-	NodeID       string                       `json:"node_id,omitempty"`
-	Source       protocol.SessionSource       `json:"source"`
-	Engine       protocol.Engine              `json:"engine"`
-	Project      string                       `json:"project,omitempty"`
-	NativeID     string                       `json:"native_id,omitempty"`
-	WorkDir      string                       `json:"work_dir,omitempty"`
-	AccountSlot  int                          `json:"account_slot,omitempty"`
-	Title        string                       `json:"title"`
-	Status       protocol.SessionStatus       `json:"status"`
-	Capabilities protocol.SessionCapabilities `json:"capabilities"`
-	UseWorktree  bool                         `json:"use_worktree,omitempty"`
-	LastSeq      int64                        `json:"last_seq"`
-	CreatedAt    time.Time                    `json:"created_at"`
-	UpdatedAt    time.Time                    `json:"updated_at"`
+	ID            string                       `json:"id"`
+	NodeID        string                       `json:"node_id,omitempty"`
+	Source        protocol.SessionSource       `json:"source"`
+	Engine        protocol.Engine              `json:"engine"`
+	Project       string                       `json:"project,omitempty"`
+	NativeID      string                       `json:"native_id,omitempty"`
+	WorkDir       string                       `json:"work_dir,omitempty"`
+	AccountSlot   int                          `json:"account_slot,omitempty"`
+	RotationGroup string                       `json:"rotation_group,omitempty"`
+	Model         string                       `json:"model,omitempty"`
+	Effort        string                       `json:"effort,omitempty"`
+	Mode          string                       `json:"mode,omitempty"`
+	Title         string                       `json:"title"`
+	Status        protocol.SessionStatus       `json:"status"`
+	Capabilities  protocol.SessionCapabilities `json:"capabilities"`
+	UseWorktree   bool                         `json:"use_worktree,omitempty"`
+	LastSeq       int64                        `json:"last_seq"`
+	CreatedAt     time.Time                    `json:"created_at"`
+	UpdatedAt     time.Time                    `json:"updated_at"`
 }
 
 type DiscoveredSessionInput struct {
-	NativeID     string                       `json:"native_id"`
-	Engine       protocol.Engine              `json:"engine"`
-	Project      string                       `json:"project,omitempty"`
-	Title        string                       `json:"title"`
-	Status       protocol.SessionStatus       `json:"status"`
-	AccountSlot  int                          `json:"account_slot,omitempty"`
-	WorkDir      string                       `json:"work_dir,omitempty"`
-	Capabilities protocol.SessionCapabilities `json:"capabilities"`
-	UpdatedAt    time.Time                    `json:"updated_at"`
+	NativeID      string                       `json:"native_id"`
+	Engine        protocol.Engine              `json:"engine"`
+	Project       string                       `json:"project,omitempty"`
+	Title         string                       `json:"title"`
+	Status        protocol.SessionStatus       `json:"status"`
+	AccountSlot   int                          `json:"account_slot,omitempty"`
+	RotationGroup string                       `json:"rotation_group,omitempty"`
+	Model         string                       `json:"model,omitempty"`
+	Effort        string                       `json:"effort,omitempty"`
+	Mode          string                       `json:"mode,omitempty"`
+	WorkDir       string                       `json:"work_dir,omitempty"`
+	Capabilities  protocol.SessionCapabilities `json:"capabilities"`
+	UpdatedAt     time.Time                    `json:"updated_at"`
 }
 
 type SessionFilter struct {
@@ -117,9 +125,10 @@ func (s *Store) UpsertSession(ctx context.Context, sess SessionRecord) (SessionR
 
 	_, err = s.writer.ExecContext(ctx,
 		`INSERT INTO sessions (
-		     id, node_id, source, engine, project, native_id, work_dir, account_slot, title,
+		     id, node_id, source, engine, project, native_id, work_dir, account_slot,
+		     rotation_group, model, effort, mode, title,
 		     status, capabilities_json, use_worktree, last_seq, created_at, updated_at
-		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET
 		     node_id = excluded.node_id,
 		     source = excluded.source,
@@ -128,6 +137,10 @@ func (s *Store) UpsertSession(ctx context.Context, sess SessionRecord) (SessionR
 		     native_id = excluded.native_id,
 		     work_dir = excluded.work_dir,
 		     account_slot = excluded.account_slot,
+		     rotation_group = excluded.rotation_group,
+		     model = excluded.model,
+		     effort = excluded.effort,
+		     mode = excluded.mode,
 		     title = excluded.title,
 		     status = excluded.status,
 		     capabilities_json = excluded.capabilities_json,
@@ -135,7 +148,8 @@ func (s *Store) UpsertSession(ctx context.Context, sess SessionRecord) (SessionR
 		     last_seq = MAX(sessions.last_seq, excluded.last_seq),
 		     updated_at = excluded.updated_at`,
 		sess.ID, nullString(sess.NodeID), string(sess.Source), string(sess.Engine),
-		sess.Project, sess.NativeID, sess.WorkDir, sess.AccountSlot, sess.Title,
+		sess.Project, sess.NativeID, sess.WorkDir, sess.AccountSlot,
+		sess.RotationGroup, sess.Model, sess.Effort, sess.Mode, sess.Title,
 		string(sess.Status), string(capsBytes), useWorktree, sess.LastSeq,
 		formatTime(sess.CreatedAt), formatTime(sess.UpdatedAt),
 	)
@@ -184,7 +198,8 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 	}()
 
 	row := tx.QueryRowContext(ctx,
-		`SELECT id, node_id, source, engine, project, native_id, work_dir, account_slot, title,
+		`SELECT id, node_id, source, engine, project, native_id, work_dir, account_slot,
+		        rotation_group, model, effort, mode, title,
 		        status, capabilities_json, use_worktree, last_seq, created_at, updated_at
 		 FROM sessions
 		 WHERE node_id = ? AND engine = ? AND native_id = ?`,
@@ -192,28 +207,62 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 	)
 	existing, scanErr := scanSession(row)
 	if scanErr == nil {
+		nextStatus := existing.Status
+		if existing.Status != protocol.StatusRunning && existing.Status != protocol.StatusWaitingApproval {
+			if status != "" {
+				nextStatus = status
+			}
+		}
+		nextTitle := firstNonEmpty(existing.Title, entry.Title)
+		nextWorkDir := firstNonEmpty(existing.WorkDir, entry.WorkDir)
+		nextProject := firstNonEmpty(existing.Project, entry.Project)
+		nextSlot := existing.AccountSlot
+		if nextSlot == 0 && entry.AccountSlot > 0 {
+			nextSlot = entry.AccountSlot
+		}
+		nextRotGroup := firstNonEmpty(existing.RotationGroup, entry.RotationGroup)
+		nextModel := firstNonEmpty(existing.Model, entry.Model)
+		nextEffort := firstNonEmpty(existing.Effort, entry.Effort)
+		nextMode := firstNonEmpty(existing.Mode, entry.Mode)
+		mergedCaps := mergeSessionCapabilities(existing.Capabilities, entry.Capabilities)
+		mergedCapsBytes, err := json.Marshal(mergedCaps)
+		if err != nil {
+			return SessionRecord{}, false, fmt.Errorf("marshal merged capabilities: %w", err)
+		}
+
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE sessions
 			 SET title = ?,
 			     status = ?,
+			     project = ?,
 			     work_dir = ?,
 			     account_slot = ?,
+			     rotation_group = ?,
+			     model = ?,
+			     effort = ?,
+			     mode = ?,
 			     capabilities_json = ?,
 			     updated_at = ?
 			 WHERE id = ?`,
-			entry.Title, string(status), entry.WorkDir, entry.AccountSlot,
-			string(capsBytes), formatTime(updatedAt), existing.ID,
+			nextTitle, string(nextStatus), nextProject, nextWorkDir, nextSlot,
+			nextRotGroup, nextModel, nextEffort, nextMode,
+			string(mergedCapsBytes), formatTime(updatedAt), existing.ID,
 		); err != nil {
 			return SessionRecord{}, false, fmt.Errorf("update discovered session: %w", err)
 		}
 		if err := tx.Commit(); err != nil {
 			return SessionRecord{}, false, fmt.Errorf("commit discovered session update: %w", err)
 		}
-		existing.Title = entry.Title
-		existing.Status = status
-		existing.WorkDir = entry.WorkDir
-		existing.AccountSlot = entry.AccountSlot
-		existing.Capabilities = entry.Capabilities
+		existing.Title = nextTitle
+		existing.Status = nextStatus
+		existing.Project = nextProject
+		existing.WorkDir = nextWorkDir
+		existing.AccountSlot = nextSlot
+		existing.RotationGroup = nextRotGroup
+		existing.Model = nextModel
+		existing.Effort = nextEffort
+		existing.Mode = nextMode
+		existing.Capabilities = mergedCaps
 		existing.UpdatedAt = updatedAt
 		return existing, false, nil
 	}
@@ -222,27 +271,33 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 	}
 
 	rec := SessionRecord{
-		ID:           uuid.NewString(),
-		NodeID:       nodeID,
-		Source:       protocol.SourceNativeAgent,
-		Engine:       entry.Engine,
-		Project:      entry.Project,
-		NativeID:     entry.NativeID,
-		WorkDir:      entry.WorkDir,
-		AccountSlot:  entry.AccountSlot,
-		Title:        entry.Title,
-		Status:       status,
-		Capabilities: entry.Capabilities,
-		CreatedAt:    now,
-		UpdatedAt:    updatedAt,
+		ID:            uuid.NewString(),
+		NodeID:        nodeID,
+		Source:        protocol.SourceNativeAgent,
+		Engine:        entry.Engine,
+		Project:       entry.Project,
+		NativeID:      entry.NativeID,
+		WorkDir:       entry.WorkDir,
+		AccountSlot:   entry.AccountSlot,
+		RotationGroup: entry.RotationGroup,
+		Model:         entry.Model,
+		Effort:        entry.Effort,
+		Mode:          entry.Mode,
+		Title:         entry.Title,
+		Status:        status,
+		Capabilities:  entry.Capabilities,
+		CreatedAt:     now,
+		UpdatedAt:     updatedAt,
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO sessions (
-		     id, node_id, source, engine, project, native_id, work_dir, account_slot, title,
+		     id, node_id, source, engine, project, native_id, work_dir, account_slot,
+		     rotation_group, model, effort, mode, title,
 		     status, capabilities_json, use_worktree, last_seq, created_at, updated_at
-		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`,
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`,
 		rec.ID, rec.NodeID, string(rec.Source), string(rec.Engine), rec.Project,
-		rec.NativeID, rec.WorkDir, rec.AccountSlot, rec.Title, string(rec.Status),
+		rec.NativeID, rec.WorkDir, rec.AccountSlot,
+		rec.RotationGroup, rec.Model, rec.Effort, rec.Mode, rec.Title, string(rec.Status),
 		string(capsBytes), formatTime(rec.CreatedAt), formatTime(rec.UpdatedAt),
 	); err != nil {
 		return SessionRecord{}, false, fmt.Errorf("insert discovered session: %w", err)
@@ -251,6 +306,31 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 		return SessionRecord{}, false, fmt.Errorf("commit discovered session insert: %w", err)
 	}
 	return rec, true, nil
+}
+
+func firstNonEmpty(existing, incoming string) string {
+	if existing != "" {
+		return existing
+	}
+	return incoming
+}
+
+func mergeSessionCapabilities(existing, incoming protocol.SessionCapabilities) protocol.SessionCapabilities {
+	var empty protocol.SessionCapabilities
+	if existing == empty {
+		return incoming
+	}
+	merged := protocol.SessionCapabilities{
+		Send:       existing.Send || incoming.Send,
+		Queue:      existing.Queue || incoming.Queue,
+		Steer:      existing.Steer || incoming.Steer,
+		Stop:       existing.Stop || incoming.Stop,
+		Approve:    existing.Approve || incoming.Approve,
+		DiffReview: existing.DiffReview || incoming.DiffReview,
+	}
+	hasWritable := merged.Send || merged.Queue || merged.Steer || merged.Stop || merged.Approve || merged.DiffReview
+	merged.ReadOnly = existing.ReadOnly && !hasWritable
+	return merged
 }
 
 func scanSession(row interface{ Scan(...any) error }) (SessionRecord, error) {
@@ -267,7 +347,8 @@ func scanSession(row interface{ Scan(...any) error }) (SessionRecord, error) {
 	)
 	if err := row.Scan(
 		&s.ID, &nodeID, &source, &engine, &s.Project, &s.NativeID, &s.WorkDir, &s.AccountSlot,
-		&s.Title, &status, &capsJSON, &useWorktree, &s.LastSeq, &createdAt, &updatedAt,
+		&s.RotationGroup, &s.Model, &s.Effort, &s.Mode, &s.Title,
+		&status, &capsJSON, &useWorktree, &s.LastSeq, &createdAt, &updatedAt,
 	); err != nil {
 		return SessionRecord{}, err
 	}
@@ -293,7 +374,8 @@ func scanSession(row interface{ Scan(...any) error }) (SessionRecord, error) {
 
 func (s *Store) GetSession(ctx context.Context, id string) (SessionRecord, error) {
 	row := s.reader.QueryRowContext(ctx,
-		`SELECT id, node_id, source, engine, project, native_id, work_dir, account_slot, title,
+		`SELECT id, node_id, source, engine, project, native_id, work_dir, account_slot,
+		        rotation_group, model, effort, mode, title,
 		        status, capabilities_json, use_worktree, last_seq, created_at, updated_at
 		 FROM sessions WHERE id = ?`, id,
 	)
@@ -328,7 +410,8 @@ func (s *Store) ListSessions(ctx context.Context, filter SessionFilter) ([]Sessi
 		args = append(args, string(filter.Status))
 	}
 
-	query := `SELECT id, node_id, source, engine, project, native_id, work_dir, account_slot, title,
+	query := `SELECT id, node_id, source, engine, project, native_id, work_dir, account_slot,
+	                 rotation_group, model, effort, mode, title,
 	                 status, capabilities_json, use_worktree, last_seq, created_at, updated_at
 	          FROM sessions`
 	if len(clauses) > 0 {
@@ -410,6 +493,68 @@ func (s *Store) UpdateSessionNativeRef(ctx context.Context, id, nativeID, workDi
 	n, err := res.RowsAffected()
 	if err != nil {
 		return fmt.Errorf("update session native ref rows: %w", err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateSessionRuntimeMeta updates non-empty runtime metadata fields on an existing session.
+func (s *Store) UpdateSessionRuntimeMeta(ctx context.Context, sessionID string, accountSlot int, rotationGroup, model, effort, mode string) error {
+	var sets []string
+	var args []any
+
+	if accountSlot > 0 {
+		sets = append(sets, "account_slot = ?")
+		args = append(args, accountSlot)
+	}
+	if rotationGroup != "" {
+		sets = append(sets, "rotation_group = ?")
+		args = append(args, rotationGroup)
+	}
+	if model != "" {
+		sets = append(sets, "model = ?")
+		args = append(args, model)
+	}
+	if effort != "" {
+		sets = append(sets, "effort = ?")
+		args = append(args, effort)
+	}
+	if mode != "" {
+		sets = append(sets, "mode = ?")
+		args = append(args, mode)
+	}
+	sets = append(sets, "updated_at = ?")
+	args = append(args, formatTime(time.Now().UTC()), sessionID)
+
+	query := "UPDATE sessions SET " + strings.Join(sets, ", ") + " WHERE id = ?"
+	res, err := s.writer.ExecContext(ctx, query, args...)
+	if err != nil {
+		return fmt.Errorf("update session runtime meta: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("update session runtime meta rows: %w", err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateSessionSlot updates the account_slot on an existing session.
+func (s *Store) UpdateSessionSlot(ctx context.Context, sessionID string, slot int) error {
+	res, err := s.writer.ExecContext(ctx,
+		`UPDATE sessions SET account_slot = ?, updated_at = ? WHERE id = ?`,
+		slot, formatTime(time.Now().UTC()), sessionID,
+	)
+	if err != nil {
+		return fmt.Errorf("update session slot: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("update session slot rows: %w", err)
 	}
 	if n == 0 {
 		return ErrNotFound
@@ -505,7 +650,49 @@ func (s *Store) ListPromptQueue(ctx context.Context, sessionID string) ([]Prompt
 	return out, nil
 }
 
-func (s *Store) UpdatePromptQueueItem(ctx context.Context, id, status, prompt string, position int) error {
+func (s *Store) UpdatePromptQueueItem(ctx context.Context, sessionID, id, status, prompt string, position int) error {
+	now := formatTime(time.Now().UTC())
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin update prompt queue item: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	var oldPos int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT position FROM prompt_queue WHERE id = ? AND session_id = ?`,
+		id, sessionID,
+	).Scan(&oldPos); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("lookup prompt queue item: %w", err)
+	}
+
+	if position > 0 && position != oldPos {
+		if position < oldPos {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE prompt_queue
+				 SET position = position + 1, updated_at = ?
+				 WHERE session_id = ? AND position >= ? AND position < ? AND id != ?`,
+				now, sessionID, position, oldPos, id,
+			); err != nil {
+				return fmt.Errorf("shift prompt queue items down: %w", err)
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE prompt_queue
+				 SET position = position - 1, updated_at = ?
+				 WHERE session_id = ? AND position > ? AND position <= ? AND id != ?`,
+				now, sessionID, oldPos, position, id,
+			); err != nil {
+				return fmt.Errorf("shift prompt queue items up: %w", err)
+			}
+		}
+	}
+
 	var sets []string
 	var args []any
 
@@ -522,10 +709,10 @@ func (s *Store) UpdatePromptQueueItem(ctx context.Context, id, status, prompt st
 		args = append(args, position)
 	}
 	sets = append(sets, "updated_at = ?")
-	args = append(args, formatTime(time.Now().UTC()), id)
+	args = append(args, now, id, sessionID)
 
-	query := "UPDATE prompt_queue SET " + strings.Join(sets, ", ") + " WHERE id = ?"
-	res, err := s.writer.ExecContext(ctx, query, args...)
+	query := "UPDATE prompt_queue SET " + strings.Join(sets, ", ") + " WHERE id = ? AND session_id = ?"
+	res, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {
 		return fmt.Errorf("update prompt queue item: %w", err)
 	}
@@ -536,11 +723,14 @@ func (s *Store) UpdatePromptQueueItem(ctx context.Context, id, status, prompt st
 	if n == 0 {
 		return ErrNotFound
 	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit update prompt queue item: %w", err)
+	}
 	return nil
 }
 
-func (s *Store) DeletePromptQueueItem(ctx context.Context, id string) error {
-	res, err := s.writer.ExecContext(ctx, `DELETE FROM prompt_queue WHERE id = ?`, id)
+func (s *Store) DeletePromptQueueItem(ctx context.Context, sessionID, id string) error {
+	res, err := s.writer.ExecContext(ctx, `DELETE FROM prompt_queue WHERE id = ? AND session_id = ?`, id, sessionID)
 	if err != nil {
 		return fmt.Errorf("delete prompt queue item: %w", err)
 	}

@@ -65,7 +65,7 @@ func TestPragmasAndSchema(t *testing.T) {
 		"provider_accounts", "sessions", "prompt_queue", "commands", "turn_results",
 		"review_comments", "jobs", "job_steps", "artifacts", "assistant_messages",
 		"memories", "schedules", "services", "incidents", "muse_accounts",
-		"usage_ledger", "settings", "audit_log",
+		"usage_ledger", "settings", "audit_log", "api_keys",
 	}
 	for _, tbl := range expectedTables {
 		var found string
@@ -84,8 +84,8 @@ func TestPragmasAndSchema(t *testing.T) {
 	if err := s.cacheDB.QueryRowContext(ctx, "PRAGMA user_version").Scan(&cacheVer); err != nil {
 		t.Fatalf("cache user_version: %v", err)
 	}
-	if coreVer != 3 || cacheVer != 1 {
-		t.Fatalf("expected user_version 3/1, got %d/%d", coreVer, cacheVer)
+	if coreVer != 4 || cacheVer != 1 {
+		t.Fatalf("expected user_version 4/1, got %d/%d", coreVer, cacheVer)
 	}
 
 	// Reopening existing DB directory must be idempotent.
@@ -368,14 +368,14 @@ func TestSessionsPromptsCommandsAuditAndSnapshot(t *testing.T) {
 		t.Fatalf("expected sequential positions 1,2 got %d,%d", p1.Position, p2.Position)
 	}
 
-	if err := s.UpdatePromptQueueItem(ctx, p1.ID, "dispatched", "first-edited", 0); err != nil {
+	if err := s.UpdatePromptQueueItem(ctx, sess.ID, p1.ID, "dispatched", "first-edited", 0); err != nil {
 		t.Fatalf("UpdatePromptQueueItem: %v", err)
 	}
 	queue, err := s.ListPromptQueue(ctx, sess.ID)
 	if err != nil || len(queue) != 2 || queue[0].Status != "dispatched" || queue[0].Prompt != "first-edited" {
 		t.Fatalf("ListPromptQueue mismatch: %+v (%v)", queue, err)
 	}
-	if err := s.DeletePromptQueueItem(ctx, p2.ID); err != nil {
+	if err := s.DeletePromptQueueItem(ctx, sess.ID, p2.ID); err != nil {
 		t.Fatalf("DeletePromptQueueItem: %v", err)
 	}
 

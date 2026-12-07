@@ -1,18 +1,20 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../api/client";
+import { subscribeAGYLoginEvents } from "../../api/sse";
 import type { AGYQuotaBucket, AGYSlotSummary, NodeRecord } from "../../api/types";
 import { formatRelativeTime } from "../../utils/format";
 import { StatusIndicator } from "../ui/StatusIndicator";
 import { Tag } from "../ui/Tag";
 import { UiIcon } from "../ui/UiIcon";
 import {
-  AGY_SLOT_NUMBERS,
+  AGY_ALL_SLOTS,
   PRESET_ROTATION_GROUPS,
   formatResetCountdown,
   getAvailableRotationGroups,
   getBucketPct,
   getSlotStatus,
+  isHealthyAGYSlot,
   quotaBarColorClass,
   quotaTextColorClass,
 } from "./agyUtils";
@@ -187,6 +189,23 @@ const RotationGroupEditor: React.FC<RotationGroupEditorProps> = ({
   );
 };
 
+interface LoginModalState {
+  nodeId: string;
+  nodeName: string;
+  slot: number;
+  sessionToken: string | null;
+  status: "starting" | "url_ready" | "completed" | "error" | "cancelled";
+  url?: string;
+  email?: string;
+  message?: string;
+  remainingSec: number;
+}
+
+function isSafeHttpUrl(raw?: string): boolean {
+  if (!raw) return false;
+  return /^https?:\/\//i.test(raw.trim());
+}
+
 export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => {
   const queryClient = useQueryClient();
   const [refreshingKey, setRefreshingKey] = useState<string | null>(null);
@@ -194,6 +213,7 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [loginModal, setLoginModal] = useState<LoginModalState | null>(null);
 
   const sortedNodes = useMemo(() => {
     return [...nodes].sort((a, b) => {
@@ -210,7 +230,7 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
     onSuccess: (_res, vars) => {
       setError(null);
       setNotice(
-        vars.slot
+        vars.slot !== undefined
           ? `已派发 Slot #${vars.slot} 额度刷新指令`
           : "已派发全量 AGY 额度刷新指令，节点同步后将自动更新"
       );
@@ -253,6 +273,118 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
       setUpdatingGroupKey(null);
     },
   });
+
+  useEffect(() => {
+    if (!loginModal) return;
+    return subscribeAGYLoginEvents((ev) => {
+      setLoginModal((prev) => {
+        if (!prev) return prev;
+        if (ev.slot !== prev.slot) return prev;
+        if (ev.node_id && ev.node_id !== prev.nodeId) return prev;
+        if (prev.sessionToken && ev.session_token !== prev.sessionToken) return prev;
+
+        if (ev.event === "url") {
+          return {
+            ...prev,
+            status: "url_ready",
+            url: ev.url,
+            remainingSec:
+              typeof ev.expires_in === "number" && ev.expires_in > 0
+                ? ev.expires_in
+                : 60,
+          };
+        }
+        if (ev.event === "completed") {
+          setNotice(
+            `Slot #${prev.slot} 网页授权登录成功${ev.email ? ` (${ev.email})` : ""}`
+          );
+          void queryClient.invalidateQueries({ queryKey: ["nodes"] });
+          return {
+            ...prev,
+            status: "completed",
+            email: ev.email,
+          };
+        }
+        if (ev.event === "error") {
+          return {
+            ...prev,
+            status: "error",
+            message: ev.message || "网页授权登录失败",
+          };
+        }
+        if (ev.event === "cancelled") {
+          return {
+            ...prev,
+            status: "cancelled",
+            message: ev.message || "已取消网页授权登录",
+          };
+        }
+        return prev;
+      });
+    });
+  }, [Boolean(loginModal), queryClient]);
+
+  useEffect(() => {
+    if (!loginModal || loginModal.status !== "url_ready" || loginModal.remainingSec <= 0) {
+      return;
+    }
+    const timer = setInterval(() => {
+      setLoginModal((prev) => {
+        if (!prev || prev.status !== "url_ready") return prev;
+        return {
+          ...prev,
+          remainingSec: Math.max(0, prev.remainingSec - 1),
+        };
+      });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [loginModal?.status, loginModal?.remainingSec]);
+
+  const startWebLogin = async (node: NodeRecord, slotNum: number) => {
+    setError(null);
+    setLoginModal({
+      nodeId: node.id,
+      nodeName: node.name,
+      slot: slotNum,
+      sessionToken: null,
+      status: "starting",
+      remainingSec: 60,
+    });
+    try {
+      const res = await api.startAGYLogin(node.id, slotNum);
+      setLoginModal((prev) =>
+        prev && prev.nodeId === node.id && prev.slot === slotNum
+          ? { ...prev, sessionToken: res.session_token }
+          : prev
+      );
+    } catch (err) {
+      setLoginModal((prev) =>
+        prev && prev.nodeId === node.id && prev.slot === slotNum
+          ? {
+              ...prev,
+              status: "error",
+              message: err instanceof Error ? err.message : "启动网页授权登录失败",
+            }
+          : prev
+      );
+    }
+  };
+
+  const handleCancelOrCloseLoginModal = async () => {
+    const active = loginModal;
+    if (!active) return;
+    if (
+      active.sessionToken &&
+      (active.status === "starting" || active.status === "url_ready")
+    ) {
+      try {
+        await api.cancelAGYLogin(active.nodeId, active.slot, active.sessionToken);
+      } catch {
+        // Best effort cancel
+      }
+    }
+    setLoginModal(null);
+  };
 
   const handleCopy = (key: string, command: string) => {
     void navigator.clipboard.writeText(command);
@@ -312,7 +444,9 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
           slotMap.set(s.slot, s);
         }
 
-        const loggedInCount = slots.filter((s) => s.logged_in).length;
+        const loggedInCount = slots.filter(
+          (s) => s.slot >= 1 && isHealthyAGYSlot(s)
+        ).length;
         const groupStats = getAvailableRotationGroups(slots);
         const nodeGroupNames = groupStats.map((g) => g.group);
         const isRefreshingAll = refreshingKey === `${node.id}:all`;
@@ -333,7 +467,7 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
                   {node.name}
                 </h3>
                 <span className="rounded-full border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-0.5 font-mono text-[11px] font-semibold text-zinc-700 dark:text-zinc-300">
-                  {loggedInCount} / 10 已登录
+                  {loggedInCount} / 10 可用
                 </span>
                 {node.telemetry?.os && (
                   <span className="text-[11px] font-mono text-zinc-400">
@@ -354,7 +488,7 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
                 type="button"
                 disabled={!isOnline || refreshQuotaMutation.isPending}
                 onClick={() => refreshQuotaMutation.mutate({ nodeId: node.id })}
-                title={isOnline ? "刷新该节点全部 1–10 账号额度" : "节点离线时无法刷新"}
+                title={isOnline ? "刷新该节点全部账号额度" : "节点离线时无法刷新"}
                 className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50 dark:bg-indigo-950/40 px-3 py-1.5 text-xs font-semibold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 disabled:opacity-45 transition-colors"
               >
                 <UiIcon
@@ -366,9 +500,10 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
               </button>
             </div>
 
-            {/* Slots #1..#10 Matrix */}
+            {/* Slots #0 (Default Host) & #1..#10 Matrix */}
             <div className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
-              {AGY_SLOT_NUMBERS.map((slotNum) => {
+              {AGY_ALL_SLOTS.map((slotNum) => {
+                const isDefaultHostSlot = slotNum === 0;
                 const slot = slotMap.get(slotNum);
                 const status = getSlotStatus(slot);
                 const quota = slot?.quota;
@@ -395,11 +530,11 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
                     <div className="lg:col-span-3 flex items-start gap-2.5 min-w-0">
                       <span
                         className={`mt-0.5 inline-flex h-6 w-8 shrink-0 items-center justify-center rounded-lg border font-mono text-[11px] font-bold ${
-                          status.kind === "logged_in"
+                          status.tone === "emerald"
                             ? "border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300"
-                            : status.kind === "ineligible"
+                            : status.tone === "amber"
                               ? "border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300"
-                              : status.kind === "error"
+                              : status.tone === "rose"
                                 ? "border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300"
                                 : "border-zinc-200 dark:border-zinc-800 bg-zinc-100 dark:bg-zinc-800/60 text-zinc-500"
                         }`}
@@ -409,6 +544,9 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
 
                       <div className="min-w-0 flex-1 space-y-0.5">
                         <div className="flex flex-wrap items-center gap-1.5">
+                          {isDefaultHostSlot && (
+                            <Tag size="sm" tone="neutral" label="默认本机" />
+                          )}
                           <span className="inline-flex items-center gap-1 text-[11px] font-medium">
                             <span
                               className={`h-2 w-2 rounded-full shrink-0 ${status.dotClass}`}
@@ -432,16 +570,29 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
 
                         <div
                           className="truncate font-mono text-[11px] text-zinc-800 dark:text-zinc-200"
-                          title={slot?.account_hint || slot?.home_dir || undefined}
+                          title={
+                            slot?.account_hint ||
+                            slot?.gemini_dir ||
+                            slot?.home_dir ||
+                            undefined
+                          }
                         >
-                          {slot?.logged_in
-                            ? slot.account_hint || "已绑定原生账号"
-                            : "未登录账号"}
+                          {isDefaultHostSlot
+                            ? slot?.account_hint ||
+                              slot?.gemini_dir ||
+                              "默认本机 ~/.gemini"
+                            : slot?.logged_in
+                              ? slot.account_hint || "已绑定原生账号"
+                              : "未登录账号"}
                         </div>
 
                         {quota?.message && (
                           <div
-                            className="truncate text-[10px] text-amber-600 dark:text-amber-400"
+                            className={`truncate text-[10px] ${
+                              status.tone === "rose"
+                                ? "text-rose-600 dark:text-rose-400"
+                                : "text-amber-600 dark:text-amber-400"
+                            }`}
                             title={quota.message}
                           >
                             {quota.message}
@@ -455,19 +606,25 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
                       <span className="text-[10px] font-medium text-zinc-400 lg:hidden">
                         轮换分组
                       </span>
-                      <RotationGroupEditor
-                        currentGroup={currentGroup}
-                        extraGroups={nodeGroupNames}
-                        disabled={!isOnline}
-                        isUpdating={isGroupUpdating}
-                        onChangeGroup={(nextGroup) =>
-                          setGroupMutation.mutate({
-                            nodeId: node.id,
-                            slot: slotNum,
-                            group: nextGroup,
-                          })
-                        }
-                      />
+                      {isDefaultHostSlot ? (
+                        <span className="text-[11px] text-zinc-400 dark:text-zinc-500">
+                          ~/.gemini（不参与轮换）
+                        </span>
+                      ) : (
+                        <RotationGroupEditor
+                          currentGroup={currentGroup}
+                          extraGroups={nodeGroupNames}
+                          disabled={!isOnline}
+                          isUpdating={isGroupUpdating}
+                          onChangeGroup={(nextGroup) =>
+                            setGroupMutation.mutate({
+                              nodeId: node.id,
+                              slot: slotNum,
+                              group: nextGroup,
+                            })
+                          }
+                        />
+                      )}
                     </div>
 
                     {/* Column 3: 4 Quota Progress Bars (lg:col-span-4) */}
@@ -478,7 +635,7 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
                       <QuotaMiniBar label="Claude 周" bucket={quota?.claude_weekly} />
                     </div>
 
-                    {/* Column 4: Per-slot refresh + Copy CLI commands (lg:col-span-3) */}
+                    {/* Column 4: Per-slot refresh + OAuth Web Login + Copy CLI commands (lg:col-span-3) */}
                     <div className="lg:col-span-3 flex flex-wrap items-center lg:justify-end gap-1.5">
                       {quota?.updated_at && (
                         <span
@@ -509,33 +666,52 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
                         <span>刷新</span>
                       </button>
 
-                      <button
-                        type="button"
-                        onClick={() => handleCopy(useCopyKey, useCmd)}
-                        title={`复制启动命令: ${useCmd}`}
-                        className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2 py-1 font-mono text-[10.5px] text-zinc-700 dark:text-zinc-300 hover:border-indigo-300 hover:text-indigo-600 dark:hover:text-indigo-400"
-                      >
-                        <UiIcon
-                          name={copiedKey === useCopyKey ? "check" : "copy"}
-                          size={10}
-                          className={copiedKey === useCopyKey ? "text-emerald-500" : ""}
-                        />
-                        <span>{copiedKey === useCopyKey ? "已复制" : useCmd}</span>
-                      </button>
+                      {!isDefaultHostSlot && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={!isOnline}
+                            onClick={() => void startWebLogin(node, slotNum)}
+                            title={
+                              isOnline
+                                ? `为 Slot #${slotNum} 发起 Google 网页授权登录`
+                                : "节点离线时无法发起网页授权登录"
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/70 dark:bg-indigo-950/40 px-2 py-1 text-[11px] font-medium text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 disabled:opacity-40"
+                          >
+                            <UiIcon name="globe" size={11} />
+                            <span>网页授权登录</span>
+                          </button>
 
-                      <button
-                        type="button"
-                        onClick={() => handleCopy(loginCopyKey, loginCmd)}
-                        title={`复制登录命令: ${loginCmd}`}
-                        className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2 py-1 font-mono text-[10.5px] text-zinc-500 dark:text-zinc-400 hover:border-indigo-300 hover:text-indigo-600 dark:hover:text-indigo-400"
-                      >
-                        <UiIcon
-                          name={copiedKey === loginCopyKey ? "check" : "terminal"}
-                          size={10}
-                          className={copiedKey === loginCopyKey ? "text-emerald-500" : ""}
-                        />
-                        <span>{copiedKey === loginCopyKey ? "已复制" : `login -${slotNum}`}</span>
-                      </button>
+                          <button
+                            type="button"
+                            onClick={() => handleCopy(useCopyKey, useCmd)}
+                            title={`复制启动命令: ${useCmd}`}
+                            className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2 py-1 font-mono text-[10.5px] text-zinc-700 dark:text-zinc-300 hover:border-indigo-300 hover:text-indigo-600 dark:hover:text-indigo-400"
+                          >
+                            <UiIcon
+                              name={copiedKey === useCopyKey ? "check" : "copy"}
+                              size={10}
+                              className={copiedKey === useCopyKey ? "text-emerald-500" : ""}
+                            />
+                            <span>{copiedKey === useCopyKey ? "已复制" : useCmd}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => handleCopy(loginCopyKey, loginCmd)}
+                            title={`复制 CLI 登录命令: ${loginCmd}`}
+                            className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2 py-1 font-mono text-[10.5px] text-zinc-500 dark:text-zinc-400 hover:border-indigo-300 hover:text-indigo-600 dark:hover:text-indigo-400"
+                          >
+                            <UiIcon
+                              name={copiedKey === loginCopyKey ? "check" : "terminal"}
+                              size={10}
+                              className={copiedKey === loginCopyKey ? "text-emerald-500" : ""}
+                            />
+                            <span>{copiedKey === loginCopyKey ? "已复制" : `login -${slotNum}`}</span>
+                          </button>
+                        </>
+                      )}
                     </div>
                   </div>
                 );
@@ -544,6 +720,152 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
           </div>
         );
       })}
+
+      {/* Interactive AGY Web OAuth Modal */}
+      {loginModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-xs p-4"
+          onClick={() => void handleCancelOrCloseLoginModal()}
+          role="dialog"
+          aria-modal="true"
+          aria-label="AGY 网页授权登录"
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="rounded-xl bg-indigo-50 dark:bg-indigo-950/50 p-2 text-indigo-600 dark:text-indigo-400">
+                  <UiIcon name="globe" size={18} />
+                </div>
+                <div>
+                  <h2 className="text-sm font-bold text-zinc-900 dark:text-zinc-100">
+                    AGY Slot #{loginModal.slot} 网页授权登录
+                  </h2>
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                    节点：{loginModal.nodeName}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleCancelOrCloseLoginModal()}
+                aria-label="关闭弹窗"
+                className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700"
+              >
+                <UiIcon name="x" size={16} />
+              </button>
+            </div>
+
+            {loginModal.status === "starting" && (
+              <div className="flex items-center gap-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950/50 p-4 text-xs text-zinc-600 dark:text-zinc-300">
+                <UiIcon name="loader" size={16} className="animate-spin text-indigo-500 shrink-0" />
+                <span>正在向节点请求 Google OAuth 授权链接，请稍候...</span>
+              </div>
+            )}
+
+            {loginModal.status === "url_ready" && (
+              <div className="space-y-3 rounded-xl border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/60 dark:bg-indigo-950/20 p-4">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-indigo-800 dark:text-indigo-300">
+                    请点击下方链接完成 Google 账号授权
+                  </span>
+                  <span className="font-mono text-[11px] font-semibold text-amber-600 dark:text-amber-400">
+                    {loginModal.remainingSec}s
+                  </span>
+                </div>
+
+                {isSafeHttpUrl(loginModal.url) ? (
+                  <a
+                    href={loginModal.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex items-center justify-center gap-2 w-full rounded-xl bg-indigo-600 hover:bg-indigo-500 px-4 py-2.5 text-xs font-semibold text-white transition-colors"
+                  >
+                    <UiIcon name="external-link" size={14} />
+                    <span>打开 Google OAuth 授权页面</span>
+                  </a>
+                ) : (
+                  <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+                    收到无效的授权链接格式
+                  </div>
+                )}
+
+                {loginModal.url && (
+                  <div className="break-all rounded-lg bg-white/80 dark:bg-zinc-950/80 border border-zinc-200 dark:border-zinc-800 px-2.5 py-2 font-mono text-[10.5px] text-zinc-500 dark:text-zinc-400">
+                    {loginModal.url}
+                  </div>
+                )}
+
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                  授权完成后控制平面将通过 SSE 实时接收回调并自动刷新槽位状态。
+                </p>
+              </div>
+            )}
+
+            {loginModal.status === "completed" && (
+              <div className="space-y-2 rounded-xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/30 p-4 text-xs text-emerald-700 dark:text-emerald-300">
+                <div className="flex items-center gap-2 font-semibold">
+                  <UiIcon name="check-circle" size={16} />
+                  <span>授权登录已完成</span>
+                </div>
+                {loginModal.email && (
+                  <p className="font-mono text-[11px]">
+                    绑定账号：{loginModal.email}
+                  </p>
+                )}
+              </div>
+            )}
+
+            {(loginModal.status === "error" || loginModal.status === "cancelled") && (
+              <div className="space-y-2 rounded-xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 p-4 text-xs text-rose-700 dark:text-rose-300">
+                <div className="flex items-center gap-2 font-semibold">
+                  <UiIcon name="alert-triangle" size={16} />
+                  <span>
+                    {loginModal.status === "cancelled" ? "授权已取消" : "授权失败"}
+                  </span>
+                </div>
+                {loginModal.message && (
+                  <p className="font-mono text-[11px] break-words">
+                    {loginModal.message}
+                  </p>
+                )}
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-2 pt-2 border-t border-zinc-100 dark:border-zinc-800">
+              <button
+                type="button"
+                onClick={() => handleCopy(`modal-login-${loginModal.slot}`, `agf agy login -${loginModal.slot}`)}
+                className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 px-2.5 py-1.5 font-mono text-[11px] text-zinc-600 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800"
+              >
+                <UiIcon
+                  name={copiedKey === `modal-login-${loginModal.slot}` ? "check" : "terminal"}
+                  size={12}
+                />
+                <span>
+                  {copiedKey === `modal-login-${loginModal.slot}`
+                    ? "已复制 CLI 命令"
+                    : `CLI 兜底: agf agy login -${loginModal.slot}`}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleCancelOrCloseLoginModal()}
+                className="rounded-xl border border-zinc-200 dark:border-zinc-700 px-3.5 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+              >
+                {loginModal.status === "completed" ||
+                loginModal.status === "error" ||
+                loginModal.status === "cancelled"
+                  ? "完成"
+                  : "取消授权"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

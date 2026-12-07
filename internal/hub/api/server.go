@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -85,7 +86,44 @@ type Server struct {
 
 	msgTokenMu sync.Mutex
 	msgTokens  map[string]sendMessageResponse
-	drainLocks sync.Map
+	drainLocks *keyedLockMap
+	seqLocks   *keyedLockMap
+}
+
+type keyedLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+type keyedLockMap struct {
+	mu      sync.Mutex
+	entries map[string]*keyedLockEntry
+}
+
+func newKeyedLockMap() *keyedLockMap {
+	return &keyedLockMap{entries: make(map[string]*keyedLockEntry)}
+}
+
+func (m *keyedLockMap) lock(key string) func() {
+	m.mu.Lock()
+	entry, ok := m.entries[key]
+	if !ok {
+		entry = &keyedLockEntry{}
+		m.entries[key] = entry
+	}
+	entry.refs++
+	m.mu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		m.mu.Lock()
+		entry.refs--
+		if entry.refs <= 0 {
+			delete(m.entries, key)
+		}
+		m.mu.Unlock()
+	}
 }
 
 // NewServer constructs a configured HTTP/WS API Server and registers all routes.
@@ -145,9 +183,14 @@ func NewServer(deps ServerDependencies) (*Server, error) {
 		logger:     deps.Logger,
 		mux:        http.NewServeMux(),
 		msgTokens:  make(map[string]sendMessageResponse),
+		drainLocks: newKeyedLockMap(),
+		seqLocks:   newKeyedLockMap(),
 	}
 	if s.workflow == nil {
 		s.workflow = workflow.NewEngine(s.store, s, s.broker)
+	}
+	if s.mcp == nil {
+		s.mcp = mcp.NewService(s.store, s.keyRing)
 	}
 	if s.assistant == nil {
 		s.assistant = assistant.NewService(assistant.ServiceConfig{
@@ -155,6 +198,7 @@ func NewServer(deps ServerDependencies) (*Server, error) {
 			KeyRing:    s.keyRing,
 			Dispatcher: s,
 			Workflows:  s,
+			MCP:        s.mcp,
 		})
 	}
 	if s.keyRing != nil {
@@ -176,11 +220,6 @@ func NewServer(deps ServerDependencies) (*Server, error) {
 				Inspector: s,
 			})
 		}
-		if s.mcp == nil {
-			s.mcp = mcp.NewService(s.store, s.keyRing)
-		}
-	} else if s.mcp == nil {
-		s.mcp = mcp.NewService(s.store, nil)
 	}
 	s.registerRoutes()
 	return s, nil
@@ -216,14 +255,52 @@ func (s *Server) SetNotifier(n *monitor.Notifier) {
 	s.notifier = n
 }
 
-// SetMCP sets the MCP service used by MCP HTTP handlers.
+// SetMCP sets the MCP service used by MCP HTTP handlers and the Hub Assistant.
 func (s *Server) SetMCP(m *mcp.Service) {
 	s.mcp = m
+	if s.assistant != nil {
+		s.assistant.SetMCP(m)
+	}
 }
 
 // DispatchStep implements workflow.Dispatcher by delegating to DispatchWorkflowStep.
 func (s *Server) DispatchStep(ctx context.Context, job store.JobRecord, step store.JobStepRecord, promptWithContext string) (string, error) {
 	return s.DispatchWorkflowStep(ctx, job, step, promptWithContext)
+}
+
+// CancelStep implements workflow.Dispatcher by dispatching a signed workflow.cancel_step command.
+func (s *Server) CancelStep(ctx context.Context, nodeID, commandID, jobID, stepID string) error {
+	nodeID = strings.TrimSpace(nodeID)
+	commandID = strings.TrimSpace(commandID)
+	if nodeID == "" || commandID == "" {
+		return nil
+	}
+	if _, err := s.store.GetNode(ctx, nodeID); err != nil {
+		return fmt.Errorf("target node %q: %w", nodeID, err)
+	}
+
+	argsBytes, err := json.Marshal(protocol.WorkflowCancelStepArgs{
+		CommandID: commandID,
+		JobID:     jobID,
+		StepID:    stepID,
+	})
+	if err != nil {
+		return fmt.Errorf("marshal workflow.cancel_step args: %w", err)
+	}
+
+	cmdRec, _, err := s.store.CreateOrGetCommand(ctx, store.CommandRecord{
+		ClientToken: "wf-cancel-" + stepID + "-" + uuid.NewString(),
+		NodeID:      nodeID,
+		Action:      "workflow.cancel_step",
+		Args:        argsBytes,
+		Status:      "pending",
+	})
+	if err != nil {
+		return err
+	}
+
+	s.tryDispatchCommandCtx(ctx, cmdRec)
+	return nil
 }
 
 // DispatchWorkflowStep persists and dispatches a signed workflow.run_step command to the target node.
@@ -326,14 +403,25 @@ func (s *Server) DispatchSessionMessage(ctx context.Context, sessionID, text str
 		return "", errors.New("session has no target node")
 	}
 
+	lastSeq, err := s.appendUserMessageEvent(ctx, sess.ID, text)
+	if err != nil {
+		s.logger.Warn("failed to append user message event", "session_id", sess.ID, "err", err)
+		lastSeq = sess.LastSeq
+	}
+
 	argsBytes, err := json.Marshal(protocol.SessionSendArgs{
-		SessionID:   sess.ID,
-		NativeID:    sess.NativeID,
-		Engine:      sess.Engine,
-		Project:     sess.Project,
-		Text:        text,
-		AccountSlot: sess.AccountSlot,
-		WorkDir:     sess.WorkDir,
+		SessionID:     sess.ID,
+		NativeID:      sess.NativeID,
+		Engine:        sess.Engine,
+		Project:       sess.Project,
+		Text:          text,
+		AccountSlot:   sess.AccountSlot,
+		RotationGroup: sess.RotationGroup,
+		Model:         sess.Model,
+		Effort:        sess.Effort,
+		Mode:          sess.Mode,
+		WorkDir:       sess.WorkDir,
+		StartSeq:      lastSeq,
 	})
 	if err != nil {
 		return "", err
@@ -353,7 +441,7 @@ func (s *Server) DispatchSessionMessage(ctx context.Context, sessionID, text str
 	prevStatus := sess.Status
 	markedRunning := false
 	if s.nodeHub.IsOnline(sess.NodeID) && prevStatus != protocol.StatusRunning {
-		if err := s.store.UpdateSessionStatus(ctx, sess.ID, protocol.StatusRunning, sess.LastSeq); err == nil {
+		if err := s.store.UpdateSessionStatus(ctx, sess.ID, protocol.StatusRunning, lastSeq); err == nil {
 			markedRunning = true
 			if updated, err := s.store.GetSession(ctx, sess.ID); err == nil {
 				s.broker.Publish("session.updated", updated)
@@ -363,7 +451,7 @@ func (s *Server) DispatchSessionMessage(ctx context.Context, sessionID, text str
 
 	dispatched := s.tryDispatchCommandCtx(ctx, cmdRec)
 	if !dispatched && markedRunning {
-		_ = s.store.UpdateSessionStatus(ctx, sess.ID, prevStatus, sess.LastSeq)
+		_ = s.store.UpdateSessionStatus(ctx, sess.ID, prevStatus, lastSeq)
 		if updated, err := s.store.GetSession(ctx, sess.ID); err == nil {
 			s.broker.Publish("session.updated", updated)
 		}
@@ -419,7 +507,75 @@ func (s *Server) DispatchNodeCommand(ctx context.Context, nodeID string, payload
 
 // ServeHTTP implements http.Handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	setSecurityHeaders(w)
+	if s.shouldEnforceCSRFOrigin(r) && !s.isAllowedOrigin(r) {
+		writeError(w, http.StatusForbidden, "csrf_origin_mismatch", "cross-origin request blocked")
+		return
+	}
 	s.mux.ServeHTTP(w, r)
+}
+
+func setSecurityHeaders(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Referrer-Policy", "same-origin")
+	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'")
+}
+
+func (s *Server) shouldEnforceCSRFOrigin(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+	default:
+		return false
+	}
+	if !strings.HasPrefix(r.URL.Path, "/api/") {
+		return false
+	}
+	if r.URL.Path == "/api/v1/nodes/enroll" || r.URL.Path == "/api/v1/node/heartbeat" {
+		return false
+	}
+	authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(authHdr) >= 7 && strings.EqualFold(authHdr[:7], "Bearer ") {
+		return false
+	}
+	return true
+}
+
+func (s *Server) isAllowedOrigin(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	originURL, err := url.Parse(origin)
+	if err != nil || originURL.Scheme == "" || originURL.Host == "" {
+		return false
+	}
+
+	reqScheme := "http"
+	if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); proto != "" {
+		reqScheme = strings.TrimSpace(strings.Split(proto, ",")[0])
+	} else if r.TLS != nil {
+		reqScheme = "https"
+	}
+
+	if r.Host != "" && strings.EqualFold(originURL.Scheme, reqScheme) && strings.EqualFold(originURL.Host, r.Host) {
+		return true
+	}
+	if fwdHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); fwdHost != "" {
+		firstFwd := strings.TrimSpace(strings.Split(fwdHost, ",")[0])
+		if firstFwd != "" && strings.EqualFold(originURL.Scheme, reqScheme) && strings.EqualFold(originURL.Host, firstFwd) {
+			return true
+		}
+	}
+	if pub := strings.TrimSpace(s.cfg.PublicURL); pub != "" {
+		if pubURL, err := url.Parse(pub); err == nil && pubURL.Scheme != "" && pubURL.Host != "" {
+			if strings.EqualFold(originURL.Scheme, pubURL.Scheme) && strings.EqualFold(originURL.Host, pubURL.Host) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Server) registerRoutes() {
@@ -456,7 +612,12 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/v1/nodes/{id}/upgrade", adminWrap(s.handleUpgradeNode))
 	s.mux.Handle("POST /api/v1/nodes/{id}/agy/refresh-quota", authWrap(s.handleRefreshNodeAGYQuota))
 	s.mux.Handle("POST /api/v1/nodes/{id}/agy/group", authWrap(s.handleSetNodeAGYGroup))
+	s.mux.Handle("POST /api/v1/nodes/{id}/agy/login/start", authWrap(s.handleStartNodeAGYLogin))
+	s.mux.Handle("POST /api/v1/nodes/{id}/agy/login/cancel", authWrap(s.handleCancelNodeAGYLogin))
 	s.mux.Handle("DELETE /api/v1/nodes/{id}", adminWrap(s.handleDeleteNode))
+
+	// Operator command status endpoint.
+	s.mux.Handle("GET /api/v1/commands/{id}", authWrap(s.handleGetCommand))
 
 	// Operator session & search endpoints.
 	s.mux.Handle("GET /api/v1/sessions", authWrap(s.handleListSessions))
@@ -496,7 +657,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("PATCH /api/v1/schedules/{id}", authWrap(s.handleUpdateSchedule))
 	s.mux.Handle("DELETE /api/v1/schedules/{id}", authWrap(s.handleDeleteSchedule))
 	s.mux.Handle("GET /api/v1/settings/models", authWrap(s.handleGetModelSettings))
-	s.mux.Handle("PUT /api/v1/settings/models", authWrap(s.handlePutModelSettings))
+	s.mux.Handle("PUT /api/v1/settings/models", adminWrap(s.handlePutModelSettings))
 
 	// Phase 2 Workflow orchestration endpoints.
 	s.mux.Handle("GET /api/v1/workflows", authWrap(s.handleListWorkflows))
@@ -541,8 +702,11 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("PUT /api/v1/settings/komari", adminWrap(s.handlePutKomariSettings))
 	s.mux.Handle("GET /api/v1/monitor/komari/summary", authWrap(s.handleGetKomariSummary))
 
-	// Phase 3 Usage Analytics and MCP endpoints.
+	// Phase 3 Usage Analytics, API Keys, and MCP endpoints.
 	s.mux.Handle("GET /api/v1/usage/summary", authWrap(s.handleGetUsageSummary))
+	s.mux.Handle("GET /api/v1/api-keys", authWrap(s.handleListAPIKeys))
+	s.mux.Handle("POST /api/v1/api-keys", authWrap(s.handleCreateAPIKey))
+	s.mux.Handle("DELETE /api/v1/api-keys/{id}", authWrap(s.handleDeleteAPIKey))
 	s.mux.Handle("GET /api/v1/mcp/connectors", authWrap(s.handleListMCPConnectors))
 	s.mux.Handle("POST /api/v1/mcp/connectors", adminWrap(s.handleUpsertMCPConnector))
 	s.mux.Handle("DELETE /api/v1/mcp/connectors/{id}", adminWrap(s.handleDeleteMCPConnector))
@@ -584,13 +748,23 @@ func (s *Server) handleStaticSPA(w http.ResponseWriter, r *http.Request) {
 		s.handleAPINotFound(w, r)
 		return
 	}
+	if strings.Contains(r.URL.Path, `\`) || strings.Contains(r.URL.Path, "..") ||
+		strings.Contains(r.URL.RawPath, `\`) || strings.Contains(r.URL.RawPath, "..") {
+		http.NotFound(w, r)
+		return
+	}
 
 	webDir := strings.TrimSpace(s.cfg.WebDir)
 	if webDir == "" {
 		http.NotFound(w, r)
 		return
 	}
-	indexPath := filepath.Join(webDir, "index.html")
+	absWebDir, err := filepath.Abs(webDir)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	indexPath := filepath.Join(absWebDir, "index.html")
 	if info, err := os.Stat(indexPath); err != nil || info.IsDir() {
 		http.NotFound(w, r)
 		return
@@ -600,9 +774,8 @@ func (s *Server) handleStaticSPA(w http.ResponseWriter, r *http.Request) {
 	rel := strings.TrimPrefix(cleanURLPath, "/")
 
 	if strings.HasPrefix(cleanURLPath, "/assets/") {
-		assetPath := filepath.Join(webDir, filepath.FromSlash(rel))
-		info, err := os.Stat(assetPath)
-		if err != nil || info.IsDir() {
+		assetPath, ok := resolveSafeWebFile(absWebDir, rel)
+		if !ok {
 			http.NotFound(w, r)
 			return
 		}
@@ -612,8 +785,7 @@ func (s *Server) handleStaticSPA(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if rel != "" && rel != "." && rel != "index.html" {
-		candidate := filepath.Join(webDir, filepath.FromSlash(rel))
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+		if candidate, ok := resolveSafeWebFile(absWebDir, rel); ok {
 			http.ServeFile(w, r, candidate)
 			return
 		}
@@ -621,6 +793,26 @@ func (s *Server) handleStaticSPA(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Cache-Control", "no-cache")
 	http.ServeFile(w, r, indexPath)
+}
+
+func resolveSafeWebFile(absWebDir, rel string) (string, bool) {
+	if rel == "" || strings.Contains(rel, `\`) || strings.Contains(rel, "..") {
+		return "", false
+	}
+	candidate := filepath.Join(absWebDir, filepath.FromSlash(rel))
+	absCandidate, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", false
+	}
+	relCheck, err := filepath.Rel(absWebDir, absCandidate)
+	if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	info, err := os.Stat(absCandidate)
+	if err != nil || info.IsDir() {
+		return "", false
+	}
+	return absCandidate, true
 }
 
 func (s *Server) baseURL(r *http.Request) string {

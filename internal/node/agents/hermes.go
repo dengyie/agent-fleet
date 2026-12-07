@@ -46,7 +46,7 @@ func (a *HermesAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit E
 		Model:    opts.Model,
 	}
 
-	var seq int64
+	seq := opts.StartSeq
 	nextSeq := func() int64 {
 		seq++
 		return seq
@@ -114,13 +114,18 @@ func (a *HermesAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit E
 			}
 			if emit != nil {
 				emit(newTranscriptEvent(opts.SessionID, nextSeq(), "status", map[string]any{
-					"status":     "completed",
+					"status":     string(protocol.StatusIdle),
 					"session_id": res.NativeID,
 				}, ts))
 			}
 		case "status", "error":
 			if emit != nil {
-				emit(newTranscriptEvent(opts.SessionID, nextSeq(), evType, obj, ts))
+				kind := evType
+				payloadObj := obj
+				if evType == "status" {
+					kind, payloadObj = normalizeStatusEventPayload(obj)
+				}
+				emit(newTranscriptEvent(opts.SessionID, nextSeq(), kind, payloadObj, ts))
 			}
 		}
 	})
@@ -233,8 +238,18 @@ func parseGenericJSONLEventsWithReader(
 	path, sessionID string,
 	readFn func(string, func(int, map[string]any)) error,
 ) (nativeID, workDir, title string, events []protocol.TranscriptEvent) {
-	var seq int64
-	_ = readFn(path, func(_ int, obj map[string]any) {
+	var fallbackSeq int64
+	_ = readFn(path, func(lineNum int, obj map[string]any) {
+		var lineOffset int64
+		nextLineSeq := func() int64 {
+			if lineNum <= 0 {
+				fallbackSeq++
+				return fallbackSeq
+			}
+			lineOffset++
+			return int64(lineNum)*1000 + lineOffset
+		}
+
 		if nativeID == "" {
 			nativeID = extractString(obj, "session_id", "sessionId", "id")
 		}
@@ -268,22 +283,18 @@ func parseGenericJSONLEventsWithReader(
 				if title == "" {
 					title = txt
 				}
-				seq++
-				events = append(events, newHistoricalEvent(sessionID, seq, "user_message", map[string]any{"text": txt}, ts))
+				events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "user_message", map[string]any{"text": txt}, ts))
 			}
 		case kind == "assistant_message" || role == "assistant":
 			if txt != "" {
-				seq++
-				events = append(events, newHistoricalEvent(sessionID, seq, "assistant_message", map[string]any{"text": txt}, ts))
+				events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "assistant_message", map[string]any{"text": txt}, ts))
 			}
 		case kind == "thinking":
 			if txt != "" {
-				seq++
-				events = append(events, newHistoricalEvent(sessionID, seq, "thinking", map[string]any{"text": txt}, ts))
+				events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "thinking", map[string]any{"text": txt}, ts))
 			}
 		case kind == "tool_call" || kind == "tool_result" || kind == "status" || kind == "error":
-			seq++
-			events = append(events, newHistoricalEvent(sessionID, seq, kind, obj, ts))
+			events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), kind, obj, ts))
 		}
 	})
 	return nativeID, workDir, title, events

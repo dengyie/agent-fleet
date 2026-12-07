@@ -17,10 +17,12 @@ import (
 )
 
 const (
-	defaultSyncInterval      = 60 * time.Second
-	maxSessionParseEntries   = 16384
-	maxSyncEventPayloadBytes = 8 * 1024
-	syncPayloadPreviewBytes  = 512
+	defaultSyncInterval          = 60 * time.Second
+	defaultAGYQuotaInterval      = 15 * time.Minute
+	defaultAGYPostTurnDebounce   = 30 * time.Second
+	maxSessionParseEntries       = 16384
+	maxSyncEventPayloadBytes     = 8 * 1024
+	syncPayloadPreviewBytes      = 512
 )
 
 type sessionParseCacheKey struct {
@@ -157,21 +159,37 @@ type Syncer struct {
 	emit     func(protocol.SessionSyncPayload)
 	interval time.Duration
 
-	mu       sync.Mutex
-	lastHash string
+	mu                  sync.Mutex
+	lastHash            string
+	runCtx              context.Context
+	quotaInterval       time.Duration
+	postTurnDebounce    time.Duration
+	postTurnLastAt      map[int]time.Time
+	postTurnInFlight    map[int]bool
+	periodicInFlight    bool
+	agyAvailableFn      func() bool
+	refreshAGYQuotaFn   func(context.Context, int) ([]protocol.AGYSlotSummary, error)
 }
 
-// NewSyncer constructs a Syncer polling every 30s by default.
+// NewSyncer constructs a Syncer polling every 60s by default and refreshing AGY quotas every 15m.
 func NewSyncer(manager *Manager, nodeID string, emit func(protocol.SessionSyncPayload)) *Syncer {
 	return &Syncer{
-		manager:  manager,
-		nodeID:   nodeID,
-		emit:     emit,
-		interval: defaultSyncInterval,
+		manager:          manager,
+		nodeID:           nodeID,
+		emit:             emit,
+		interval:         defaultSyncInterval,
+		quotaInterval:    defaultAGYQuotaInterval,
+		postTurnDebounce: defaultAGYPostTurnDebounce,
+		postTurnLastAt:   make(map[int]time.Time),
+		postTurnInFlight: make(map[int]bool),
+		agyAvailableFn: func() bool {
+			return commandAvailable(ResolveAGYBinary())
+		},
+		refreshAGYQuotaFn: RefreshAGYQuota,
 	}
 }
 
-// SetInterval overrides the polling interval (primarily for tests); non-positive values restore 30s.
+// SetInterval overrides the polling interval (primarily for tests); non-positive values restore 60s.
 func (s *Syncer) SetInterval(d time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -182,19 +200,37 @@ func (s *Syncer) SetInterval(d time.Duration) {
 	s.interval = d
 }
 
-// Run polls immediately at start and then at the configured interval until ctx is cancelled.
+// Run polls immediately at start and then at the configured interval until ctx is cancelled,
+// while refreshing logged-in AGY slot quotas every 15 minutes when agy is available.
 func (s *Syncer) Run(ctx context.Context) error {
+	s.mu.Lock()
+	s.runCtx = ctx
+	interval := s.interval
+	qInterval := s.quotaInterval
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		if s.runCtx == ctx {
+			s.runCtx = nil
+		}
+		s.mu.Unlock()
+	}()
+
 	s.SyncOnce(ctx)
 
-	s.mu.Lock()
-	interval := s.interval
-	s.mu.Unlock()
 	if interval <= 0 {
 		interval = defaultSyncInterval
+	}
+	if qInterval <= 0 {
+		qInterval = defaultAGYQuotaInterval
 	}
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+
+	quotaTicker := time.NewTicker(qInterval)
+	defer quotaTicker.Stop()
 
 	for {
 		select {
@@ -202,8 +238,115 @@ func (s *Syncer) Run(ctx context.Context) error {
 			return nil
 		case <-ticker.C:
 			s.SyncOnce(ctx)
+		case <-quotaTicker.C:
+			s.refreshPeriodicAGYQuotas(ctx)
 		}
 	}
+}
+
+func (s *Syncer) refreshPeriodicAGYQuotas(ctx context.Context) {
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	s.mu.Lock()
+	if s.periodicInFlight {
+		s.mu.Unlock()
+		return
+	}
+	availFn := s.agyAvailableFn
+	refreshFn := s.refreshAGYQuotaFn
+	s.periodicInFlight = true
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		s.periodicInFlight = false
+		s.mu.Unlock()
+	}()
+
+	if availFn == nil || !availFn() || refreshFn == nil {
+		return
+	}
+	hasLoggedIn := false
+	for _, sl := range ListAGYSlots() {
+		if sl.LoggedIn {
+			hasLoggedIn = true
+			break
+		}
+	}
+	if !hasLoggedIn {
+		return
+	}
+
+	baseCtx := ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	rctx, cancel := context.WithTimeout(baseCtx, 30*time.Second)
+	defer cancel()
+	if _, err := refreshFn(rctx, 0); err == nil {
+		s.SyncOnce(baseCtx)
+	}
+}
+
+// TriggerPostTurnAGYQuotaRefresh triggers a debounced (min 30s interval) background
+// quota refresh for the given AGY slot after a turn completes, then emits a sync update.
+func (s *Syncer) TriggerPostTurnAGYQuotaRefresh(slot int) {
+	if slot < 0 || slot > agyMaxSlot {
+		return
+	}
+
+	now := time.Now()
+	s.mu.Lock()
+	availFn := s.agyAvailableFn
+	refreshFn := s.refreshAGYQuotaFn
+	debounce := s.postTurnDebounce
+	if debounce <= 0 {
+		debounce = defaultAGYPostTurnDebounce
+	}
+	if s.postTurnLastAt == nil {
+		s.postTurnLastAt = make(map[int]time.Time)
+	}
+	if s.postTurnInFlight == nil {
+		s.postTurnInFlight = make(map[int]bool)
+	}
+	if s.postTurnInFlight[slot] {
+		s.mu.Unlock()
+		return
+	}
+	if last, ok := s.postTurnLastAt[slot]; ok && now.Sub(last) < debounce {
+		s.mu.Unlock()
+		return
+	}
+	if availFn == nil || !availFn() || refreshFn == nil {
+		s.mu.Unlock()
+		return
+	}
+	s.postTurnLastAt[slot] = now
+	s.postTurnInFlight[slot] = true
+	baseCtx := s.runCtx
+	s.mu.Unlock()
+
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			delete(s.postTurnInFlight, slot)
+			s.mu.Unlock()
+		}()
+		if baseCtx.Err() != nil {
+			return
+		}
+		rctx, cancel := context.WithTimeout(baseCtx, 25*time.Second)
+		defer cancel()
+		_, _ = refreshFn(rctx, slot)
+		if baseCtx.Err() == nil {
+			s.SyncOnce(baseCtx)
+		}
+	}()
 }
 
 // SyncOnce discovers sessions and AGY slots, emitting a redacted SessionSyncPayload if state changed.

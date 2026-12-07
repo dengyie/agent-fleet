@@ -701,7 +701,7 @@ func TestNodeEnrollWSSignedCommandsColdHistoryAndSSE(t *testing.T) {
 		t.Fatalf("expected search match for needleXYZ, got %d %s", resp.StatusCode, data)
 	}
 
-	// Cold-history fallback: request before_seq=5&limit=10 -> hot cache has 0 events < 5 -> calls node RPC!
+	// Cold-history fallback: request before_seq=5&limit=10 -> hot cache has 1 event (< 10) -> calls node RPC and merges!
 	resp, data = doJSONReq(t, env.client, http.MethodGet, env.srv.URL+"/api/v1/sessions/"+createSessOut.Session.ID+"/events?before_seq=5&limit=10", nil, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("cold history events status=%d body=%s", resp.StatusCode, data)
@@ -714,7 +714,7 @@ func TestNodeEnrollWSSignedCommandsColdHistoryAndSSE(t *testing.T) {
 	if err := json.Unmarshal(data, &eventsOut); err != nil {
 		t.Fatalf("unmarshal eventsOut: %v", err)
 	}
-	if eventsOut.ColdSource != "node" || len(eventsOut.Events) != 1 || eventsOut.Events[0].EventID != "cold-ev-1" {
+	if eventsOut.ColdSource != "node" || len(eventsOut.Events) != 2 || eventsOut.Events[0].EventID != "cold-ev-1" || eventsOut.Events[1].Kind != "user_message" {
 		t.Fatalf("unexpected cold history response: %+v", eventsOut)
 	}
 

@@ -131,6 +131,9 @@ export interface SessionSummary {
   work_dir?: string;
   account_slot?: number;
   rotation_group?: string;
+  model?: string;
+  effort?: string;
+  mode?: string;
   title: string;
   status: SessionStatus;
   capabilities: SessionCapabilities;
@@ -230,6 +233,15 @@ export interface SystemInfoResponse {
 
 // --- Phase 2: Hub Assistant, Memories, Schedules, Models, Workflows, Artifacts ---
 
+export interface ExecutedToolCall {
+  id?: string;
+  name: string;
+  arguments?: unknown;
+  result?: string;
+  error?: string;
+  duration_ms?: number;
+}
+
 export interface AssistantMessage {
   id: string;
   session_id: string;
@@ -244,6 +256,7 @@ export interface AssistantMessage {
     thinking?: string;
     [key: string]: unknown;
   };
+  tool_calls?: ExecutedToolCall[];
   created_at: string;
 }
 
@@ -540,4 +553,49 @@ export interface UsageSummaryReport {
   by_node: UsageBucket[];
   by_provider: UsageBucket[];
   by_model: UsageBucket[];
+}
+
+export interface APIKeyInfo {
+  id: string;
+  user_id: string;
+  name: string;
+  prefix: string;
+  scopes: string[];
+  last_used_at?: string;
+  created_at: string;
+  revoked_at?: string;
+}
+
+export interface AGYLoginEvent {
+  node_id?: string;
+  slot: number;
+  session_token: string;
+  event: "url" | "completed" | "error" | "cancelled" | string;
+  url?: string;
+  email?: string;
+  expires_in?: number;
+  message?: string;
+  agy_slots?: AGYSlotSummary[];
+}
+
+export interface CommandUpdateEvent {
+  command_id: string;
+  session_id?: string;
+  node_id?: string;
+  status: string;
+  reason?: string;
+  error_code?: string;
+  message?: string;
+  output?: unknown;
+}
+
+export interface CommandStatusResponse {
+  id: string;
+  node_id: string;
+  session_id?: string;
+  action: string;
+  status: string;
+  error_code?: string;
+  message?: string;
+  output?: unknown;
 }

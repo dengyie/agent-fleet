@@ -167,11 +167,14 @@ func TestAgySlotShorthandAndLoginAndAccounts(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &slots); err != nil {
 		t.Fatalf("unmarshal accounts json: %v", err)
 	}
-	if len(slots) != 10 {
-		t.Fatalf("expected 10 slots, got %d", len(slots))
+	if len(slots) != 11 {
+		t.Fatalf("expected 11 slots (0..10), got %d", len(slots))
 	}
-	if !slots[1].LoggedIn || slots[1].AccountHint != "user2@example.com" {
-		t.Fatalf("expected slot 2 logged in as user2@example.com, got %+v", slots[1])
+	if slots[0].Slot != 0 {
+		t.Fatalf("expected first slot to be 0, got %+v", slots[0])
+	}
+	if slots[2].Slot != 2 || !slots[2].LoggedIn || slots[2].AccountHint != "user2@example.com" {
+		t.Fatalf("expected slot 2 logged in as user2@example.com, got %+v", slots[2])
 	}
 
 	// 5. agf agy accounts (table)
@@ -182,7 +185,7 @@ func TestAgySlotShorthandAndLoginAndAccounts(t *testing.T) {
 	if err := root.Execute(); err != nil {
 		t.Fatalf("agy accounts table: %v", err)
 	}
-	if !strings.Contains(stdout.String(), "SLOT") || !strings.Contains(stdout.String(), "user2@example.com") {
+	if !strings.Contains(stdout.String(), "SLOT") || !strings.Contains(stdout.String(), "0 (default)") || !strings.Contains(stdout.String(), "user2@example.com") {
 		t.Fatalf("unexpected table output:\n%s", stdout.String())
 	}
 }

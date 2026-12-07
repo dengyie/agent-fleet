@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -36,13 +38,59 @@ func (s *Store) AppendCachedEvents(ctx context.Context, events []protocol.Transc
 		_ = tx.Rollback()
 	}()
 
+	if err := insertCachedEventsTx(ctx, tx, events); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit append cached events: %w", err)
+	}
+	return nil
+}
+
+// ReplaceSessionEvents atomically replaces all cached transcript events for sessionID with events.
+func (s *Store) ReplaceSessionEvents(ctx context.Context, sessionID string, events []protocol.TranscriptEvent) error {
+	if strings.TrimSpace(sessionID) == "" {
+		return errors.New("session_id must not be empty")
+	}
+
+	tx, err := s.cacheDB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin replace session events: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM cached_events WHERE session_id = ?`, sessionID); err != nil {
+		return fmt.Errorf("delete session cached events: %w", err)
+	}
+
+	if len(events) > 0 {
+		stamped := make([]protocol.TranscriptEvent, len(events))
+		copy(stamped, events)
+		for i := range stamped {
+			stamped[i].SessionID = sessionID
+		}
+		if err := insertCachedEventsTx(ctx, tx, stamped); err != nil {
+			return err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit replace session events: %w", err)
+	}
+	return nil
+}
+
+func insertCachedEventsTx(ctx context.Context, tx *sql.Tx, events []protocol.TranscriptEvent) error {
 	stmt, err := tx.PrepareContext(ctx,
 		`INSERT OR IGNORE INTO cached_events (
 		     event_id, session_id, seq, kind, payload_json, text_preview, emitted_at, cached_at
 		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 	)
 	if err != nil {
-		return fmt.Errorf("prepare append cached events: %w", err)
+		return fmt.Errorf("prepare insert cached events: %w", err)
 	}
 	defer stmt.Close()
 
@@ -63,10 +111,6 @@ func (s *Store) AppendCachedEvents(ctx context.Context, events []protocol.Transc
 		); err != nil {
 			return fmt.Errorf("insert cached event %s: %w", ev.EventID, err)
 		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit append cached events: %w", err)
 	}
 	return nil
 }

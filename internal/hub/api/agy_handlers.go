@@ -82,6 +82,83 @@ func (s *Server) handleSetNodeAGYGroup(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleStartNodeAGYLogin(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+
+	node, ok := s.loadNodeForAGY(w, r)
+	if !ok {
+		return
+	}
+
+	var req struct {
+		Slot int `json:"slot"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
+		return
+	}
+	if req.Slot < 1 || req.Slot > 10 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "slot must be between 1 and 10")
+		return
+	}
+
+	sessionToken := uuid.NewString()
+	s.dispatchNodeAGYCommandWithExtra(w, r, p, node, "agy.login.start", protocol.AGYLoginStartArgs{
+		Slot:         req.Slot,
+		SessionToken: sessionToken,
+	}, map[string]any{
+		"slot":          req.Slot,
+		"session_token": sessionToken,
+	}, map[string]any{
+		"session_token": sessionToken,
+	})
+}
+
+func (s *Server) handleCancelNodeAGYLogin(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+
+	node, ok := s.loadNodeForAGY(w, r)
+	if !ok {
+		return
+	}
+
+	var req struct {
+		Slot         int    `json:"slot"`
+		SessionToken string `json:"session_token"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
+		return
+	}
+	if req.Slot < 1 || req.Slot > 10 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "slot must be between 1 and 10")
+		return
+	}
+	sessionToken := strings.TrimSpace(req.SessionToken)
+	if sessionToken == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "session_token is required")
+		return
+	}
+
+	s.dispatchNodeAGYCommandWithExtra(w, r, p, node, "agy.login.cancel", protocol.AGYLoginCancelArgs{
+		Slot:         req.Slot,
+		SessionToken: sessionToken,
+	}, map[string]any{
+		"slot":          req.Slot,
+		"session_token": sessionToken,
+	}, map[string]any{
+		"session_token": sessionToken,
+	})
+}
+
 func (s *Server) loadNodeForAGY(w http.ResponseWriter, r *http.Request) (store.NodeRecord, bool) {
 	nodeID := strings.TrimSpace(r.PathValue("id"))
 	if nodeID == "" {
@@ -108,6 +185,19 @@ func (s *Server) dispatchNodeAGYCommand(
 	action string,
 	args any,
 	auditDetail map[string]any,
+) {
+	s.dispatchNodeAGYCommandWithExtra(w, r, p, node, action, args, auditDetail, nil)
+}
+
+func (s *Server) dispatchNodeAGYCommandWithExtra(
+	w http.ResponseWriter,
+	r *http.Request,
+	p auth.Principal,
+	node store.NodeRecord,
+	action string,
+	args any,
+	auditDetail map[string]any,
+	extraResp map[string]any,
 ) {
 	argsBytes, err := json.Marshal(args)
 	if err != nil {
@@ -143,8 +233,12 @@ func (s *Server) dispatchNodeAGYCommand(
 	}
 	s.recordAudit(r.Context(), r, &p.User, action, "node", node.ID, audit)
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"command_id": cmdRec.ID,
 		"status":     status,
-	})
+	}
+	for k, v := range extraResp {
+		resp[k] = v
+	}
+	writeJSON(w, http.StatusOK, resp)
 }

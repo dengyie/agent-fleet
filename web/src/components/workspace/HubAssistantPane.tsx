@@ -10,7 +10,7 @@ import type {
   TranscriptEvent,
 } from "../../api/types";
 import { AutoScrollAnchor } from "../ui/AutoScrollAnchor";
-import { ChatPromptInput } from "../ui/ChatPromptInput";
+import { ChatPromptInput, type Attachment } from "../ui/ChatPromptInput";
 import { EmptyState } from "../ui/EmptyState";
 import MemoryPanel, { type MemoryItem } from "../ui/MemoryPanel";
 import { ModelSelector, type ModelOption } from "../ui/ModelSelector";
@@ -59,6 +59,8 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
   const sessionId = session?.id ?? null;
 
   const [promptText, setPromptText] = useState("");
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [uploadingAttachment, setUploadingAttachment] = useState(false);
   const [selectedModelId, setSelectedModelId] = useState("");
   const [memoryDrawerOpen, setMemoryDrawerOpen] = useState(false);
   const [memoryKeyDraft, setMemoryKeyDraft] = useState("");
@@ -110,6 +112,7 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
   useEffect(() => {
     setLiveStream(null);
     setComposerError(null);
+    setAttachments([]);
   }, [sessionId]);
 
   useEffect(() => {
@@ -204,6 +207,35 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
     });
   }, [sessionId, queryClient]);
 
+  const handleAddAttachment = async (file: File) => {
+    setUploadingAttachment(true);
+    setComposerError(null);
+    try {
+      const res = await api.uploadArtifact(file, {
+        ...(sessionId ? { session_id: sessionId } : {}),
+        name: file.name,
+      });
+      const art = res.artifact;
+      setAttachments((prev) => [
+        ...prev,
+        {
+          id: art.id,
+          name: art.name,
+          url: api.artifactDownloadUrl(art.id),
+          type: file.type.startsWith("image/") ? "image" : "file",
+        },
+      ]);
+    } catch (err) {
+      setComposerError(err instanceof Error ? err.message : "上传附件失败");
+    } finally {
+      setUploadingAttachment(false);
+    }
+  };
+
+  const handleRemoveAttachment = (id: string) => {
+    setAttachments((prev) => prev.filter((a) => a.id !== id));
+  };
+
   const sendMutation = useMutation({
     mutationFn: async (prompt: string) => {
       let targetSession = session;
@@ -228,6 +260,7 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
     },
     onSuccess: ({ targetId }) => {
       setPromptText("");
+      setAttachments([]);
       setLiveStream(null);
       void queryClient.invalidateQueries({
         queryKey: ["assistant-messages", targetId],
@@ -390,10 +423,28 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
                   typeof msg.metadata?.thinking === "string"
                     ? msg.metadata.thinking
                     : "";
+                const persistedToolCalls = Array.isArray(msg.tool_calls)
+                  ? msg.tool_calls
+                  : [];
 
                 return (
                   <div key={msg.id} className="space-y-2">
                     {thinkingText && <ThinkingBlock content={thinkingText} />}
+                    {persistedToolCalls.map((tc, idx) => (
+                      <ToolCallBadge
+                        key={tc.id || `${msg.id}-tc-${idx}`}
+                        name={tc.name}
+                        status={tc.error ? "error" : "success"}
+                        args={
+                          typeof tc.arguments === "string" ||
+                          (tc.arguments && typeof tc.arguments === "object")
+                            ? (tc.arguments as Record<string, unknown> | string)
+                            : undefined
+                        }
+                        output={tc.result}
+                        error={tc.error}
+                      />
+                    ))}
                     <div className="rounded-2xl border border-zinc-100 dark:border-zinc-800/80 bg-zinc-50/50 dark:bg-zinc-950/30 px-4 py-3">
                       <StreamMarkdown content={msg.content} />
                       {msg.metadata && (
@@ -464,13 +515,33 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
             onChange={setPromptText}
             onSubmit={() => {
               const trimmed = promptText.trim();
-              if (!trimmed || sendMutation.isPending) return;
-              sendMutation.mutate(trimmed);
+              if ((!trimmed && attachments.length === 0) || sendMutation.isPending) {
+                return;
+              }
+              const attachmentSuffix =
+                attachments.length > 0
+                  ? `\n\n[Attached Artifacts]\n${attachments
+                      .map(
+                        (a) =>
+                          `- ${a.name} (artifact:${a.id}${
+                            a.url ? `, ${window.location.origin}${a.url}` : ""
+                          })`
+                      )
+                      .join("\n")}`
+                  : "";
+              sendMutation.mutate(`${trimmed}${attachmentSuffix}`.trim());
             }}
             isGenerating={sendMutation.isPending}
-            allowAttachments={false}
-            disabled={sendMutation.isPending}
-            placeholder="向 Hub 主助手提问，或下达跨节点调度指令..."
+            allowAttachments={true}
+            attachments={attachments}
+            onAddAttachment={(file) => void handleAddAttachment(file)}
+            onRemoveAttachment={handleRemoveAttachment}
+            disabled={sendMutation.isPending || uploadingAttachment}
+            placeholder={
+              uploadingAttachment
+                ? "正在上传附件产物..."
+                : "向 Hub 主助手提问，或下达跨节点调度指令..."
+            }
           />
         </div>
       </div>

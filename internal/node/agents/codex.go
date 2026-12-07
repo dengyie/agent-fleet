@@ -40,7 +40,7 @@ func (a *CodexAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit Ev
 	if strings.TrimSpace(opts.Model) != "" {
 		args = append(args, "--model", opts.Model)
 	}
-	args = append(args, opts.Prompt)
+	args = append(args, "--", opts.Prompt)
 
 	res := RunResult{
 		NativeID: opts.NativeID,
@@ -48,7 +48,7 @@ func (a *CodexAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit Ev
 		Model:    opts.Model,
 	}
 
-	var seq int64
+	seq := opts.StartSeq
 	nextSeq := func() int64 {
 		seq++
 		return seq
@@ -98,7 +98,7 @@ func (a *CodexAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit Ev
 			}
 			if emit != nil {
 				emit(newTranscriptEvent(opts.SessionID, nextSeq(), "status", map[string]any{
-					"status":     "completed",
+					"status":     string(protocol.StatusIdle),
 					"tokens_in":  res.TokensIn,
 					"tokens_out": res.TokensOut,
 				}, ts))
@@ -310,8 +310,18 @@ func parseCodexEventsWithReader(
 	path, sessionID string,
 	readFn func(string, func(int, map[string]any)) error,
 ) (nativeID, workDir, title string, events []protocol.TranscriptEvent) {
-	var seq int64
-	_ = readFn(path, func(_ int, obj map[string]any) {
+	var fallbackSeq int64
+	_ = readFn(path, func(lineNum int, obj map[string]any) {
+		var lineOffset int64
+		nextLineSeq := func() int64 {
+			if lineNum <= 0 {
+				fallbackSeq++
+				return fallbackSeq
+			}
+			lineOffset++
+			return int64(lineNum)*1000 + lineOffset
+		}
+
 		ts := parseTimestampAny(obj["timestamp"])
 		typ := extractString(obj, "type")
 		payload, _ := obj["payload"].(map[string]any)
@@ -344,18 +354,15 @@ func parseCodexEventsWithReader(
 					if title == "" {
 						title = txt
 					}
-					seq++
-					events = append(events, newHistoricalEvent(sessionID, seq, "user_message", map[string]any{"text": txt}, ts))
+					events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "user_message", map[string]any{"text": txt}, ts))
 				}
 			case "agent_message":
 				if txt != "" {
-					seq++
-					events = append(events, newHistoricalEvent(sessionID, seq, "assistant_message", map[string]any{"text": txt}, ts))
+					events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "assistant_message", map[string]any{"text": txt}, ts))
 				}
 			case "agent_reasoning":
 				if txt != "" {
-					seq++
-					events = append(events, newHistoricalEvent(sessionID, seq, "thinking", map[string]any{"text": txt}, ts))
+					events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "thinking", map[string]any{"text": txt}, ts))
 				}
 			}
 
@@ -377,23 +384,19 @@ func parseCodexEventsWithReader(
 						title = txt
 					}
 				}
-				seq++
-				events = append(events, newHistoricalEvent(sessionID, seq, kind, map[string]any{"text": txt}, ts))
+				events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), kind, map[string]any{"text": txt}, ts))
 			case "reasoning":
 				if txt := extractCodexItemText(payload); txt != "" {
-					seq++
-					events = append(events, newHistoricalEvent(sessionID, seq, "thinking", map[string]any{"text": txt}, ts))
+					events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "thinking", map[string]any{"text": txt}, ts))
 				}
 			case "function_call":
-				seq++
-				events = append(events, newHistoricalEvent(sessionID, seq, "tool_call", map[string]any{
+				events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "tool_call", map[string]any{
 					"call_id":   extractString(payload, "call_id"),
 					"tool_name": extractString(payload, "name"),
 					"arguments": payload["arguments"],
 				}, ts))
 			case "function_call_output":
-				seq++
-				events = append(events, newHistoricalEvent(sessionID, seq, "tool_result", map[string]any{
+				events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "tool_result", map[string]any{
 					"call_id": extractString(payload, "call_id"),
 					"result":  payload["output"],
 				}, ts))

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,6 +18,8 @@ import (
 	"time"
 
 	hubcrypto "github.com/dengyie/agent-fleet/internal/hub/crypto"
+	"github.com/dengyie/agent-fleet/internal/hub/mcp"
+	"github.com/dengyie/agent-fleet/internal/hub/monitor"
 	"github.com/dengyie/agent-fleet/internal/hub/store"
 	"github.com/dengyie/agent-fleet/internal/protocol"
 	_ "modernc.org/sqlite"
@@ -244,10 +247,17 @@ func TestOpenAISSEToolLoopMemoryAndUsage(t *testing.T) {
 		t.Fatalf("expected saved memory in store, got %+v (%v)", mems, err)
 	}
 
-	// Verify assistant_messages persisted user + assistant turns.
+	// Verify assistant_messages persisted user + assistant turns and tool_calls metadata.
 	msgs, err := st.ListAssistantMessages(ctx, "asst-openai-1", 10)
 	if err != nil || len(msgs) != 2 || msgs[0].Role != "user" || msgs[1].Role != "assistant" {
 		t.Fatalf("unexpected assistant_messages: %+v (%v)", msgs, err)
+	}
+	var savedCalls []ExecutedToolCall
+	if err := json.Unmarshal(msgs[1].ToolCalls, &savedCalls); err != nil || len(savedCalls) != 1 {
+		t.Fatalf("expected 1 persisted ExecutedToolCall, got %s (%v)", string(msgs[1].ToolCalls), err)
+	}
+	if savedCalls[0].Name != "save_memory" || !strings.Contains(savedCalls[0].Result, "deploy_branch") || savedCalls[0].DurationMs < 0 {
+		t.Fatalf("unexpected persisted tool call metadata: %+v", savedCalls[0])
 	}
 
 	// Verify emitted TranscriptEvent kinds.
@@ -607,5 +617,106 @@ func TestCronParserAndSchedulerOverlapGuard(t *testing.T) {
 	wantWFNext := time.Date(2026, 4, 10, 11, 0, 0, 0, time.UTC)
 	if updatedWF.NextRunAt == nil || !updatedWF.NextRunAt.Equal(wantWFNext) {
 		t.Fatalf("expected wf NextRunAt=%v, got %v", wantWFNext, updatedWF.NextRunAt)
+	}
+}
+
+type mockMCPCaller struct {
+	connectors []mcp.ConnectorSummary
+	callResp   string
+	lastConn   string
+	lastTool   string
+	lastArgs   string
+}
+
+func (m *mockMCPCaller) HealthyConnectors(_ context.Context) ([]mcp.ConnectorSummary, error) {
+	return m.connectors, nil
+}
+
+func (m *mockMCPCaller) CallConnectorTool(_ context.Context, connectorRef, toolName string, args json.RawMessage) (string, error) {
+	m.lastConn = connectorRef
+	m.lastTool = toolName
+	m.lastArgs = string(args)
+	return m.callResp, nil
+}
+
+func TestAssistantExternalMCPToolAndPromptContext(t *testing.T) {
+	_, st, kr := openAssistantTestEnv(t)
+	ctx := context.Background()
+
+	mcpMock := &mockMCPCaller{
+		connectors: []mcp.ConnectorSummary{
+			{ID: "conn-gh", Name: "github-mcp", Tools: []string{"search_issues", "get_pr"}},
+		},
+		callResp: `{"content":[{"type":"text","text":"issue #42 open"}]}`,
+	}
+
+	var sawMCPContext bool
+	var sawMCPToolDef bool
+	var turn int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodyBytes, _ := io.ReadAll(r.Body)
+		bodyStr := string(bodyBytes)
+		if strings.Contains(bodyStr, "github-mcp") && strings.Contains(bodyStr, "search_issues") {
+			sawMCPContext = true
+		}
+		if strings.Contains(bodyStr, `"mcp_call"`) {
+			sawMCPToolDef = true
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		if atomic.AddInt32(&turn, 1) == 1 {
+			fmt.Fprint(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_mcp_1","type":"function","function":{"name":"mcp_call","arguments":"{\"connector\":\"github-mcp\",\"tool\":\"search_issues\",\"arguments\":{\"q\":\"bug\"}}"}}]}}]}`+"\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			return
+		}
+		fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"Found issue #42."}}]}`+"\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	svc := NewService(ServiceConfig{
+		Store:      st,
+		KeyRing:    kr,
+		MCP:        mcpMock,
+		HTTPClient: srv.Client(),
+	})
+
+	res, err := svc.Chat(ctx, ChatRequest{
+		SessionID: "asst-mcp-1",
+		Prompt:    "Search github issues for bugs",
+		Profile: &ModelProfile{
+			Provider: ProviderOpenAI,
+			BaseURL:  srv.URL,
+			APIKey:   "sk-test",
+			Model:    "gpt-4o-mini",
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("svc.Chat with MCP: %v", err)
+	}
+	if !sawMCPContext || !sawMCPToolDef {
+		t.Fatalf("expected MCP context (%v) and mcp_call tool def (%v) in LLM request", sawMCPContext, sawMCPToolDef)
+	}
+	if mcpMock.lastConn != "github-mcp" || mcpMock.lastTool != "search_issues" || !strings.Contains(mcpMock.lastArgs, "bug") {
+		t.Fatalf("unexpected mcp_call invocation: conn=%q tool=%q args=%q", mcpMock.lastConn, mcpMock.lastTool, mcpMock.lastArgs)
+	}
+	if res.Message.Content != "Found issue #42." || res.ToolCalls != 1 {
+		t.Fatalf("unexpected ChatResult: %+v", res)
+	}
+
+	// Verify ValidateModelBaseURL blocks metadata/link-local/unspecified unconditionally while allowing localhost.
+	for _, bad := range []string{
+		"http://169.254.169.254/latest/meta-data",
+		"http://0.0.0.0:8080",
+		"http://[fd00:ec2::254]/",
+		"http://[fe80::1]/",
+		"http://metadata.google.internal/",
+		"file:///etc/passwd",
+	} {
+		if err := ValidateModelBaseURL(bad); !errors.Is(err, monitor.ErrSSRFBlocked) {
+			t.Fatalf("expected ErrSSRFBlocked for %q, got %v", bad, err)
+		}
+	}
+	if err := ValidateModelBaseURL("http://127.0.0.1:11434"); err != nil {
+		t.Fatalf("expected localhost Ollama URL allowed, got %v", err)
 	}
 }

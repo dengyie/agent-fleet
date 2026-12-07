@@ -198,6 +198,8 @@ func (s *Server) handleDownloadArtifact(w http.ResponseWriter, r *http.Request) 
 		contentType = "application/octet-stream"
 	}
 	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, no-transform")
 
 	safeName := filepath.Base(strings.TrimSpace(rec.Name))
 	if safeName == "" || safeName == "." || safeName == "/" || safeName == `\` {

@@ -639,11 +639,14 @@ func TestAGYSlotEnvListSlotsAndSQLiteProtobuf(t *testing.T) {
 		t.Fatal(err)
 	}
 	slots := ListAGYSlots()
-	if len(slots) != 10 {
-		t.Fatalf("expected 10 AGY slots, got %d", len(slots))
+	if len(slots) != 11 {
+		t.Fatalf("expected 11 AGY slots (0..10), got %d", len(slots))
 	}
-	if !slots[2].LoggedIn || slots[2].AccountHint != "alice@example.com" {
-		t.Fatalf("expected slot 3 logged in as alice@example.com, got %+v", slots[2])
+	if slots[0].Slot != 0 {
+		t.Fatalf("expected first slot to be 0, got %+v", slots[0])
+	}
+	if !slots[3].LoggedIn || slots[3].AccountHint != "alice@example.com" {
+		t.Fatalf("expected slot 3 logged in as alice@example.com, got %+v", slots[3])
 	}
 
 	// Verify AGY StartOrSend executes with stripped env and flags
@@ -673,7 +676,7 @@ func TestAGYSlotEnvListSlotsAndSQLiteProtobuf(t *testing.T) {
 	if !strings.Contains(msgPayload, "leaked= args=") {
 		t.Fatalf("unexpected leaked env vars in AGY payload: %s", msgPayload)
 	}
-	if !strings.Contains(msgPayload, "--effort high --mode code inspect") {
+	if !strings.Contains(msgPayload, "--effort high --mode code -- inspect") {
 		t.Fatalf("expected model/effort/mode flags in AGY args, got %s", msgPayload)
 	}
 	if res.NativeID != "agy-native-1" {

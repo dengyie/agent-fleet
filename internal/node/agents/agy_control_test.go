@@ -68,6 +68,83 @@ func runAGYControlHelper(mode string, args []string) {
 			"session_id": "agy-sess-ok-" + slotTag,
 			"result":     "ok on slot-" + slotTag,
 		})
+
+	case "flag_check_claude", "flag_check_codex", "flag_check_agy":
+		seenDashDash := false
+		seenIncludePartial := false
+		for _, a := range args {
+			if a == "--" {
+				seenDashDash = true
+				continue
+			}
+			if !seenDashDash {
+				if a == "--include-partial-messages" {
+					seenIncludePartial = true
+				}
+				if a == "-help" || a == "--version" || a == "-h" {
+					fmt.Fprintf(os.Stderr, "flag %q parsed before --!\n", a)
+					os.Exit(2)
+				}
+			}
+		}
+		if !seenDashDash {
+			fmt.Fprintln(os.Stderr, "missing -- separator before prompt")
+			os.Exit(2)
+		}
+		if mode == "flag_check_claude" && !seenIncludePartial {
+			fmt.Fprintln(os.Stderr, "missing --include-partial-messages")
+			os.Exit(2)
+		}
+		if mode == "flag_check_codex" {
+			fmtJSONLine(map[string]any{
+				"type": "item.completed",
+				"item": map[string]any{
+					"id":   "item-1",
+					"type": "agent_message",
+					"text": "args=" + strings.Join(args, " "),
+				},
+			})
+			fmtJSONLine(map[string]any{
+				"type": "turn.completed",
+			})
+		} else {
+			fmtJSONLine(map[string]any{
+				"type":       "assistant_message",
+				"session_id": "flag-ok-1",
+				"text":       "args=" + strings.Join(args, " "),
+			})
+			fmtJSONLine(map[string]any{
+				"type":       "result",
+				"session_id": "flag-ok-1",
+				"result":     "args=" + strings.Join(args, " "),
+			})
+		}
+
+	case "agy_slot0_check":
+		forceStorage := os.Getenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+		summary := "force_file=" + forceStorage + " args=" + strings.Join(args, " ")
+		fmtJSONLine(map[string]any{
+			"type":       "assistant_message",
+			"session_id": "slot0-native",
+			"text":       summary,
+		})
+		fmtJSONLine(map[string]any{
+			"type":       "result",
+			"session_id": "slot0-native",
+			"result":     summary,
+		})
+
+	case "agy_slot0_usage":
+		forceStorage := os.Getenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+		if forceStorage == "1" {
+			fmt.Fprintln(os.Stderr, "unexpected AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 for slot 0")
+			os.Exit(1)
+		}
+		fmt.Fprintln(os.Stdout, `{"conversation_id":"","status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini 4 Neon","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.85,"reset_time":"2026-12-12T21:54:13Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.92,"reset_time":"2026-12-07T16:57:22Z"}]}]}}}`)
+
+	case "agy_login_mock":
+		fmt.Fprintln(os.Stdout, "\x1b[36mPlease visit https://accounts.google.com/o/oauth2/v2/auth?client_id=test-client&state=abc123\x1b[0m")
+		time.Sleep(15 * time.Second)
 	}
 }
 
@@ -159,6 +236,7 @@ func TestAGYSlotGeminiDirEnvMarkersAndOAuthTokenAuth(t *testing.T) {
 	}
 
 	// Ensure ListAGYSlots attaches GeminiDir, RotationGroup, and Quota without spawning subprocesses.
+	t.Setenv("AGF_AGY_DEFAULT_HOME", t.TempDir())
 	t.Setenv("AGF_AGY_BIN", filepath.Join(t.TempDir(), "nonexistent-agy"))
 	if err := SetSlotRotationGroup(4, "prod"); err != nil {
 		t.Fatalf("SetSlotRotationGroup: %v", err)
@@ -170,22 +248,22 @@ func TestAGYSlotGeminiDirEnvMarkersAndOAuthTokenAuth(t *testing.T) {
 	}
 
 	slots := ListAGYSlots()
-	if len(slots) != 10 {
-		t.Fatalf("expected 10 slots, got %d", len(slots))
+	if len(slots) != 11 {
+		t.Fatalf("expected 11 slots (0..10), got %d", len(slots))
 	}
-	s4 := slots[3]
-	if !s4.LoggedIn || s4.AccountHint != "u@example.com" || s4.GeminiDir != geminiDir || s4.RotationGroup != "prod" {
+	s4 := slots[4]
+	if s4.Slot != 4 || !s4.LoggedIn || s4.AccountHint != "u@example.com" || s4.GeminiDir != geminiDir || s4.RotationGroup != "prod" {
 		t.Fatalf("unexpected slot 4 summary: %+v", s4)
 	}
 	if s4.Quota == nil || s4.Quota.Gemini5h == nil || s4.Quota.Gemini5h.Pct != 88 {
 		t.Fatalf("expected cached quota on slot 4, got %+v", s4.Quota)
 	}
-	s5 := slots[4]
-	if !s5.LoggedIn {
+	s5 := slots[5]
+	if s5.Slot != 5 || !s5.LoggedIn {
 		t.Fatalf("expected slot 5 logged in via opaque antigravity-oauth-token, got %+v", s5)
 	}
-	s6 := slots[5]
-	if !s6.LoggedIn || s6.AccountHint != "slot6@example.com" {
+	s6 := slots[6]
+	if s6.Slot != 6 || !s6.LoggedIn || s6.AccountHint != "slot6@example.com" {
 		t.Fatalf("expected slot 6 logged in via go-keyring-base64 antigravity-oauth-token, got %+v", s6)
 	}
 }
@@ -283,6 +361,7 @@ func TestParseAGYUsageJSONAndErrors(t *testing.T) {
 func TestProbeAGYSlotQuotaKillsHangingChildAndRefreshCache(t *testing.T) {
 	slotsRoot := filepath.Join(t.TempDir(), "agy-slots")
 	t.Setenv("AGF_AGY_SLOTS_DIR", slotsRoot)
+	t.Setenv("AGF_AGY_DEFAULT_HOME", t.TempDir())
 	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
 	t.Setenv("AGF_AGY_BIN", os.Args[0])
 	t.Setenv("AGF_TEST_MODE", "agy_usage_hang")
@@ -312,11 +391,15 @@ func TestProbeAGYSlotQuotaKillsHangingChildAndRefreshCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RefreshAGYQuota(0): %v", err)
 	}
-	if slots[0].Quota == nil || slots[0].Quota.Status != "ok" || slots[2].Quota == nil || slots[2].Quota.Status != "ok" {
-		t.Fatalf("expected slots 1 and 3 refreshed, got slot1=%+v slot3=%+v", slots[0].Quota, slots[2].Quota)
+	bySlot := make(map[int]protocol.AGYSlotSummary, len(slots))
+	for _, s := range slots {
+		bySlot[s.Slot] = s
 	}
-	if slots[1].Quota != nil {
-		t.Fatalf("expected unauthenticated slot 2 not probed on slot=0 refresh, got %+v", slots[1].Quota)
+	if bySlot[1].Quota == nil || bySlot[1].Quota.Status != "ok" || bySlot[3].Quota == nil || bySlot[3].Quota.Status != "ok" {
+		t.Fatalf("expected slots 1 and 3 refreshed, got slot1=%+v slot3=%+v", bySlot[1].Quota, bySlot[3].Quota)
+	}
+	if bySlot[2].Quota != nil {
+		t.Fatalf("expected unauthenticated slot 2 not probed on slot=0 refresh, got %+v", bySlot[2].Quota)
 	}
 
 	// Verify quota-cache.json permissions on Unix.
@@ -456,8 +539,8 @@ func TestAGYAdapterFailoverAndPinnedNoRotate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected failover to slot 3 to succeed, got err=%v", err)
 	}
-	if res.NativeID != "agy-sess-ok-3" {
-		t.Fatalf("expected agy-sess-ok-3, got %+v", res)
+	if res.NativeID != "agy-sess-ok-3" || res.AccountSlot != 3 {
+		t.Fatalf("expected agy-sess-ok-3 with AccountSlot=3, got %+v", res)
 	}
 
 	traceBytes, _ := os.ReadFile(traceFile)
@@ -465,14 +548,23 @@ func TestAGYAdapterFailoverAndPinnedNoRotate(t *testing.T) {
 	if !strings.Contains(trace, "slot=1 ") || !strings.Contains(trace, "slot=2 ") || !strings.Contains(trace, "slot=3 ") {
 		t.Fatalf("unexpected failover trace:\n%s", trace)
 	}
-	if !strings.Contains(trace, "slot=2 args=--gemini_dir ") || !strings.Contains(trace, "--resume agy-sess-1") {
-		t.Fatalf("expected --gemini_dir and --resume agy-sess-1 on retry, trace:\n%s", trace)
+	if !strings.Contains(trace, "slot=2 args=--gemini_dir ") || strings.Contains(trace, "--resume agy-sess-1") {
+		t.Fatalf("expected --gemini_dir without --resume agy-sess-1 on failover, trace:\n%s", trace)
+	}
+	if !strings.Contains(trace, "switched to slot 2") {
+		t.Fatalf("expected handoff context line in failover prompt, trace:\n%s", trace)
 	}
 
-	// Verify rotating status events emitted and slots 1 & 2 marked exhausted (pct=0).
+	// Verify rotating info events emitted (never status="rotating") and slots 1 & 2 marked exhausted (pct=0).
 	rotEvents := 0
 	for _, ev := range events {
 		if ev.Kind == "status" {
+			var p map[string]any
+			if json.Unmarshal(ev.Payload, &p) == nil && p["status"] == "rotating" {
+				t.Fatalf("unexpected kind=status with rotating payload: %s", string(ev.Payload))
+			}
+		}
+		if ev.Kind == "info" {
 			var p map[string]any
 			if json.Unmarshal(ev.Payload, &p) == nil && p["status"] == "rotating" {
 				rotEvents++
@@ -480,7 +572,7 @@ func TestAGYAdapterFailoverAndPinnedNoRotate(t *testing.T) {
 		}
 	}
 	if rotEvents != 2 {
-		t.Fatalf("expected 2 rotating status events, got %d", rotEvents)
+		t.Fatalf("expected 2 rotating info events, got %d", rotEvents)
 	}
 	cache := LoadQuotaCache()
 	if cache[1].Gemini5h.Pct != 0 || cache[2].Gemini5h.Pct != 0 {

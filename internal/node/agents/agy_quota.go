@@ -296,21 +296,27 @@ func classifyAGYQuotaError(msg string) string {
 	return ""
 }
 
-// ProbeAGYSlotQuota executes `agy --gemini_dir <dir> usage --json` in the isolated slot environment
+// ProbeAGYSlotQuota executes `agy --gemini_dir <dir> usage --json` in the slot environment
+// (using default ~/.gemini without AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 for slot 0, or isolated slot 1..10)
 // and kills the child process as soon as stdout contains complete parseable quota JSON.
 func ProbeAGYSlotQuota(ctx context.Context, slot int) *protocol.AGYSlotQuota {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	env, _, err := BuildAGYSlotEnv(slot)
-	if err != nil {
-		return &protocol.AGYSlotQuota{
-			Status:    "error",
-			Message:   err.Error(),
-			UpdatedAt: time.Now().UTC(),
+	var env []string
+	var geminiDir string
+	var err error
+	if slot == 0 {
+		env, _, err = buildAGYDefaultSlotEnv()
+		if err == nil {
+			geminiDir, err = agyDefaultGeminiDir()
+		}
+	} else {
+		env, _, err = BuildAGYSlotEnv(slot)
+		if err == nil {
+			geminiDir, err = AGYSlotGeminiDir(slot)
 		}
 	}
-	geminiDir, err := AGYSlotGeminiDir(slot)
 	if err != nil {
 		return &protocol.AGYSlotQuota{
 			Status:    "error",
@@ -451,7 +457,7 @@ func loadQuotaCacheLocked() map[int]*protocol.AGYSlotQuota {
 	}
 	for k, v := range raw {
 		slot, err := strconv.Atoi(strings.TrimSpace(k))
-		if err != nil || slot < agyMinSlot || slot > agyMaxSlot || v == nil {
+		if err != nil || slot < 0 || slot > agyMaxSlot || v == nil {
 			continue
 		}
 		out[slot] = v
@@ -469,7 +475,7 @@ func SaveQuotaCache(cache map[int]*protocol.AGYSlotQuota) error {
 func saveQuotaCacheLocked(cache map[int]*protocol.AGYSlotQuota) error {
 	serializable := make(map[string]*protocol.AGYSlotQuota, len(cache))
 	for slot, q := range cache {
-		if slot >= agyMinSlot && slot <= agyMaxSlot && q != nil {
+		if slot >= 0 && slot <= agyMaxSlot && q != nil {
 			serializable[strconv.Itoa(slot)] = q
 		}
 	}
@@ -495,7 +501,20 @@ func RefreshAGYQuota(ctx context.Context, slot int) ([]protocol.AGYSlotSummary, 
 	if slot > 0 {
 		targetSlots = []int{slot}
 	} else {
+		agyAvailable := commandAvailable(ResolveAGYBinary())
 		for _, s := range ListAGYSlots() {
+			if s.Slot == 0 {
+				defaultGeminiExists := false
+				if s.GeminiDir != "" {
+					if info, err := os.Stat(s.GeminiDir); err == nil && info.IsDir() {
+						defaultGeminiExists = true
+					}
+				}
+				if s.LoggedIn || (defaultGeminiExists && agyAvailable) {
+					targetSlots = append(targetSlots, 0)
+				}
+				continue
+			}
 			if s.LoggedIn {
 				targetSlots = append(targetSlots, s.Slot)
 			}

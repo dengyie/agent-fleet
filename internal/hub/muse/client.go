@@ -21,6 +21,7 @@ import (
 
 	"github.com/coder/websocket"
 	hubcrypto "github.com/dengyie/agent-fleet/internal/hub/crypto"
+	"github.com/dengyie/agent-fleet/internal/hub/monitor"
 	"github.com/dengyie/agent-fleet/internal/hub/realtime"
 	"github.com/dengyie/agent-fleet/internal/hub/store"
 	"github.com/google/uuid"
@@ -180,9 +181,10 @@ type Client struct {
 
 // Service manages Muse accounts, encrypted credentials, native Noise/REST operations, and auto-approval.
 type Service struct {
-	store  *store.Store
-	kr     *hubcrypto.KeyRing
-	broker *realtime.Broker
+	store        *store.Store
+	kr           *hubcrypto.KeyRing
+	broker       *realtime.Broker
+	allowPrivate bool
 
 	clientsMu sync.Mutex
 	clients   map[string]*cachedAccountClient
@@ -214,7 +216,18 @@ func NewService(st *store.Store, kr *hubcrypto.KeyRing, broker *realtime.Broker)
 	}
 }
 
-func validateBaseURL(raw string) (string, bool, error) {
+// SetAllowPrivateForTest toggles private/loopback BaseURL validation for unit tests using httptest servers.
+func (s *Service) SetAllowPrivateForTest(allow bool) {
+	if s == nil {
+		return
+	}
+	s.clientsMu.Lock()
+	s.allowPrivate = allow
+	clear(s.clients)
+	s.clientsMu.Unlock()
+}
+
+func validateBaseURL(raw string, allowPrivate bool) (string, bool, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return DefaultBaseURL, false, nil
@@ -238,7 +251,10 @@ func validateBaseURL(raw string) (string, bool, error) {
 		return DefaultBaseURL, false, nil
 	}
 	if isBlockedMetadataHost(host) {
-		return "", false, fmt.Errorf("%w: blocked metadata host %q", ErrInvalidConfig, host)
+		return "", false, fmt.Errorf("%w: %w: blocked metadata host %q", ErrInvalidConfig, monitor.ErrSSRFBlocked, host)
+	}
+	if _, err := monitor.ValidateProbeURL(trimmed, allowPrivate); err != nil {
+		return "", false, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
 	u.Scheme = scheme
 	u.Path = strings.TrimRight(u.Path, "/")
@@ -469,24 +485,27 @@ func isValidCookieValue(s string) bool {
 
 // NewClient constructs a per-account Muse Client using the supplied cookie header and AccountConfig.
 func NewClient(rawCookie string, cfg AccountConfig) (*Client, error) {
+	return newClient(rawCookie, cfg, false)
+}
+
+func newClient(rawCookie string, cfg AccountConfig, allowPrivate bool) (*Client, error) {
 	cookieHeader, err := normalizeAccountCookie(rawCookie)
 	if err != nil {
 		return nil, err
 	}
-	baseURL, isCustom, err := validateBaseURL(cfg.BaseURL)
+	baseURL, isCustom, err := validateBaseURL(cfg.BaseURL, allowPrivate)
 	if err != nil {
 		return nil, err
+	}
+	httpClient := monitor.SafeHTTPClient(defaultHTTPTimeout, allowPrivate)
+	httpClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
 	return &Client{
 		baseURL:      baseURL,
 		isCustomBase: isCustom,
 		cookieHeader: cookieHeader,
-		httpClient: &http.Client{
-			Timeout: defaultHTTPTimeout,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
+		httpClient:   httpClient,
 	}, nil
 }
 
@@ -507,7 +526,7 @@ func (s *Service) AddOrUpdateAccount(ctx context.Context, name, provider, rawCoo
 	if err != nil {
 		return AccountDTO{}, err
 	}
-	baseURL, _, err := validateBaseURL(cfg.BaseURL)
+	baseURL, _, err := validateBaseURL(cfg.BaseURL, s.allowPrivate)
 	if err != nil {
 		return AccountDTO{}, err
 	}
@@ -577,7 +596,7 @@ func (s *Service) UpdateAccountConfig(ctx context.Context, id string, cfg Accoun
 	if strings.TrimSpace(cfg.BaseURL) == "" {
 		cfg.BaseURL = existingCfg.BaseURL
 	} else {
-		validated, _, err := validateBaseURL(cfg.BaseURL)
+		validated, _, err := validateBaseURL(cfg.BaseURL, s.allowPrivate)
 		if err != nil {
 			return err
 		}
@@ -808,7 +827,7 @@ func (s *Service) getClient(ctx context.Context, accountID string) (*Client, err
 		return nil, fmt.Errorf("decode muse credentials: %w", err)
 	}
 	cfg := parseAccountConfig(rec.ConfigJSON)
-	client, err := NewClient(creds.Cookie, cfg)
+	client, err := newClient(creds.Cookie, cfg, s.allowPrivate)
 	if err != nil {
 		return nil, err
 	}

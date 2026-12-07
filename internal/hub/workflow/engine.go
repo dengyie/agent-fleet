@@ -24,6 +24,7 @@ const (
 // Dispatcher sends an executable workflow step to a target node/session and returns the tracking command ID.
 type Dispatcher interface {
 	DispatchStep(ctx context.Context, job store.JobRecord, step store.JobStepRecord, promptWithContext string) (commandID string, err error)
+	CancelStep(ctx context.Context, nodeID, commandID, jobID, stepID string) error
 }
 
 // StepSpec defines a single node in a custom DAG workflow creation request.
@@ -56,6 +57,11 @@ type WorkflowUpdatedEvent struct {
 	Steps []store.JobStepRecord `json:"steps"`
 }
 
+type jobLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // Engine coordinates DAG validation, step scheduling, command result handling, and operator transitions.
 type Engine struct {
 	db         *store.Store
@@ -63,7 +69,7 @@ type Engine struct {
 	broker     *realtime.Broker
 
 	locksMu  sync.Mutex
-	jobLocks map[string]*sync.Mutex
+	jobLocks map[string]*jobLockEntry
 }
 
 // NewEngine constructs a workflow Engine backed by db, dispatcher, and realtime broker.
@@ -72,21 +78,30 @@ func NewEngine(db *store.Store, dispatcher Dispatcher, broker *realtime.Broker) 
 		db:         db,
 		dispatcher: dispatcher,
 		broker:     broker,
-		jobLocks:   make(map[string]*sync.Mutex),
+		jobLocks:   make(map[string]*jobLockEntry),
 	}
 }
 
 func (e *Engine) lockJob(jobID string) func() {
 	e.locksMu.Lock()
-	mu, ok := e.jobLocks[jobID]
+	entry, ok := e.jobLocks[jobID]
 	if !ok {
-		mu = &sync.Mutex{}
-		e.jobLocks[jobID] = mu
+		entry = &jobLockEntry{}
+		e.jobLocks[jobID] = entry
 	}
+	entry.refs++
 	e.locksMu.Unlock()
 
-	mu.Lock()
-	return mu.Unlock
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		e.locksMu.Lock()
+		entry.refs--
+		if entry.refs <= 0 {
+			delete(e.jobLocks, jobID)
+		}
+		e.locksMu.Unlock()
+	}
 }
 
 // CreateAndStartJob validates the request, persists the job and steps, and dispatches all root steps.
@@ -166,6 +181,7 @@ func (e *Engine) OnCommandResult(ctx context.Context, commandID string, status s
 
 	now := time.Now().UTC()
 	summary, artifactIDs := extractStepOutput(output)
+	e.recordStepUsage(ctx, job, *currentStep, output)
 	succeeded := isSucceededStatus(status)
 
 	if !succeeded {
@@ -316,6 +332,15 @@ func (e *Engine) CancelJob(ctx context.Context, jobID string) (store.JobRecord, 
 	now := time.Now().UTC()
 	for _, st := range steps {
 		if st.Status == "pending" || st.Status == "running" {
+			if st.CommandID != "" && e.dispatcher != nil {
+				nodeID := strings.TrimSpace(st.NodeID)
+				if nodeID == "" {
+					nodeID = strings.TrimSpace(job.NodeID)
+				}
+				if nodeID != "" {
+					_ = e.dispatcher.CancelStep(ctx, nodeID, st.CommandID, job.ID, st.ID)
+				}
+			}
 			if err := e.db.UpdateJobStep(ctx, st.ID, "cancelled", "", nil, nil, "cancelled by operator", nil, &now); err != nil {
 				return store.JobRecord{}, err
 			}
@@ -801,15 +826,106 @@ func isTerminalStepStatus(status string) bool {
 }
 
 type stepOutputEnvelope struct {
-	Summary     string   `json:"summary"`
-	Message     string   `json:"message"`
-	Result      string   `json:"result"`
-	Error       string   `json:"error"`
-	ArtifactIDs []string `json:"artifact_ids"`
-	ArtifactID  string   `json:"artifact_id"`
-	Artifacts   []struct {
+	Summary      string   `json:"summary"`
+	Message      string   `json:"message"`
+	Result       string   `json:"result"`
+	Error        string   `json:"error"`
+	ArtifactIDs  []string `json:"artifact_ids"`
+	ArtifactID   string   `json:"artifact_id"`
+	Model        string   `json:"model"`
+	Provider     string   `json:"provider"`
+	InputTokens  int64    `json:"input_tokens"`
+	OutputTokens int64    `json:"output_tokens"`
+	TokensIn     int64    `json:"tokens_in"`
+	TokensOut    int64    `json:"tokens_out"`
+	TotalTokens  int64    `json:"total_tokens"`
+	CostUSD      float64  `json:"cost_usd"`
+	Usage        *struct {
+		Model        string  `json:"model"`
+		Provider     string  `json:"provider"`
+		InputTokens  int64   `json:"input_tokens"`
+		OutputTokens int64   `json:"output_tokens"`
+		TokensIn     int64   `json:"tokens_in"`
+		TokensOut    int64   `json:"tokens_out"`
+		TotalTokens  int64   `json:"total_tokens"`
+		CostUSD      float64 `json:"cost_usd"`
+	} `json:"usage"`
+	Artifacts []struct {
 		ID string `json:"id"`
 	} `json:"artifacts"`
+}
+
+func (e *Engine) recordStepUsage(ctx context.Context, job store.JobRecord, step store.JobStepRecord, raw json.RawMessage) {
+	if e.db == nil || len(raw) == 0 {
+		return
+	}
+	var env stepOutputEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return
+	}
+	tokensIn := env.InputTokens
+	if tokensIn == 0 {
+		tokensIn = env.TokensIn
+	}
+	tokensOut := env.OutputTokens
+	if tokensOut == 0 {
+		tokensOut = env.TokensOut
+	}
+	totalTokens := env.TotalTokens
+	costUSD := env.CostUSD
+	model := strings.TrimSpace(env.Model)
+	provider := strings.TrimSpace(env.Provider)
+	if env.Usage != nil {
+		if tokensIn == 0 {
+			tokensIn = env.Usage.InputTokens
+			if tokensIn == 0 {
+				tokensIn = env.Usage.TokensIn
+			}
+		}
+		if tokensOut == 0 {
+			tokensOut = env.Usage.OutputTokens
+			if tokensOut == 0 {
+				tokensOut = env.Usage.TokensOut
+			}
+		}
+		if totalTokens == 0 {
+			totalTokens = env.Usage.TotalTokens
+		}
+		if costUSD == 0 {
+			costUSD = env.Usage.CostUSD
+		}
+		if model == "" {
+			model = strings.TrimSpace(env.Usage.Model)
+		}
+		if provider == "" {
+			provider = strings.TrimSpace(env.Usage.Provider)
+		}
+	}
+	if tokensIn == 0 && tokensOut == 0 && totalTokens > 0 {
+		tokensOut = totalTokens
+	}
+	if tokensIn <= 0 && tokensOut <= 0 && costUSD <= 0 {
+		return
+	}
+	if provider == "" {
+		provider = strings.TrimSpace(step.Engine)
+	}
+	if provider == "" {
+		provider = "workflow"
+	}
+	nodeID := strings.TrimSpace(step.NodeID)
+	if nodeID == "" {
+		nodeID = strings.TrimSpace(job.NodeID)
+	}
+	_ = e.db.RecordUsage(ctx, store.UsageRecord{
+		SessionID: job.SessionID,
+		NodeID:    nodeID,
+		Provider:  provider,
+		Model:     model,
+		TokensIn:  tokensIn,
+		TokensOut: tokensOut,
+		CostUSD:   costUSD,
+	})
 }
 
 func extractStepOutput(raw json.RawMessage) (string, []string) {

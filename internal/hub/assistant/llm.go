@@ -9,12 +9,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	hubcrypto "github.com/dengyie/agent-fleet/internal/hub/crypto"
+	"github.com/dengyie/agent-fleet/internal/hub/monitor"
 	"github.com/dengyie/agent-fleet/internal/hub/store"
 	"github.com/dengyie/agent-fleet/internal/protocol"
 	"github.com/google/uuid"
@@ -164,10 +169,21 @@ type ServiceConfig struct {
 	KeyRing      *hubcrypto.KeyRing
 	Dispatcher   CommandDispatcher
 	Workflows    WorkflowCreator
+	MCP          MCPCaller
 	HTTPClient   *http.Client
 	MaxTurns     int
 	HistoryLimit int
 	SystemPrompt string
+}
+
+// ExecutedToolCall records the input, output, error, and latency of a single tool invocation.
+type ExecutedToolCall struct {
+	ID         string `json:"id,omitempty"`
+	Name       string `json:"name"`
+	Arguments  any    `json:"arguments"`
+	Result     string `json:"result,omitempty"`
+	Error      string `json:"error,omitempty"`
+	DurationMs int64  `json:"duration_ms"`
 }
 
 // ChatRequest represents one user turn sent to the Hub Assistant.
@@ -209,17 +225,129 @@ func NewService(cfg ServiceConfig) *Service {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{}
+		client = newDefaultLLMHTTPClient()
+	}
+	broker := NewToolBroker(cfg.Store, cfg.Dispatcher, cfg.Workflows)
+	if cfg.MCP != nil {
+		broker.SetMCP(cfg.MCP)
 	}
 	return &Service{
 		store:        cfg.Store,
 		keyRing:      cfg.KeyRing,
-		tools:        NewToolBroker(cfg.Store, cfg.Dispatcher, cfg.Workflows),
+		tools:        broker,
 		httpClient:   client,
 		maxTurns:     maxTurns,
 		historyLimit: histLimit,
 		systemPrompt: strings.TrimSpace(cfg.SystemPrompt),
 	}
+}
+
+// SetMCP updates the external MCP caller used by the assistant tool broker and prompt context.
+func (s *Service) SetMCP(caller MCPCaller) {
+	if s == nil || s.tools == nil {
+		return
+	}
+	s.tools.SetMCP(caller)
+}
+
+func newDefaultLLMHTTPClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control: func(_, address string, _ syscall.RawConn) error {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				host = address
+			}
+			addr, parseErr := netip.ParseAddr(host)
+			if parseErr != nil {
+				return fmt.Errorf("%w: invalid dialed IP %q", monitor.ErrSSRFBlocked, host)
+			}
+			return validateModelAddr(addr)
+		},
+	}
+	transport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          32,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 90 * time.Second,
+	}
+	return &http.Client{
+		Timeout:   180 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("stopped after 5 redirects")
+			}
+			return ValidateModelBaseURL(req.URL.String())
+		},
+	}
+}
+
+// ValidateModelBaseURL validates a custom LLM provider BaseURL, allowing loopback/LAN hosts
+// for local model runners while unconditionally blocking cloud metadata, link-local, and unspecified IPs.
+func ValidateModelBaseURL(rawURL string) error {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("%w: parse url: %v", monitor.ErrSSRFBlocked, err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("%w: unsupported scheme %q", monitor.ErrSSRFBlocked, u.Scheme)
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return fmt.Errorf("%w: missing host", monitor.ErrSSRFBlocked)
+	}
+	if host == "metadata.google.internal" || host == "metadata" {
+		return fmt.Errorf("%w: blocked metadata host %q", monitor.ErrSSRFBlocked, host)
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return validateModelAddr(addr)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err == nil {
+		for _, addr := range addrs {
+			if err := validateModelAddr(addr); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateModelAddr(addr netip.Addr) error {
+	addr = addr.Unmap()
+	if !addr.IsValid() {
+		return fmt.Errorf("%w: invalid IP address", monitor.ErrSSRFBlocked)
+	}
+	if addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsInterfaceLocalMulticast() ||
+		addr.IsUnspecified() {
+		return fmt.Errorf("%w: disallowed IP address %s", monitor.ErrSSRFBlocked, addr.String())
+	}
+	if addr.Is4() {
+		b := addr.As4()
+		if b[0] == 0 || (b[0] == 169 && b[1] == 254) || b == [4]byte{255, 255, 255, 255} {
+			return fmt.Errorf("%w: disallowed IPv4 range %s", monitor.ErrSSRFBlocked, addr.String())
+		}
+	}
+	// Block AWS IPv6 IMDS endpoint fd00:ec2::254 unconditionally.
+	if addr == netip.MustParseAddr("fd00:ec2::254") {
+		return fmt.Errorf("%w: disallowed metadata IPv6 address %s", monitor.ErrSSRFBlocked, addr.String())
+	}
+	return nil
 }
 
 // Tools returns the underlying ToolBroker.
@@ -319,6 +447,7 @@ func (s *Service) Chat(ctx context.Context, req ChatRequest, onEvent func(protoc
 		totalIn       int64
 		totalOut      int64
 		totalTools    int
+		executedTools []ExecutedToolCall
 		finalContent  string
 		finalThinking string
 	)
@@ -364,13 +493,25 @@ func (s *Service) Chat(ctx context.Context, req ChatRequest, onEvent func(protoc
 				"arguments": rawOrString(tc.Arguments),
 			})
 
+			execStart := time.Now()
 			output, toolErr := s.tools.Execute(ctx, tc.Name, tc.Arguments)
+			durMs := time.Since(execStart).Milliseconds()
+			execRec := ExecutedToolCall{
+				ID:         tc.ID,
+				Name:       tc.Name,
+				Arguments:  rawOrString(tc.Arguments),
+				DurationMs: durMs,
+			}
 			isErr := false
 			if toolErr != nil {
 				isErr = true
+				execRec.Error = toolErr.Error()
 				errJSON, _ := json.Marshal(map[string]string{"error": toolErr.Error()})
 				output = string(errJSON)
+			} else {
+				execRec.Result = output
 			}
+			executedTools = append(executedTools, execRec)
 
 			emit("tool_result", map[string]any{
 				"tool_call_id": tc.ID,
@@ -406,12 +547,19 @@ func (s *Service) Chat(ctx context.Context, req ChatRequest, onEvent func(protoc
 		metaMap["thinking"] = finalThinking
 	}
 	metaJSON, _ := json.Marshal(metaMap)
+	var toolCallsJSON json.RawMessage
+	if len(executedTools) > 0 {
+		if encoded, err := json.Marshal(executedTools); err == nil {
+			toolCallsJSON = encoded
+		}
+	}
 
 	assistantRec, err := s.store.AppendAssistantMessage(ctx, store.AssistantMessageRecord{
 		SessionID:    sessionID,
 		Role:         "assistant",
 		Content:      finalContent,
 		MetadataJSON: metaJSON,
+		ToolCalls:    toolCallsJSON,
 	})
 	if err != nil {
 		return ChatResult{}, fmt.Errorf("persist assistant message: %w", err)
@@ -535,6 +683,19 @@ func (s *Service) buildSystemPrompt(ctx context.Context, sessionID string) (stri
 				scopeLabel += ":" + m.ScopeID
 			}
 			sb.WriteString(fmt.Sprintf("\n- [%s] %s: %s", scopeLabel, m.Key, m.Content))
+		}
+	}
+
+	if s.tools != nil && s.tools.mcp != nil {
+		if connectors, err := s.tools.mcp.HealthyConnectors(ctx); err == nil && len(connectors) > 0 {
+			sb.WriteString("\n\nHealthy External MCP Connectors (invoke via mcp_call):")
+			for _, c := range connectors {
+				if len(c.Tools) > 0 {
+					sb.WriteString(fmt.Sprintf("\n- %s (id=%s): tools=[%s]", c.Name, c.ID, strings.Join(c.Tools, ", ")))
+				} else {
+					sb.WriteString(fmt.Sprintf("\n- %s (id=%s)", c.Name, c.ID))
+				}
+			}
 		}
 	}
 	return sb.String(), nil
@@ -1066,6 +1227,9 @@ func (s *Service) streamAnthropic(
 func (s *Service) doSSEPost(ctx context.Context, endpoint string, headers map[string]string, payload any) (io.ReadCloser, error) {
 	if strings.TrimSpace(endpoint) == "" {
 		return nil, errors.New("model base_url must not be empty")
+	}
+	if err := ValidateModelBaseURL(endpoint); err != nil {
+		return nil, err
 	}
 	rawBody, err := json.Marshal(payload)
 	if err != nil {

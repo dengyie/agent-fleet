@@ -260,6 +260,9 @@ func (s *Server) handleDeleteService(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to delete service")
 		return
 	}
+	if s.monitor != nil {
+		s.monitor.OnServiceDeleted(id)
+	}
 
 	s.broker.Publish("service.updated", map[string]any{
 		"id":      id,
@@ -483,7 +486,11 @@ func (s *Server) handlePutNotificationSettings(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	var req monitor.NotificationSettings
+	var req struct {
+		monitor.NotificationSettings
+		ClearTelegramBotToken bool `json:"clear_telegram_bot_token"`
+		ClearWebhookSecret    bool `json:"clear_webhook_secret"`
+	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
 		return
@@ -495,27 +502,32 @@ func (s *Server) handlePutNotificationSettings(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	if isEmptyOrMaskedSecret(req.TelegramBotToken) {
-		req.TelegramBotToken = existing.TelegramBotToken
+	cfg := req.NotificationSettings
+	if req.ClearTelegramBotToken {
+		cfg.TelegramBotToken = ""
+	} else if isEmptyOrMaskedSecret(cfg.TelegramBotToken) {
+		cfg.TelegramBotToken = existing.TelegramBotToken
 	}
-	if isEmptyOrMaskedSecret(req.WebhookURL) {
-		req.WebhookURL = existing.WebhookURL
+	if req.ClearWebhookSecret {
+		cfg.WebhookURL = ""
+	} else if isEmptyOrMaskedSecret(cfg.WebhookURL) {
+		cfg.WebhookURL = existing.WebhookURL
 	}
 
-	if err := monitor.SaveNotificationSettings(r.Context(), s.store, s.keyRing, req); err != nil {
+	if err := monitor.SaveNotificationSettings(r.Context(), s.store, s.keyRing, cfg); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to save notification settings")
 		return
 	}
 
 	s.recordAudit(r.Context(), r, &p.User, "settings.notifications.update", "settings", monitor.SettingsKeyNotifications, map[string]any{
-		"has_telegram":           strings.TrimSpace(req.TelegramBotToken) != "" && strings.TrimSpace(req.TelegramChatID) != "",
-		"has_webhook":            strings.TrimSpace(req.WebhookURL) != "",
-		"notify_on_incident":     req.NotifyOnIncident,
-		"notify_on_resolve":      req.NotifyOnResolve,
-		"notify_on_node_offline": req.NotifyOnNodeOffline,
+		"has_telegram":           strings.TrimSpace(cfg.TelegramBotToken) != "" && strings.TrimSpace(cfg.TelegramChatID) != "",
+		"has_webhook":            strings.TrimSpace(cfg.WebhookURL) != "",
+		"notify_on_incident":     cfg.NotifyOnIncident,
+		"notify_on_resolve":      cfg.NotifyOnResolve,
+		"notify_on_node_offline": cfg.NotifyOnNodeOffline,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
-		"notifications": monitor.MaskedNotificationSettings(req),
+		"notifications": monitor.MaskedNotificationSettings(cfg),
 	})
 }
 

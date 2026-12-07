@@ -1,11 +1,20 @@
 import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { StatusType } from "../components/ui/StatusIndicator";
-import type { TranscriptEvent } from "./types";
+import type {
+  AGYLoginEvent,
+  CommandUpdateEvent,
+  SessionEventsResponse,
+  TranscriptEvent,
+} from "./types";
 
 export type AssistantEventListener = (event: TranscriptEvent) => void;
+export type AGYLoginEventListener = (event: AGYLoginEvent) => void;
+export type CommandUpdateListener = (event: CommandUpdateEvent) => void;
 
 const assistantEventListeners = new Set<AssistantEventListener>();
+const agyLoginListeners = new Set<AGYLoginEventListener>();
+const commandUpdateListeners = new Set<CommandUpdateListener>();
 
 export function subscribeAssistantEvents(listener: AssistantEventListener): () => void {
   assistantEventListeners.add(listener);
@@ -14,20 +23,51 @@ export function subscribeAssistantEvents(listener: AssistantEventListener): () =
   };
 }
 
+export function subscribeAGYLoginEvents(listener: AGYLoginEventListener): () => void {
+  agyLoginListeners.add(listener);
+  return () => {
+    agyLoginListeners.delete(listener);
+  };
+}
+
+export function subscribeCommandUpdates(listener: CommandUpdateListener): () => void {
+  commandUpdateListeners.add(listener);
+  return () => {
+    commandUpdateListeners.delete(listener);
+  };
+}
+
 function extractSessionId(raw: string): string | undefined {
   if (!raw) return undefined;
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (typeof parsed.session_id === "string") return parsed.session_id;
-    if (typeof parsed.id === "string") return parsed.id;
+    if (typeof parsed.session_id === "string" && parsed.session_id) return parsed.session_id;
+    if (typeof parsed.id === "string" && parsed.id) return parsed.id;
     const evt = parsed.event as Record<string, unknown> | undefined;
-    if (evt && typeof evt.session_id === "string") return evt.session_id;
+    if (evt && typeof evt.session_id === "string" && evt.session_id) return evt.session_id;
     const sess = parsed.session as Record<string, unknown> | undefined;
-    if (sess && typeof sess.id === "string") return sess.id;
+    if (sess && typeof sess.id === "string" && sess.id) return sess.id;
   } catch {
     return undefined;
   }
   return undefined;
+}
+
+function mergeTranscriptEvent(
+  existing: TranscriptEvent[],
+  incoming: TranscriptEvent
+): TranscriptEvent[] {
+  const byKey = new Map<string, TranscriptEvent>();
+  for (const item of existing) {
+    const k = item.event_id || `seq:${item.seq}`;
+    byKey.set(k, item);
+  }
+  const incomingKey = incoming.event_id || `seq:${incoming.seq}`;
+  byKey.set(incomingKey, incoming);
+  return Array.from(byKey.values()).sort((a, b) => {
+    if (a.seq !== b.seq) return a.seq - b.seq;
+    return a.emitted_at.localeCompare(b.emitted_at);
+  });
 }
 
 export function useFleetSSE(enabled: boolean): StatusType {
@@ -42,6 +82,15 @@ export function useFleetSSE(enabled: boolean): StatusType {
 
     setStatus("connecting");
     const source = new EventSource("/api/v1/stream", { withCredentials: true });
+    let sessionsInvalidateTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleSessionsInvalidate = () => {
+      if (sessionsInvalidateTimer !== null) return;
+      sessionsInvalidateTimer = setTimeout(() => {
+        sessionsInvalidateTimer = null;
+        void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      }, 250);
+    };
 
     const onOpen = () => setStatus("online");
 
@@ -76,14 +125,13 @@ export function useFleetSSE(enabled: boolean): StatusType {
       } else {
         void queryClient.invalidateQueries({ queryKey: ["session-queue"] });
       }
-      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      scheduleSessionsInvalidate();
     };
 
     const onTurnUpdated = (ev: MessageEvent<string>) => {
       const sessionId = extractSessionId(ev.data);
       if (sessionId) {
         void queryClient.invalidateQueries({ queryKey: ["session-turns", sessionId] });
-        void queryClient.invalidateQueries({ queryKey: ["session-events", sessionId] });
       } else {
         void queryClient.invalidateQueries({ queryKey: ["session-turns"] });
       }
@@ -99,48 +147,133 @@ export function useFleetSSE(enabled: boolean): StatusType {
     };
 
     const onSessionEvent = (ev: MessageEvent<string>) => {
-      const sessionId = extractSessionId(ev.data);
+      let parsed: Record<string, unknown> | null = null;
+      try {
+        parsed = JSON.parse(ev.data) as Record<string, unknown>;
+      } catch {
+        parsed = null;
+      }
+
+      const inner = (
+        parsed && parsed.event && typeof parsed.event === "object"
+          ? parsed.event
+          : parsed
+      ) as Partial<TranscriptEvent> | null;
+
+      const sessionId =
+        (inner && typeof inner.session_id === "string" && inner.session_id) ||
+        (parsed && typeof parsed.session_id === "string" && parsed.session_id) ||
+        extractSessionId(ev.data);
+
+      const kind = inner && typeof inner.kind === "string" ? inner.kind : undefined;
+
+      if (sessionId && inner && kind) {
+        const transcriptEv: TranscriptEvent = {
+          event_id: inner.event_id ?? `${sessionId}-${inner.seq ?? Date.now()}`,
+          session_id: sessionId,
+          seq: typeof inner.seq === "number" ? inner.seq : 0,
+          kind,
+          payload: inner.payload ?? {},
+          emitted_at: inner.emitted_at ?? new Date().toISOString(),
+        };
+
+        queryClient.setQueryData<SessionEventsResponse>(
+          ["session-events", sessionId],
+          (old) => {
+            if (!old) return old;
+            return {
+              ...old,
+              events: mergeTranscriptEvent(old.events ?? [], transcriptEv),
+            };
+          }
+        );
+
+        if (kind === "status") {
+          scheduleSessionsInvalidate();
+        }
+        return;
+      }
+
       if (sessionId) {
         void queryClient.invalidateQueries({ queryKey: ["session-events", sessionId] });
       } else {
         void queryClient.invalidateQueries({ queryKey: ["session-events"] });
       }
-      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      scheduleSessionsInvalidate();
     };
 
     const onCommandUpdated = (ev: MessageEvent<string>) => {
-      const sessionId = extractSessionId(ev.data);
-      if (sessionId) {
-        void queryClient.invalidateQueries({ queryKey: ["session-events", sessionId] });
-        void queryClient.invalidateQueries({ queryKey: ["session-turns", sessionId] });
-      }
-      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
-    };
-
-    const onAssistantEvent = (ev: MessageEvent<string>) => {
-      let parsed: Partial<TranscriptEvent> | null = null;
+      let parsed: Partial<CommandUpdateEvent> | null = null;
       try {
-        parsed = JSON.parse(ev.data) as Partial<TranscriptEvent>;
+        parsed = JSON.parse(ev.data) as Partial<CommandUpdateEvent>;
       } catch {
         parsed = null;
       }
 
-      if (parsed && typeof parsed.session_id === "string" && typeof parsed.kind === "string") {
+      if (parsed && typeof parsed.command_id === "string" && typeof parsed.status === "string") {
+        const cmdEv: CommandUpdateEvent = {
+          command_id: parsed.command_id,
+          session_id: typeof parsed.session_id === "string" ? parsed.session_id : undefined,
+          node_id: typeof parsed.node_id === "string" ? parsed.node_id : undefined,
+          status: parsed.status,
+          reason: typeof parsed.reason === "string" ? parsed.reason : undefined,
+          error_code: typeof parsed.error_code === "string" ? parsed.error_code : undefined,
+          message: typeof parsed.message === "string" ? parsed.message : undefined,
+          output: parsed.output,
+        };
+        for (const listener of commandUpdateListeners) {
+          listener(cmdEv);
+        }
+      }
+
+      const sessionId =
+        (parsed && typeof parsed.session_id === "string" && parsed.session_id) ||
+        extractSessionId(ev.data);
+      const st = parsed?.status;
+      if (
+        sessionId &&
+        (st === "succeeded" || st === "failed" || st === "cancelled" || st === "rejected")
+      ) {
+        void queryClient.invalidateQueries({ queryKey: ["session-turns", sessionId] });
+        scheduleSessionsInvalidate();
+      }
+    };
+
+    const onAssistantEvent = (ev: MessageEvent<string>) => {
+      let payload: Record<string, unknown> | null = null;
+      try {
+        payload = JSON.parse(ev.data) as Record<string, unknown>;
+      } catch {
+        payload = null;
+      }
+
+      const inner = (
+        payload && payload.event && typeof payload.event === "object"
+          ? payload.event
+          : payload
+      ) as Partial<TranscriptEvent> | null;
+
+      const sessionId =
+        (inner && typeof inner.session_id === "string" && inner.session_id) ||
+        (payload && typeof payload.session_id === "string" && payload.session_id) ||
+        extractSessionId(ev.data);
+
+      const kind = inner && typeof inner.kind === "string" ? inner.kind : undefined;
+
+      if (inner && sessionId && kind) {
         const transcriptEv: TranscriptEvent = {
-          event_id: parsed.event_id ?? `${parsed.session_id}-${parsed.seq ?? Date.now()}`,
-          session_id: parsed.session_id,
-          seq: typeof parsed.seq === "number" ? parsed.seq : 0,
-          kind: parsed.kind,
-          payload: parsed.payload ?? {},
-          emitted_at: parsed.emitted_at ?? new Date().toISOString(),
+          event_id: inner.event_id ?? `${sessionId}-${inner.seq ?? Date.now()}`,
+          session_id: sessionId,
+          seq: typeof inner.seq === "number" ? inner.seq : 0,
+          kind,
+          payload: inner.payload ?? {},
+          emitted_at: inner.emitted_at ?? new Date().toISOString(),
         };
         for (const listener of assistantEventListeners) {
           listener(transcriptEv);
         }
       }
 
-      const sessionId = parsed?.session_id ?? extractSessionId(ev.data);
-      const kind = parsed?.kind;
       if (!kind || kind === "assistant_message" || kind === "error") {
         if (sessionId) {
           void queryClient.invalidateQueries({ queryKey: ["assistant-messages", sessionId] });
@@ -148,6 +281,35 @@ export function useFleetSSE(enabled: boolean): StatusType {
           void queryClient.invalidateQueries({ queryKey: ["assistant-messages"] });
         }
         void queryClient.invalidateQueries({ queryKey: ["assistant-sessions"] });
+      }
+    };
+
+    const onAGYLoginEvent = (ev: MessageEvent<string>) => {
+      let parsed: Partial<AGYLoginEvent> | null = null;
+      try {
+        parsed = JSON.parse(ev.data) as Partial<AGYLoginEvent>;
+      } catch {
+        parsed = null;
+      }
+      if (!parsed || typeof parsed.event !== "string" || typeof parsed.session_token !== "string") {
+        return;
+      }
+      const loginEv: AGYLoginEvent = {
+        node_id: typeof parsed.node_id === "string" ? parsed.node_id : undefined,
+        slot: typeof parsed.slot === "number" ? parsed.slot : 0,
+        session_token: parsed.session_token,
+        event: parsed.event,
+        url: typeof parsed.url === "string" ? parsed.url : undefined,
+        email: typeof parsed.email === "string" ? parsed.email : undefined,
+        expires_in: typeof parsed.expires_in === "number" ? parsed.expires_in : undefined,
+        message: typeof parsed.message === "string" ? parsed.message : undefined,
+        agy_slots: Array.isArray(parsed.agy_slots) ? parsed.agy_slots : undefined,
+      };
+      for (const listener of agyLoginListeners) {
+        listener(loginEv);
+      }
+      if (loginEv.event === "completed") {
+        void queryClient.invalidateQueries({ queryKey: ["nodes"] });
       }
     };
 
@@ -211,12 +373,16 @@ export function useFleetSSE(enabled: boolean): StatusType {
     source.addEventListener("session.event", onSessionEvent as EventListener);
     source.addEventListener("command.updated", onCommandUpdated as EventListener);
     source.addEventListener("assistant.event", onAssistantEvent as EventListener);
+    source.addEventListener("agy.login.event", onAGYLoginEvent as EventListener);
     source.addEventListener("workflow.updated", onWorkflowUpdated as EventListener);
     source.addEventListener("muse.updated", onMuseUpdated as EventListener);
     source.addEventListener("service.updated", onServiceUpdated as EventListener);
     source.addEventListener("incident.updated", onIncidentUpdated as EventListener);
 
     return () => {
+      if (sessionsInvalidateTimer !== null) {
+        clearTimeout(sessionsInvalidateTimer);
+      }
       source.removeEventListener("open", onOpen);
       source.removeEventListener("error", onError);
       source.removeEventListener("node.updated", onNodeUpdated as EventListener);
@@ -228,6 +394,7 @@ export function useFleetSSE(enabled: boolean): StatusType {
       source.removeEventListener("session.event", onSessionEvent as EventListener);
       source.removeEventListener("command.updated", onCommandUpdated as EventListener);
       source.removeEventListener("assistant.event", onAssistantEvent as EventListener);
+      source.removeEventListener("agy.login.event", onAGYLoginEvent as EventListener);
       source.removeEventListener("workflow.updated", onWorkflowUpdated as EventListener);
       source.removeEventListener("muse.updated", onMuseUpdated as EventListener);
       source.removeEventListener("service.updated", onServiceUpdated as EventListener);

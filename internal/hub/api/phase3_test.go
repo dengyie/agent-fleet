@@ -20,6 +20,7 @@ import (
 
 func TestPhase3MuseCRUDAndMockOperations(t *testing.T) {
 	env := newTestEnv(t)
+	env.app.Muse().SetAllowPrivateForTest(true)
 	setupAuthenticatedAdmin(t, env)
 
 	var (
@@ -563,6 +564,7 @@ func TestPhase3MonitorServicesIncidentsAndSettings(t *testing.T) {
 
 func TestPhase3MCPAndUsageSummary(t *testing.T) {
 	env := newTestEnv(t)
+	env.app.MCP().SetAllowPrivateForTest(true)
 	setupAuthenticatedAdmin(t, env)
 	nodeID, _, wsConn, _ := enrollAndConnectWSNode(t, env, "mcp-usage-node")
 

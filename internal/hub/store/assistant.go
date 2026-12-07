@@ -20,6 +20,7 @@ type AssistantMessageRecord struct {
 	Role         string          `json:"role"`
 	Content      string          `json:"content"`
 	MetadataJSON json.RawMessage `json:"metadata,omitempty"`
+	ToolCalls    json.RawMessage `json:"tool_calls,omitempty"`
 	CreatedAt    time.Time       `json:"created_at"`
 }
 
@@ -109,9 +110,9 @@ func (s *Store) AppendAssistantMessage(ctx context.Context, msg AssistantMessage
 
 	ts := formatTime(msg.CreatedAt)
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO assistant_messages (id, session_id, role, content, metadata_json, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?)`,
-		msg.ID, msg.SessionID, msg.Role, msg.Content, normalizeJSON(msg.MetadataJSON), ts,
+		`INSERT INTO assistant_messages (id, session_id, role, content, metadata_json, tool_calls_json, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		msg.ID, msg.SessionID, msg.Role, msg.Content, normalizeJSON(msg.MetadataJSON), normalizeJSONArray(msg.ToolCalls), ts,
 	); err != nil {
 		return AssistantMessageRecord{}, fmt.Errorf("insert assistant message: %w", err)
 	}
@@ -137,9 +138,9 @@ func (s *Store) ListAssistantMessages(ctx context.Context, sessionID string, lim
 	)
 	if limit > 0 {
 		rows, err = s.reader.QueryContext(ctx,
-			`SELECT id, session_id, role, content, metadata_json, created_at
+			`SELECT id, session_id, role, content, metadata_json, tool_calls_json, created_at
 			 FROM (
-			     SELECT rowid, id, session_id, role, content, metadata_json, created_at
+			     SELECT rowid, id, session_id, role, content, metadata_json, tool_calls_json, created_at
 			     FROM assistant_messages
 			     WHERE session_id = ?
 			     ORDER BY created_at DESC, rowid DESC
@@ -150,7 +151,7 @@ func (s *Store) ListAssistantMessages(ctx context.Context, sessionID string, lim
 		)
 	} else {
 		rows, err = s.reader.QueryContext(ctx,
-			`SELECT id, session_id, role, content, metadata_json, created_at
+			`SELECT id, session_id, role, content, metadata_json, tool_calls_json, created_at
 			 FROM assistant_messages
 			 WHERE session_id = ?
 			 ORDER BY created_at ASC, rowid ASC`,
@@ -165,15 +166,19 @@ func (s *Store) ListAssistantMessages(ctx context.Context, sessionID string, lim
 	var out []AssistantMessageRecord
 	for rows.Next() {
 		var (
-			rec       AssistantMessageRecord
-			metaJSON  string
-			createdAt string
+			rec           AssistantMessageRecord
+			metaJSON      string
+			toolCallsJSON string
+			createdAt     string
 		)
-		if err := rows.Scan(&rec.ID, &rec.SessionID, &rec.Role, &rec.Content, &metaJSON, &createdAt); err != nil {
+		if err := rows.Scan(&rec.ID, &rec.SessionID, &rec.Role, &rec.Content, &metaJSON, &toolCallsJSON, &createdAt); err != nil {
 			return nil, fmt.Errorf("scan assistant message: %w", err)
 		}
 		if metaJSON != "" {
 			rec.MetadataJSON = json.RawMessage(metaJSON)
+		}
+		if toolCallsJSON != "" && toolCallsJSON != "[]" {
+			rec.ToolCalls = json.RawMessage(toolCallsJSON)
 		}
 		rec.CreatedAt, err = parseTime(createdAt)
 		if err != nil {
@@ -185,6 +190,13 @@ func (s *Store) ListAssistantMessages(ctx context.Context, sessionID string, lim
 		return nil, fmt.Errorf("iterate assistant messages: %w", err)
 	}
 	return out, nil
+}
+
+func normalizeJSONArray(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return "[]"
+	}
+	return string(raw)
 }
 
 // ListAssistantSessions lists sessions with source='assistant' ordered most-recently-updated first.

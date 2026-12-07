@@ -23,13 +23,21 @@ type dispatchedCall struct {
 	Prompt    string
 }
 
+type cancelCall struct {
+	NodeID    string
+	CommandID string
+	JobID     string
+	StepID    string
+}
+
 type fakeDispatcher struct {
 	db     *store.Store
 	nodeID string
 
-	mu    sync.Mutex
-	calls []dispatchedCall
-	seq   atomic.Int64
+	mu          sync.Mutex
+	calls       []dispatchedCall
+	cancelCalls []cancelCall
+	seq         atomic.Int64
 
 	onDispatch func(step store.JobStepRecord)
 }
@@ -74,6 +82,26 @@ func (d *fakeDispatcher) DispatchStep(ctx context.Context, job store.JobRecord, 
 	d.mu.Unlock()
 
 	return cmdID, nil
+}
+
+func (d *fakeDispatcher) CancelStep(_ context.Context, nodeID, commandID, jobID, stepID string) error {
+	d.mu.Lock()
+	d.cancelCalls = append(d.cancelCalls, cancelCall{
+		NodeID:    nodeID,
+		CommandID: commandID,
+		JobID:     jobID,
+		StepID:    stepID,
+	})
+	d.mu.Unlock()
+	return nil
+}
+
+func (d *fakeDispatcher) CancelCalls() []cancelCall {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([]cancelCall, len(d.cancelCalls))
+	copy(out, d.cancelCalls)
+	return out
 }
 
 func (d *fakeDispatcher) Calls() []dispatchedCall {
@@ -611,6 +639,43 @@ func TestPresetDevReviewTestAccept_AndOperatorTransitions(t *testing.T) {
 	if afterLate.Status != "cancelled" {
 		t.Fatalf("expected job to stay cancelled after late result, got %s", afterLate.Status)
 	}
+
+	// Verify CancelJob invoked CancelStep on the running step's command.
+	cancels := disp.CancelCalls()
+	if len(cancels) != 1 || cancels[0].CommandID != cTask.CommandID || cancels[0].JobID != job3.ID {
+		t.Fatalf("expected CancelStep call for %s, got %+v", cTask.CommandID, cancels)
+	}
+
+	// Verify jobLocks map did not leak entries after operations completed.
+	eng.locksMu.Lock()
+	lockCount := len(eng.jobLocks)
+	eng.locksMu.Unlock()
+	if lockCount != 0 {
+		t.Fatalf("expected jobLocks to evict idle entries, got %d", lockCount)
+	}
+
+	// Verify OnCommandResult records usage_ledger when step output contains token/cost metrics.
+	jobUsage, _, err := eng.CreateAndStartJob(ctx, CreateJobRequest{
+		Title:  "Usage Test",
+		NodeID: nodeID,
+		Engine: "codex",
+		Prompt: "count tokens",
+	})
+	if err != nil {
+		t.Fatalf("CreateAndStartJob usage: %v", err)
+	}
+	cUsage, _ := disp.LatestCommandFor("run")
+	if _, err := eng.OnCommandResult(ctx, cUsage.CommandID, "succeeded", json.RawMessage(`{"summary":"done","model":"gpt-5","input_tokens":150,"output_tokens":45,"cost_usd":0.004}`), ""); err != nil {
+		t.Fatalf("OnCommandResult usage: %v", err)
+	}
+	usageSummary, err := db.GetUsageSummary(ctx, 1)
+	if err != nil {
+		t.Fatalf("GetUsageSummary: %v", err)
+	}
+	if usageSummary.TotalTokensIn < 150 || usageSummary.TotalTokensOut < 45 || usageSummary.TotalCostUSD < 0.004 {
+		t.Fatalf("expected recorded workflow usage in ledger, got %+v", usageSummary)
+	}
+	_ = jobUsage
 
 	// Invalid job ID checks.
 	if _, err := eng.AcceptJob(ctx, "missing-job"); !errors.Is(err, store.ErrNotFound) {

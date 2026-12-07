@@ -34,6 +34,7 @@ const (
 	defaultDiscoveryMaxAge = 14 * 24 * time.Hour
 	discoveryHeadBytes     = 64 * 1024
 	discoveryTailBytes     = 128 * 1024
+	maxTurnCountEntries    = 1024
 )
 
 // EventEmitter receives redacted transcript events produced during a turn.
@@ -57,18 +58,20 @@ type RunOptions struct {
 	Model         string
 	Effort        string
 	Mode          string
+	StartSeq      int64
 	CommandID     string
 }
 
 // RunResult holds the summary and accounting metrics returned by an adapter turn.
 type RunResult struct {
-	NativeID  string
-	WorkDir   string
-	Summary   string
-	Model     string
-	TokensIn  int64
-	TokensOut int64
-	CostUSD   float64
+	NativeID    string
+	WorkDir     string
+	Summary     string
+	Model       string
+	AccountSlot int
+	TokensIn    int64
+	TokensOut   int64
+	CostUSD     float64
 }
 
 // Adapter abstracts a single local coding agent CLI or native runtime.
@@ -80,6 +83,16 @@ type Adapter interface {
 	ReadHistory(ctx context.Context, req protocol.ReadHistoryRequest, projectDir string) (protocol.ReadHistoryResponse, error)
 }
 
+type sessionLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+type turnCountEntry struct {
+	count    int
+	lastUsed time.Time
+}
+
 // Manager coordinates concurrency, project allowlists, worktrees, diffs, and adapter dispatch.
 type Manager struct {
 	cfg      *config.NodeConfig
@@ -87,9 +100,9 @@ type Manager struct {
 	sem      chan struct{}
 
 	mu           sync.Mutex
-	sessionLocks map[string]*sync.Mutex
+	sessionLocks map[string]*sessionLockEntry
 	cancels      map[string]context.CancelFunc
-	turnCounts   map[string]int
+	turnCounts   map[string]turnCountEntry
 	approvals    map[string]chan protocol.ApprovalDecisionArgs
 }
 
@@ -110,9 +123,9 @@ func NewManager(cfg *config.NodeConfig) *Manager {
 		cfg:          &cfgCopy,
 		adapters:     make(map[protocol.Engine]Adapter, 5),
 		sem:          make(chan struct{}, maxParallel),
-		sessionLocks: make(map[string]*sync.Mutex),
+		sessionLocks: make(map[string]*sessionLockEntry),
 		cancels:      make(map[string]context.CancelFunc),
-		turnCounts:   make(map[string]int),
+		turnCounts:   make(map[string]turnCountEntry),
 		approvals:    make(map[string]chan protocol.ApprovalDecisionArgs),
 	}
 
@@ -212,9 +225,12 @@ func (m *Manager) RunTurn(ctx context.Context, opts RunOptions, emit EventEmitte
 		return RunResult{}, err
 	}
 
-	sessLock := m.sessionLock(resolvedOpts.SessionID)
-	sessLock.Lock()
-	defer sessLock.Unlock()
+	lockEntry := m.acquireSessionLock(resolvedOpts.SessionID)
+	lockEntry.mu.Lock()
+	defer func() {
+		lockEntry.mu.Unlock()
+		m.releaseSessionLock(resolvedOpts.SessionID, lockEntry)
+	}()
 
 	select {
 	case m.sem <- struct{}{}:
@@ -226,8 +242,12 @@ func (m *Manager) RunTurn(ctx context.Context, opts RunOptions, emit EventEmitte
 	runCtx, cancel := context.WithCancel(ctx)
 	m.mu.Lock()
 	m.cancels[resolvedOpts.SessionID] = cancel
-	m.turnCounts[resolvedOpts.SessionID]++
-	turnIdx := m.turnCounts[resolvedOpts.SessionID]
+	tc := m.turnCounts[resolvedOpts.SessionID]
+	tc.count++
+	tc.lastUsed = time.Now()
+	m.turnCounts[resolvedOpts.SessionID] = tc
+	turnIdx := tc.count
+	m.evictIdleTurnCountsLocked(maxTurnCountEntries)
 	m.mu.Unlock()
 
 	defer func() {
@@ -238,16 +258,16 @@ func (m *Manager) RunTurn(ctx context.Context, opts RunOptions, emit EventEmitte
 	}()
 
 	var seqMu sync.Mutex
-	var seqCounter int64
+	seqCounter := resolvedOpts.StartSeq
 	safeEmit := func(ev protocol.TranscriptEvent) {
 		if emit == nil {
 			return
 		}
 		seqMu.Lock()
-		if ev.Seq <= 0 {
+		if ev.Seq <= 0 || ev.Seq <= seqCounter {
 			seqCounter++
 			ev.Seq = seqCounter
-		} else if ev.Seq > seqCounter {
+		} else {
 			seqCounter = ev.Seq
 		}
 		seqMu.Unlock()
@@ -291,44 +311,97 @@ func (m *Manager) RunTurn(ctx context.Context, opts RunOptions, emit EventEmitte
 		}
 
 		onTurn(protocol.TurnDiffPayload{
-			TurnID:    uuid.NewString(),
-			SessionID: resolvedOpts.SessionID,
-			CommandID: resolvedOpts.CommandID,
-			TurnIndex: turnIdx,
-			Status:    status,
-			Summary:   protocol.RedactText(summary),
-			Files:     files,
-			DiffPatch: protocol.RedactText(patch),
-			TokensIn:  res.TokensIn,
-			TokensOut: res.TokensOut,
-			CostUSD:   res.CostUSD,
-			Model:     res.Model,
-			CreatedAt: time.Now().UTC(),
+			TurnID:      uuid.NewString(),
+			SessionID:   resolvedOpts.SessionID,
+			CommandID:   resolvedOpts.CommandID,
+			TurnIndex:   turnIdx,
+			Status:      status,
+			Summary:     protocol.RedactText(summary),
+			Files:       files,
+			DiffPatch:   protocol.RedactText(patch),
+			TokensIn:    res.TokensIn,
+			TokensOut:   res.TokensOut,
+			CostUSD:     res.CostUSD,
+			Model:       res.Model,
+			AccountSlot: res.AccountSlot,
+			CreatedAt:   time.Now().UTC(),
 		})
 	}
 
 	return res, runErr
 }
 
-func (m *Manager) sessionLock(sessionID string) *sync.Mutex {
+func (m *Manager) acquireSessionLock(sessionID string) *sessionLockEntry {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	lk, ok := m.sessionLocks[sessionID]
+	entry, ok := m.sessionLocks[sessionID]
 	if !ok {
-		lk = &sync.Mutex{}
-		m.sessionLocks[sessionID] = lk
+		entry = &sessionLockEntry{}
+		m.sessionLocks[sessionID] = entry
 	}
-	return lk
+	entry.refs++
+	return entry
+}
+
+func (m *Manager) releaseSessionLock(sessionID string, entry *sessionLockEntry) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry.refs--
+	if entry.refs <= 0 && m.sessionLocks[sessionID] == entry {
+		delete(m.sessionLocks, sessionID)
+	}
+	if tc, ok := m.turnCounts[sessionID]; ok {
+		tc.lastUsed = time.Now()
+		m.turnCounts[sessionID] = tc
+	}
+	m.evictIdleTurnCountsLocked(maxTurnCountEntries)
+}
+
+func (m *Manager) evictIdleTurnCountsLocked(limit int) {
+	if limit <= 0 || len(m.turnCounts) <= limit {
+		return
+	}
+	type idleTurn struct {
+		id       string
+		lastUsed time.Time
+	}
+	var idle []idleTurn
+	for id, tc := range m.turnCounts {
+		if _, active := m.sessionLocks[id]; active {
+			continue
+		}
+		idle = append(idle, idleTurn{id: id, lastUsed: tc.lastUsed})
+	}
+	if len(idle) == 0 {
+		return
+	}
+	sort.Slice(idle, func(i, j int) bool {
+		if idle[i].lastUsed.Equal(idle[j].lastUsed) {
+			return idle[i].id < idle[j].id
+		}
+		return idle[i].lastUsed.Before(idle[j].lastUsed)
+	})
+	excess := len(m.turnCounts) - limit
+	if excess > len(idle) {
+		excess = len(idle)
+	}
+	for i := 0; i < excess; i++ {
+		delete(m.turnCounts, idle[i].id)
+	}
 }
 
 func (m *Manager) resolveRunWorkDir(ctx context.Context, opts RunOptions) (RunOptions, error) {
+	isAGYNativeResume := opts.Engine == protocol.EngineAGY && strings.TrimSpace(opts.NativeID) != ""
+	projTrimmed := strings.TrimSpace(opts.Project)
+	isDefaultOrNativeProj := projTrimmed == "" || projTrimmed == "agy-native"
+
 	if strings.TrimSpace(opts.WorkDir) != "" {
 		absWork, err := filepath.Abs(filepath.Clean(opts.WorkDir))
 		if err != nil {
 			return opts, fmt.Errorf("resolve workdir %q: %w", opts.WorkDir, err)
 		}
 
-		if strings.TrimSpace(opts.Project) != "" {
+		if projTrimmed != "" && !(isAGYNativeResume && projTrimmed == "agy-native") {
 			projDir, err := m.cfg.ResolveProject(opts.Project)
 			if err != nil {
 				return opts, err
@@ -354,7 +427,38 @@ func (m *Manager) resolveRunWorkDir(ctx context.Context, opts RunOptions) (RunOp
 			}
 		}
 
+		if isAGYNativeResume && isDefaultOrNativeProj {
+			if info, statErr := os.Stat(absWork); statErr == nil && info.IsDir() {
+				opts.ProjectDir = absWork
+				opts.WorkDir = absWork
+				return opts, nil
+			}
+		}
+
 		return opts, fmt.Errorf("%w: workdir %q does not match any allowlisted project", config.ErrProjectNotAllowed, opts.WorkDir)
+	}
+
+	if isAGYNativeResume && isDefaultOrNativeProj {
+		if len(m.cfg.Projects) > 0 {
+			for _, p := range m.cfg.Projects {
+				if projDir, rerr := m.cfg.ResolveProject(p.Name); rerr == nil {
+					opts.Project = p.Name
+					opts.ProjectDir = projDir
+					opts.WorkDir = projDir
+					return opts, nil
+				}
+			}
+		}
+		if home := agyDefaultUserHome(); home != "" {
+			opts.ProjectDir = home
+			opts.WorkDir = home
+			return opts, nil
+		}
+		if wd, werr := os.Getwd(); werr == nil && wd != "" {
+			opts.ProjectDir = wd
+			opts.WorkDir = wd
+			return opts, nil
+		}
 	}
 
 	projDir, err := m.cfg.ResolveProject(opts.Project)
@@ -793,12 +897,14 @@ func collectRecentFiles(
 func decodeJSONLFromReader(reader *bufio.Reader, lineNum *int, fn func(lineNum int, obj map[string]any)) error {
 	for {
 		line, readErr := reader.ReadBytes('\n')
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) > 0 {
+		if len(line) > 0 {
 			*lineNum++
-			var obj map[string]any
-			if err := json.Unmarshal(trimmed, &obj); err == nil && obj != nil {
-				fn(*lineNum, obj)
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 {
+				var obj map[string]any
+				if err := json.Unmarshal(trimmed, &obj); err == nil && obj != nil {
+					fn(*lineNum, obj)
+				}
 			}
 		}
 		if readErr != nil {
@@ -820,6 +926,39 @@ func readJSONLLines(path string, fn func(lineNum int, obj map[string]any)) error
 	reader := bufio.NewReaderSize(f, 64*1024)
 	lineNum := 0
 	return decodeJSONLFromReader(reader, &lineNum, fn)
+}
+
+func countNewlinesInRange(f *os.File, startOffset, endOffset int64) (int, error) {
+	if endOffset <= startOffset {
+		return 0, nil
+	}
+	if _, err := f.Seek(startOffset, io.SeekStart); err != nil {
+		return 0, err
+	}
+	buf := make([]byte, 32*1024)
+	remaining := endOffset - startOffset
+	count := 0
+	for remaining > 0 {
+		toRead := int64(len(buf))
+		if remaining < toRead {
+			toRead = remaining
+		}
+		n, err := f.Read(buf[:toRead])
+		if n > 0 {
+			count += bytes.Count(buf[:n], []byte{'\n'})
+			remaining -= int64(n)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return count, err
+		}
+		if n == 0 {
+			break
+		}
+	}
+	return count, nil
 }
 
 func readJSONLHeadTail(path string, headBytes, tailBytes int64, onLine func(idx int, obj map[string]any)) error {
@@ -850,6 +989,7 @@ func readJSONLHeadTail(path string, headBytes, tailBytes int64, onLine func(idx 
 	defer f.Close()
 
 	lineNum := 0
+	var headEnd int64
 	if headBytes > 0 {
 		headBuf := make([]byte, headBytes)
 		n, readErr := io.ReadFull(f, headBuf)
@@ -858,7 +998,8 @@ func readJSONLHeadTail(path string, headBytes, tailBytes int64, onLine func(idx 
 		}
 		headBuf = headBuf[:n]
 		if lastNL := bytes.LastIndexByte(headBuf, '\n'); lastNL >= 0 {
-			headSlice := headBuf[:lastNL+1]
+			headEnd = int64(lastNL + 1)
+			headSlice := headBuf[:headEnd]
 			if err := decodeJSONLFromReader(bufio.NewReaderSize(bytes.NewReader(headSlice), 64*1024), &lineNum, onLine); err != nil {
 				return err
 			}
@@ -866,12 +1007,30 @@ func readJSONLHeadTail(path string, headBytes, tailBytes int64, onLine func(idx 
 	}
 
 	if tailBytes > 0 {
-		if _, err := f.Seek(size-tailBytes, io.SeekStart); err != nil {
+		tailStart := size - tailBytes
+		if tailStart <= headEnd {
+			if _, err := f.Seek(headEnd, io.SeekStart); err != nil {
+				return err
+			}
+			return decodeJSONLFromReader(bufio.NewReaderSize(f, 64*1024), &lineNum, onLine)
+		}
+
+		skippedNewlines, cerr := countNewlinesInRange(f, headEnd, tailStart)
+		if cerr != nil {
+			return cerr
+		}
+		lineNum += skippedNewlines
+
+		if _, err := f.Seek(tailStart, io.SeekStart); err != nil {
 			return err
 		}
 		tailReader := bufio.NewReaderSize(f, 64*1024)
 		// Skip through the first newline so a partial leading line is not decoded.
-		if _, err := tailReader.ReadBytes('\n'); err != nil {
+		skippedLine, err := tailReader.ReadBytes('\n')
+		if len(skippedLine) > 0 && skippedLine[len(skippedLine)-1] == '\n' {
+			lineNum++
+		}
+		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return nil
 			}
@@ -883,6 +1042,26 @@ func readJSONLHeadTail(path string, headBytes, tailBytes int64, onLine func(idx 
 	}
 
 	return nil
+}
+
+// normalizeStatusEventPayload normalizes status strings in adapter status events:
+// "completed" maps to protocol.StatusIdle ("idle"), and non-canonical statuses
+// like "rotating" or "queued" are demoted to kind "info".
+func normalizeStatusEventPayload(obj map[string]any) (string, map[string]any) {
+	rawStatus := strings.ToLower(strings.TrimSpace(extractString(obj, "status")))
+	if rawStatus == "" {
+		return "status", obj
+	}
+	norm, ok := protocol.NormalizeSessionStatus(protocol.SessionStatus(rawStatus))
+	if !ok {
+		return "info", obj
+	}
+	cloned := make(map[string]any, len(obj))
+	for k, v := range obj {
+		cloned[k] = v
+	}
+	cloned["status"] = string(norm)
+	return "status", cloned
 }
 
 func extractString(m map[string]any, keys ...string) string {

@@ -23,6 +23,7 @@ const (
 type Principal struct {
 	User      store.User
 	SessionID string
+	APIKey    *store.APIKeyRecord
 }
 
 // WithPrincipal stores the authenticated Principal in ctx.
@@ -30,6 +31,15 @@ func WithPrincipal(ctx context.Context, user store.User, sessionID string) conte
 	return context.WithValue(ctx, principalKey, Principal{
 		User:      user,
 		SessionID: sessionID,
+	})
+}
+
+func withAPIKeyPrincipal(ctx context.Context, user store.User, key store.APIKeyRecord) context.Context {
+	keyCopy := key
+	return context.WithValue(ctx, principalKey, Principal{
+		User:      user,
+		SessionID: "apikey:" + key.ID,
+		APIKey:    &keyCopy,
 	})
 }
 
@@ -114,9 +124,29 @@ func ResolveSession(ctx context.Context, st *store.Store, r *http.Request) (*sto
 }
 
 // RequireAuth returns middleware that rejects unauthenticated requests with 401 JSON.
+// It supports Bearer API keys ("af_...") with scope enforcement as well as af_session cookies.
 func RequireAuth(st *store.Store) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if token, hasBearer := bearerToken(r); hasBearer && strings.HasPrefix(token, "af_") {
+				rec, user, err := st.AuthenticateAPIKey(r.Context(), token)
+				if err != nil {
+					if errors.Is(err, store.ErrNotFound) {
+						writeAuthError(w, http.StatusUnauthorized, "unauthorized", "invalid or revoked api key")
+						return
+					}
+					writeAuthError(w, http.StatusInternalServerError, "internal_error", "failed to authenticate api key")
+					return
+				}
+				if !apiKeyAllowsPath(rec.Scopes, r.URL.Path) {
+					writeAuthError(w, http.StatusForbidden, "insufficient_scope", "api key scope does not permit this endpoint")
+					return
+				}
+				ctx := withAPIKeyPrincipal(r.Context(), user, rec)
+				next.ServeHTTP(w, r.WithContext(ctx))
+				return
+			}
+
 			user, sess, err := ResolveSession(r.Context(), st, r)
 			if err != nil {
 				writeAuthError(w, http.StatusInternalServerError, "internal_error", "failed to validate session")
@@ -130,6 +160,31 @@ func RequireAuth(st *store.Store) func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
+}
+
+func bearerToken(r *http.Request) (string, bool) {
+	hdr := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(hdr) < 7 || !strings.EqualFold(hdr[:7], "Bearer ") {
+		return "", false
+	}
+	tok := strings.TrimSpace(hdr[7:])
+	if tok == "" {
+		return "", false
+	}
+	return tok, true
+}
+
+func apiKeyAllowsPath(scopes []string, reqPath string) bool {
+	for _, sc := range scopes {
+		norm := strings.ToLower(strings.TrimSpace(sc))
+		if norm == "*" || norm == "all" {
+			return true
+		}
+		if norm == "mcp" && reqPath == "/api/v1/mcp" {
+			return true
+		}
+	}
+	return false
 }
 
 // RequireAdmin returns middleware that enforces role == "admin" on an authenticated request.

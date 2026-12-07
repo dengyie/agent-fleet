@@ -8,6 +8,7 @@ import {
   getAvailableRotationGroups,
   getSlotQuotaSummary,
   getSlotStatus,
+  isHealthyAGYSlot,
   quotaTextColorClass,
 } from "../agy/agyUtils";
 import { Tag } from "../ui/Tag";
@@ -35,6 +36,9 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const [accountSlot, setAccountSlot] = useState<number | undefined>(undefined);
   const [agyMode, setAgyMode] = useState<"slot" | "group">("slot");
   const [rotationGroup, setRotationGroup] = useState("");
+  const [modelName, setModelName] = useState("");
+  const [effortLevel, setEffortLevel] = useState("");
+  const [runMode, setRunMode] = useState("");
   const [sessionTitle, setSessionTitle] = useState("");
   const [initialPrompt, setInitialPrompt] = useState("");
   const [useWorktree, setUseWorktree] = useState(false);
@@ -87,7 +91,9 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     if (agyMode === "slot") {
       if (accountSlot !== undefined) return;
       const slots = selectedModalNode?.telemetry?.agy_slots ?? [];
-      const firstLoggedIn = slots.find((s) => s.logged_in);
+      const firstLoggedIn =
+        slots.find((s) => s.slot >= 1 && isHealthyAGYSlot(s)) ??
+        slots.find((s) => s.slot >= 1 && s.logged_in);
       if (firstLoggedIn) {
         setAccountSlot(firstLoggedIn.slot);
       }
@@ -127,6 +133,9 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
         title: sessionTitle.trim() || undefined,
         prompt: initialPrompt.trim() || undefined,
         use_worktree: useWorktree,
+        model: modelName.trim() || undefined,
+        effort: effortLevel || undefined,
+        mode: runMode || undefined,
         account_slot:
           selectedEngine === "agy"
             ? agyMode === "group"
@@ -143,6 +152,9 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setCreateError(null);
       setSessionTitle("");
       setInitialPrompt("");
+      setModelName("");
+      setEffortLevel("");
+      setRunMode("");
       setUseWorktree(false);
       onClose();
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
@@ -533,6 +545,62 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
               )}
             </div>
           )}
+
+          {/* Model / Effort / Mode Runtime Options */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <div>
+              <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+                Model（可选）
+              </label>
+              <input
+                type="text"
+                list="session-model-suggestions"
+                value={modelName}
+                onChange={(e) => setModelName(e.target.value)}
+                placeholder="默认引擎模型"
+                className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
+              />
+              <datalist id="session-model-suggestions">
+                <option value="claude-sonnet-4-5" />
+                <option value="claude-opus-4-5" />
+                <option value="gemini-2.5-pro" />
+                <option value="gemini-2.5-flash" />
+                <option value="gpt-5" />
+                <option value="o3" />
+              </datalist>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+                Effort（推理深度）
+              </label>
+              <select
+                value={effortLevel}
+                onChange={(e) => setEffortLevel(e.target.value)}
+                className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-1.5 text-xs text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
+              >
+                <option value="">默认</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+                Mode（运行模式）
+              </label>
+              <select
+                value={runMode}
+                onChange={(e) => setRunMode(e.target.value)}
+                className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-1.5 text-xs text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
+              >
+                <option value="">默认</option>
+                <option value="code">code</option>
+                <option value="plan">plan</option>
+                <option value="ask">ask</option>
+                <option value="auto">auto</option>
+              </select>
+            </div>
+          </div>
 
           {/* Directory Mode: default original project dir + optional git worktree */}
           <label className="flex items-start gap-2.5 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/50 px-3.5 py-2.5 cursor-pointer">

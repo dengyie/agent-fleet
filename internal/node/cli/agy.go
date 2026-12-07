@@ -351,6 +351,13 @@ func launchNativeAGY(
 	return runInteractiveCommand(parentCtx, bin, launchArgs, env, stdin, stdout, stderr)
 }
 
+func formatAGYSlotLabel(slot int) string {
+	if slot == 0 {
+		return "0 (default)"
+	}
+	return strconv.Itoa(slot)
+}
+
 func printAGYSlots(out io.Writer, slots []protocol.AGYSlotSummary, asJSON bool) error {
 	if asJSON {
 		enc := json.NewEncoder(out)
@@ -369,7 +376,7 @@ func printAGYSlots(out io.Writer, slots []protocol.AGYSlotSummary, asJSON bool) 
 		if group == "" {
 			group = "-"
 		}
-		fmt.Fprintf(tw, "%d\t%v\t%s\t%s\t%s\n", s.Slot, s.LoggedIn, account, group, s.HomeDir)
+		fmt.Fprintf(tw, "%s\t%v\t%s\t%s\t%s\n", formatAGYSlotLabel(s.Slot), s.LoggedIn, account, group, s.HomeDir)
 	}
 	return tw.Flush()
 }
@@ -405,7 +412,7 @@ func printAGYQuotas(out io.Writer, slots []protocol.AGYSlotSummary, asJSON bool)
 				status = s.Quota.Status
 			}
 		}
-		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\n", s.Slot, account, group, geminiStr, claudeStr, status)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", formatAGYSlotLabel(s.Slot), account, group, geminiStr, claudeStr, status)
 	}
 	return tw.Flush()
 }

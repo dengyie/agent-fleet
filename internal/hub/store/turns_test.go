@@ -101,12 +101,13 @@ func TestPhase1MigrationColumnsAndSessionDiscovery(t *testing.T) {
 		t.Fatalf("unexpected discovered session: %+v", disc1)
 	}
 
-	// Second discovery with same (node_id, engine, native_id) updates mutable fields and preserves id/source/created_at.
+	// Second discovery with same (node_id, engine, native_id) preserves running status,
+	// preserves existing non-empty metadata, and merges richer capabilities.
 	t2 := t1.Add(2 * time.Minute)
 	disc2, created2, err := s.UpsertDiscoveredSession(ctx, node.ID, DiscoveredSessionInput{
 		NativeID:    "codex-thread-42",
 		Engine:      protocol.EngineCodex,
-		Project:     "fleet",
+		Project:     "other-project",
 		Title:       "Updated title",
 		Status:      protocol.StatusIdle,
 		AccountSlot: 2,
@@ -122,8 +123,11 @@ func TestPhase1MigrationColumnsAndSessionDiscovery(t *testing.T) {
 	if disc2.ID != disc1.ID || disc2.Source != disc1.Source || !disc2.CreatedAt.Equal(disc1.CreatedAt) {
 		t.Fatalf("expected id/source/created_at preserved: first=%+v second=%+v", disc1, disc2)
 	}
-	if disc2.Title != "Updated title" || disc2.Status != protocol.StatusIdle || disc2.AccountSlot != 2 || disc2.WorkDir != "/workspace/fleet-wt" || !disc2.Capabilities.Queue {
-		t.Fatalf("expected updated fields on discovered session: %+v", disc2)
+	if disc2.Title != "Initial discovery" || disc2.Status != protocol.StatusRunning || disc2.AccountSlot != 1 || disc2.WorkDir != "/workspace/fleet" || disc2.Project != "fleet" {
+		t.Fatalf("expected existing status and non-empty metadata preserved on discovered session: %+v", disc2)
+	}
+	if !disc2.Capabilities.Stop || !disc2.Capabilities.Queue {
+		t.Fatalf("expected merged capabilities (stop + queue), got %+v", disc2.Capabilities)
 	}
 }
 
@@ -271,10 +275,10 @@ func TestTurnResultsAndReviewComments(t *testing.T) {
 		t.Fatalf("ListReviewComments open expected 2, got %d (%v)", len(openComments), err)
 	}
 
-	if err := s.UpdateReviewCommentStatus(ctx, c2.ID, "resolved"); err != nil {
+	if err := s.UpdateReviewCommentStatus(ctx, sess.ID, c2.ID, "resolved"); err != nil {
 		t.Fatalf("UpdateReviewCommentStatus: %v", err)
 	}
-	if err := s.UpdateReviewCommentStatus(ctx, "missing-comment", "resolved"); !errors.Is(err, ErrNotFound) {
+	if err := s.UpdateReviewCommentStatus(ctx, sess.ID, "missing-comment", "resolved"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for missing comment, got %v", err)
 	}
 

@@ -269,11 +269,11 @@ func (s *Store) ListReviewComments(ctx context.Context, sessionID, status string
 	return out, nil
 }
 
-// UpdateReviewCommentStatus updates the status of a review comment by ID.
-func (s *Store) UpdateReviewCommentStatus(ctx context.Context, id, status string) error {
+// UpdateReviewCommentStatus updates the status of a review comment scoped to sessionID.
+func (s *Store) UpdateReviewCommentStatus(ctx context.Context, sessionID, id, status string) error {
 	res, err := s.writer.ExecContext(ctx,
-		`UPDATE review_comments SET status = ?, updated_at = ? WHERE id = ?`,
-		status, formatTime(time.Now().UTC()), id,
+		`UPDATE review_comments SET status = ?, updated_at = ? WHERE id = ? AND session_id = ?`,
+		status, formatTime(time.Now().UTC()), id, sessionID,
 	)
 	if err != nil {
 		return fmt.Errorf("update review comment status: %w", err)

@@ -10,12 +10,12 @@ import (
 	"io"
 	"maps"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
 
 	hubcrypto "github.com/dengyie/agent-fleet/internal/hub/crypto"
+	"github.com/dengyie/agent-fleet/internal/hub/monitor"
 	"github.com/dengyie/agent-fleet/internal/hub/store"
 	"github.com/dengyie/agent-fleet/internal/protocol"
 	"github.com/google/uuid"
@@ -100,7 +100,15 @@ type ConnectorConfig struct {
 	Enabled        bool              `json:"enabled"`
 	LastStatus     string            `json:"last_status,omitempty"`
 	LastToolsCount int               `json:"last_tools_count"`
+	LastTools      []ToolDefinition  `json:"last_tools,omitempty"`
 	LastCheckedAt  *time.Time        `json:"last_checked_at,omitempty"`
+}
+
+// ConnectorSummary describes a healthy external MCP connector and its discovered tool names.
+type ConnectorSummary struct {
+	ID    string   `json:"id"`
+	Name  string   `json:"name"`
+	Tools []string `json:"tools,omitempty"`
 }
 
 type encryptedConnectorsEnvelope struct {
@@ -110,27 +118,31 @@ type encryptedConnectorsEnvelope struct {
 
 // Service implements the read-only Hub MCP JSON-RPC 2.0 server and encrypted external connector registry.
 type Service struct {
-	store      *store.Store
-	keyRing    *hubcrypto.KeyRing
-	httpClient *http.Client
-	mu         sync.Mutex
+	store        *store.Store
+	keyRing      *hubcrypto.KeyRing
+	httpClient   *http.Client
+	allowPrivate bool
+	mu           sync.Mutex
 }
 
 // NewService constructs a new MCP Service backed by store and KeyRing.
 func NewService(st *store.Store, kr *hubcrypto.KeyRing) *Service {
 	return &Service{
-		store:   st,
-		keyRing: kr,
-		httpClient: &http.Client{
-			Timeout: probeTimeout,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) >= 5 {
-					return errors.New("too many redirects")
-				}
-				return validateHTTPURL(req.URL.String())
-			},
-		},
+		store:      st,
+		keyRing:    kr,
+		httpClient: monitor.SafeHTTPClient(15*time.Second, false),
 	}
+}
+
+// SetAllowPrivateForTest toggles private/loopback URL validation for unit tests using httptest servers.
+func (s *Service) SetAllowPrivateForTest(allow bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.allowPrivate = allow
+	s.httpClient = monitor.SafeHTTPClient(15*time.Second, allow)
+	s.mu.Unlock()
 }
 
 // HandleJSONRPC processes a single MCP HTTP JSON-RPC 2.0 payload and returns the HTTP status code and response body.
@@ -413,7 +425,7 @@ func (s *Service) UpsertConnector(ctx context.Context, cfg ConnectorConfig) (Con
 	if cfg.Name == "" {
 		return ConnectorConfig{}, errors.New("connector name must not be empty")
 	}
-	if err := validateHTTPURL(cfg.URL); err != nil {
+	if _, err := monitor.ValidateProbeURL(cfg.URL, s.allowPrivate); err != nil {
 		return ConnectorConfig{}, err
 	}
 	if cfg.ID == "" {
@@ -442,6 +454,9 @@ func (s *Service) UpsertConnector(ctx context.Context, cfg ConnectorConfig) (Con
 		if cfg.URL == existing.URL && cfg.LastStatus == "" && cfg.LastCheckedAt == nil {
 			cfg.LastStatus = existing.LastStatus
 			cfg.LastToolsCount = existing.LastToolsCount
+			if len(existing.LastTools) > 0 {
+				cfg.LastTools = append([]ToolDefinition(nil), existing.LastTools...)
+			}
 			if existing.LastCheckedAt != nil {
 				ts := *existing.LastCheckedAt
 				cfg.LastCheckedAt = &ts
@@ -530,7 +545,7 @@ func (s *Service) ProbeConnector(ctx context.Context, id string) (ConnectorConfi
 		return ConnectorConfig{}, fmt.Errorf("%w: mcp connector %q", store.ErrNotFound, id)
 	}
 
-	toolsCount, probeErr := s.executeProbe(ctx, target)
+	tools, probeErr := s.executeProbe(ctx, target)
 	now := time.Now().UTC()
 
 	s.mu.Lock()
@@ -555,9 +570,11 @@ func (s *Service) ProbeConnector(ctx context.Context, id string) (ConnectorConfi
 	if probeErr != nil {
 		latest[idx].LastStatus = "error: " + probeErr.Error()
 		latest[idx].LastToolsCount = 0
+		latest[idx].LastTools = nil
 	} else {
 		latest[idx].LastStatus = "ok"
-		latest[idx].LastToolsCount = toolsCount
+		latest[idx].LastToolsCount = len(tools)
+		latest[idx].LastTools = tools
 	}
 
 	if err := s.saveConnectorsLocked(ctx, latest); err != nil {
@@ -566,9 +583,9 @@ func (s *Service) ProbeConnector(ctx context.Context, id string) (ConnectorConfi
 	return cloneConnector(latest[idx]), probeErr
 }
 
-func (s *Service) executeProbe(ctx context.Context, cfg ConnectorConfig) (int, error) {
-	if err := validateHTTPURL(cfg.URL); err != nil {
-		return 0, err
+func (s *Service) executeProbe(ctx context.Context, cfg ConnectorConfig) ([]ToolDefinition, error) {
+	if _, err := monitor.ValidateProbeURL(cfg.URL, s.allowPrivate); err != nil {
+		return nil, err
 	}
 
 	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
@@ -589,7 +606,7 @@ func (s *Service) executeProbe(ctx context.Context, cfg ConnectorConfig) (int, e
 	}
 	_, sessionID, err := s.postProbeJSONRPC(probeCtx, cfg, "", initPayload)
 	if err != nil {
-		return 0, fmt.Errorf("initialize: %w", err)
+		return nil, fmt.Errorf("initialize: %w", err)
 	}
 
 	listPayload := map[string]any{
@@ -600,18 +617,127 @@ func (s *Service) executeProbe(ctx context.Context, cfg ConnectorConfig) (int, e
 	}
 	listResult, _, err := s.postProbeJSONRPC(probeCtx, cfg, sessionID, listPayload)
 	if err != nil {
-		return 0, fmt.Errorf("tools/list: %w", err)
+		return nil, fmt.Errorf("tools/list: %w", err)
 	}
 
 	var parsed struct {
-		Tools []json.RawMessage `json:"tools"`
+		Tools []ToolDefinition `json:"tools"`
 	}
 	if len(listResult) > 0 {
 		if err := json.Unmarshal(listResult, &parsed); err != nil {
-			return 0, fmt.Errorf("decode tools/list result: %w", err)
+			return nil, fmt.Errorf("decode tools/list result: %w", err)
 		}
 	}
-	return len(parsed.Tools), nil
+	return parsed.Tools, nil
+}
+
+// HealthyConnectors returns enabled connectors whose last probe status is "ok".
+func (s *Service) HealthyConnectors(ctx context.Context) ([]ConnectorSummary, error) {
+	connectors, err := s.ListConnectors(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	var out []ConnectorSummary
+	for _, c := range connectors {
+		if !c.Enabled || c.LastStatus != "ok" {
+			continue
+		}
+		toolNames := make([]string, 0, len(c.LastTools))
+		for _, t := range c.LastTools {
+			if strings.TrimSpace(t.Name) != "" {
+				toolNames = append(toolNames, t.Name)
+			}
+		}
+		out = append(out, ConnectorSummary{
+			ID:    c.ID,
+			Name:  c.Name,
+			Tools: toolNames,
+		})
+	}
+	return out, nil
+}
+
+// CallConnectorTool initializes an MCP session with the target enabled connector and executes tools/call.
+func (s *Service) CallConnectorTool(ctx context.Context, connectorRef, toolName string, args json.RawMessage) (string, error) {
+	if s == nil || s.store == nil {
+		return "", errors.New("mcp service store is not configured")
+	}
+	connectorRef = strings.TrimSpace(connectorRef)
+	toolName = strings.TrimSpace(toolName)
+	if connectorRef == "" {
+		return "", errors.New("connector id or name is required")
+	}
+	if toolName == "" {
+		return "", errors.New("tool name is required")
+	}
+
+	connectors, err := s.ListConnectors(ctx, false)
+	if err != nil {
+		return "", err
+	}
+	var target *ConnectorConfig
+	for i := range connectors {
+		if connectors[i].ID == connectorRef || strings.EqualFold(connectors[i].Name, connectorRef) {
+			c := connectors[i]
+			target = &c
+			break
+		}
+	}
+	if target == nil {
+		return "", fmt.Errorf("%w: mcp connector %q", store.ErrNotFound, connectorRef)
+	}
+	if !target.Enabled {
+		return "", fmt.Errorf("mcp connector %q is disabled", target.Name)
+	}
+	if _, err := monitor.ValidateProbeURL(target.URL, s.allowPrivate); err != nil {
+		return "", err
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	initPayload := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params": map[string]any{
+			"protocolVersion": MCPProtocolVersion,
+			"capabilities":    map[string]any{},
+			"clientInfo": map[string]any{
+				"name":    "agent-fleet-hub",
+				"version": ServerVersion,
+			},
+		},
+	}
+	_, sessionID, err := s.postProbeJSONRPC(callCtx, *target, "", initPayload)
+	if err != nil {
+		return "", fmt.Errorf("initialize connector %q: %w", target.Name, err)
+	}
+
+	var parsedArgs any = map[string]any{}
+	if trimmed := bytes.TrimSpace(args); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		if err := json.Unmarshal(trimmed, &parsedArgs); err != nil {
+			return "", fmt.Errorf("invalid tool arguments json: %w", err)
+		}
+	}
+
+	callPayload := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      toolName,
+			"arguments": parsedArgs,
+		},
+	}
+	result, _, err := s.postProbeJSONRPC(callCtx, *target, sessionID, callPayload)
+	if err != nil {
+		return "", fmt.Errorf("tools/call %q on %q: %w", toolName, target.Name, err)
+	}
+	if len(bytes.TrimSpace(result)) == 0 {
+		return "{}", nil
+	}
+	return string(result), nil
 }
 
 func (s *Service) postProbeJSONRPC(ctx context.Context, cfg ConnectorConfig, sessionID string, payload any) (json.RawMessage, string, error) {
@@ -802,25 +928,6 @@ func readOnlyToolDefinitions() []ToolDefinition {
 	}
 }
 
-func validateHTTPURL(raw string) error {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return errors.New("connector url must not be empty")
-	}
-	parsed, err := url.Parse(trimmed)
-	if err != nil {
-		return fmt.Errorf("invalid connector url: %w", err)
-	}
-	scheme := strings.ToLower(parsed.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return fmt.Errorf("connector url scheme must be http or https, got %q", parsed.Scheme)
-	}
-	if strings.TrimSpace(parsed.Host) == "" {
-		return errors.New("connector url must include host")
-	}
-	return nil
-}
-
 func normalizeHeaders(headers map[string]string) map[string]string {
 	if headers == nil {
 		return nil
@@ -879,6 +986,9 @@ func cloneConnector(c ConnectorConfig) ConnectorConfig {
 	out := c
 	if c.Headers != nil {
 		out.Headers = maps.Clone(c.Headers)
+	}
+	if len(c.LastTools) > 0 {
+		out.LastTools = append([]ToolDefinition(nil), c.LastTools...)
 	}
 	if c.LastCheckedAt != nil {
 		ts := *c.LastCheckedAt

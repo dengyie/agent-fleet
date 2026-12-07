@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -98,12 +99,28 @@ func NewApp(cfg *config.Config, buildInfo api.BuildInfo, logger *slog.Logger) (*
 	broker := realtime.NewBroker()
 	nodeHub := realtime.NewNodeHub()
 	artifactStore := artifacts.NewStore(cfgCopy.ArtifactsDir, st, artifacts.DefaultMaxBytes)
+	bridge := &serverBridge{}
+	workflowEngine := workflow.NewEngine(st, bridge, broker)
+	mcpService := mcp.NewService(st, kr)
+	assistantService := assistant.NewService(assistant.ServiceConfig{
+		Store:      st,
+		KeyRing:    kr,
+		Dispatcher: bridge,
+		Workflows:  bridge,
+		MCP:        mcpService,
+	})
 	museService := muse.NewService(st, kr, broker)
 	notifier := monitor.NewNotifier(monitor.NotifierConfig{
 		Store:   st,
 		KeyRing: kr,
 	})
-	mcpService := mcp.NewService(st, kr)
+	monitorManager := monitor.NewManager(monitor.ManagerConfig{
+		Store:     st,
+		KeyRing:   kr,
+		Broker:    broker,
+		Notifier:  notifier,
+		Inspector: bridge,
+	})
 
 	srv, err := api.NewServer(api.ServerDependencies{
 		Config:     &cfgCopy,
@@ -114,7 +131,10 @@ func NewApp(cfg *config.Config, buildInfo api.BuildInfo, logger *slog.Logger) (*
 		NodeHub:    nodeHub,
 		Broker:     broker,
 		Artifacts:  artifactStore,
+		Workflow:   workflowEngine,
+		Assistant:  assistantService,
 		Muse:       museService,
+		Monitor:    monitorManager,
 		Notifier:   notifier,
 		MCP:        mcpService,
 		BuildInfo:  buildInfo,
@@ -123,24 +143,7 @@ func NewApp(cfg *config.Config, buildInfo api.BuildInfo, logger *slog.Logger) (*
 	if err != nil {
 		return nil, fmt.Errorf("create api server: %w", err)
 	}
-
-	workflowEngine := workflow.NewEngine(st, srv, broker)
-	assistantService := assistant.NewService(assistant.ServiceConfig{
-		Store:      st,
-		KeyRing:    kr,
-		Dispatcher: srv,
-		Workflows:  srv,
-	})
-	monitorManager := monitor.NewManager(monitor.ManagerConfig{
-		Store:     st,
-		KeyRing:   kr,
-		Broker:    broker,
-		Notifier:  notifier,
-		Inspector: srv,
-	})
-	srv.SetWorkflow(workflowEngine)
-	srv.SetAssistant(assistantService)
-	srv.SetMonitor(monitorManager)
+	bridge.server = srv
 
 	scheduler := assistant.NewScheduler(assistant.SchedulerConfig{
 		Store:       st,
@@ -328,4 +331,38 @@ func (a *App) runMaintenanceOnce(ctx context.Context) {
 			a.logger.Info("cleaned expired artifact blobs", "removed", removed)
 		}
 	}
+
+	if pruned, err := a.store.PruneCoreTables(evictCtx, time.Now().UTC()); err != nil {
+		a.logger.Warn("core table pruning failed", "err", err)
+	} else if pruned > 0 {
+		a.logger.Info("pruned expired core table records", "affected", pruned)
+	}
+}
+
+type serverBridge struct {
+	server *api.Server
+}
+
+func (b *serverBridge) DispatchStep(ctx context.Context, job store.JobRecord, step store.JobStepRecord, promptWithContext string) (string, error) {
+	return b.server.DispatchStep(ctx, job, step, promptWithContext)
+}
+
+func (b *serverBridge) CancelStep(ctx context.Context, nodeID, commandID, jobID, stepID string) error {
+	return b.server.CancelStep(ctx, nodeID, commandID, jobID, stepID)
+}
+
+func (b *serverBridge) DispatchSessionMessage(ctx context.Context, sessionID, text string) (string, error) {
+	return b.server.DispatchSessionMessage(ctx, sessionID, text)
+}
+
+func (b *serverBridge) CreateQuickJob(ctx context.Context, title, nodeID, engine, project, prompt string) (string, error) {
+	return b.server.CreateQuickJob(ctx, title, nodeID, engine, project, prompt)
+}
+
+func (b *serverBridge) DispatchNodeCommand(ctx context.Context, nodeID string, payload json.RawMessage) error {
+	return b.server.DispatchNodeCommand(ctx, nodeID, payload)
+}
+
+func (b *serverBridge) InspectService(ctx context.Context, nodeID string, svc store.ServiceRecord) (string, error) {
+	return b.server.InspectService(ctx, nodeID, svc)
 }

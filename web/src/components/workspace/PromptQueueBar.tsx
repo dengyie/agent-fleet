@@ -50,6 +50,7 @@ export const PromptQueueBar: React.FC<PromptQueueBarProps> = ({
 
   const invalidateQueue = () => {
     void queryClient.invalidateQueries({ queryKey: ["session-queue", sessionId] });
+    void queryClient.refetchQueries({ queryKey: ["session-queue", sessionId] });
     void queryClient.invalidateQueries({ queryKey: ["sessions"] });
   };
 
@@ -276,7 +277,7 @@ export const PromptQueueBar: React.FC<PromptQueueBarProps> = ({
                         <button
                           type="button"
                           title="上移"
-                          disabled={idx === 0}
+                          disabled={idx === 0 || updateMutation.isPending}
                           onClick={() => handleMove(item, -1)}
                           className="rounded p-1 text-zinc-400 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200 disabled:opacity-30"
                         >
@@ -285,7 +286,7 @@ export const PromptQueueBar: React.FC<PromptQueueBarProps> = ({
                         <button
                           type="button"
                           title="下移"
-                          disabled={idx === items.length - 1}
+                          disabled={idx === items.length - 1 || updateMutation.isPending}
                           onClick={() => handleMove(item, 1)}
                           className="rounded p-1 text-zinc-400 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200 disabled:opacity-30"
                         >

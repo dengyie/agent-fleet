@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/dengyie/agent-fleet/internal/hub/mcp"
 	"github.com/dengyie/agent-fleet/internal/hub/store"
 	"github.com/dengyie/agent-fleet/internal/protocol"
 )
@@ -21,6 +22,12 @@ type WorkflowCreator interface {
 	CreateQuickJob(ctx context.Context, title, nodeID, engine, project, prompt string) (string, error)
 }
 
+// MCPCaller lists healthy external MCP connectors and invokes their tools.
+type MCPCaller interface {
+	HealthyConnectors(ctx context.Context) ([]mcp.ConnectorSummary, error)
+	CallConnectorTool(ctx context.Context, connectorRef, toolName string, args json.RawMessage) (string, error)
+}
+
 // ToolDefinition describes an LLM-callable tool using a JSON Schema parameter object.
 type ToolDefinition struct {
 	Name        string         `json:"name"`
@@ -33,6 +40,7 @@ type ToolBroker struct {
 	store      *store.Store
 	dispatcher CommandDispatcher
 	workflows  WorkflowCreator
+	mcp        MCPCaller
 }
 
 // NewToolBroker creates a ToolBroker backed by store and optional action dispatchers.
@@ -44,9 +52,17 @@ func NewToolBroker(st *store.Store, dispatcher CommandDispatcher, workflows Work
 	}
 }
 
+// SetMCP configures the external MCP caller used by mcp_call and prompt context discovery.
+func (b *ToolBroker) SetMCP(caller MCPCaller) {
+	if b == nil {
+		return
+	}
+	b.mcp = caller
+}
+
 // Definitions returns the ordered list of tool schemas exposed to the LLM.
 func (b *ToolBroker) Definitions() []ToolDefinition {
-	return []ToolDefinition{
+	defs := []ToolDefinition{
 		{
 			Name:        "list_nodes",
 			Description: "List online and offline fleet nodes along with OS, engines, and discovered projects.",
@@ -153,6 +169,22 @@ func (b *ToolBroker) Definitions() []ToolDefinition {
 			},
 		},
 	}
+	if b != nil && b.mcp != nil {
+		defs = append(defs, ToolDefinition{
+			Name:        "mcp_call",
+			Description: "Invoke a tool exposed by a healthy enabled external MCP connector.",
+			Parameters: map[string]any{
+				"type":     "object",
+				"required": []string{"connector", "tool"},
+				"properties": map[string]any{
+					"connector": map[string]any{"type": "string", "description": "External MCP connector ID or name."},
+					"tool":      map[string]any{"type": "string", "description": "Tool name to invoke on the connector."},
+					"arguments": map[string]any{"type": "object", "description": "JSON arguments object for the external tool."},
+				},
+			},
+		})
+	}
+	return defs
 }
 
 // Execute runs the named tool with JSON-encoded arguments and returns a JSON-encoded result string.
@@ -183,6 +215,8 @@ func (b *ToolBroker) Execute(ctx context.Context, name string, rawArgs string) (
 		return b.execDispatchAgentMessage(ctx, argsBytes)
 	case "create_workflow":
 		return b.execCreateWorkflow(ctx, argsBytes)
+	case "mcp_call":
+		return b.execMCPCall(ctx, argsBytes)
 	default:
 		return "", fmt.Errorf("unknown tool %q", name)
 	}
@@ -416,6 +450,29 @@ func (b *ToolBroker) execCreateWorkflow(ctx context.Context, argsBytes []byte) (
 		return "", err
 	}
 	return marshalToolResult(map[string]any{"created": true, "job_id": jobID, "title": title})
+}
+
+func (b *ToolBroker) execMCPCall(ctx context.Context, argsBytes []byte) (string, error) {
+	if b.mcp == nil {
+		return "", errors.New("external mcp caller is not configured")
+	}
+	var args struct {
+		Connector string          `json:"connector"`
+		Tool      string          `json:"tool"`
+		Arguments json.RawMessage `json:"arguments"`
+	}
+	if err := json.Unmarshal(argsBytes, &args); err != nil {
+		return "", fmt.Errorf("invalid mcp_call arguments: %w", err)
+	}
+	connector := strings.TrimSpace(args.Connector)
+	tool := strings.TrimSpace(args.Tool)
+	if connector == "" {
+		return "", errors.New("mcp_call requires connector")
+	}
+	if tool == "" {
+		return "", errors.New("mcp_call requires tool")
+	}
+	return b.mcp.CallConnectorTool(ctx, connector, tool, args.Arguments)
 }
 
 func clampLimit(val, def, max int) int {

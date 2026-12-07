@@ -37,6 +37,7 @@ type NodeConfig struct {
 	Projects            []ProjectConfig `yaml:"projects,omitempty" json:"projects,omitempty"`
 	MaxParallelSessions int             `yaml:"max_parallel_sessions" json:"max_parallel_sessions"`
 	ProxyMode           string          `yaml:"proxy_mode" json:"proxy_mode"`
+	DisableSelfRestart  bool            `yaml:"disable_self_restart,omitempty" json:"disable_self_restart,omitempty"`
 }
 
 // DefaultConfigDir returns the default ~/.config/agent-fleet directory.

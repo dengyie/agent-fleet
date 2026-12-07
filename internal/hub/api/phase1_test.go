@@ -283,7 +283,7 @@ func TestPhase1SessionSyncDedupeColdHistoryAndTakeover(t *testing.T) {
 	waitForSSE(t, sseEvents, "session.updated", "Discovered Session 1")
 	waitForSSE(t, sseEvents, "node.updated", "a***@example.com")
 
-	// 2. Re-send FrameSessionSync with updated title for claude-nat-1 -> must deduplicate.
+	// 2. Re-send FrameSessionSync with updated title for claude-nat-1 -> must deduplicate and preserve existing non-empty title.
 	sendFrame(protocol.FrameSessionSync, "sync-2", protocol.SessionSyncPayload{
 		NodeID: nodeID,
 		Sessions: []protocol.SessionSyncEntry{
@@ -302,7 +302,7 @@ func TestPhase1SessionSyncDedupeColdHistoryAndTakeover(t *testing.T) {
 			},
 		},
 	})
-	waitForSSE(t, sseEvents, "session.updated", "Discovered Session 1 Updated")
+	waitForSSE(t, sseEvents, "session.updated", "claude-nat-1")
 
 	resp, data := doJSONReq(t, env.client, http.MethodGet, env.srv.URL+"/api/v1/sessions", nil, nil)
 	if resp.StatusCode != http.StatusOK {
@@ -325,7 +325,7 @@ func TestPhase1SessionSyncDedupeColdHistoryAndTakeover(t *testing.T) {
 			agySess = s
 		}
 	}
-	if claudeSess.Title != "Discovered Session 1 Updated" || claudeSess.WorkDir != "/repo/a" || claudeSess.AccountSlot != 2 {
+	if claudeSess.Title != "Discovered Session 1" || claudeSess.WorkDir != "/repo/a" || claudeSess.AccountSlot != 2 {
 		t.Fatalf("unexpected claude discovered session: %+v", claudeSess)
 	}
 

@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
 import type {
+  APIKeyInfo,
   KomariConfig,
   MCPConnector,
   MemoryRecord,
@@ -17,6 +18,7 @@ import type {
 import AgentScheduleEditor, {
   type ScheduleFrequency,
 } from "../components/ui/AgentScheduleEditor";
+import ApiKeyTable, { type ApiKeyRow } from "../components/ui/ApiKeyTable";
 import { DataTable, type DataTableColumn } from "../components/ui/DataTable";
 import McpConnectPanel, {
   type McpClientTab,
@@ -36,7 +38,12 @@ import TokenCostBreakdown, {
 } from "../components/ui/TokenCostBreakdown";
 import { UiIcon } from "../components/ui/UiIcon";
 import { AGYControlMatrix } from "../components/agy/AGYControlMatrix";
-import { formatBytes, formatEngine, formatRelativeTime } from "../utils/format";
+import {
+  formatBytes,
+  formatEngine,
+  formatRelativeTime,
+  SELECTABLE_ENGINES,
+} from "../utils/format";
 
 export interface SettingsPageProps {
   user: UserInfo;
@@ -138,6 +145,7 @@ function parseHeadersText(raw: string): Record<string, string> | undefined {
 export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const isAdmin = user.role === "admin";
   const [searchParams, setSearchParams] = useSearchParams();
 
   const initialTab = ((): SettingsTabId => {
@@ -362,6 +370,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
   const [schedNodeId, setSchedNodeId] = useState("");
   const [schedCron, setSchedCron] = useState("0 9 * * *");
   const [schedPrompt, setSchedPrompt] = useState("");
+  const [schedWfTitle, setSchedWfTitle] = useState("");
+  const [schedWfEngine, setSchedWfEngine] = useState("claude_code");
+  const [schedWfProject, setSchedWfProject] = useState("");
+  const [schedCmdAction, setSchedCmdAction] = useState("ping");
+  const [schedCmdArgsText, setSchedCmdArgsText] = useState("{}");
   const [schedEnabled, setSchedEnabled] = useState(true);
   const [schedError, setSchedError] = useState<string | null>(null);
 
@@ -372,6 +385,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
     setSchedNodeId("");
     setSchedCron("0 9 * * *");
     setSchedPrompt("");
+    setSchedWfTitle("");
+    setSchedWfEngine("claude_code");
+    setSchedWfProject("");
+    setSchedCmdAction("ping");
+    setSchedCmdArgsText("{}");
     setSchedEnabled(true);
     setSchedError(null);
   };
@@ -380,11 +398,26 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
     setEditingScheduleId(s.id);
     setSchedName(s.name);
     setSchedAction(s.action);
-    setSchedNodeId(s.node_id || "");
+    const p = (s.payload ?? {}) as Record<string, unknown>;
+    const payloadNodeId = typeof p.node_id === "string" ? p.node_id : "";
+    setSchedNodeId(s.node_id || payloadNodeId);
     setSchedCron(s.cron_expr);
-    const payloadPrompt =
-      s.payload && typeof s.payload.prompt === "string" ? s.payload.prompt : "";
-    setSchedPrompt(payloadPrompt);
+    setSchedPrompt(typeof p.prompt === "string" ? p.prompt : "");
+    setSchedWfTitle(typeof p.title === "string" ? p.title : "");
+    setSchedWfEngine(
+      typeof p.engine === "string" && p.engine ? p.engine : "claude_code"
+    );
+    setSchedWfProject(typeof p.project === "string" ? p.project : "");
+    setSchedCmdAction(typeof p.action === "string" && p.action ? p.action : "ping");
+    if (p.args && typeof p.args === "object") {
+      try {
+        setSchedCmdArgsText(JSON.stringify(p.args, null, 2));
+      } catch {
+        setSchedCmdArgsText("{}");
+      }
+    } else {
+      setSchedCmdArgsText("{}");
+    }
     setSchedEnabled(s.enabled);
     setSchedError(null);
   };
@@ -398,10 +431,48 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
       if (!cleanName) throw new Error("请输入定时任务名称");
       if (!cleanCron) throw new Error("请输入 Cron 表达式");
 
-      const payload =
-        schedAction === "assistant_prompt" || schedAction === "workflow"
-          ? { prompt: schedPrompt.trim(), title: cleanName }
-          : { command: schedPrompt.trim() };
+      let payload: Record<string, unknown>;
+      if (schedAction === "assistant_prompt") {
+        if (!schedPrompt.trim()) {
+          throw new Error("请输入主助手 Prompt");
+        }
+        payload = { prompt: schedPrompt.trim() };
+      } else if (schedAction === "workflow") {
+        if (!schedPrompt.trim()) {
+          throw new Error("请输入工作流任务 Prompt");
+        }
+        payload = {
+          title: schedWfTitle.trim() || cleanName,
+          node_id: schedNodeId || undefined,
+          engine: schedWfEngine.trim() || "claude_code",
+          project: schedWfProject.trim(),
+          prompt: schedPrompt.trim(),
+        };
+      } else {
+        if (!schedNodeId) {
+          throw new Error("node_command 任务必须选择目标节点");
+        }
+        const cmdAction = schedCmdAction.trim();
+        if (!cmdAction) {
+          throw new Error("请输入节点指令 action（如 ping / echo / agy.refresh_quota）");
+        }
+        let parsedArgs: unknown = {};
+        const rawArgs = schedCmdArgsText.trim();
+        if (rawArgs) {
+          try {
+            parsedArgs = JSON.parse(rawArgs);
+          } catch {
+            throw new Error("节点指令 Args 必须是合法 JSON 对象");
+          }
+          if (!parsedArgs || typeof parsedArgs !== "object" || Array.isArray(parsedArgs)) {
+            throw new Error("节点指令 Args 必须是 JSON 对象，例如 {}");
+          }
+        }
+        payload = {
+          action: cmdAction,
+          args: parsedArgs,
+        };
+      }
 
       if (editingScheduleId) {
         return api.updateSchedule(editingScheduleId, {
@@ -471,6 +542,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
               "agent-fleet": {
                 type: "http",
                 url: mcpEndpointUrl,
+                headers: {
+                  Authorization: "Bearer <YOUR_API_KEY>",
+                },
               },
             },
           },
@@ -485,13 +559,16 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
         steps: [
           "在 Cursor Settings → Features → MCP Servers 中点击 Add new MCP server。",
           `选择 HTTP / Streamable HTTP 类型，填入 URL: ${mcpEndpointUrl}。`,
-          "保存后即可在 Cursor Chat 中只读检索 Fleet 状态。",
+          "配置请求头 Authorization: Bearer <YOUR_API_KEY> 后即可在 Cursor Chat 中只读检索 Fleet 状态。",
         ],
         snippet: JSON.stringify(
           {
             mcpServers: {
               "agent-fleet": {
                 url: mcpEndpointUrl,
+                headers: {
+                  Authorization: "Bearer <YOUR_API_KEY>",
+                },
               },
             },
           },
@@ -505,9 +582,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
         mark: "⌘",
         steps: [
           "Hub MCP 端点实现标准 JSON-RPC 2.0（initialize / tools/list / tools/call）。",
-          "需要随请求携带已认证控制平面 Cookie 或授权头。",
+          "使用下方创建的 API Key 通过 Bearer Token 鉴权（也可携带控制台 Cookie）。",
         ],
-        snippet: `curl -X POST "${mcpEndpointUrl}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`,
+        snippet: `curl -X POST "${mcpEndpointUrl}" \\\n  -H "Authorization: Bearer <YOUR_API_KEY>" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`,
       },
     ],
     [mcpEndpointUrl]
@@ -590,8 +667,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
   const probeConnectorMutation = useMutation({
     mutationFn: (id: string) => api.probeMCPConnector(id),
     onSuccess: (res) => {
-      setConnError(res.error || null);
-      if (!res.error) {
+      if (res.probe_error) {
+        setConnNotice(null);
+        setConnError(res.probe_error);
+      } else {
+        setConnError(null);
         setConnNotice(
           `探测成功：${res.connector.name} 可用工具数 ${res.connector.last_tools_count}`
         );
@@ -599,7 +679,76 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
       void queryClient.invalidateQueries({ queryKey: ["mcp-connectors"] });
     },
     onError: (err) => {
+      setConnNotice(null);
       setConnError(err instanceof Error ? err.message : "探测 MCP 连接器失败");
+    },
+  });
+
+  // --- API Keys state ---
+  const apiKeysQuery = useQuery({
+    queryKey: ["api-keys"],
+    queryFn: api.listAPIKeys,
+  });
+
+  const apiKeys = useMemo<APIKeyInfo[]>(
+    () => apiKeysQuery.data?.api_keys ?? [],
+    [apiKeysQuery.data?.api_keys]
+  );
+
+  const apiKeyRows = useMemo<ApiKeyRow[]>(
+    () =>
+      apiKeys.map((k) => ({
+        id: k.id,
+        name: `${k.name}${k.scopes?.length ? ` [${k.scopes.join(", ")}]` : ""}`,
+        preview: `${k.prefix}...`,
+        created: k.created_at ? formatRelativeTime(k.created_at) : undefined,
+        status: k.revoked_at ? "revoked" : "active",
+      })),
+    [apiKeys]
+  );
+
+  const [apiKeyModalOpen, setApiKeyModalOpen] = useState(false);
+  const [newKeyName, setNewKeyName] = useState("");
+  const [newKeyScopes, setNewKeyScopes] = useState("mcp");
+  const [createdPlaintextKey, setCreatedPlaintextKey] = useState<string | null>(null);
+  const [plaintextCopied, setPlaintextCopied] = useState(false);
+  const [apiKeyError, setApiKeyError] = useState<string | null>(null);
+
+  const createAPIKeyMutation = useMutation({
+    mutationFn: () => {
+      const name = newKeyName.trim();
+      if (!name) throw new Error("请输入 API Key 名称");
+      const scopes = newKeyScopes
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      return api.createAPIKey({
+        name,
+        scopes: scopes.length > 0 ? scopes : ["mcp"],
+      });
+    },
+    onSuccess: (res) => {
+      setApiKeyError(null);
+      setApiKeyModalOpen(false);
+      setNewKeyName("");
+      setNewKeyScopes("mcp");
+      setCreatedPlaintextKey(res.key);
+      setPlaintextCopied(false);
+      void queryClient.invalidateQueries({ queryKey: ["api-keys"] });
+    },
+    onError: (err) => {
+      setApiKeyError(err instanceof Error ? err.message : "创建 API Key 失败");
+    },
+  });
+
+  const revokeAPIKeyMutation = useMutation({
+    mutationFn: (id: string) => api.revokeAPIKey(id),
+    onSuccess: () => {
+      setApiKeyError(null);
+      void queryClient.invalidateQueries({ queryKey: ["api-keys"] });
+    },
+    onError: (err) => {
+      setApiKeyError(err instanceof Error ? err.message : "吊销 API Key 失败");
     },
   });
 
@@ -627,11 +776,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
   const notificationsQuery = useQuery({
     queryKey: ["settings-notifications"],
     queryFn: api.getNotifications,
+    enabled: isAdmin,
   });
 
   const komariQuery = useQuery({
     queryKey: ["settings-komari"],
     queryFn: api.getKomari,
+    enabled: isAdmin,
   });
 
   const [notifForm, setNotifForm] = useState<NotificationSettings>({
@@ -642,6 +793,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
     notify_on_resolve: true,
     notify_on_node_offline: true,
   });
+  const [clearTgToken, setClearTgToken] = useState(false);
+  const [clearWebhookSecret, setClearWebhookSecret] = useState(false);
   const [showTgToken, setShowTgToken] = useState(false);
   const [notifNotice, setNotifNotice] = useState<string | null>(null);
   const [notifError, setNotifError] = useState<string | null>(null);
@@ -657,12 +810,21 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
       notify_on_node_offline:
         notificationsQuery.data.notify_on_node_offline ?? true,
     });
+    setClearTgToken(false);
+    setClearWebhookSecret(false);
   }, [notificationsQuery.data]);
 
   const saveNotifMutation = useMutation({
-    mutationFn: () => api.saveNotifications(notifForm),
+    mutationFn: () =>
+      api.saveNotifications({
+        ...notifForm,
+        ...(clearTgToken ? { clear_telegram_bot_token: true } : {}),
+        ...(clearWebhookSecret ? { clear_webhook_secret: true } : {}),
+      }),
     onSuccess: () => {
       setNotifError(null);
+      setClearTgToken(false);
+      setClearWebhookSecret(false);
       setNotifNotice("告警通知配置已加密保存");
       void queryClient.invalidateQueries({ queryKey: ["settings-notifications"] });
     },
@@ -997,95 +1159,105 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
 
         {/* Tab 1: Models */}
         {activeTab === "models" && (
-          <div className="grid grid-cols-1 lg:grid-cols-5 gap-5">
-            <div className="lg:col-span-3 space-y-3">
-              <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-3">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
-                    已配置 LLM 模型源 ({models.length})
-                  </h2>
-                  {modelsQuery.isFetching && (
-                    <UiIcon
-                      name="loader"
-                      size={13}
-                      className="animate-spin text-zinc-400"
-                    />
+          <div className="space-y-4">
+            {!isAdmin && (
+              <div className="flex items-center gap-2 rounded-xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/80 dark:bg-amber-950/30 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-300">
+                <UiIcon name="lock" size={14} className="shrink-0" />
+                <span>当前账户为只读权限，仅管理员可新增、编辑、删除或变更默认模型源。</span>
+              </div>
+            )}
+            <div className="grid grid-cols-1 lg:grid-cols-5 gap-5">
+              <div className={`${isAdmin ? "lg:col-span-3" : "lg:col-span-5"} space-y-3`}>
+                <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
+                      已配置 LLM 模型源 ({models.length})
+                    </h2>
+                    {modelsQuery.isFetching && (
+                      <UiIcon
+                        name="loader"
+                        size={13}
+                        className="animate-spin text-zinc-400"
+                      />
+                    )}
+                  </div>
+
+                  {models.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800 p-6 text-center text-xs text-zinc-400">
+                      暂未配置模型源{isAdmin ? "，请在右侧添加 OpenAI 或 Anthropic 兼容端点" : ""}
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {models.map((m) => (
+                        <div
+                          key={m.id}
+                          className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/50 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                        >
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
+                                {m.name || m.model}
+                              </span>
+                              <Tag
+                                size="sm"
+                                tone={
+                                  m.provider === "anthropic" ? "amber" : "indigo"
+                                }
+                                label={m.provider}
+                              />
+                              {m.is_default && (
+                                <Tag size="sm" tone="emerald" label="默认模型" />
+                              )}
+                            </div>
+                            <div className="text-[11px] font-mono text-zinc-500 dark:text-zinc-400 truncate">
+                              {m.model} · max_tokens={m.max_tokens || 4096}
+                            </div>
+                            <div className="text-[11px] text-zinc-400 truncate">
+                              {m.base_url || "(默认端点)"} · Key:{" "}
+                              <span className="font-mono">
+                                {maskKeyPreview(m.api_key)}
+                              </span>
+                            </div>
+                          </div>
+
+                          {isAdmin && (
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {!m.is_default && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleSetDefaultModel(m.id)}
+                                  disabled={saveModelsMutation.isPending}
+                                  className="rounded-lg border border-zinc-200 dark:border-zinc-700 px-2.5 py-1 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                                >
+                                  设为默认
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => startEditModel(m)}
+                                className="rounded-lg border border-zinc-200 dark:border-zinc-700 px-2.5 py-1 text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40"
+                              >
+                                编辑
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteModel(m.id)}
+                                disabled={saveModelsMutation.isPending}
+                                className="rounded-lg border border-rose-200 dark:border-rose-900/60 px-2 py-1 text-[11px] font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                              >
+                                删除
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
                   )}
                 </div>
-
-                {models.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800 p-6 text-center text-xs text-zinc-400">
-                    暂未配置模型源，请在右侧添加 OpenAI 或 Anthropic 兼容端点
-                  </div>
-                ) : (
-                  <div className="space-y-2.5">
-                    {models.map((m) => (
-                      <div
-                        key={m.id}
-                        className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/50 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                      >
-                        <div className="min-w-0 space-y-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
-                              {m.name || m.model}
-                            </span>
-                            <Tag
-                              size="sm"
-                              tone={
-                                m.provider === "anthropic" ? "amber" : "indigo"
-                              }
-                              label={m.provider}
-                            />
-                            {m.is_default && (
-                              <Tag size="sm" tone="emerald" label="默认模型" />
-                            )}
-                          </div>
-                          <div className="text-[11px] font-mono text-zinc-500 dark:text-zinc-400 truncate">
-                            {m.model} · max_tokens={m.max_tokens || 4096}
-                          </div>
-                          <div className="text-[11px] text-zinc-400 truncate">
-                            {m.base_url || "(默认端点)"} · Key:{" "}
-                            <span className="font-mono">
-                              {maskKeyPreview(m.api_key)}
-                            </span>
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          {!m.is_default && (
-                            <button
-                              type="button"
-                              onClick={() => handleSetDefaultModel(m.id)}
-                              disabled={saveModelsMutation.isPending}
-                              className="rounded-lg border border-zinc-200 dark:border-zinc-700 px-2.5 py-1 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                            >
-                              设为默认
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => startEditModel(m)}
-                            className="rounded-lg border border-zinc-200 dark:border-zinc-700 px-2.5 py-1 text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40"
-                          >
-                            编辑
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteModel(m.id)}
-                            disabled={saveModelsMutation.isPending}
-                            className="rounded-lg border border-rose-200 dark:border-rose-900/60 px-2 py-1 text-[11px] font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40"
-                          >
-                            删除
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
               </div>
-            </div>
 
-            <div className="lg:col-span-2">
+              {isAdmin && (
+                <div className="lg:col-span-2">
               <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-3">
                 <div className="flex items-center justify-between">
                   <h2 className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
@@ -1258,6 +1430,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
                   </button>
                 </div>
               </div>
+            </div>
+              )}
             </div>
           </div>
         )}
@@ -1533,13 +1707,73 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
                   </select>
                 </div>
 
-                <textarea
-                  rows={2}
-                  value={schedPrompt}
-                  onChange={(e) => setSchedPrompt(e.target.value)}
-                  placeholder="触发后执行的 Prompt 或指令内容..."
-                  className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-900 dark:text-zinc-100 resize-y"
-                />
+                {schedAction === "assistant_prompt" && (
+                  <textarea
+                    rows={2}
+                    value={schedPrompt}
+                    onChange={(e) => setSchedPrompt(e.target.value)}
+                    placeholder="触发后发送给 Hub 主助手的 Prompt..."
+                    className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-900 dark:text-zinc-100 resize-y"
+                  />
+                )}
+
+                {schedAction === "workflow" && (
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <input
+                        type="text"
+                        value={schedWfTitle}
+                        onChange={(e) => setSchedWfTitle(e.target.value)}
+                        placeholder="任务标题 (留空取调度名)"
+                        className="rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-900 dark:text-zinc-100"
+                      />
+                      <select
+                        value={schedWfEngine}
+                        onChange={(e) => setSchedWfEngine(e.target.value)}
+                        className="rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-900 dark:text-zinc-100"
+                      >
+                        {SELECTABLE_ENGINES.map((eng) => (
+                          <option key={eng} value={eng}>
+                            {formatEngine(eng)}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="text"
+                        value={schedWfProject}
+                        onChange={(e) => setSchedWfProject(e.target.value)}
+                        placeholder="项目名/路径 (如 agent-fleet)"
+                        className="rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-900 dark:text-zinc-100"
+                      />
+                    </div>
+                    <textarea
+                      rows={2}
+                      value={schedPrompt}
+                      onChange={(e) => setSchedPrompt(e.target.value)}
+                      placeholder="工作流执行 Prompt *..."
+                      className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-900 dark:text-zinc-100 resize-y"
+                    />
+                  </div>
+                )}
+
+                {schedAction === "node_command" && (
+                  <div className="space-y-2">
+                    <input
+                      type="text"
+                      value={schedCmdAction}
+                      onChange={(e) => setSchedCmdAction(e.target.value)}
+                      placeholder="节点指令 action (如 ping / echo / agy.refresh_quota)"
+                      className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-900 dark:text-zinc-100"
+                    />
+                    <textarea
+                      rows={2}
+                      value={schedCmdArgsText}
+                      onChange={(e) => setSchedCmdArgsText(e.target.value)}
+                      placeholder='指令参数 JSON，例如 {"slot": 0}'
+                      className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-900 dark:text-zinc-100 resize-y"
+                    />
+                  </div>
+                )}
 
                 <div className="flex items-center justify-between">
                   <label className="inline-flex items-center gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
@@ -1696,9 +1930,133 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
               />
             </div>
 
+            {/* API Keys Management Card */}
+            <div className="space-y-3">
+              {apiKeyError && (
+                <div className="rounded-xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+                  {apiKeyError}
+                </div>
+              )}
+
+              {createdPlaintextKey && (
+                <div className="rounded-2xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50/80 dark:bg-emerald-950/30 p-4 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-emerald-800 dark:text-emerald-300">
+                      API Key 已创建（明文密钥仅显示一次，请立即保存）
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setCreatedPlaintextKey(null)}
+                      className="text-emerald-600 hover:text-emerald-800"
+                    >
+                      <UiIcon name="x" size={14} />
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <code className="flex-1 min-w-0 break-all rounded-lg border border-emerald-200 dark:border-emerald-800 bg-white dark:bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-900 dark:text-zinc-100">
+                      {createdPlaintextKey}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard.writeText(createdPlaintextKey);
+                        setPlaintextCopied(true);
+                        setTimeout(() => setPlaintextCopied(false), 1800);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 py-2 text-xs font-semibold text-white"
+                    >
+                      <UiIcon name={plaintextCopied ? "check" : "copy"} size={13} />
+                      <span>{plaintextCopied ? "已复制" : "复制密钥"}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <ApiKeyTable
+                title="Control Plane API Keys (用于外部 MCP / Bearer 鉴权)"
+                keys={apiKeyRows}
+                createLabel="创建 API Key"
+                onCreate={() => {
+                  setApiKeyError(null);
+                  setApiKeyModalOpen(true);
+                }}
+                onRevoke={(row) => revokeAPIKeyMutation.mutate(row.id)}
+              />
+
+              {apiKeyModalOpen && (
+                <div className="rounded-2xl border border-indigo-200 dark:border-indigo-800/60 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
+                      新建 API Key
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => setApiKeyModalOpen(false)}
+                      className="text-zinc-400 hover:text-zinc-700"
+                    >
+                      <UiIcon name="x" size={14} />
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                        名称 *
+                      </label>
+                      <input
+                        type="text"
+                        value={newKeyName}
+                        onChange={(e) => setNewKeyName(e.target.value)}
+                        placeholder="例如：claude-desktop-mcp"
+                        className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-1.5 text-xs text-zinc-900 dark:text-zinc-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                        Scopes（逗号分隔，默认 mcp）
+                      </label>
+                      <input
+                        type="text"
+                        value={newKeyScopes}
+                        onChange={(e) => setNewKeyScopes(e.target.value)}
+                        placeholder="mcp"
+                        className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-900 dark:text-zinc-100"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setApiKeyModalOpen(false)}
+                      className="rounded-lg border border-zinc-200 dark:border-zinc-700 px-3 py-1.5 text-xs text-zinc-600 dark:text-zinc-300"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      disabled={createAPIKeyMutation.isPending}
+                      onClick={() => createAPIKeyMutation.mutate()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 px-3.5 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
+                    >
+                      {createAPIKeyMutation.isPending && (
+                        <UiIcon name="loader" size={12} className="animate-spin" />
+                      )}
+                      <span>生成密钥</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {!isAdmin && (
+              <div className="flex items-center gap-2 rounded-xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/80 dark:bg-amber-950/30 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-300">
+                <UiIcon name="lock" size={14} className="shrink-0" />
+                <span>外部 MCP 连接器的增删改及连通性探测仅管理员可操作。</span>
+              </div>
+            )}
+
             {/* External MCP Connectors CRUD + Probe */}
             <div className="grid grid-cols-1 lg:grid-cols-5 gap-5">
-              <div className="lg:col-span-3 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-3">
+              <div className={`${isAdmin ? "lg:col-span-3" : "lg:col-span-5"} rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-3`}>
                 <div className="flex items-center justify-between">
                   <h2 className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
                     外部 MCP 连接器 ({connectors.length})
@@ -1711,6 +2069,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
                     />
                   )}
                 </div>
+
+                {connError && !isAdmin && (
+                  <div className="rounded-xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 px-3 py-2 text-[11px] text-rose-700 dark:text-rose-300">
+                    {connError}
+                  </div>
+                )}
 
                 {connNotice && (
                   <div className="rounded-xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/30 px-3 py-2 text-[11px] text-emerald-700 dark:text-emerald-300">
@@ -1763,31 +2127,33 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
                             )}
                           </div>
 
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              disabled={probeConnectorMutation.isPending}
-                              onClick={() => probeConnectorMutation.mutate(c.id)}
-                              className="rounded-lg bg-indigo-600 hover:bg-indigo-500 px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
-                            >
-                              探测
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => startEditConnector(c)}
-                              className="rounded-lg border border-zinc-200 dark:border-zinc-700 px-2.5 py-1 text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40"
-                            >
-                              编辑
-                            </button>
-                            <button
-                              type="button"
-                              disabled={deleteConnectorMutation.isPending}
-                              onClick={() => deleteConnectorMutation.mutate(c.id)}
-                              className="rounded-lg border border-rose-200 dark:border-rose-900/60 px-2 py-1 text-[11px] font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40"
-                            >
-                              删除
-                            </button>
-                          </div>
+                          {isAdmin && (
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                disabled={probeConnectorMutation.isPending}
+                                onClick={() => probeConnectorMutation.mutate(c.id)}
+                                className="rounded-lg bg-indigo-600 hover:bg-indigo-500 px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
+                              >
+                                探测
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => startEditConnector(c)}
+                                className="rounded-lg border border-zinc-200 dark:border-zinc-700 px-2.5 py-1 text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40"
+                              >
+                                编辑
+                              </button>
+                              <button
+                                type="button"
+                                disabled={deleteConnectorMutation.isPending}
+                                onClick={() => deleteConnectorMutation.mutate(c.id)}
+                                className="rounded-lg border border-rose-200 dark:border-rose-900/60 px-2 py-1 text-[11px] font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                              >
+                                删除
+                              </button>
+                            </div>
+                          )}
                         </div>
                       );
                     })}
@@ -1795,7 +2161,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
                 )}
               </div>
 
-              <div className="lg:col-span-2 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-3">
+              {isAdmin && (
+                <div className="lg:col-span-2 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-3">
                 <div className="flex items-center justify-between">
                   <h2 className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
                     {editingConnectorId ? "编辑 MCP 连接器" : "新增外部 MCP 连接器"}
@@ -1877,6 +2244,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
                   </button>
                 </div>
               </div>
+              )}
             </div>
 
             {/* Node gh CLI Auth Status Table */}
@@ -1899,7 +2267,18 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
         )}
 
         {/* Tab 5: Notifications & Komari */}
-        {activeTab === "notifications" && (
+        {activeTab === "notifications" &&
+          (!isAdmin ? (
+            <div className="rounded-2xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/80 dark:bg-amber-950/30 p-6 flex items-center gap-3 text-xs text-amber-800 dark:text-amber-300">
+              <UiIcon name="lock" size={18} className="shrink-0" />
+              <div>
+                <div className="font-bold">仅管理员可访问告警通知与 Komari 设置</div>
+                <p className="mt-1 text-[11px] opacity-85">
+                  当前登录角色为 {user.role}，涉及加密存储的 Telegram Bot Token、Webhook 与 Komari API Token 仅限 admin 角色查看和修改。
+                </p>
+              </div>
+            </div>
+          ) : (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
             {/* Telegram & Webhook Notification Settings */}
             <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-4">
@@ -1929,24 +2308,40 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
                     <label className="text-[11px] font-medium text-zinc-600 dark:text-zinc-400">
                       Telegram Bot Token
                     </label>
-                    <button
-                      type="button"
-                      onClick={() => setShowTgToken((v) => !v)}
-                      className="text-[10.5px] text-indigo-500 hover:underline"
-                    >
-                      {showTgToken ? "隐藏" : "显示"}
-                    </button>
+                    <div className="flex items-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => setShowTgToken((v) => !v)}
+                        className="text-[10.5px] text-indigo-500 hover:underline"
+                      >
+                        {showTgToken ? "隐藏" : "显示"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setClearTgToken(true);
+                          setNotifForm((p) => ({ ...p, telegram_bot_token: "" }));
+                        }}
+                        className="text-[10.5px] text-rose-500 hover:underline"
+                      >
+                        清除密钥
+                      </button>
+                    </div>
                   </div>
                   <input
                     type={showTgToken ? "text" : "password"}
                     value={notifForm.telegram_bot_token}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val.trim()) setClearTgToken(false);
                       setNotifForm((p) => ({
                         ...p,
-                        telegram_bot_token: e.target.value,
-                      }))
+                        telegram_bot_token: val,
+                      }));
+                    }}
+                    placeholder={
+                      clearTgToken ? "已标记清除（点击保存后生效）" : "123456:ABC-DEF..."
                     }
-                    placeholder="123456:ABC-DEF..."
                     className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-900 dark:text-zinc-100"
                   />
                 </div>
@@ -1970,16 +2365,34 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
-                    Webhook URL (可选，接收 AlertEvent JSON POST)
-                  </label>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-[11px] font-medium text-zinc-600 dark:text-zinc-400">
+                      Webhook URL (可选，接收 AlertEvent JSON POST)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setClearWebhookSecret(true);
+                        setNotifForm((p) => ({ ...p, webhook_url: "" }));
+                      }}
+                      className="text-[10.5px] text-rose-500 hover:underline"
+                    >
+                      清除密钥
+                    </button>
+                  </div>
                   <input
                     type="text"
                     value={notifForm.webhook_url}
-                    onChange={(e) =>
-                      setNotifForm((p) => ({ ...p, webhook_url: e.target.value }))
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val.trim()) setClearWebhookSecret(false);
+                      setNotifForm((p) => ({ ...p, webhook_url: val }));
+                    }}
+                    placeholder={
+                      clearWebhookSecret
+                        ? "已标记清除（点击保存后生效）"
+                        : "https://hooks.example.com/alerts"
                     }
-                    placeholder="https://hooks.example.com/alerts"
                     className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-900 dark:text-zinc-100"
                   />
                 </div>
@@ -2142,7 +2555,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
               </div>
             </div>
           </div>
-        )}
+          ))}
 
         {/* Tab 6: Usage Analytics */}
         {activeTab === "usage" && (

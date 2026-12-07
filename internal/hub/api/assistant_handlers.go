@@ -10,6 +10,7 @@ import (
 
 	"github.com/dengyie/agent-fleet/internal/hub/assistant"
 	"github.com/dengyie/agent-fleet/internal/hub/auth"
+	"github.com/dengyie/agent-fleet/internal/hub/monitor"
 	"github.com/dengyie/agent-fleet/internal/hub/store"
 	"github.com/dengyie/agent-fleet/internal/protocol"
 	"github.com/google/uuid"
@@ -654,6 +655,14 @@ func (s *Server) handlePutModelSettings(w http.ResponseWriter, r *http.Request) 
 		}
 		if m.Model == "" {
 			writeError(w, http.StatusBadRequest, "invalid_request", "model is required for every profile")
+			return
+		}
+		if err := assistant.ValidateModelBaseURL(m.BaseURL); err != nil {
+			if errors.Is(err, monitor.ErrSSRFBlocked) {
+				writeError(w, http.StatusBadRequest, "ssrf_blocked", err.Error())
+				return
+			}
+			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 			return
 		}
 		if m.Name == "" {

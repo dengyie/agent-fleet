@@ -1,5 +1,6 @@
 import type {
   AGYSlotSummary,
+  APIKeyInfo,
   ArtifactPreviewResponse,
   ArtifactRecord,
   AssistantChatResult,
@@ -7,6 +8,7 @@ import type {
   AuthMeResponse,
   CliApproveResponse,
   CliOptionsResponse,
+  CommandStatusResponse,
   CreateWorkflowRequest,
   Engine,
   EnrollTokenResponse,
@@ -171,6 +173,31 @@ export const api = {
       body: JSON.stringify({ slot, group }),
     }),
 
+  startAGYLogin: (nodeId: string, slot: number) =>
+    apiFetch<{
+      command_id: string;
+      status: string;
+      session_token: string;
+    }>(`/api/v1/nodes/${encodeURIComponent(nodeId)}/agy/login/start`, {
+      method: "POST",
+      body: JSON.stringify({ slot }),
+    }),
+
+  cancelAGYLogin: (nodeId: string, slot: number, sessionToken: string) =>
+    apiFetch<{
+      command_id: string;
+      status: string;
+      session_token: string;
+    }>(`/api/v1/nodes/${encodeURIComponent(nodeId)}/agy/login/cancel`, {
+      method: "POST",
+      body: JSON.stringify({ slot, session_token: sessionToken }),
+    }),
+
+  getCommand: (id: string) =>
+    apiFetch<CommandStatusResponse>(
+      `/api/v1/commands/${encodeURIComponent(id)}`
+    ),
+
   listSessions: () => apiFetch<{ sessions: SessionSummary[] }>("/api/v1/sessions"),
 
   searchSessions: (q: string, limit?: number) => {
@@ -189,6 +216,9 @@ export const api = {
     use_worktree?: boolean;
     account_slot?: number;
     rotation_group?: string;
+    model?: string;
+    effort?: string;
+    mode?: string;
   }) =>
     apiFetch<{ session: SessionSummary; command_id?: string }>("/api/v1/sessions", {
       method: "POST",
@@ -208,12 +238,31 @@ export const api = {
     );
   },
 
-  sendSessionMessage: (id: string, text: string, clientToken: string) =>
+  sendSessionMessage: (
+    id: string,
+    text: string,
+    clientToken: string,
+    opts?: {
+      account_slot?: number;
+      rotation_group?: string;
+      model?: string;
+      effort?: string;
+      mode?: string;
+    }
+  ) =>
     apiFetch<SendMessageResponse>(
       `/api/v1/sessions/${encodeURIComponent(id)}/messages`,
       {
         method: "POST",
-        body: JSON.stringify({ text, client_token: clientToken }),
+        body: JSON.stringify({
+          text,
+          client_token: clientToken,
+          ...(opts?.account_slot !== undefined ? { account_slot: opts.account_slot } : {}),
+          ...(opts?.rotation_group ? { rotation_group: opts.rotation_group } : {}),
+          ...(opts?.model ? { model: opts.model } : {}),
+          ...(opts?.effort ? { effort: opts.effort } : {}),
+          ...(opts?.mode ? { mode: opts.mode } : {}),
+        }),
       }
     ),
 
@@ -621,7 +670,7 @@ export const api = {
     approved: boolean
   ) =>
     apiFetch<{ ok: boolean }>(
-      `/api/v1/muse/accounts/${encodeURIComponent(accountId)}/approvals/${encodeURIComponent(approvalId)}/decide`,
+      `/api/v1/muse/accounts/${encodeURIComponent(accountId)}/approvals/${encodeURIComponent(approvalId)}`,
       {
         method: "POST",
         body: JSON.stringify({ approved }),
@@ -629,7 +678,7 @@ export const api = {
     ),
 
   museScreenshotUrl: (accountId: string, cacheBust?: number) =>
-    `/api/v1/muse/accounts/${encodeURIComponent(accountId)}/screenshot${
+    `/api/v1/muse/accounts/${encodeURIComponent(accountId)}/browser/screenshot${
       cacheBust !== undefined ? `?t=${cacheBust}` : ""
     }`,
 
@@ -726,21 +775,30 @@ export const api = {
   // --- Notifications & Komari ---
   getNotifications: async (): Promise<NotificationSettings> => {
     const res = await apiFetch<
-      NotificationSettings | { settings: NotificationSettings }
+      | NotificationSettings
+      | { notifications?: NotificationSettings; settings?: NotificationSettings }
     >("/api/v1/settings/notifications");
-    return "settings" in res && res.settings ? res.settings : (res as NotificationSettings);
+    if ("notifications" in res && res.notifications) return res.notifications;
+    if ("settings" in res && res.settings) return res.settings;
+    return res as NotificationSettings;
   },
 
   saveNotifications: async (
-    cfg: NotificationSettings
+    cfg: NotificationSettings & {
+      clear_telegram_bot_token?: boolean;
+      clear_webhook_secret?: boolean;
+    }
   ): Promise<NotificationSettings> => {
     const res = await apiFetch<
-      NotificationSettings | { settings: NotificationSettings }
+      | NotificationSettings
+      | { notifications?: NotificationSettings; settings?: NotificationSettings }
     >("/api/v1/settings/notifications", {
       method: "PUT",
       body: JSON.stringify(cfg),
     });
-    return "settings" in res && res.settings ? res.settings : (res as NotificationSettings);
+    if ("notifications" in res && res.notifications) return res.notifications;
+    if ("settings" in res && res.settings) return res.settings;
+    return res as NotificationSettings;
   },
 
   testNotifications: () =>
@@ -806,11 +864,29 @@ export const api = {
     ),
 
   probeMCPConnector: (id: string) =>
-    apiFetch<{ connector: MCPConnector; error?: string }>(
+    apiFetch<{ connector: MCPConnector; probe_error?: string }>(
       `/api/v1/mcp/connectors/${encodeURIComponent(id)}/probe`,
       {
         method: "POST",
         body: JSON.stringify({}),
+      }
+    ),
+
+  // --- API Keys ---
+  listAPIKeys: () =>
+    apiFetch<{ api_keys: APIKeyInfo[] }>("/api/v1/api-keys"),
+
+  createAPIKey: (req: { name: string; scopes?: string[] }) =>
+    apiFetch<{ api_key: APIKeyInfo; key: string }>("/api/v1/api-keys", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+
+  revokeAPIKey: (id: string) =>
+    apiFetch<{ ok: boolean }>(
+      `/api/v1/api-keys/${encodeURIComponent(id)}`,
+      {
+        method: "DELETE",
       }
     ),
 

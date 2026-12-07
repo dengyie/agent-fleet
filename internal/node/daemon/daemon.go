@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"log/slog"
 	randv2 "math/rand/v2"
@@ -57,12 +58,20 @@ type Daemon struct {
 	transport  *Transport
 	nonceCache *protocol.NonceCache
 	agentMgr   *agents.Manager
+	agyLogin   *agents.AGYLoginManager
 	syncer     *agents.Syncer
 	logger     *slog.Logger
 
 	syncMu     sync.Mutex
 	activeConn *sessionConn
 	activeCtx  context.Context
+
+	wfMu            sync.Mutex
+	workflowCancels map[string]context.CancelFunc
+
+	selfRestartMu    sync.Mutex
+	selfRestartDelay time.Duration
+	selfRestartExit  func(int)
 }
 
 // New constructs a Daemon from a validated NodeConfig.
@@ -99,18 +108,29 @@ func New(cfg *config.NodeConfig, agentVersion string) (*Daemon, error) {
 
 	agentMgr := agents.NewManager(&cfgCopy)
 	d := &Daemon{
-		cfg:          &cfgCopy,
-		agentVersion: agentVersion,
-		startedAt:    time.Now().UTC(),
-		privKey:      privKey,
-		hubPubKey:    hubPubKey,
-		transport:    NewTransport(cfgCopy.ProxyMode),
-		nonceCache:   protocol.NewNonceCache(protocol.DefaultNonceTTL, protocol.DefaultMaxNonces),
-		agentMgr:     agentMgr,
-		logger:       slog.Default(),
+		cfg:              &cfgCopy,
+		agentVersion:     agentVersion,
+		startedAt:        time.Now().UTC(),
+		privKey:          privKey,
+		hubPubKey:        hubPubKey,
+		transport:        NewTransport(cfgCopy.ProxyMode),
+		nonceCache:       protocol.NewNonceCache(protocol.DefaultNonceTTL, protocol.DefaultMaxNonces),
+		agentMgr:         agentMgr,
+		agyLogin:         agents.NewAGYLoginManager(),
+		logger:           slog.Default(),
+		workflowCancels:  make(map[string]context.CancelFunc),
+		selfRestartDelay: 1500 * time.Millisecond,
 	}
 	d.syncer = agents.NewSyncer(agentMgr, cfgCopy.NodeID, d.emitSessionSync)
 	return d, nil
+}
+
+// SetSelfRestartHook overrides the post-upgrade exit delay and exit function (for deterministic tests).
+func (d *Daemon) SetSelfRestartHook(delay time.Duration, exitFn func(int)) {
+	d.selfRestartMu.Lock()
+	defer d.selfRestartMu.Unlock()
+	d.selfRestartDelay = delay
+	d.selfRestartExit = exitFn
 }
 
 // Transport returns the daemon's proxy-aware transport.
@@ -376,7 +396,50 @@ func (d *Daemon) handleCommand(ctx context.Context, sc *sessionConn, frameID str
 
 	if err := sc.sendFrame(ctx, protocol.FrameCommandResult, frameID, result); err != nil {
 		d.logger.Warn("failed to send command result", "command_id", cmdID, "err", err)
+		return
 	}
+	if signedCmd.Payload.Action == "node.upgrade" && result.Status == "succeeded" {
+		var upOut struct {
+			Updated bool `json:"updated"`
+		}
+		if json.Unmarshal(result.Output, &upOut) == nil && upOut.Updated {
+			d.scheduleSelfRestart()
+		}
+	}
+}
+
+func isRunningUnderGoTest() bool {
+	if flag.Lookup("test.v") != nil {
+		return true
+	}
+	exe := strings.ToLower(filepath.Base(os.Args[0]))
+	return strings.HasSuffix(exe, ".test") || strings.HasSuffix(exe, ".test.exe")
+}
+
+func (d *Daemon) scheduleSelfRestart() {
+	if d.cfg.DisableSelfRestart {
+		return
+	}
+	d.selfRestartMu.Lock()
+	delay := d.selfRestartDelay
+	exitFn := d.selfRestartExit
+	d.selfRestartMu.Unlock()
+
+	if exitFn == nil {
+		if isRunningUnderGoTest() {
+			return
+		}
+		exitFn = os.Exit
+	}
+	if delay <= 0 {
+		delay = 1500 * time.Millisecond
+	}
+	go func() {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		<-timer.C
+		exitFn(0)
+	}()
 }
 
 func (d *Daemon) verifySignedCommand(signedCmd protocol.SignedCommand) error {
@@ -460,6 +523,7 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 			Model:         args.Model,
 			Effort:        args.Effort,
 			Mode:          args.Mode,
+			StartSeq:      args.StartSeq,
 			CommandID:     cmd.CommandID,
 		})
 	case "session.send":
@@ -494,6 +558,7 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 			Model:         args.Model,
 			Effort:        args.Effort,
 			Mode:          args.Mode,
+			StartSeq:      args.StartSeq,
 			CommandID:     cmd.CommandID,
 		})
 	case "session.stop":
@@ -598,6 +663,33 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 		}
 	case "workflow.run_step":
 		return d.runWorkflowStep(ctx, sc, cmd)
+	case "workflow.cancel_step":
+		var args protocol.WorkflowCancelStepArgs
+		if len(cmd.Args) > 0 {
+			if err := json.Unmarshal(cmd.Args, &args); err != nil {
+				return invalidArgsResult("invalid workflow.cancel_step args", err)
+			}
+		}
+		targetCmdID := strings.TrimSpace(args.CommandID)
+		if targetCmdID == "" {
+			return invalidArgsResult("invalid workflow.cancel_step args", errors.New("command_id is required"))
+		}
+		d.wfMu.Lock()
+		cancelFn, ok := d.workflowCancels[targetCmdID]
+		d.wfMu.Unlock()
+		cancelled := false
+		if ok && cancelFn != nil {
+			cancelFn()
+			cancelled = true
+		}
+		out, _ := json.Marshal(map[string]any{
+			"cancelled":  cancelled,
+			"command_id": targetCmdID,
+		})
+		return protocol.CommandResult{
+			Status: "succeeded",
+			Output: out,
+		}
 	case "service.inspect":
 		var args ServiceActionArgs
 		if len(cmd.Args) > 0 {
@@ -684,6 +776,73 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 			Status: "succeeded",
 			Output: out,
 		}
+	case "agy.login.start":
+		var args protocol.AGYLoginStartArgs
+		if len(cmd.Args) > 0 {
+			if err := json.Unmarshal(cmd.Args, &args); err != nil {
+				return invalidArgsResult("invalid agy.login.start args", err)
+			}
+		}
+		if d.agyLogin == nil {
+			return protocol.CommandResult{
+				Status:    "failed",
+				ErrorCode: "agy_login_failed",
+				Message:   "AGY login manager not initialized",
+			}
+		}
+		err := d.agyLogin.Start(ctx, args.Slot, args.SessionToken, func(ev protocol.AGYLoginEventPayload) {
+			if ev.NodeID == "" {
+				ev.NodeID = d.cfg.NodeID
+			}
+			ev.Email = protocol.RedactText(ev.Email)
+			ev.Message = protocol.RedactText(ev.Message)
+			for i := range ev.AGYSlots {
+				ev.AGYSlots[i].AccountHint = protocol.RedactText(ev.AGYSlots[i].AccountHint)
+			}
+			if sc != nil {
+				if sendErr := sc.sendFrame(ctx, protocol.FrameAGYLoginEvent, uuid.NewString(), ev); sendErr != nil && ctx.Err() == nil {
+					d.logger.Warn("failed to send agy.login.event", "slot", ev.Slot, "event", ev.Event, "err", sendErr)
+				}
+			}
+			if ev.Event == "completed" && len(ev.AGYSlots) > 0 {
+				d.publishAGYSlotSync(ctx, ev.AGYSlots)
+			}
+		})
+		if err != nil {
+			return protocol.CommandResult{
+				Status:    "failed",
+				ErrorCode: "agy_login_failed",
+				Message:   err.Error(),
+			}
+		}
+		out, _ := json.Marshal(map[string]any{
+			"started":       true,
+			"slot":          args.Slot,
+			"session_token": args.SessionToken,
+		})
+		return protocol.CommandResult{
+			Status: "succeeded",
+			Output: out,
+		}
+	case "agy.login.cancel":
+		var args protocol.AGYLoginCancelArgs
+		if len(cmd.Args) > 0 {
+			if err := json.Unmarshal(cmd.Args, &args); err != nil {
+				return invalidArgsResult("invalid agy.login.cancel args", err)
+			}
+		}
+		cancelled := false
+		if d.agyLogin != nil {
+			cancelled = d.agyLogin.Cancel(args.SessionToken)
+		}
+		out, _ := json.Marshal(map[string]any{
+			"cancelled":     cancelled,
+			"session_token": args.SessionToken,
+		})
+		return protocol.CommandResult{
+			Status: "succeeded",
+			Output: out,
+		}
 	default:
 		return protocol.CommandResult{
 			Status:    "failed",
@@ -715,10 +874,18 @@ func (d *Daemon) runAgentTurn(ctx context.Context, sc *sessionConn, commandID st
 	}
 
 	res, err := d.agentMgr.RunTurn(ctx, opts, emit, onTurn)
+	if opts.Engine == protocol.EngineAGY && d.syncer != nil {
+		slot := res.AccountSlot
+		if slot == 0 && opts.AccountSlot > 0 {
+			slot = opts.AccountSlot
+		}
+		d.syncer.TriggerPostTurnAGYQuotaRefresh(slot)
+	}
 	out, _ := json.Marshal(map[string]any{
-		"native_id": res.NativeID,
-		"work_dir":  res.WorkDir,
-		"summary":   res.Summary,
+		"native_id":    res.NativeID,
+		"work_dir":     res.WorkDir,
+		"summary":      res.Summary,
+		"account_slot": res.AccountSlot,
 	})
 
 	if err != nil {
@@ -769,13 +936,28 @@ func (d *Daemon) runWorkflowStep(ctx context.Context, sc *sessionConn, cmd proto
 		}
 	}
 
+	stepCtx, cancelStep := context.WithCancel(ctx)
+	if strings.TrimSpace(cmd.CommandID) != "" {
+		d.wfMu.Lock()
+		d.workflowCancels[cmd.CommandID] = cancelStep
+		d.wfMu.Unlock()
+		defer func() {
+			d.wfMu.Lock()
+			delete(d.workflowCancels, cmd.CommandID)
+			d.wfMu.Unlock()
+			cancelStep()
+		}()
+	} else {
+		defer cancelStep()
+	}
+
 	sessionID := strings.TrimSpace(args.SessionID)
 	if sessionID == "" {
 		sessionID = strings.TrimSpace(cmd.SessionID)
 	}
 
 	if command := strings.TrimSpace(args.Command); command != "" {
-		return d.runWorkflowSandboxStep(ctx, args, command)
+		return d.runWorkflowSandboxStep(stepCtx, args, command)
 	}
 
 	hasSessionID := sessionID != ""
@@ -802,7 +984,7 @@ func (d *Daemon) runWorkflowStep(ctx context.Context, sc *sessionConn, cmd proto
 		}
 	}
 
-	res, err := d.agentMgr.RunTurn(ctx, agents.RunOptions{
+	res, err := d.agentMgr.RunTurn(stepCtx, agents.RunOptions{
 		SessionID: sessionID,
 		Engine:    protocol.Engine(strings.TrimSpace(args.Engine)),
 		Project:   strings.TrimSpace(args.Project),

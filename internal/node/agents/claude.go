@@ -32,14 +32,14 @@ func (a *ClaudeAdapter) Available() bool {
 
 func (a *ClaudeAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit EventEmitter) (RunResult, error) {
 	bin := resolveBinary("AGF_CLAUDE_BIN", "claude")
-	args := []string{"-p", "--verbose", "--output-format", "stream-json"}
+	args := []string{"-p", "--verbose", "--output-format", "stream-json", "--include-partial-messages"}
 	if strings.TrimSpace(opts.NativeID) != "" {
 		args = append(args, "--resume", opts.NativeID)
 	}
 	if strings.TrimSpace(opts.Model) != "" {
 		args = append(args, "--model", opts.Model)
 	}
-	args = append(args, opts.Prompt)
+	args = append(args, "--", opts.Prompt)
 
 	res := RunResult{
 		NativeID: opts.NativeID,
@@ -47,7 +47,7 @@ func (a *ClaudeAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit E
 		Model:    opts.Model,
 	}
 
-	var seq int64
+	seq := opts.StartSeq
 	nextSeq := func() int64 {
 		seq++
 		return seq
@@ -104,7 +104,7 @@ func (a *ClaudeAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit E
 			}
 			if emit != nil {
 				emit(newTranscriptEvent(opts.SessionID, nextSeq(), "status", map[string]any{
-					"status":   "completed",
+					"status":   string(protocol.StatusIdle),
 					"subtype":  extractString(obj, "subtype"),
 					"is_error": obj["is_error"],
 				}, ts))
@@ -117,7 +117,12 @@ func (a *ClaudeAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit E
 				}
 			}
 			if emit != nil {
-				emit(newTranscriptEvent(opts.SessionID, nextSeq(), evType, obj, ts))
+				kind := evType
+				payloadObj := obj
+				if evType == "status" {
+					kind, payloadObj = normalizeStatusEventPayload(obj)
+				}
+				emit(newTranscriptEvent(opts.SessionID, nextSeq(), kind, payloadObj, ts))
 			}
 		}
 	})
@@ -342,8 +347,18 @@ func parseClaudeEventsWithReader(
 	path, sessionID string,
 	readFn func(string, func(int, map[string]any)) error,
 ) (nativeID, workDir, title string, events []protocol.TranscriptEvent) {
-	var seq int64
-	_ = readFn(path, func(_ int, obj map[string]any) {
+	var fallbackSeq int64
+	_ = readFn(path, func(lineNum int, obj map[string]any) {
+		var lineOffset int64
+		nextLineSeq := func() int64 {
+			if lineNum <= 0 {
+				fallbackSeq++
+				return fallbackSeq
+			}
+			lineOffset++
+			return int64(lineNum)*1000 + lineOffset
+		}
+
 		if nativeID == "" {
 			nativeID = extractString(obj, "sessionId", "session_id")
 		}
@@ -368,8 +383,7 @@ func parseClaudeEventsWithReader(
 				if title == "" {
 					title = txt
 				}
-				seq++
-				events = append(events, newHistoricalEvent(sessionID, seq, "user_message", map[string]any{"text": txt}, ts))
+				events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "user_message", map[string]any{"text": txt}, ts))
 				return
 			}
 			if contents, ok := msg["content"].([]any); ok {
@@ -384,12 +398,10 @@ func parseClaudeEventsWithReader(
 							if title == "" {
 								title = txt
 							}
-							seq++
-							events = append(events, newHistoricalEvent(sessionID, seq, "user_message", map[string]any{"text": txt}, ts))
+							events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "user_message", map[string]any{"text": txt}, ts))
 						}
 					case "tool_result":
-						seq++
-						events = append(events, newHistoricalEvent(sessionID, seq, "tool_result", map[string]any{
+						events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "tool_result", map[string]any{
 							"call_id":  extractString(item, "tool_use_id"),
 							"result":   item["content"],
 							"is_error": item["is_error"],
@@ -404,8 +416,7 @@ func parseClaudeEventsWithReader(
 				return
 			}
 			if txt := extractString(msg, "content"); txt != "" {
-				seq++
-				events = append(events, newHistoricalEvent(sessionID, seq, "assistant_message", map[string]any{"text": txt}, ts))
+				events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "assistant_message", map[string]any{"text": txt}, ts))
 				return
 			}
 			if contents, ok := msg["content"].([]any); ok {
@@ -417,17 +428,14 @@ func parseClaudeEventsWithReader(
 					switch extractString(item, "type") {
 					case "text":
 						if txt := extractString(item, "text"); txt != "" {
-							seq++
-							events = append(events, newHistoricalEvent(sessionID, seq, "assistant_message", map[string]any{"text": txt}, ts))
+							events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "assistant_message", map[string]any{"text": txt}, ts))
 						}
 					case "thinking":
 						if txt := extractString(item, "thinking", "text"); txt != "" {
-							seq++
-							events = append(events, newHistoricalEvent(sessionID, seq, "thinking", map[string]any{"text": txt}, ts))
+							events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "thinking", map[string]any{"text": txt}, ts))
 						}
 					case "tool_use":
-						seq++
-						events = append(events, newHistoricalEvent(sessionID, seq, "tool_call", map[string]any{
+						events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "tool_call", map[string]any{
 							"call_id":   extractString(item, "id"),
 							"tool_name": extractString(item, "name"),
 							"arguments": item["input"],

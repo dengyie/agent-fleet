@@ -162,6 +162,16 @@ func NewManager(cfg ManagerConfig) *Manager {
 	}
 }
 
+// OnServiceDeleted removes cached health-check streak state for a deleted service.
+func (m *Manager) OnServiceDeleted(serviceID string) {
+	if m == nil || serviceID == "" {
+		return
+	}
+	m.statesMu.Lock()
+	delete(m.states, serviceID)
+	m.statesMu.Unlock()
+}
+
 // SaveKomariConfig encrypts and persists KomariConfig under "monitor.komari".
 func SaveKomariConfig(ctx context.Context, st *store.Store, keyRing *hubcrypto.KeyRing, cfg KomariConfig) error {
 	cfg.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")

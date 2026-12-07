@@ -2,9 +2,13 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -13,11 +17,24 @@ import (
 type User struct {
 	ID           string    `json:"id"`
 	Username     string    `json:"username"`
+	DisplayName  string    `json:"display_name,omitempty"`
 	PasswordHash string    `json:"-"`
 	Role         string    `json:"role"`
 	Disabled     bool      `json:"disabled"`
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+type APIKeyRecord struct {
+	ID         string     `json:"id"`
+	UserID     string     `json:"user_id"`
+	Name       string     `json:"name"`
+	Prefix     string     `json:"prefix"`
+	KeyHash    string     `json:"-"`
+	Scopes     []string   `json:"scopes"`
+	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
+	RevokedAt  *time.Time `json:"revoked_at,omitempty"`
 }
 
 type UserSession struct {
@@ -72,9 +89,9 @@ func (s *Store) CreateUser(ctx context.Context, u User) (User, error) {
 	}
 
 	_, err := s.writer.ExecContext(ctx,
-		`INSERT INTO users (id, username, password_hash, role, disabled, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		u.ID, u.Username, u.PasswordHash, u.Role, disabled, formatTime(u.CreatedAt), formatTime(u.UpdatedAt),
+		`INSERT INTO users (id, username, display_name, password_hash, role, disabled, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		u.ID, u.Username, u.DisplayName, u.PasswordHash, u.Role, disabled, formatTime(u.CreatedAt), formatTime(u.UpdatedAt),
 	)
 	if err != nil {
 		if isUniqueConstraintErr(err) {
@@ -92,7 +109,7 @@ func scanUser(row interface{ Scan(...any) error }) (User, error) {
 		createdAt string
 		updatedAt string
 	)
-	if err := row.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &disabled, &createdAt, &updatedAt); err != nil {
+	if err := row.Scan(&u.ID, &u.Username, &u.DisplayName, &u.PasswordHash, &u.Role, &disabled, &createdAt, &updatedAt); err != nil {
 		return User{}, err
 	}
 	u.Disabled = disabled != 0
@@ -108,7 +125,7 @@ func scanUser(row interface{ Scan(...any) error }) (User, error) {
 
 func (s *Store) GetUserByUsername(ctx context.Context, username string) (User, error) {
 	row := s.reader.QueryRowContext(ctx,
-		`SELECT id, username, password_hash, role, disabled, created_at, updated_at
+		`SELECT id, username, display_name, password_hash, role, disabled, created_at, updated_at
 		 FROM users WHERE username = ?`, username,
 	)
 	u, err := scanUser(row)
@@ -123,7 +140,7 @@ func (s *Store) GetUserByUsername(ctx context.Context, username string) (User, e
 
 func (s *Store) GetUserByID(ctx context.Context, id string) (User, error) {
 	row := s.reader.QueryRowContext(ctx,
-		`SELECT id, username, password_hash, role, disabled, created_at, updated_at
+		`SELECT id, username, display_name, password_hash, role, disabled, created_at, updated_at
 		 FROM users WHERE id = ?`, id,
 	)
 	u, err := scanUser(row)
@@ -138,7 +155,7 @@ func (s *Store) GetUserByID(ctx context.Context, id string) (User, error) {
 
 func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
 	rows, err := s.reader.QueryContext(ctx,
-		`SELECT id, username, password_hash, role, disabled, created_at, updated_at
+		`SELECT id, username, display_name, password_hash, role, disabled, created_at, updated_at
 		 FROM users ORDER BY created_at ASC`,
 	)
 	if err != nil {
@@ -380,4 +397,210 @@ func (s *Store) CancelCLIGrant(ctx context.Context, grantID string) error {
 		return ErrGrantUnavailable
 	}
 	return nil
+}
+
+func hashAPIKey(rawToken string) string {
+	sum := sha256.Sum256([]byte(rawToken))
+	return hex.EncodeToString(sum[:])
+}
+
+// CreateAPIKey generates a new scoped API key for userID and returns the persisted record and one-time raw token.
+func (s *Store) CreateAPIKey(ctx context.Context, userID, name string, scopes []string) (APIKeyRecord, string, error) {
+	userID = strings.TrimSpace(userID)
+	name = strings.TrimSpace(name)
+	if userID == "" {
+		return APIKeyRecord{}, "", errors.New("user_id must not be empty")
+	}
+	if name == "" {
+		return APIKeyRecord{}, "", errors.New("api key name must not be empty")
+	}
+	if len(scopes) == 0 {
+		scopes = []string{"mcp"}
+	}
+	scopesJSON, err := marshalStringSlice(scopes)
+	if err != nil {
+		return APIKeyRecord{}, "", fmt.Errorf("marshal api key scopes: %w", err)
+	}
+
+	buf := make([]byte, 24)
+	if _, err := rand.Read(buf); err != nil {
+		return APIKeyRecord{}, "", fmt.Errorf("generate api key: %w", err)
+	}
+	rawToken := "af_" + hex.EncodeToString(buf)
+	prefix := rawToken[:11]
+	keyHash := hashAPIKey(rawToken)
+	now := time.Now().UTC()
+
+	rec := APIKeyRecord{
+		ID:        uuid.NewString(),
+		UserID:    userID,
+		Name:      name,
+		Prefix:    prefix,
+		KeyHash:   keyHash,
+		Scopes:    append([]string(nil), scopes...),
+		CreatedAt: now,
+	}
+
+	if _, err := s.writer.ExecContext(ctx,
+		`INSERT INTO api_keys (id, user_id, name, prefix, key_hash, scopes_json, last_used_at, created_at, revoked_at)
+		 VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL)`,
+		rec.ID, rec.UserID, rec.Name, rec.Prefix, rec.KeyHash, scopesJSON, formatTime(rec.CreatedAt),
+	); err != nil {
+		return APIKeyRecord{}, "", fmt.Errorf("create api key: %w", err)
+	}
+	return rec, rawToken, nil
+}
+
+func scanAPIKey(row interface{ Scan(...any) error }) (APIKeyRecord, error) {
+	var (
+		rec        APIKeyRecord
+		scopesJSON string
+		lastUsedAt sql.NullString
+		createdAt  string
+		revokedAt  sql.NullString
+	)
+	if err := row.Scan(
+		&rec.ID, &rec.UserID, &rec.Name, &rec.Prefix, &rec.KeyHash,
+		&scopesJSON, &lastUsedAt, &createdAt, &revokedAt,
+	); err != nil {
+		return APIKeyRecord{}, err
+	}
+	var err error
+	if rec.Scopes, err = unmarshalStringSlice(scopesJSON); err != nil {
+		return APIKeyRecord{}, fmt.Errorf("unmarshal api key scopes: %w", err)
+	}
+	if rec.LastUsedAt, err = parseNullTime(lastUsedAt); err != nil {
+		return APIKeyRecord{}, err
+	}
+	if rec.CreatedAt, err = parseTime(createdAt); err != nil {
+		return APIKeyRecord{}, err
+	}
+	if rec.RevokedAt, err = parseNullTime(revokedAt); err != nil {
+		return APIKeyRecord{}, err
+	}
+	return rec, nil
+}
+
+// ListAPIKeys lists API keys, optionally scoped to userID, ordered newest first.
+func (s *Store) ListAPIKeys(ctx context.Context, userID string) ([]APIKeyRecord, error) {
+	query := `SELECT id, user_id, name, prefix, key_hash, scopes_json, last_used_at, created_at, revoked_at
+	          FROM api_keys`
+	var args []any
+	if strings.TrimSpace(userID) != "" {
+		query += ` WHERE user_id = ?`
+		args = append(args, userID)
+	}
+	query += ` ORDER BY created_at DESC`
+
+	rows, err := s.reader.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list api keys: %w", err)
+	}
+	defer rows.Close()
+
+	var out []APIKeyRecord
+	for rows.Next() {
+		rec, err := scanAPIKey(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan api key: %w", err)
+		}
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate api keys: %w", err)
+	}
+	return out, nil
+}
+
+// RevokeAPIKey marks an API key as revoked, enforcing userID ownership unless isAdmin is true.
+func (s *Store) RevokeAPIKey(ctx context.Context, id, userID string, isAdmin bool) error {
+	now := formatTime(time.Now().UTC())
+	query := `UPDATE api_keys SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?`
+	args := []any{now, id}
+	if !isAdmin {
+		if strings.TrimSpace(userID) == "" {
+			return ErrNotFound
+		}
+		query += ` AND user_id = ?`
+		args = append(args, userID)
+	}
+
+	res, err := s.writer.ExecContext(ctx, query, args...)
+	if err != nil {
+		return fmt.Errorf("revoke api key: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("revoke api key rows: %w", err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// AuthenticateAPIKey verifies rawToken by SHA-256 hex digest, checks non-revoked and enabled user,
+// and updates last_used_at.
+func (s *Store) AuthenticateAPIKey(ctx context.Context, rawToken string) (APIKeyRecord, User, error) {
+	rawToken = strings.TrimSpace(rawToken)
+	if rawToken == "" {
+		return APIKeyRecord{}, User{}, ErrNotFound
+	}
+	keyHash := hashAPIKey(rawToken)
+
+	var (
+		rec        APIKeyRecord
+		scopesJSON string
+		lastUsedAt sql.NullString
+		createdAt  string
+		revokedAt  sql.NullString
+
+		u             User
+		disabled      int
+		userCreatedAt string
+		userUpdatedAt string
+	)
+	err := s.reader.QueryRowContext(ctx,
+		`SELECT k.id, k.user_id, k.name, k.prefix, k.key_hash, k.scopes_json, k.last_used_at, k.created_at, k.revoked_at,
+		        u.id, u.username, u.display_name, u.password_hash, u.role, u.disabled, u.created_at, u.updated_at
+		 FROM api_keys k
+		 JOIN users u ON u.id = k.user_id
+		 WHERE k.key_hash = ? AND k.revoked_at IS NULL AND u.disabled = 0`,
+		keyHash,
+	).Scan(
+		&rec.ID, &rec.UserID, &rec.Name, &rec.Prefix, &rec.KeyHash, &scopesJSON, &lastUsedAt, &createdAt, &revokedAt,
+		&u.ID, &u.Username, &u.DisplayName, &u.PasswordHash, &u.Role, &disabled, &userCreatedAt, &userUpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return APIKeyRecord{}, User{}, ErrNotFound
+		}
+		return APIKeyRecord{}, User{}, fmt.Errorf("authenticate api key: %w", err)
+	}
+	if rec.Scopes, err = unmarshalStringSlice(scopesJSON); err != nil {
+		return APIKeyRecord{}, User{}, fmt.Errorf("unmarshal api key scopes: %w", err)
+	}
+	if rec.CreatedAt, err = parseTime(createdAt); err != nil {
+		return APIKeyRecord{}, User{}, err
+	}
+	if rec.RevokedAt, err = parseNullTime(revokedAt); err != nil {
+		return APIKeyRecord{}, User{}, err
+	}
+	u.Disabled = disabled != 0
+	if u.CreatedAt, err = parseTime(userCreatedAt); err != nil {
+		return APIKeyRecord{}, User{}, err
+	}
+	if u.UpdatedAt, err = parseTime(userUpdatedAt); err != nil {
+		return APIKeyRecord{}, User{}, err
+	}
+
+	now := time.Now().UTC()
+	if _, err := s.writer.ExecContext(ctx,
+		`UPDATE api_keys SET last_used_at = ? WHERE id = ?`,
+		formatTime(now), rec.ID,
+	); err != nil {
+		return APIKeyRecord{}, User{}, fmt.Errorf("update api key last_used_at: %w", err)
+	}
+	rec.LastUsedAt = &now
+	return rec, u, nil
 }

@@ -4,7 +4,7 @@ import { api } from "../../api/client";
 import type { NodeRecord, SessionSummary, TranscriptEvent } from "../../api/types";
 import { createClientToken, formatEngine } from "../../utils/format";
 import { AutoScrollAnchor } from "../ui/AutoScrollAnchor";
-import { ChatPromptInput } from "../ui/ChatPromptInput";
+import { ChatPromptInput, type Attachment } from "../ui/ChatPromptInput";
 import { DiffViewer, type DiffFile, type DiffLine } from "../ui/DiffViewer";
 import { EmptyState } from "../ui/EmptyState";
 import { StatusIndicator, type StatusType } from "../ui/StatusIndicator";
@@ -314,6 +314,12 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   const sessionId = session?.id ?? null;
 
   const [promptText, setPromptText] = useState("");
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [uploadingAttachment, setUploadingAttachment] = useState(false);
+  const [modelOverride, setModelOverride] = useState("");
+  const [effortOverride, setEffortOverride] = useState("");
+  const [modeOverride, setModeOverride] = useState("");
+  const [runtimePanelOpen, setRuntimePanelOpen] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
   const [approvalOverrides, setApprovalOverrides] = useState<Record<string, ToolApprovalStatus>>({});
   const [olderEvents, setOlderEvents] = useState<TranscriptEvent[]>([]);
@@ -329,7 +335,15 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     setColdSourceNote(undefined);
     setComposerError(null);
     setApprovalOverrides({});
+    setAttachments([]);
+    setRuntimePanelOpen(false);
   }, [sessionId]);
+
+  useEffect(() => {
+    setModelOverride(session?.model ?? "");
+    setEffortOverride(session?.effort ?? "");
+    setModeOverride(session?.mode ?? "");
+  }, [sessionId, session?.model, session?.effort, session?.mode]);
 
   const eventsQuery = useQuery({
     queryKey: ["session-events", sessionId],
@@ -376,11 +390,59 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     }
   };
 
+  const handleAddAttachment = async (file: File) => {
+    if (!sessionId) return;
+    setUploadingAttachment(true);
+    setComposerError(null);
+    try {
+      const res = await api.uploadArtifact(file, {
+        session_id: sessionId,
+        name: file.name,
+      });
+      const art = res.artifact;
+      setAttachments((prev) => [
+        ...prev,
+        {
+          id: art.id,
+          name: art.name,
+          url: api.artifactDownloadUrl(art.id),
+          type: file.type.startsWith("image/") ? "image" : "file",
+        },
+      ]);
+    } catch (err) {
+      setComposerError(err instanceof Error ? err.message : "上传附件失败");
+    } finally {
+      setUploadingAttachment(false);
+    }
+  };
+
+  const handleRemoveAttachment = (id: string) => {
+    setAttachments((prev) => prev.filter((a) => a.id !== id));
+  };
+
   const sendMutation = useMutation({
-    mutationFn: ({ id, text }: { id: string; text: string }) =>
-      api.sendSessionMessage(id, text, createClientToken()),
+    mutationFn: ({ id, text }: { id: string; text: string }) => {
+      const trimmedModel = modelOverride.trim();
+      const trimmedEffort = effortOverride.trim();
+      const trimmedMode = modeOverride.trim();
+      const hasRuntimeOpts =
+        Boolean(trimmedModel) || Boolean(trimmedEffort) || Boolean(trimmedMode);
+      return api.sendSessionMessage(
+        id,
+        text,
+        createClientToken(),
+        hasRuntimeOpts
+          ? {
+              model: trimmedModel || undefined,
+              effort: trimmedEffort || undefined,
+              mode: trimmedMode || undefined,
+            }
+          : undefined
+      );
+    },
     onSuccess: () => {
       setPromptText("");
+      setAttachments([]);
       setComposerError(null);
       if (sessionId) {
         void queryClient.invalidateQueries({ queryKey: ["session-events", sessionId] });
@@ -529,6 +591,41 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                   Slot #{session.account_slot}
                 </span>
               ) : null}
+              {session.rotation_group && (
+                <span className="rounded bg-indigo-50 dark:bg-indigo-950/50 px-1.5 py-0.5 font-mono text-[10px] text-indigo-600 dark:text-indigo-300">
+                  Group: {session.rotation_group}
+                </span>
+              )}
+              {(modelOverride || session.model) && (
+                <Tag
+                  size="sm"
+                  tone="sky"
+                  label={`Model: ${modelOverride || session.model}`}
+                />
+              )}
+              {(effortOverride || session.effort) && (
+                <Tag
+                  size="sm"
+                  tone="amber"
+                  label={`Effort: ${effortOverride || session.effort}`}
+                />
+              )}
+              {(modeOverride || session.mode) && (
+                <Tag
+                  size="sm"
+                  tone="emerald"
+                  label={`Mode: ${modeOverride || session.mode}`}
+                />
+              )}
+              <button
+                type="button"
+                onClick={() => setRuntimePanelOpen((v) => !v)}
+                title="调整下一条消息的 Model / Effort / Mode"
+                className="inline-flex items-center gap-1 rounded border border-zinc-200 dark:border-zinc-700 px-1.5 py-0.5 text-[10px] font-medium text-zinc-500 dark:text-zinc-400 hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-300"
+              >
+                <UiIcon name="sliders" size={10} />
+                <span>运行参数</span>
+              </button>
               {node && (
                 <span className="inline-flex items-center gap-1">
                   <UiIcon name="cpu" size={11} />
@@ -785,26 +882,97 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
           readOnly={session.capabilities?.read_only}
         />
 
+        {runtimePanelOpen && !session.capabilities?.read_only && (
+          <div className="mx-auto mb-2 max-w-4xl grid grid-cols-1 sm:grid-cols-3 gap-2 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-950/60 p-2.5 text-xs">
+            <div>
+              <label className="block text-[10.5px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">
+                Model 覆盖
+              </label>
+              <input
+                type="text"
+                value={modelOverride}
+                onChange={(e) => setModelOverride(e.target.value)}
+                placeholder="默认模型"
+                className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1 font-mono text-[11px] text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="block text-[10.5px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">
+                Effort 覆盖
+              </label>
+              <select
+                value={effortOverride}
+                onChange={(e) => setEffortOverride(e.target.value)}
+                className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
+              >
+                <option value="">默认</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[10.5px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">
+                Mode 覆盖
+              </label>
+              <select
+                value={modeOverride}
+                onChange={(e) => setModeOverride(e.target.value)}
+                className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
+              >
+                <option value="">默认</option>
+                <option value="code">code</option>
+                <option value="plan">plan</option>
+                <option value="ask">ask</option>
+                <option value="auto">auto</option>
+              </select>
+            </div>
+          </div>
+        )}
+
         <ChatPromptInput
           value={promptText}
           onChange={setPromptText}
           onSubmit={() => {
             const trimmed = promptText.trim();
-            if (!trimmed || !sessionId) return;
-            sendMutation.mutate({ id: sessionId, text: trimmed });
+            if ((!trimmed && attachments.length === 0) || !sessionId) return;
+            const attachmentSuffix =
+              attachments.length > 0
+                ? `\n\n[Attached Artifacts]\n${attachments
+                    .map(
+                      (a) =>
+                        `- ${a.name} (artifact:${a.id}${
+                          a.url ? `, ${window.location.origin}${a.url}` : ""
+                        })`
+                    )
+                    .join("\n")}`
+                : "";
+            sendMutation.mutate({
+              id: sessionId,
+              text: `${trimmed}${attachmentSuffix}`.trim(),
+            });
           }}
           onStop={() => {
             if (sessionId) stopMutation.mutate(sessionId);
           }}
           isGenerating={session.status === "running"}
-          disabled={session.capabilities?.read_only || sendMutation.isPending}
-          allowAttachments={false}
+          disabled={
+            session.capabilities?.read_only ||
+            sendMutation.isPending ||
+            uploadingAttachment
+          }
+          allowAttachments={!session.capabilities?.read_only}
+          attachments={attachments}
+          onAddAttachment={(file) => void handleAddAttachment(file)}
+          onRemoveAttachment={handleRemoveAttachment}
           placeholder={
-            session.capabilities?.read_only
-              ? "当前会话为只读模式"
-              : session.status === "running"
-                ? "任务运行中，输入指令将自动加入 Prompt Queue..."
-                : "输入指令发送给 Agent... (Enter 发送，Shift+Enter 换行)"
+            uploadingAttachment
+              ? "正在上传附件产物..."
+              : session.capabilities?.read_only
+                ? "当前会话为只读模式"
+                : session.status === "running"
+                  ? "任务运行中，输入指令将自动加入 Prompt Queue..."
+                  : "输入指令发送给 Agent... (Enter 发送，Shift+Enter 换行)"
           }
         />
       </div>

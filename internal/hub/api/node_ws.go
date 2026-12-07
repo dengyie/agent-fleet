@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 	"github.com/dengyie/agent-fleet/internal/hub/realtime"
@@ -268,14 +270,18 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 				s.updateNodeAGYSlots(ctx, nodeID, agyOut.AGYSlots)
 			}
 		}
-		s.broker.Publish("command.updated", map[string]any{
+		cmdPayload := map[string]any{
 			"command_id": res.CommandID,
 			"session_id": sessionID,
 			"node_id":    nodeID,
 			"status":     res.Status,
 			"error_code": res.ErrorCode,
 			"message":    res.Message,
-		})
+		}
+		if outVal := formatSSECommandOutput(res.Output); outVal != nil {
+			cmdPayload["output"] = outVal
+		}
+		s.broker.Publish("command.updated", cmdPayload)
 		if s.workflow != nil {
 			if _, wfErr := s.workflow.OnCommandResult(ctx, res.CommandID, res.Status, res.Output, res.Message); wfErr != nil {
 				s.logger.Warn("workflow command result handling failed", "command_id", res.CommandID, "err", wfErr)
@@ -291,55 +297,7 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 		if len(events) == 0 {
 			return
 		}
-		if err := s.store.AppendCachedEvents(ctx, events); err != nil {
-			s.logger.Warn("failed to cache stream events", "node_id", nodeID, "err", err)
-			return
-		}
-
-		// Update session last_seq and publish SSE events.
-		maxSeqBySession := make(map[string]int64)
-		statusBySession := make(map[string]protocol.SessionStatus)
-		for _, ev := range events {
-			if ev.SessionID != "" {
-				if ev.Seq > maxSeqBySession[ev.SessionID] {
-					maxSeqBySession[ev.SessionID] = ev.Seq
-				}
-				if ev.Kind == "status" {
-					var statusPayload struct {
-						Status protocol.SessionStatus `json:"status"`
-					}
-					if json.Unmarshal(ev.Payload, &statusPayload) == nil && statusPayload.Status != "" {
-						statusBySession[ev.SessionID] = statusPayload.Status
-					}
-				}
-			}
-			s.broker.Publish("session.event", map[string]any{
-				"session_id": ev.SessionID,
-				"event":      ev,
-			})
-		}
-
-		for sessID, maxSeq := range maxSeqBySession {
-			sess, err := s.store.GetSession(ctx, sessID)
-			if err != nil {
-				continue
-			}
-			prevStatus := sess.Status
-			nextStatus := sess.Status
-			if st, ok := statusBySession[sessID]; ok {
-				nextStatus = st
-			}
-			if maxSeq > sess.LastSeq || nextStatus != sess.Status {
-				if err := s.store.UpdateSessionStatus(ctx, sessID, nextStatus, maxSeq); err == nil {
-					if updated, err := s.store.GetSession(ctx, sessID); err == nil {
-						s.broker.Publish("session.updated", updated)
-					}
-					if prevStatus == protocol.StatusRunning && nextStatus == protocol.StatusIdle {
-						go s.drainPromptQueue(context.Background(), sessID)
-					}
-				}
-			}
-		}
+		s.handleStreamEventsBatch(ctx, nodeID, events)
 
 	case protocol.FrameSessionSync:
 		syncPayload, err := protocol.DecodePayload[protocol.SessionSyncPayload](frame)
@@ -436,6 +394,15 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			s.logger.Warn("failed to save turn result", "session_id", sessionID, "err", err)
 			return
 		}
+		if sessionID != "" && turn.AccountSlot > 0 {
+			if err := s.store.UpdateSessionSlot(ctx, sessionID, turn.AccountSlot); err != nil {
+				if !errors.Is(err, store.ErrNotFound) {
+					s.logger.Warn("failed to update session slot from turn result", "session_id", sessionID, "slot", turn.AccountSlot, "err", err)
+				}
+			} else if updatedSess, getErr := s.store.GetSession(ctx, sessionID); getErr == nil {
+				s.broker.Publish("session.updated", updatedSess)
+			}
+		}
 		if turn.TokensIn > 0 || turn.TokensOut > 0 || turn.CostUSD > 0 {
 			provider := ""
 			if sessionID != "" {
@@ -480,6 +447,20 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			}
 		}
 		s.broker.Publish("approval.requested", req)
+
+	case protocol.FrameAGYLoginEvent:
+		ev, err := protocol.DecodePayload[protocol.AGYLoginEventPayload](frame)
+		if err != nil {
+			s.logger.Warn("invalid agy.login.event frame", "node_id", nodeID, "err", err)
+			return
+		}
+		if ev.NodeID == "" {
+			ev.NodeID = nodeID
+		}
+		if ev.AGYSlots != nil {
+			s.updateNodeAGYSlots(ctx, nodeID, ev.AGYSlots)
+		}
+		s.broker.Publish("agy.login.event", ev)
 
 	case protocol.FrameRPCResponse:
 		resp, err := protocol.DecodePayload[protocol.RPCResponse](frame)
@@ -535,6 +516,132 @@ func (s *Server) publishNodeUpdated(nodeID string) {
 		"id":     nodeID,
 		"status": status,
 	})
+}
+
+func (s *Server) handleStreamEventsBatch(ctx context.Context, nodeID string, events []protocol.TranscriptEvent) {
+	sessIDSet := make(map[string]struct{})
+	for _, ev := range events {
+		if ev.SessionID != "" {
+			sessIDSet[ev.SessionID] = struct{}{}
+		}
+	}
+	sessIDs := make([]string, 0, len(sessIDSet))
+	for id := range sessIDSet {
+		sessIDs = append(sessIDs, id)
+	}
+	sort.Strings(sessIDs)
+	unlocks := make([]func(), 0, len(sessIDs))
+	for _, id := range sessIDs {
+		unlocks = append(unlocks, s.seqLocks.lock(id))
+	}
+	defer func() {
+		for i := len(unlocks) - 1; i >= 0; i-- {
+			unlocks[i]()
+		}
+	}()
+
+	sessionsByID := make(map[string]store.SessionRecord, len(sessIDs))
+	nextSeqBySession := make(map[string]int64, len(sessIDs))
+	for _, id := range sessIDs {
+		if sess, err := s.store.GetSession(ctx, id); err == nil {
+			sessionsByID[id] = sess
+			nextSeqBySession[id] = sess.LastSeq
+		}
+	}
+
+	statusBySession := make(map[string]protocol.SessionStatus)
+	for i := range events {
+		ev := &events[i]
+		if ev.SessionID != "" {
+			nextSeq := nextSeqBySession[ev.SessionID]
+			if ev.Seq <= nextSeq {
+				ev.Seq = nextSeq + 1
+			}
+			nextSeqBySession[ev.SessionID] = ev.Seq
+
+			if ev.Kind == "status" {
+				var statusPayload struct {
+					Status protocol.SessionStatus `json:"status"`
+				}
+				if json.Unmarshal(ev.Payload, &statusPayload) == nil && statusPayload.Status != "" {
+					if norm, ok := protocol.NormalizeSessionStatus(statusPayload.Status); ok {
+						statusBySession[ev.SessionID] = norm
+					}
+				}
+			}
+		}
+	}
+
+	if err := s.store.AppendCachedEvents(ctx, events); err != nil {
+		s.logger.Warn("failed to cache stream events", "node_id", nodeID, "err", err)
+		return
+	}
+
+	var updatedSessions []store.SessionRecord
+	var drainSessions []string
+	for _, sessID := range sessIDs {
+		sess, ok := sessionsByID[sessID]
+		if !ok {
+			continue
+		}
+		maxSeq := nextSeqBySession[sessID]
+		prevStatus := sess.Status
+		nextStatus := sess.Status
+		if st, hasStatus := statusBySession[sessID]; hasStatus {
+			nextStatus = st
+		}
+		if maxSeq > sess.LastSeq || nextStatus != sess.Status {
+			if err := s.store.UpdateSessionStatus(ctx, sessID, nextStatus, maxSeq); err == nil {
+				if updated, err := s.store.GetSession(ctx, sessID); err == nil {
+					updatedSessions = append(updatedSessions, updated)
+				}
+				if prevStatus == protocol.StatusRunning && nextStatus == protocol.StatusIdle {
+					drainSessions = append(drainSessions, sessID)
+				}
+			}
+		}
+	}
+
+	for _, ev := range events {
+		s.broker.Publish("session.event", map[string]any{
+			"session_id": ev.SessionID,
+			"event":      ev,
+		})
+	}
+	for _, updated := range updatedSessions {
+		s.broker.Publish("session.updated", updated)
+	}
+	for _, sessID := range drainSessions {
+		go s.drainPromptQueue(context.Background(), sessID)
+	}
+}
+
+const maxSSECommandOutputBytes = 8 * 1024
+
+func formatSSECommandOutput(raw json.RawMessage) any {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" || trimmed == "{}" {
+		return nil
+	}
+	if len(trimmed) <= maxSSECommandOutputBytes {
+		var v any
+		if json.Unmarshal([]byte(trimmed), &v) == nil {
+			return v
+		}
+		return trimmed
+	}
+	return truncateUTF8Bytes(trimmed, maxSSECommandOutputBytes)
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 func decodeStreamEvents(frame protocol.Frame) ([]protocol.TranscriptEvent, error) {

@@ -124,14 +124,14 @@ func TestDaemonAGYSetGroupRefreshQuotaAndRotationStart(t *testing.T) {
 					var out struct {
 						AGYSlots []protocol.AGYSlotSummary `json:"agy_slots"`
 					}
-					if err := json.Unmarshal(res.Output, &out); err != nil || len(out.AGYSlots) != 10 || out.AGYSlots[2].RotationGroup != "prod-team" {
+					if err := json.Unmarshal(res.Output, &out); err != nil || len(out.AGYSlots) != 11 || out.AGYSlots[3].RotationGroup != "prod-team" {
 						t.Errorf("unexpected agy.set_group output: %s (err=%v)", string(res.Output), err)
 					}
 					gotSetGroupRes = true
 				}
 			case protocol.FrameSessionSync:
 				sp, _ := protocol.DecodePayload[protocol.SessionSyncPayload](f)
-				if len(sp.AGYSlots) == 10 && sp.AGYSlots[2].RotationGroup == "prod-team" {
+				if len(sp.AGYSlots) == 11 && sp.AGYSlots[3].RotationGroup == "prod-team" {
 					gotSetGroupSync = true
 				}
 			}
@@ -158,14 +158,14 @@ func TestDaemonAGYSetGroupRefreshQuotaAndRotationStart(t *testing.T) {
 					var out struct {
 						AGYSlots []protocol.AGYSlotSummary `json:"agy_slots"`
 					}
-					if err := json.Unmarshal(res.Output, &out); err != nil || len(out.AGYSlots) != 10 || out.AGYSlots[2].Quota == nil || out.AGYSlots[2].Quota.Status != "ok" {
+					if err := json.Unmarshal(res.Output, &out); err != nil || len(out.AGYSlots) != 11 || out.AGYSlots[3].Quota == nil || out.AGYSlots[3].Quota.Status != "ok" {
 						t.Errorf("unexpected agy.refresh_quota output: %s (err=%v)", string(res.Output), err)
 					}
 					gotQuotaRes = true
 				}
 			case protocol.FrameSessionSync:
 				sp, _ := protocol.DecodePayload[protocol.SessionSyncPayload](f)
-				if len(sp.AGYSlots) == 10 && sp.AGYSlots[2].Quota != nil && sp.AGYSlots[2].Quota.Status == "ok" {
+				if len(sp.AGYSlots) == 11 && sp.AGYSlots[3].Quota != nil && sp.AGYSlots[3].Quota.Status == "ok" {
 					gotQuotaSync = true
 				}
 			}

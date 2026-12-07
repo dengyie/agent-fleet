@@ -8,7 +8,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/dengyie/agent-fleet/internal/hub/auth"
@@ -67,6 +66,9 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		UseWorktree   bool                   `json:"use_worktree"`
 		AccountSlot   int                    `json:"account_slot"`
 		RotationGroup string                 `json:"rotation_group"`
+		Model         string                 `json:"model"`
+		Effort        string                 `json:"effort"`
+		Mode          string                 `json:"mode"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
@@ -77,6 +79,9 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	req.Project = strings.TrimSpace(req.Project)
 	req.Title = strings.TrimSpace(req.Title)
 	req.RotationGroup = strings.TrimSpace(req.RotationGroup)
+	req.Model = strings.TrimSpace(req.Model)
+	req.Effort = strings.TrimSpace(req.Effort)
+	req.Mode = strings.TrimSpace(req.Mode)
 	if req.NodeID == "" || req.Engine == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request", "node_id and engine are required")
 		return
@@ -117,15 +122,19 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 
 	now := time.Now().UTC()
 	sess, err := s.store.UpsertSession(r.Context(), store.SessionRecord{
-		ID:          uuid.NewString(),
-		NodeID:      req.NodeID,
-		Source:      source,
-		Engine:      req.Engine,
-		Project:     req.Project,
-		AccountSlot: req.AccountSlot,
-		Title:       title,
-		Status:      status,
-		UseWorktree: req.UseWorktree,
+		ID:            uuid.NewString(),
+		NodeID:        req.NodeID,
+		Source:        source,
+		Engine:        req.Engine,
+		Project:       req.Project,
+		AccountSlot:   req.AccountSlot,
+		RotationGroup: req.RotationGroup,
+		Model:         req.Model,
+		Effort:        req.Effort,
+		Mode:          req.Mode,
+		Title:         title,
+		Status:        status,
+		UseWorktree:   req.UseWorktree,
 		Capabilities: protocol.SessionCapabilities{
 			Send:    true,
 			Queue:   true,
@@ -141,6 +150,14 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if strings.TrimSpace(req.Prompt) != "" {
+		if lastSeq, appendErr := s.appendUserMessageEvent(r.Context(), sess.ID, req.Prompt); appendErr != nil {
+			s.logger.Warn("failed to cache initial user message event", "session_id", sess.ID, "err", appendErr)
+		} else {
+			sess.LastSeq = lastSeq
+		}
+	}
+
 	s.broker.Publish("session.updated", sess)
 	auditDetail := map[string]any{
 		"node_id": sess.NodeID,
@@ -149,6 +166,15 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.RotationGroup != "" {
 		auditDetail["rotation_group"] = req.RotationGroup
+	}
+	if req.Model != "" {
+		auditDetail["model"] = req.Model
+	}
+	if req.Effort != "" {
+		auditDetail["effort"] = req.Effort
+	}
+	if req.Mode != "" {
+		auditDetail["mode"] = req.Mode
 	}
 	s.recordAudit(r.Context(), r, &p.User, "session.create", "session", sess.ID, auditDetail)
 
@@ -164,7 +190,11 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			Prompt:        req.Prompt,
 			UseWorktree:   sess.UseWorktree,
 			AccountSlot:   sess.AccountSlot,
-			RotationGroup: req.RotationGroup,
+			RotationGroup: sess.RotationGroup,
+			Model:         sess.Model,
+			Effort:        sess.Effort,
+			Mode:          sess.Mode,
+			StartSeq:      sess.LastSeq,
 		})
 		cmdRec, _, err := s.store.CreateOrGetCommand(r.Context(), store.CommandRecord{
 			ClientToken: uuid.NewString(),
@@ -266,13 +296,30 @@ func (s *Server) handleGetSessionEvents(w http.ResponseWriter, r *http.Request) 
 						hist.Events[i].SessionID = sess.ID
 					}
 				}
+				merged := mergeTranscriptEvents(hist.Events, events)
 				if len(hist.Events) > 0 {
-					if cacheErr := s.store.AppendCachedEvents(r.Context(), hist.Events); cacheErr != nil {
-						s.logger.Warn("failed to cache cold history events", "session_id", sess.ID, "err", cacheErr)
+					if coldBefore == 0 {
+						if cacheErr := s.store.ReplaceSessionEvents(r.Context(), sess.ID, merged); cacheErr != nil {
+							s.logger.Warn("failed to replace cold history events", "session_id", sess.ID, "err", cacheErr)
+						}
+					} else {
+						if cacheErr := s.store.AppendCachedEvents(r.Context(), hist.Events); cacheErr != nil {
+							s.logger.Warn("failed to cache cold history events", "session_id", sess.ID, "err", cacheErr)
+						}
 					}
 				}
-				events = mergeTranscriptEvents(hist.Events, events)
-				hasMore = hist.HasMore
+				if coldBefore == 0 && len(hist.Events) > 0 {
+					if reloaded, reloadMore, reloadErr := s.store.ListCachedEvents(r.Context(), id, beforeSeq, afterSeq, limit); reloadErr == nil {
+						events = reloaded
+						hasMore = reloadMore || hist.HasMore
+					} else {
+						events = merged
+						hasMore = hist.HasMore
+					}
+				} else {
+					events = merged
+					hasMore = hist.HasMore
+				}
 				coldSource = "node"
 			}
 		} else if err != nil {
@@ -341,8 +388,13 @@ func (s *Server) handleSendSessionMessage(w http.ResponseWriter, r *http.Request
 	}
 
 	var req struct {
-		Text        string `json:"text"`
-		ClientToken string `json:"client_token"`
+		Text          string `json:"text"`
+		ClientToken   string `json:"client_token"`
+		AccountSlot   int    `json:"account_slot"`
+		RotationGroup string `json:"rotation_group"`
+		Model         string `json:"model"`
+		Effort        string `json:"effort"`
+		Mode          string `json:"mode"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
@@ -351,6 +403,27 @@ func (s *Server) handleSendSessionMessage(w http.ResponseWriter, r *http.Request
 	if strings.TrimSpace(req.Text) == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request", "text is required")
 		return
+	}
+	req.RotationGroup = strings.TrimSpace(req.RotationGroup)
+	req.Model = strings.TrimSpace(req.Model)
+	req.Effort = strings.TrimSpace(req.Effort)
+	req.Mode = strings.TrimSpace(req.Mode)
+	if req.AccountSlot < 0 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "account_slot must be non-negative")
+		return
+	}
+	if len([]rune(req.RotationGroup)) > 24 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "rotation_group must be at most 24 characters")
+		return
+	}
+	if req.AccountSlot > 0 || req.RotationGroup != "" || req.Model != "" || req.Effort != "" || req.Mode != "" {
+		if err := s.store.UpdateSessionRuntimeMeta(r.Context(), sess.ID, req.AccountSlot, req.RotationGroup, req.Model, req.Effort, req.Mode); err != nil {
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to update session runtime metadata")
+			return
+		}
+		if refreshed, err := s.store.GetSession(r.Context(), sess.ID); err == nil {
+			sess = refreshed
+		}
 	}
 	clientToken := strings.TrimSpace(req.ClientToken)
 	if clientToken == "" {
@@ -449,13 +522,18 @@ func (s *Server) handleSendSessionMessage(w http.ResponseWriter, r *http.Request
 	}
 
 	argsBytes, _ := json.Marshal(protocol.SessionSendArgs{
-		SessionID:   sess.ID,
-		NativeID:    sess.NativeID,
-		Engine:      sess.Engine,
-		Project:     sess.Project,
-		Text:        req.Text,
-		AccountSlot: sess.AccountSlot,
-		WorkDir:     sess.WorkDir,
+		SessionID:     sess.ID,
+		NativeID:      sess.NativeID,
+		Engine:        sess.Engine,
+		Project:       sess.Project,
+		Text:          req.Text,
+		AccountSlot:   sess.AccountSlot,
+		RotationGroup: sess.RotationGroup,
+		Model:         sess.Model,
+		Effort:        sess.Effort,
+		Mode:          sess.Mode,
+		WorkDir:       sess.WorkDir,
+		StartSeq:      sess.LastSeq,
 	})
 	cmdRec, created, err := s.store.CreateOrGetCommand(r.Context(), store.CommandRecord{
 		ClientToken: clientToken,
@@ -486,6 +564,12 @@ func (s *Server) handleSendSessionMessage(w http.ResponseWriter, r *http.Request
 			CommandID: cmdRec.ID,
 		})
 		return
+	}
+
+	if lastSeq, appendErr := s.appendUserMessageEvent(r.Context(), sess.ID, req.Text); appendErr != nil {
+		s.logger.Warn("failed to append user message event", "session_id", sess.ID, "err", appendErr)
+	} else {
+		sess.LastSeq = lastSeq
 	}
 
 	prevStatus := sess.Status
@@ -584,15 +668,44 @@ func (s *Server) tryDispatchCommandCtx(ctx context.Context, cmdRec store.Command
 	return true
 }
 
+func (s *Server) appendUserMessageEvent(ctx context.Context, sessID, text string) (int64, error) {
+	unlock := s.seqLocks.lock(sessID)
+	defer unlock()
+
+	sess, err := s.store.GetSession(ctx, sessID)
+	if err != nil {
+		return 0, err
+	}
+	nextSeq := sess.LastSeq + 1
+	payloadBytes, _ := json.Marshal(map[string]string{"text": text})
+	ev := protocol.TranscriptEvent{
+		EventID:   uuid.NewString(),
+		SessionID: sessID,
+		Seq:       nextSeq,
+		Kind:      "user_message",
+		Payload:   payloadBytes,
+		EmittedAt: time.Now().UTC(),
+	}
+	if err := s.store.AppendCachedEvents(ctx, []protocol.TranscriptEvent{ev}); err != nil {
+		return sess.LastSeq, err
+	}
+	if err := s.store.UpdateSessionStatus(ctx, sessID, sess.Status, ev.Seq); err != nil {
+		return sess.LastSeq, err
+	}
+	s.broker.Publish("session.event", map[string]any{
+		"session_id": sessID,
+		"event":      ev,
+	})
+	return ev.Seq, nil
+}
+
 func (s *Server) drainPromptQueue(ctx context.Context, sessionID string) {
 	_, _ = s.drainPromptQueueOnce(ctx, sessionID)
 }
 
 func (s *Server) drainPromptQueueOnce(ctx context.Context, sessionID string) (string, bool) {
-	muVal, _ := s.drainLocks.LoadOrStore(sessionID, &sync.Mutex{})
-	mu := muVal.(*sync.Mutex)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := s.drainLocks.lock(sessionID)
+	defer unlock()
 
 	sess, err := s.store.GetSession(ctx, sessionID)
 	if err != nil {
@@ -607,14 +720,25 @@ func (s *Server) drainPromptQueueOnce(ctx context.Context, sessionID string) (st
 		return "", false
 	}
 
+	if lastSeq, appendErr := s.appendUserMessageEvent(ctx, sess.ID, item.Prompt); appendErr != nil {
+		s.logger.Warn("failed to append queued user message event", "session_id", sess.ID, "err", appendErr)
+	} else {
+		sess.LastSeq = lastSeq
+	}
+
 	argsBytes, _ := json.Marshal(protocol.SessionSendArgs{
-		SessionID:   sess.ID,
-		NativeID:    sess.NativeID,
-		Engine:      sess.Engine,
-		Project:     sess.Project,
-		Text:        item.Prompt,
-		AccountSlot: sess.AccountSlot,
-		WorkDir:     sess.WorkDir,
+		SessionID:     sess.ID,
+		NativeID:      sess.NativeID,
+		Engine:        sess.Engine,
+		Project:       sess.Project,
+		Text:          item.Prompt,
+		AccountSlot:   sess.AccountSlot,
+		RotationGroup: sess.RotationGroup,
+		Model:         sess.Model,
+		Effort:        sess.Effort,
+		Mode:          sess.Mode,
+		WorkDir:       sess.WorkDir,
+		StartSeq:      sess.LastSeq,
 	})
 	cmdRec, _, err := s.store.CreateOrGetCommand(ctx, store.CommandRecord{
 		ClientToken: "queue-" + item.ID,
@@ -627,13 +751,13 @@ func (s *Server) drainPromptQueueOnce(ctx context.Context, sessionID string) (st
 	})
 	if err != nil {
 		s.logger.Warn("failed to create queued session.send command", "session_id", sess.ID, "queue_item_id", item.ID, "err", err)
-		_ = s.store.UpdatePromptQueueItem(ctx, item.ID, "queued", "", 0)
+		_ = s.store.UpdatePromptQueueItem(ctx, sess.ID, item.ID, "queued", "", 0)
 		return "", false
 	}
 
 	if err := s.store.UpdateSessionStatus(ctx, sess.ID, protocol.StatusRunning, sess.LastSeq); err != nil {
 		s.logger.Warn("failed to update session running during queue drain", "session_id", sess.ID, "err", err)
-		_ = s.store.UpdatePromptQueueItem(ctx, item.ID, "queued", "", 0)
+		_ = s.store.UpdatePromptQueueItem(ctx, sess.ID, item.ID, "queued", "", 0)
 		return "", false
 	}
 	if updated, err := s.store.GetSession(ctx, sess.ID); err == nil {
@@ -642,7 +766,7 @@ func (s *Server) drainPromptQueueOnce(ctx context.Context, sessionID string) (st
 
 	if !s.tryDispatchCommandCtx(ctx, cmdRec) {
 		_ = s.store.UpdateSessionStatus(ctx, sess.ID, protocol.StatusIdle, sess.LastSeq)
-		_ = s.store.UpdatePromptQueueItem(ctx, item.ID, "queued", "", 0)
+		_ = s.store.UpdatePromptQueueItem(ctx, sess.ID, item.ID, "queued", "", 0)
 		if updated, err := s.store.GetSession(ctx, sess.ID); err == nil {
 			s.broker.Publish("session.updated", updated)
 		}
@@ -757,7 +881,7 @@ func (s *Server) handleUpdateQueueItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.store.UpdatePromptQueueItem(r.Context(), itemID, strings.TrimSpace(req.Status), req.Prompt, req.Position); err != nil {
+	if err := s.store.UpdatePromptQueueItem(r.Context(), sessionID, itemID, strings.TrimSpace(req.Status), req.Prompt, req.Position); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "queue item not found")
 			return
@@ -785,7 +909,7 @@ func (s *Server) handleDeleteQueueItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.store.DeletePromptQueueItem(r.Context(), itemID); err != nil {
+	if err := s.store.DeletePromptQueueItem(r.Context(), sessionID, itemID); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "queue item not found")
 			return
@@ -893,5 +1017,44 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 			"max_events_per_session": s.cfg.CacheMaxEventsPerSession,
 			"max_bytes":              s.cfg.CacheMaxBytes,
 		},
+	})
+}
+
+func (s *Server) handleGetCommand(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "command id is required")
+		return
+	}
+	cmd, err := s.store.GetCommand(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "command not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load command")
+		return
+	}
+
+	var decodedOutput any
+	if trimmed := strings.TrimSpace(string(cmd.Output)); trimmed != "" && trimmed != "null" {
+		var v any
+		if json.Unmarshal([]byte(trimmed), &v) == nil {
+			decodedOutput = v
+		} else {
+			decodedOutput = trimmed
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"command":    cmd,
+		"id":         cmd.ID,
+		"node_id":    cmd.NodeID,
+		"session_id": cmd.SessionID,
+		"action":     cmd.Action,
+		"status":     cmd.Status,
+		"error_code": cmd.ErrorCode,
+		"message":    cmd.Message,
+		"output":     decodedOutput,
 	})
 }

@@ -168,12 +168,88 @@ func BuildAGYSlotEnv(slot int) ([]string, string, error) {
 	return env, homeDir, nil
 }
 
-// ListAGYSlots inspects isolated native AGY slots 1..10 and reports login status, rotation group, and cached quota.
+func agyDefaultUserHome() string {
+	if v := strings.TrimSpace(os.Getenv("AGF_AGY_DEFAULT_HOME")); v != "" {
+		return filepath.Clean(v)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return filepath.Clean(home)
+}
+
+func agyDefaultGeminiDir() (string, error) {
+	homeDir := agyDefaultUserHome()
+	if homeDir == "" {
+		return "", errors.New("unable to resolve default user home directory for agy slot 0")
+	}
+	return filepath.Join(homeDir, ".gemini"), nil
+}
+
+// buildAGYDefaultSlotEnv prepares the environment for default Slot 0 (~/.gemini)
+// WITHOUT AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 so native OS keyring remains available.
+func buildAGYDefaultSlotEnv() ([]string, string, error) {
+	homeDir := agyDefaultUserHome()
+	if homeDir == "" {
+		return nil, "", errors.New("unable to resolve default user home directory for agy slot 0")
+	}
+	overrideHome := strings.TrimSpace(os.Getenv("AGF_AGY_DEFAULT_HOME")) != ""
+
+	env := make([]string, 0, len(os.Environ())+4)
+	for _, kv := range os.Environ() {
+		key, _, hasEq := strings.Cut(kv, "=")
+		if !hasEq {
+			continue
+		}
+		upper := strings.ToUpper(key)
+		if strings.HasPrefix(upper, "GOOGLE_") ||
+			strings.HasPrefix(upper, "GEMINI_") ||
+			strings.HasPrefix(upper, "ANTIGRAVITY_") {
+			continue
+		}
+		switch upper {
+		case "AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "AGY_CLI_DISABLE_AUTO_UPDATE":
+			continue
+		case "HOME", "USERPROFILE":
+			if overrideHome {
+				continue
+			}
+		}
+		env = append(env, kv)
+	}
+	if overrideHome {
+		env = append(env, "HOME="+homeDir, "USERPROFILE="+homeDir)
+	}
+	env = append(env, "AGY_CLI_DISABLE_AUTO_UPDATE=true")
+	return env, homeDir, nil
+}
+
+// ListAGYSlots inspects default Slot 0 (~/.gemini) and isolated native AGY slots 1..10,
+// reporting login status, rotation group, and cached quota.
 func ListAGYSlots() []protocol.AGYSlotSummary {
 	now := time.Now().UTC()
 	groups := LoadRotationGroups()
 	quotas := LoadQuotaCache()
-	out := make([]protocol.AGYSlotSummary, 0, agyMaxSlot)
+	out := make([]protocol.AGYSlotSummary, 0, agyMaxSlot+1)
+
+	defaultHome := agyDefaultUserHome()
+	defaultGemini := ""
+	if defaultHome != "" {
+		defaultGemini = filepath.Join(defaultHome, ".gemini")
+	}
+	logged0, hint0 := inspectAGYSlot0Auth(defaultHome, quotas[0])
+	out = append(out, protocol.AGYSlotSummary{
+		Slot:          0,
+		HomeDir:       defaultHome,
+		GeminiDir:     defaultGemini,
+		RotationGroup: "",
+		LoggedIn:      logged0,
+		AccountHint:   protocol.RedactText(hint0),
+		Quota:         quotas[0],
+		LastCheckedAt: now,
+	})
+
 	for slot := agyMinSlot; slot <= agyMaxSlot; slot++ {
 		homeDir, err := agySlotHomeDir(slot)
 		if err != nil {
@@ -193,6 +269,27 @@ func ListAGYSlots() []protocol.AGYSlotSummary {
 		})
 	}
 	return out
+}
+
+func inspectAGYSlot0Auth(userHomeDir string, quota0 *protocol.AGYSlotQuota) (bool, string) {
+	const defaultSlotHint = "默认本机 (~/.gemini)"
+	loggedIn, hint := inspectAGYSlotAuth(userHomeDir)
+	if !loggedIn && userHomeDir != "" {
+		cliDir := filepath.Join(userHomeDir, ".gemini", "antigravity-cli")
+		for _, fname := range []string{"antigravity-oauth-token", "conversation_summaries.db", "settings.json"} {
+			if info, err := os.Stat(filepath.Join(cliDir, fname)); err == nil && !info.IsDir() {
+				loggedIn = true
+				break
+			}
+		}
+	}
+	if quota0 != nil && quota0.Status != "" && quota0.Status != "auth_failed" && quota0.Status != "error" {
+		loggedIn = true
+	}
+	if loggedIn && hint == "" {
+		hint = defaultSlotHint
+	}
+	return loggedIn, hint
 }
 
 func inspectAGYSlotAuth(homeDir string) (bool, string) {
@@ -322,6 +419,7 @@ func (a *AGYAdapter) Available() bool {
 func (a *AGYAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit EventEmitter) (RunResult, error) {
 	const maxFailoverAttempts = 2
 	canRotate := opts.AccountSlot == 0 && strings.TrimSpace(opts.RotationGroup) != ""
+	resumingSlot0 := opts.AccountSlot == 0 && strings.TrimSpace(opts.RotationGroup) == "" && strings.TrimSpace(opts.NativeID) != ""
 
 	slot := opts.AccountSlot
 	if canRotate {
@@ -330,11 +428,12 @@ func (a *AGYAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit Even
 			return RunResult{}, err
 		}
 		slot = selected
-	} else if slot == 0 {
+	} else if slot == 0 && !resumingSlot0 {
+		// New unslotted AGY sessions without a RotationGroup default to isolated Slot 1.
 		slot = 1
 	}
 
-	var seq int64
+	seq := opts.StartSeq
 	nextSeq := func() int64 {
 		seq++
 		return seq
@@ -346,6 +445,7 @@ func (a *AGYAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit Even
 
 	for {
 		res, errDetail, runErr := a.runSingleAGYAttempt(ctx, slot, currentOpts, nextSeq, emit)
+		res.AccountSlot = slot
 		if runErr == nil {
 			return res, nil
 		}
@@ -366,7 +466,8 @@ func (a *AGYAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit Even
 		}
 
 		if emit != nil {
-			emit(newTranscriptEvent(opts.SessionID, nextSeq(), "status", map[string]any{
+			emit(newTranscriptEvent(opts.SessionID, nextSeq(), "info", map[string]any{
+				"event":          "slot_rotated",
 				"status":         "rotating",
 				"from_slot":      slot,
 				"to_slot":        nextSlot,
@@ -375,9 +476,20 @@ func (a *AGYAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit Even
 			}, time.Now().UTC()))
 		}
 
+		prevSlot := slot
+		prevNativeID := strings.TrimSpace(res.NativeID)
+		if prevNativeID == "" {
+			prevNativeID = strings.TrimSpace(currentOpts.NativeID)
+		}
 		slot = nextSlot
-		if strings.TrimSpace(res.NativeID) != "" {
-			currentOpts.NativeID = res.NativeID
+		currentOpts.NativeID = ""
+		if prevNativeID != "" || failovers > 0 {
+			currentOpts.Prompt = fmt.Sprintf(
+				"[Context handoff: continuing conversation after AGY slot %d quota exhaustion -> switched to slot %d]\n\n%s",
+				prevSlot,
+				nextSlot,
+				opts.Prompt,
+			)
 		}
 	}
 }
@@ -389,13 +501,27 @@ func (a *AGYAdapter) runSingleAGYAttempt(
 	nextSeq func() int64,
 	emit EventEmitter,
 ) (RunResult, string, error) {
-	env, _, err := BuildAGYSlotEnv(slot)
-	if err != nil {
-		return RunResult{}, "", err
-	}
-	geminiDir, err := AGYSlotGeminiDir(slot)
-	if err != nil {
-		return RunResult{}, "", err
+	var env []string
+	var geminiDir string
+	var err error
+	if slot == 0 {
+		env, _, err = buildAGYDefaultSlotEnv()
+		if err != nil {
+			return RunResult{}, "", err
+		}
+		geminiDir, err = agyDefaultGeminiDir()
+		if err != nil {
+			return RunResult{}, "", err
+		}
+	} else {
+		env, _, err = BuildAGYSlotEnv(slot)
+		if err != nil {
+			return RunResult{}, "", err
+		}
+		geminiDir, err = AGYSlotGeminiDir(slot)
+		if err != nil {
+			return RunResult{}, "", err
+		}
 	}
 
 	bin := ResolveAGYBinary()
@@ -412,13 +538,14 @@ func (a *AGYAdapter) runSingleAGYAttempt(
 	if strings.TrimSpace(opts.Mode) != "" {
 		args = append(args, "--mode", opts.Mode)
 	}
-	args = append(args, opts.Prompt)
+	args = append(args, "--", opts.Prompt)
 	args = append([]string{"--gemini_dir", geminiDir}, args...)
 
 	res := RunResult{
-		NativeID: opts.NativeID,
-		WorkDir:  opts.WorkDir,
-		Model:    opts.Model,
+		NativeID:    opts.NativeID,
+		WorkDir:     opts.WorkDir,
+		Model:       opts.Model,
+		AccountSlot: slot,
 	}
 	var errDetail strings.Builder
 
@@ -480,7 +607,12 @@ func (a *AGYAdapter) runSingleAGYAttempt(
 			}
 		case "tool_call", "tool_result", "status":
 			if emit != nil {
-				emit(newTranscriptEvent(opts.SessionID, nextSeq(), evType, obj, ts))
+				kind := evType
+				payloadObj := obj
+				if evType == "status" {
+					kind, payloadObj = normalizeStatusEventPayload(obj)
+				}
+				emit(newTranscriptEvent(opts.SessionID, nextSeq(), kind, payloadObj, ts))
 			}
 		case "result":
 			if summary := extractString(obj, "result", "summary", "text"); summary != "" {
@@ -488,7 +620,7 @@ func (a *AGYAdapter) runSingleAGYAttempt(
 			}
 			if emit != nil {
 				emit(newTranscriptEvent(opts.SessionID, nextSeq(), "status", map[string]any{
-					"status":     "completed",
+					"status":     string(protocol.StatusIdle),
 					"session_id": res.NativeID,
 				}, ts))
 			}
@@ -737,7 +869,7 @@ func sqliteReadOnlyURI(path string) string {
 
 func projectAGYSQLiteSummary(path string, slot int, projects []config.ProjectConfig) (protocol.SessionSyncEntry, bool) {
 	stem := strings.TrimSuffix(filepath.Base(path), ".db")
-	title, status, events, err := readAGYSQLiteSummary(path, stem)
+	title, workDir, status, events, err := readAGYSQLiteSummary(path, stem, projects)
 	if err != nil {
 		return protocol.SessionSyncEntry{}, false
 	}
@@ -768,13 +900,19 @@ func projectAGYSQLiteSummary(path string, slot int, projects []config.ProjectCon
 		}
 	}
 
+	proj := matchProjectForWorkDir(workDir, projects)
+	if proj == "" {
+		proj = "agy-native"
+	}
+
 	return protocol.SessionSyncEntry{
 		NativeID:    stem,
 		Engine:      protocol.EngineAGY,
-		Project:     matchProjectForWorkDir("", projects),
+		Project:     proj,
 		Title:       truncateTitle(protocol.RedactText(title), 120),
 		Status:      status,
 		AccountSlot: slot,
+		WorkDir:     workDir,
 		Capabilities: protocol.SessionCapabilities{
 			Send:       true,
 			Stop:       true,
@@ -865,16 +1003,16 @@ type agySQLiteStepRow struct {
 	metadata []byte
 }
 
-func readAGYSQLiteSummary(path, sessionID string) (string, protocol.SessionStatus, []protocol.TranscriptEvent, error) {
+func readAGYSQLiteSummary(path, sessionID string, projects []config.ProjectConfig) (string, string, protocol.SessionStatus, []protocol.TranscriptEvent, error) {
 	db, stem, err := openValidatedAGYSQLite(path)
 	if err != nil {
-		return "", protocol.StatusIdle, nil, err
+		return "", "", protocol.StatusIdle, nil, err
 	}
 	defer db.Close()
 
 	var hasActive int
 	if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM steps WHERE status NOT IN (3,4,5,6,7,12))").Scan(&hasActive); err != nil {
-		return "", protocol.StatusIdle, nil, err
+		return "", "", protocol.StatusIdle, nil, err
 	}
 	sessionStatus := protocol.StatusIdle
 	if hasActive != 0 {
@@ -886,7 +1024,7 @@ func readAGYSQLiteSummary(path, sessionID string) (string, protocol.SessionStatu
 		agyMaxSummaryPayloadBytes, agyMaxSummaryMetadataBytes, agyMaxSummarySteps,
 	)
 	if err != nil {
-		return "", protocol.StatusIdle, nil, err
+		return "", "", protocol.StatusIdle, nil, err
 	}
 	defer rows.Close()
 
@@ -895,15 +1033,15 @@ func readAGYSQLiteSummary(path, sessionID string) (string, protocol.SessionStatu
 		var row agySQLiteStepRow
 		var stepFormat int64
 		if scanErr := rows.Scan(&row.idx, &row.stepType, &row.status, &row.payload, &row.metadata, &stepFormat); scanErr != nil {
-			return "", protocol.StatusIdle, nil, scanErr
+			return "", "", protocol.StatusIdle, nil, scanErr
 		}
 		if row.idx < 0 || stepFormat != 0 {
-			return "", protocol.StatusIdle, nil, errors.New("agy_step_invalid")
+			return "", "", protocol.StatusIdle, nil, errors.New("agy_step_invalid")
 		}
 		tail = append(tail, row)
 	}
 	if err := rows.Err(); err != nil {
-		return "", protocol.StatusIdle, nil, err
+		return "", "", protocol.StatusIdle, nil, err
 	}
 
 	for l, r := 0, len(tail)-1; l < r; l, r = l+1, r-1 {
@@ -911,24 +1049,41 @@ func readAGYSQLiteSummary(path, sessionID string) (string, protocol.SessionStatu
 	}
 
 	var events []protocol.TranscriptEvent
-	var seq int64
 	for _, row := range tail {
 		if row.payload == nil {
 			continue
 		}
 		projected, projErr := projectAGYStep(sessionID, stem, row.idx, row.stepType, row.status, row.payload, row.metadata)
 		if projErr != nil {
-			return "", protocol.StatusIdle, nil, projErr
+			return "", "", protocol.StatusIdle, nil, projErr
 		}
-		for _, ev := range projected {
-			seq++
-			ev.Seq = seq
+		for offset, ev := range projected {
+			ev.Seq = row.idx*1000 + int64(offset) + 1
 			events = append(events, ev)
 		}
 	}
 
+	workDir := extractAGYWorkDirFromRows(tail, projects)
+	if workDir == "" {
+		headRows, herr := db.Query(
+			"SELECT idx, step_type, status, CASE WHEN length(step_payload) <= ? THEN step_payload ELSE NULL END, CASE WHEN length(metadata) <= ? THEN metadata ELSE NULL END FROM steps ORDER BY idx ASC LIMIT 5",
+			agyMaxSummaryPayloadBytes, agyMaxSummaryMetadataBytes,
+		)
+		if herr == nil {
+			var head []agySQLiteStepRow
+			for headRows.Next() {
+				var row agySQLiteStepRow
+				if headRows.Scan(&row.idx, &row.stepType, &row.status, &row.payload, &row.metadata) == nil {
+					head = append(head, row)
+				}
+			}
+			headRows.Close()
+			workDir = extractAGYWorkDirFromRows(head, projects)
+		}
+	}
+
 	title := readAGYSummaryTitle(path, stem)
-	return title, sessionStatus, events, nil
+	return title, workDir, sessionStatus, events, nil
 }
 
 func readAGYSQLiteEvents(path, sessionID string) (string, protocol.SessionStatus, []protocol.TranscriptEvent, error) {
@@ -948,7 +1103,6 @@ func readAGYSQLiteEvents(path, sessionID string) (string, protocol.SessionStatus
 	defer rows.Close()
 
 	var events []protocol.TranscriptEvent
-	var seq int64
 	sessionStatus := protocol.StatusIdle
 
 	for rows.Next() {
@@ -969,9 +1123,8 @@ func readAGYSQLiteEvents(path, sessionID string) (string, protocol.SessionStatus
 		if projErr != nil {
 			return "", protocol.StatusIdle, nil, projErr
 		}
-		for _, ev := range projected {
-			seq++
-			ev.Seq = seq
+		for offset, ev := range projected {
+			ev.Seq = idx*1000 + int64(offset) + 1
 			events = append(events, ev)
 		}
 	}
@@ -981,6 +1134,147 @@ func readAGYSQLiteEvents(path, sessionID string) (string, protocol.SessionStatus
 
 	title := readAGYSummaryTitle(path, stem)
 	return title, sessionStatus, events, nil
+}
+
+func extractAGYWorkDirFromRows(rows []agySQLiteStepRow, projects []config.ProjectConfig) string {
+	var fallback string
+	recordCandidate := func(raw string) string {
+		cand := normalizeAGYPathCandidate(raw)
+		if cand == "" || isAGYInternalPath(cand) {
+			return ""
+		}
+		if matchProjectForWorkDir(cand, projects) != "" {
+			if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+				return filepath.Dir(cand)
+			}
+			return cand
+		}
+		if fallback == "" {
+			if info, err := os.Stat(cand); err == nil {
+				if info.IsDir() {
+					fallback = cand
+				} else {
+					fallback = filepath.Dir(cand)
+				}
+			}
+		}
+		return ""
+	}
+
+	pathKeys := []string{
+		"cwd", "work_dir", "workDir", "workspace", "workspace_path", "workspacePath",
+		"repo_path", "repoPath", "project_path", "projectPath",
+		"directory_path", "DirectoryPath", "SearchPath", "TargetFile", "AbsolutePath", "file_path", "path",
+	}
+
+	for _, row := range rows {
+		if len(row.metadata) > 0 {
+			if meta, err := parseProtoFields(row.metadata); err == nil {
+				if call, cerr := protoSubmessage(meta, 4); cerr == nil {
+					if rawArgs, _ := protoText(call, 3); rawArgs != "" {
+						var argsObj map[string]any
+						if json.Unmarshal([]byte(rawArgs), &argsObj) == nil && argsObj != nil {
+							for _, k := range pathKeys {
+								if val := extractString(argsObj, k); val != "" {
+									if matched := recordCandidate(val); matched != "" {
+										return matched
+									}
+								}
+							}
+						}
+					}
+				}
+				for _, s := range collectProtoPathStrings(meta, 0, 3) {
+					if matched := recordCandidate(s); matched != "" {
+						return matched
+					}
+				}
+			}
+		}
+		if len(row.payload) > 0 {
+			if step, err := parseProtoFields(row.payload); err == nil {
+				for _, s := range collectProtoPathStrings(step, 0, 3) {
+					if matched := recordCandidate(s); matched != "" {
+						return matched
+					}
+				}
+			}
+		}
+	}
+	return fallback
+}
+
+func collectProtoPathStrings(fields map[protoKey][]protoValue, depth, maxDepth int) []string {
+	if depth > maxDepth || len(fields) == 0 {
+		return nil
+	}
+	var out []string
+	for k, vals := range fields {
+		if k.wire != 2 {
+			continue
+		}
+		for _, v := range vals {
+			if len(v.bytes) == 0 || len(v.bytes) > 1024 {
+				continue
+			}
+			s := string(v.bytes)
+			if looksLikeAGYPathOrURI(s) {
+				out = append(out, s)
+			} else if depth < maxDepth {
+				if sub, err := parseProtoFields(v.bytes); err == nil && len(sub) > 0 {
+					out = append(out, collectProtoPathStrings(sub, depth+1, maxDepth)...)
+				}
+			}
+			if len(out) >= 32 {
+				return out
+			}
+		}
+	}
+	return out
+}
+
+func looksLikeAGYPathOrURI(s string) bool {
+	s = strings.TrimSpace(s)
+	if len(s) < 3 || strings.ContainsAny(s, "\r\n\x00") {
+		return false
+	}
+	if strings.HasPrefix(s, "file://") {
+		return true
+	}
+	if strings.HasPrefix(s, "/") && !strings.HasPrefix(s, "//") {
+		return !strings.ContainsAny(s, " \t{}[]\"")
+	}
+	if len(s) >= 3 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':' && (s[2] == '\\' || s[2] == '/') {
+		return !strings.ContainsAny(s, "{}[]\"")
+	}
+	return false
+}
+
+func normalizeAGYPathCandidate(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "file://") {
+		u, err := url.Parse(s)
+		if err != nil {
+			return ""
+		}
+		p := u.Path
+		if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+			p = p[1:]
+		}
+		s = p
+	}
+	if !filepath.IsAbs(s) {
+		return ""
+	}
+	return filepath.Clean(s)
+}
+
+func isAGYInternalPath(p string) bool {
+	lower := strings.ToLower(filepath.ToSlash(p))
+	return strings.Contains(lower, "/.gemini/antigravity") || strings.Contains(lower, "/agy-slots/")
 }
 
 func readAGYSummaryTitle(dbPath, conversationID string) string {
@@ -1347,7 +1641,8 @@ func projectAGYStep(sessionID, token string, index int64, kind, status uint64, p
 		// Known internal/metadata step kinds with no user-visible events.
 
 	default:
-		return nil, errors.New("agy_step_unsupported")
+		// Unknown/newer protobuf step kinds are skipped cleanly so a single new step never aborts DB parsing.
+		return nil, nil
 	}
 
 	for offset := range events {

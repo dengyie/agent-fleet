@@ -25,10 +25,14 @@ type userDTO struct {
 }
 
 func toUserDTO(u store.User) userDTO {
+	displayName := strings.TrimSpace(u.DisplayName)
+	if displayName == "" {
+		displayName = u.Username
+	}
 	return userDTO{
 		ID:          u.ID,
 		Username:    u.Username,
-		DisplayName: u.Username,
+		DisplayName: displayName,
 		Role:        u.Role,
 	}
 }
@@ -105,6 +109,7 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 
 	user, err := s.store.CreateUser(r.Context(), store.User{
 		Username:     username,
+		DisplayName:  strings.TrimSpace(req.DisplayName),
 		PasswordHash: hash,
 		Role:         "admin",
 	})

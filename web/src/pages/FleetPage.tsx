@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
+import { subscribeCommandUpdates } from "../api/sse";
 import type {
   AGYSlotSummary,
   EnrollTokenResponse,
@@ -21,6 +22,7 @@ import {
   formatResetCountdown,
   getSlotQuotaSummary,
   getSlotStatus,
+  isHealthyAGYSlot,
   quotaTextColorClass,
 } from "../components/agy/agyUtils";
 import {
@@ -139,6 +141,7 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
 
   // --- Services & Incidents state ---
   const [svcModalOpen, setSvcModalOpen] = useState(false);
+  const [editingServiceId, setEditingServiceId] = useState<string | null>(null);
   const [svcNodeId, setSvcNodeId] = useState("");
   const [svcName, setSvcName] = useState("");
   const [svcKind, setSvcKind] = useState<"http" | "https" | "tcp">("http");
@@ -151,8 +154,11 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
   const [svcActionResult, setSvcActionResult] = useState<{
     serviceId: string;
     action: string;
+    commandId?: string;
+    status: string;
     state?: string;
     output?: string;
+    error?: string;
   } | null>(null);
 
   const nodesQuery = useQuery({
@@ -232,15 +238,25 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
     },
   });
 
-  const createServiceMutation = useMutation({
-    mutationFn: () => {
-      if (!svcNodeId) throw new Error("请选择所属计算节点");
+  const saveServiceMutation = useMutation({
+    mutationFn: async (): Promise<{ ok?: boolean; service?: ServiceRecord }> => {
       if (!svcName.trim()) throw new Error("请输入服务名称");
       if (!svcTarget.trim()) throw new Error("请输入探测目标 URL 或 host:port");
       const meta: Record<string, string> = {};
       if (svcProcessName.trim()) meta.process_name = svcProcessName.trim();
       if (svcExternalUrl.trim()) meta.external_url = svcExternalUrl.trim();
       if (svcKomariNode.trim()) meta.komari_node = svcKomariNode.trim();
+
+      if (editingServiceId) {
+        return api.updateService(editingServiceId, {
+          name: svcName.trim(),
+          kind: svcKind,
+          target: svcTarget.trim(),
+          meta,
+        });
+      }
+
+      if (!svcNodeId) throw new Error("请选择所属计算节点");
       return api.createService({
         node_id: svcNodeId,
         name: svcName.trim(),
@@ -252,6 +268,7 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
     onSuccess: () => {
       setSvcFormError(null);
       setSvcModalOpen(false);
+      setEditingServiceId(null);
       setSvcName("");
       setSvcTarget("");
       setSvcProcessName("");
@@ -260,7 +277,13 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
       void queryClient.invalidateQueries({ queryKey: ["services"] });
     },
     onError: (err) => {
-      setSvcFormError(err instanceof Error ? err.message : "添加监控服务失败");
+      setSvcFormError(
+        err instanceof Error
+          ? err.message
+          : editingServiceId
+            ? "更新监控服务失败"
+            : "添加监控服务失败"
+      );
     },
   });
 
@@ -288,11 +311,20 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
     }) => api.serviceAction(id, action, serviceName),
     onSuccess: (res, vars) => {
       setActionError(null);
+      const commandId = typeof res.command_id === "string" ? res.command_id : undefined;
+      const status = typeof res.status === "string" ? res.status : "dispatched";
       setSvcActionResult({
         serviceId: vars.id,
         action: vars.action,
+        commandId,
+        status,
         state: typeof res.state === "string" ? res.state : undefined,
-        output: typeof res.output === "string" ? res.output : JSON.stringify(res),
+        output:
+          res.output !== undefined
+            ? typeof res.output === "string"
+              ? res.output
+              : JSON.stringify(res.output, null, 2)
+            : undefined,
       });
       void queryClient.invalidateQueries({ queryKey: ["services"] });
     },
@@ -300,6 +332,82 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
       setActionError(err instanceof Error ? err.message : "执行宿主机服务操作失败");
     },
   });
+
+  useEffect(() => {
+    const cmdId = svcActionResult?.commandId;
+    if (!cmdId) return;
+
+    const formatCmdOutput = (out: unknown): { state?: string; output?: string } => {
+      if (out === undefined || out === null) return {};
+      if (typeof out === "string") return { output: out };
+      if (typeof out === "object") {
+        const obj = out as Record<string, unknown>;
+        const state = typeof obj.state === "string" ? obj.state : undefined;
+        try {
+          return { state, output: JSON.stringify(out, null, 2) };
+        } catch {
+          return { state, output: String(out) };
+        }
+      }
+      return { output: String(out) };
+    };
+
+    const isTerminal = (st: string) =>
+      st === "succeeded" || st === "failed" || st === "cancelled" || st === "rejected";
+
+    const unsub = subscribeCommandUpdates((ev) => {
+      if (ev.command_id !== cmdId) return;
+      const parsed = formatCmdOutput(ev.output);
+      setSvcActionResult((prev) => {
+        if (!prev || prev.commandId !== cmdId) return prev;
+        return {
+          ...prev,
+          status: ev.status,
+          state: parsed.state ?? prev.state,
+          output: parsed.output ?? prev.output,
+          error: ev.message ?? prev.error,
+        };
+      });
+      if (ev.status === "succeeded") {
+        void queryClient.invalidateQueries({ queryKey: ["services"] });
+      }
+    });
+
+    let pollCount = 0;
+    const pollTimer = setInterval(() => {
+      if (isTerminal(svcActionResult.status) || pollCount >= 20) {
+        clearInterval(pollTimer);
+        return;
+      }
+      pollCount += 1;
+      void api
+        .getCommand(cmdId)
+        .then((cmd) => {
+          const parsed = formatCmdOutput(cmd.output);
+          setSvcActionResult((prev) => {
+            if (!prev || prev.commandId !== cmdId) return prev;
+            return {
+              ...prev,
+              status: cmd.status,
+              state: parsed.state ?? prev.state,
+              output: parsed.output ?? prev.output,
+              error: cmd.message ?? prev.error,
+            };
+          });
+          if (cmd.status === "succeeded") {
+            void queryClient.invalidateQueries({ queryKey: ["services"] });
+          }
+        })
+        .catch(() => {
+          // Ignore transient polling error
+        });
+    }, 1500);
+
+    return () => {
+      unsub();
+      clearInterval(pollTimer);
+    };
+  }, [svcActionResult?.commandId, svcActionResult?.status, queryClient]);
 
   const deleteServiceMutation = useMutation({
     mutationFn: (id: string) => api.deleteService(id),
@@ -405,9 +513,29 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
 
   const openAddServiceModal = () => {
     setSvcFormError(null);
-    if (!svcNodeId && nodes.length > 0) {
-      setSvcNodeId(nodes[0].id);
-    }
+    setEditingServiceId(null);
+    setSvcNodeId(nodes[0]?.id ?? "");
+    setSvcName("");
+    setSvcKind("http");
+    setSvcTarget("");
+    setSvcProcessName("");
+    setSvcExternalUrl("");
+    setSvcKomariNode("");
+    setSvcModalOpen(true);
+  };
+
+  const openEditServiceModal = (svc: ServiceRecord) => {
+    setSvcFormError(null);
+    setEditingServiceId(svc.id);
+    setSvcNodeId(svc.node_id);
+    setSvcName(svc.name);
+    setSvcKind(
+      svc.kind === "https" || svc.kind === "tcp" ? svc.kind : "http"
+    );
+    setSvcTarget(svc.target);
+    setSvcProcessName(svc.meta?.process_name ?? "");
+    setSvcExternalUrl(svc.meta?.external_url ?? "");
+    setSvcKomariNode(svc.meta?.komari_node ?? "");
     setSvcModalOpen(true);
   };
 
@@ -650,34 +778,35 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
                                 </button>
                               )}
 
-                              {confirmDeleteId === node.id ? (
-                                <div className="flex items-center gap-1.5">
+                              {isAdmin &&
+                                (confirmDeleteId === node.id ? (
+                                  <div className="flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      disabled={deleteMutation.isPending}
+                                      onClick={() => deleteMutation.mutate(node.id)}
+                                      className="rounded-lg bg-rose-600 hover:bg-rose-500 px-2.5 py-1 text-[11px] font-semibold text-white"
+                                    >
+                                      确认删除
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteId(null)}
+                                      className="rounded-lg bg-zinc-100 dark:bg-zinc-800 px-2 py-1 text-[11px] text-zinc-600 dark:text-zinc-300"
+                                    >
+                                      取消
+                                    </button>
+                                  </div>
+                                ) : (
                                   <button
                                     type="button"
-                                    disabled={deleteMutation.isPending}
-                                    onClick={() => deleteMutation.mutate(node.id)}
-                                    className="rounded-lg bg-rose-600 hover:bg-rose-500 px-2.5 py-1 text-[11px] font-semibold text-white"
+                                    onClick={() => setConfirmDeleteId(node.id)}
+                                    title="移除节点"
+                                    className="rounded-lg p-1.5 text-zinc-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40 dark:hover:text-rose-400 transition-colors"
                                   >
-                                    确认删除
+                                    <UiIcon name="trash" size={15} />
                                   </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setConfirmDeleteId(null)}
-                                    className="rounded-lg bg-zinc-100 dark:bg-zinc-800 px-2 py-1 text-[11px] text-zinc-600 dark:text-zinc-300"
-                                  >
-                                    取消
-                                  </button>
-                                </div>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmDeleteId(node.id)}
-                                  title="移除节点"
-                                  className="rounded-lg p-1.5 text-zinc-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40 dark:hover:text-rose-400 transition-colors"
-                                >
-                                  <UiIcon name="trash" size={15} />
-                                </button>
-                              )}
+                                ))}
                             </div>
                           </div>
 
@@ -713,8 +842,10 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
                               <div className="flex items-center gap-2">
                                 <span>AGY 原生账号槽位 (1–10)</span>
                                 <span className="font-mono text-[10.5px] font-normal">
-                                  已登录{" "}
-                                  {(tel?.agy_slots ?? []).filter((s) => s.logged_in).length}{" "}
+                                  可用{" "}
+                                  {(tel?.agy_slots ?? []).filter(
+                                    (s) => s.slot >= 1 && isHealthyAGYSlot(s)
+                                  ).length}{" "}
                                   / 10
                                 </span>
                               </div>
@@ -783,15 +914,15 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
                                   <span
                                     key={slotNum}
                                     title={tooltipParts.join(" · ")}
-                                    className={`inline-flex items-center justify-center gap-0.5 rounded-lg border px-1.5 py-1 font-mono text-[10.5px] font-semibold ${
-                                      slotStatus.kind === "logged_in"
-                                        ? "border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300"
-                                        : slotStatus.kind === "ineligible"
-                                          ? "border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300"
-                                          : slotStatus.kind === "error"
-                                            ? "border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300"
-                                            : "border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-400 dark:text-zinc-600"
-                                    }`}
+                                      className={`inline-flex items-center justify-center gap-0.5 rounded-lg border px-1.5 py-1 font-mono text-[10.5px] font-semibold ${
+                                        slotStatus.tone === "emerald"
+                                          ? "border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300"
+                                          : slotStatus.tone === "amber"
+                                            ? "border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300"
+                                            : slotStatus.tone === "rose"
+                                              ? "border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300"
+                                              : "border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-400 dark:text-zinc-600"
+                                      }`}
                                   >
                                     <span>#{slotNum}</span>
                                   </span>
@@ -1070,15 +1201,25 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
                             </div>
                           </div>
 
-                          <button
-                            type="button"
-                            disabled={deleteServiceMutation.isPending}
-                            onClick={() => deleteServiceMutation.mutate(svc.id)}
-                            title="删除服务"
-                            className="rounded-lg p-1.5 text-zinc-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40 dark:hover:text-rose-400"
-                          >
-                            <UiIcon name="trash" size={14} />
-                          </button>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => openEditServiceModal(svc)}
+                              title="编辑服务"
+                              className="rounded-lg p-1.5 text-zinc-400 hover:bg-indigo-50 hover:text-indigo-600 dark:hover:bg-indigo-950/40 dark:hover:text-indigo-400"
+                            >
+                              <UiIcon name="sliders" size={14} />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={deleteServiceMutation.isPending}
+                              onClick={() => deleteServiceMutation.mutate(svc.id)}
+                              title="删除服务"
+                              className="rounded-lg p-1.5 text-zinc-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40 dark:hover:text-rose-400"
+                            >
+                              <UiIcon name="trash" size={14} />
+                            </button>
+                          </div>
                         </div>
 
                         {/* 4 Health Dimensions */}
@@ -1193,22 +1334,53 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
                         </div>
 
                         {showActionOut && (
-                          <div className="rounded-lg bg-zinc-950 p-2.5 font-mono text-[10.5px] text-zinc-200 space-y-1">
-                            <div className="flex items-center justify-between text-zinc-400">
-                              <span>
-                                {svcActionResult.action} · state:{" "}
-                                {svcActionResult.state || "-"}
-                              </span>
+                          <div className="rounded-lg bg-zinc-950 p-2.5 font-mono text-[10.5px] text-zinc-200 space-y-1.5">
+                            <div className="flex items-center justify-between text-zinc-400 gap-2">
+                              <div className="flex items-center gap-2 min-w-0">
+                                {(svcActionResult.status === "pending" ||
+                                  svcActionResult.status === "queued" ||
+                                  svcActionResult.status === "dispatched" ||
+                                  svcActionResult.status === "running") && (
+                                  <UiIcon
+                                    name="loader"
+                                    size={11}
+                                    className="animate-spin text-indigo-400 shrink-0"
+                                  />
+                                )}
+                                <span className="truncate">
+                                  {svcActionResult.action} · status:{" "}
+                                  <span
+                                    className={
+                                      svcActionResult.status === "succeeded"
+                                        ? "text-emerald-400"
+                                        : svcActionResult.status === "failed" ||
+                                            svcActionResult.status === "rejected"
+                                          ? "text-rose-400"
+                                          : "text-amber-300"
+                                    }
+                                  >
+                                    {svcActionResult.status}
+                                  </span>
+                                  {svcActionResult.state
+                                    ? ` · state: ${svcActionResult.state}`
+                                    : ""}
+                                </span>
+                              </div>
                               <button
                                 type="button"
                                 onClick={() => setSvcActionResult(null)}
-                                className="hover:text-zinc-200"
+                                className="hover:text-zinc-200 shrink-0"
                               >
                                 关闭
                               </button>
                             </div>
+                            {svcActionResult.error && (
+                              <div className="text-rose-400 whitespace-pre-wrap">
+                                {svcActionResult.error}
+                              </div>
+                            )}
                             {svcActionResult.output && (
-                              <pre className="max-h-28 overflow-auto whitespace-pre-wrap">
+                              <pre className="max-h-32 overflow-auto whitespace-pre-wrap text-zinc-200">
                                 {svcActionResult.output}
                               </pre>
                             )}
@@ -1434,14 +1606,17 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
         </div>
       )}
 
-      {/* Add Service Modal */}
+      {/* Add / Edit Service Modal */}
       {svcModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-xs p-4"
-          onClick={() => setSvcModalOpen(false)}
+          onClick={() => {
+            setSvcModalOpen(false);
+            setEditingServiceId(null);
+          }}
           role="dialog"
           aria-modal="true"
-          aria-label="添加监控服务"
+          aria-label={editingServiceId ? "编辑监控服务" : "添加监控服务"}
         >
           <div
             className="w-full max-w-lg rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 shadow-2xl space-y-4"
@@ -1454,7 +1629,7 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
                 </div>
                 <div>
                   <h2 className="text-sm font-bold text-zinc-900 dark:text-zinc-100">
-                    添加监控服务
+                    {editingServiceId ? "编辑监控服务" : "添加监控服务"}
                   </h2>
                   <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
                     配置 4 维探针监控（主机连通 · 进程状态 · 应用端点 · 外部探针）
@@ -1463,7 +1638,10 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
               </div>
               <button
                 type="button"
-                onClick={() => setSvcModalOpen(false)}
+                onClick={() => {
+                  setSvcModalOpen(false);
+                  setEditingServiceId(null);
+                }}
                 className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800"
               >
                 <UiIcon name="x" size={16} />
@@ -1484,8 +1662,9 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
                   </label>
                   <select
                     value={svcNodeId}
+                    disabled={Boolean(editingServiceId)}
                     onChange={(e) => setSvcNodeId(e.target.value)}
-                    className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 text-xs text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                    className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 text-xs text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none disabled:opacity-60"
                   >
                     <option value="">请选择节点</option>
                     {nodes.map((n) => (
@@ -1584,21 +1763,24 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
             <div className="flex items-center justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setSvcModalOpen(false)}
+                onClick={() => {
+                  setSvcModalOpen(false);
+                  setEditingServiceId(null);
+                }}
                 className="rounded-xl border border-zinc-200 dark:border-zinc-700 px-3.5 py-2 text-xs font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800"
               >
                 取消
               </button>
               <button
                 type="button"
-                disabled={createServiceMutation.isPending}
-                onClick={() => createServiceMutation.mutate()}
+                disabled={saveServiceMutation.isPending}
+                onClick={() => saveServiceMutation.mutate()}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
               >
-                {createServiceMutation.isPending && (
+                {saveServiceMutation.isPending && (
                   <UiIcon name="loader" size={13} className="animate-spin" />
                 )}
-                <span>保存监控服务</span>
+                <span>{editingServiceId ? "更新监控服务" : "保存监控服务"}</span>
               </button>
             </div>
           </div>

@@ -1,4 +1,19 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
+import DOMPurify from "dompurify";
+import Prism from "prismjs";
+import "prismjs/themes/prism-tomorrow.css";
+import "prismjs/components/prism-clike";
+import "prismjs/components/prism-javascript";
+import "prismjs/components/prism-typescript";
+import "prismjs/components/prism-jsx";
+import "prismjs/components/prism-tsx";
+import "prismjs/components/prism-go";
+import "prismjs/components/prism-python";
+import "prismjs/components/prism-json";
+import "prismjs/components/prism-yaml";
+import "prismjs/components/prism-bash";
+import "prismjs/components/prism-sql";
+import { StreamMarkdown } from "./StreamMarkdown";
 import { X, Code2, Eye, Copy, Check } from "./UiIcon";
 
 export interface ArtifactCanvasProps {
@@ -10,6 +25,29 @@ export interface ArtifactCanvasProps {
   className?: string;
 }
 
+const PRISM_LANG_ALIASES: Record<string, string> = {
+  ts: "typescript",
+  typescript: "typescript",
+  tsx: "tsx",
+  react: "tsx",
+  jsx: "jsx",
+  js: "javascript",
+  mjs: "javascript",
+  javascript: "javascript",
+  go: "go",
+  py: "python",
+  python: "python",
+  json: "json",
+  yml: "yaml",
+  yaml: "yaml",
+  sh: "bash",
+  bash: "bash",
+  shell: "bash",
+  sql: "sql",
+  css: "css",
+  xml: "markup",
+};
+
 export const ArtifactCanvas: React.FC<ArtifactCanvasProps> = ({
   title = "Artifact Preview",
   code,
@@ -20,6 +58,24 @@ export const ArtifactCanvas: React.FC<ArtifactCanvasProps> = ({
 }) => {
   const [tab, setTab] = useState<"preview" | "code">("preview");
   const [copied, setCopied] = useState(false);
+
+  const normalizedLang = (language || "text").toLowerCase().trim();
+  const isSvg = normalizedLang === "svg";
+  const isHtml = normalizedLang === "html" || normalizedLang === "htm";
+  const isMarkdown = normalizedLang === "md" || normalizedLang === "markdown";
+
+  const highlightedCodeHtml = useMemo(() => {
+    if (isSvg || isHtml || isMarkdown) return null;
+    const prismLang = PRISM_LANG_ALIASES[normalizedLang] ?? normalizedLang;
+    const grammar = Prism.languages[prismLang];
+    if (!grammar) return null;
+    try {
+      const raw = Prism.highlight(code || "", grammar, prismLang);
+      return DOMPurify.sanitize(raw, { USE_PROFILES: { html: true } });
+    } catch {
+      return null;
+    }
+  }, [code, normalizedLang, isSvg, isHtml, isMarkdown]);
 
   if (!isOpen) return null;
 
@@ -98,18 +154,33 @@ export const ArtifactCanvas: React.FC<ArtifactCanvasProps> = ({
       {/* Content Body */}
       <div className="flex-1 overflow-hidden relative">
         {tab === "preview" ? (
-          <iframe
-            srcDoc={
-              language === "svg"
-                ? `<div style="display:flex;justify-content:center;align-items:center;height:100vh;margin:0;background:#09090b;">${code}</div>`
-                : language === "html"
-                ? `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><script src="https://cdn.tailwindcss.com"></script><style>body { margin: 0; padding: 1rem; font-family: ui-sans-serif, system-ui, sans-serif; }</style></head><body>${code}</body></html>`
-                : code
-            }
-            sandbox="allow-scripts allow-modals"
-            title="Artifact Preview Frame"
-            className="w-full h-full border-0 bg-white"
-          />
+          isSvg ? (
+            <iframe
+              srcDoc={`<!DOCTYPE html><html><head><meta charset="utf-8"><style>html,body{margin:0;height:100%;background:#09090b;display:flex;justify-content:center;align-items:center;}svg{max-width:100%;max-height:100%;}</style></head><body>${code}</body></html>`}
+              sandbox="allow-scripts"
+              title="Artifact Preview Frame"
+              className="w-full h-full border-0 bg-zinc-950"
+            />
+          ) : isHtml ? (
+            <iframe
+              srcDoc={`<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>*,*::before,*::after{box-sizing:border-box;}body{margin:0;padding:1rem;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;color:#18181b;line-height:1.5;}pre,code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;}img,svg{max-width:100%;height:auto;}</style></head><body>${code}</body></html>`}
+              sandbox="allow-scripts"
+              title="Artifact Preview Frame"
+              className="w-full h-full border-0 bg-white"
+            />
+          ) : isMarkdown ? (
+            <div className="w-full h-full overflow-auto p-5 bg-white dark:bg-zinc-950">
+              <StreamMarkdown content={code} />
+            </div>
+          ) : highlightedCodeHtml !== null ? (
+            <pre className="w-full h-full p-4 m-0 overflow-auto bg-zinc-950 text-zinc-100 text-xs font-mono leading-relaxed">
+              <code dangerouslySetInnerHTML={{ __html: highlightedCodeHtml }} />
+            </pre>
+          ) : (
+            <pre className="w-full h-full p-4 m-0 overflow-auto bg-zinc-950 text-zinc-100 text-xs font-mono leading-relaxed">
+              <code>{code}</code>
+            </pre>
+          )
         ) : (
           <pre className="w-full h-full p-4 m-0 overflow-auto bg-zinc-950 text-zinc-100 text-xs font-mono leading-relaxed">
             <code>{code}</code>

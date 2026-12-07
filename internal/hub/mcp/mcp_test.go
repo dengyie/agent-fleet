@@ -14,6 +14,7 @@ import (
 	"time"
 
 	hubcrypto "github.com/dengyie/agent-fleet/internal/hub/crypto"
+	"github.com/dengyie/agent-fleet/internal/hub/monitor"
 	"github.com/dengyie/agent-fleet/internal/hub/store"
 	"github.com/dengyie/agent-fleet/internal/protocol"
 )
@@ -38,7 +39,9 @@ func openMCPTestEnv(t *testing.T) (*store.Store, *hubcrypto.KeyRing, *Service) {
 	if err != nil {
 		t.Fatalf("NewKeyRing: %v", err)
 	}
-	return st, kr, NewService(st, kr)
+	svc := NewService(st, kr)
+	svc.SetAllowPrivateForTest(true)
+	return st, kr, svc
 }
 
 func decodeRPCResponse(t *testing.T, payload any) JSONRPCResponse {
@@ -532,5 +535,26 @@ func TestEncryptedConnectorCRUDAndProbe(t *testing.T) {
 	}
 	if err := svc.DeleteConnector(ctx, created.ID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("expected store.ErrNotFound deleting missing connector, got %v", err)
+	}
+}
+
+func TestMCPConnectorSSRFBlocked(t *testing.T) {
+	st, kr, _ := openMCPTestEnv(t)
+	prodSvc := NewService(st, kr) // allowPrivate == false
+	ctx := context.Background()
+
+	for _, badURL := range []string{
+		"http://169.254.169.254/latest/meta-data/",
+		"http://127.0.0.1:8080/mcp",
+		"http://10.0.0.1/mcp",
+	} {
+		_, err := prodSvc.UpsertConnector(ctx, ConnectorConfig{
+			Name:    "ssrf-test",
+			URL:     badURL,
+			Enabled: true,
+		})
+		if !errors.Is(err, monitor.ErrSSRFBlocked) {
+			t.Fatalf("expected ErrSSRFBlocked for %q, got %v", badURL, err)
+		}
 	}
 }

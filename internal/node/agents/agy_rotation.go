@@ -143,7 +143,7 @@ func SelectBestAGYSlot(group string, model string, exclude ...int) (int, error) 
 	var unprobed []int
 
 	for _, s := range slots {
-		if !s.LoggedIn || excluded[s.Slot] {
+		if s.Slot < agyMinSlot || !s.LoggedIn || excluded[s.Slot] {
 			continue
 		}
 		if trimmedGroup != "" && s.RotationGroup != trimmedGroup {

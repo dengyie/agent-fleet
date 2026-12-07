@@ -40,6 +40,7 @@ var coreMigrations = []migration{
 	{version: 1, file: "migrations/001_init.sql"},
 	{version: 2, file: "migrations/002_phase1.sql"},
 	{version: 3, file: "migrations/003_phase2.sql"},
+	{version: 4, file: "migrations/004_v62_enhancements.sql"},
 }
 
 var cacheMigrations = []migration{
@@ -277,6 +278,76 @@ func (s *Store) SnapshotCoreDB(destPath string) error {
 	}
 	cleanup = false
 	return nil
+}
+
+// PruneCoreTables deletes expired operational records and clears aged diff patches in fleet.db.
+func (s *Store) PruneCoreTables(ctx context.Context, now time.Time) (int64, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+
+	cutoff30d := formatTime(now.Add(-30 * 24 * time.Hour))
+	cutoff90d := formatTime(now.Add(-90 * 24 * time.Hour))
+	cutoff24h := formatTime(now.Add(-24 * time.Hour))
+	cutoff7d := formatTime(now.Add(-7 * 24 * time.Hour))
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin prune core tables: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	var totalAffected int64
+	stmts := []struct {
+		name  string
+		query string
+		args  []any
+	}{
+		{
+			name:  "commands",
+			query: `DELETE FROM commands WHERE status IN ('succeeded', 'failed', 'cancelled', 'timed_out') AND COALESCE(finished_at, updated_at, created_at) < ?`,
+			args:  []any{cutoff30d},
+		},
+		{
+			name:  "audit_log",
+			query: `DELETE FROM audit_log WHERE created_at < ?`,
+			args:  []any{cutoff90d},
+		},
+		{
+			name:  "turn_results",
+			query: `UPDATE turn_results SET diff_patch = '' WHERE diff_patch != '' AND created_at < ?`,
+			args:  []any{cutoff30d},
+		},
+		{
+			name:  "cli_auth_grants",
+			query: `DELETE FROM cli_auth_grants WHERE expires_at < ?`,
+			args:  []any{cutoff24h},
+		},
+		{
+			name:  "enroll_tokens",
+			query: `DELETE FROM enroll_tokens WHERE (consumed_at IS NOT NULL AND consumed_at < ?) OR expires_at < ?`,
+			args:  []any{cutoff7d, cutoff7d},
+		},
+	}
+
+	for _, st := range stmts {
+		res, err := tx.ExecContext(ctx, st.query, st.args...)
+		if err != nil {
+			return totalAffected, fmt.Errorf("prune %s: %w", st.name, err)
+		}
+		if n, err := res.RowsAffected(); err == nil {
+			totalAffected += n
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return totalAffected, fmt.Errorf("commit prune core tables: %w", err)
+	}
+	return totalAffected, nil
 }
 
 func formatTime(t time.Time) string {

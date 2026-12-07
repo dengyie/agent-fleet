@@ -7,8 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	nodecfg "github.com/dengyie/agent-fleet/internal/node/config"
 )
 
 func TestBackoffConstantsAndWSDialAuthPolicy(t *testing.T) {
@@ -78,5 +81,38 @@ func TestTelemetryProbeCacheTTLAndEnvInvalidation(t *testing.T) {
 	tel3 := CollectTelemetry(context.Background(), nil, "test", time.Now())
 	if tel3.GHStatus == nil || tel3.GHStatus.Installed {
 		t.Fatalf("expected missing binary after AGF_GH_BIN change, got %+v", tel3.GHStatus)
+	}
+}
+
+func TestScheduleSelfRestartHookAndDisableGuard(t *testing.T) {
+	var called atomic.Int32
+	d := &Daemon{
+		cfg: &nodecfg.NodeConfig{DisableSelfRestart: false},
+	}
+	d.SetSelfRestartHook(15*time.Millisecond, func(code int) {
+		if code == 0 {
+			called.Add(1)
+		}
+	})
+	d.scheduleSelfRestart()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for called.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if called.Load() != 1 {
+		t.Fatalf("expected self-restart hook to fire once with code 0, got %d", called.Load())
+	}
+
+	dDisabled := &Daemon{
+		cfg: &nodecfg.NodeConfig{DisableSelfRestart: true},
+	}
+	dDisabled.SetSelfRestartHook(5*time.Millisecond, func(int) {
+		called.Add(10)
+	})
+	dDisabled.scheduleSelfRestart()
+	time.Sleep(30 * time.Millisecond)
+	if called.Load() != 1 {
+		t.Fatalf("expected DisableSelfRestart=true to suppress exit hook, got called=%d", called.Load())
 	}
 }

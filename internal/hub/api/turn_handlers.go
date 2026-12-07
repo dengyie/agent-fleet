@@ -148,6 +148,11 @@ func (s *Server) handleCreateComment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.broker.Publish("comment.updated", map[string]any{
+		"session_id": id,
+		"comment":    rec,
+	})
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"comment": rec,
 	})
@@ -178,7 +183,7 @@ func (s *Server) handleUpdateComment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.store.UpdateReviewCommentStatus(r.Context(), commentID, status); err != nil {
+	if err := s.store.UpdateReviewCommentStatus(r.Context(), sessionID, commentID, status); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "review comment not found")
 			return
@@ -186,6 +191,24 @@ func (s *Server) handleUpdateComment(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to update review comment")
 		return
 	}
+
+	var updatedComment any = map[string]any{
+		"id":         commentID,
+		"session_id": sessionID,
+		"status":     status,
+	}
+	if list, listErr := s.store.ListReviewComments(r.Context(), sessionID, ""); listErr == nil {
+		for _, c := range list {
+			if c.ID == commentID {
+				updatedComment = c
+				break
+			}
+		}
+	}
+	s.broker.Publish("comment.updated", map[string]any{
+		"session_id": sessionID,
+		"comment":    updatedComment,
+	})
 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

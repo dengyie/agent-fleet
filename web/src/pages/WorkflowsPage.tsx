@@ -217,7 +217,11 @@ function inferArtifactLanguage(artifact: ArtifactRecord): string {
   if (name.endsWith(".html") || name.endsWith(".htm") || mime.includes("html")) {
     return "html";
   }
-  if (name.endsWith(".tsx") || name.endsWith(".jsx")) return "react";
+  if (name.endsWith(".md") || name.endsWith(".markdown") || mime.includes("markdown")) {
+    return "md";
+  }
+  if (name.endsWith(".tsx") || name.endsWith(".jsx")) return "tsx";
+  if (name.endsWith(".ts")) return "ts";
   if (name.endsWith(".js") || name.endsWith(".mjs")) return "javascript";
   return name.split(".").pop() || "text";
 }
@@ -228,6 +232,7 @@ export const WorkflowsPage: React.FC = () => {
 
   const [filterTab, setFilterTab] = useState<JobFilterTab>("all");
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
+  const [mobileListOpen, setMobileListOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [rejectOpen, setRejectOpen] = useState(false);
   const [rejectReason, setRejectReason] = useState("");
@@ -471,137 +476,186 @@ export const WorkflowsPage: React.FC = () => {
     activeJob?.status === "cancelled" ||
     activeJob?.status === "rejected";
 
-  return (
-    <div className="flex h-full w-full overflow-hidden bg-zinc-50 dark:bg-zinc-950">
-      {/* Left Job List */}
-      <aside className="flex w-80 lg:w-96 shrink-0 flex-col border-r border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
-        <div className="flex items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 px-4 py-3 shrink-0">
-          <div>
-            <h1 className="text-sm font-bold text-zinc-900 dark:text-zinc-100">
-              协作流与任务编排
-            </h1>
-            <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-              Task / Preset / DAG 全生命周期控制台
-            </p>
-          </div>
+  const jobListSidebar = (
+    <aside className="flex w-80 lg:w-96 h-full shrink-0 flex-col border-r border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
+      <div className="flex items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 px-4 py-3 shrink-0">
+        <div>
+          <h1 className="text-sm font-bold text-zinc-900 dark:text-zinc-100">
+            协作流与任务编排
+          </h1>
+          <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+            Task / Preset / DAG 全生命周期控制台
+          </p>
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             onClick={() => setCreateOpen(true)}
-            className="inline-flex items-center gap-1 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition-colors shrink-0"
+            className="inline-flex items-center gap-1 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition-colors"
           >
             <UiIcon name="plus" size={14} />
             <span>新建</span>
           </button>
+          <button
+            type="button"
+            onClick={() => setMobileListOpen(false)}
+            aria-label="关闭任务列表"
+            className="lg:hidden rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+          >
+            <UiIcon name="x" size={15} />
+          </button>
         </div>
+      </div>
 
-        <div className="px-3 py-2 border-b border-zinc-100 dark:border-zinc-800 shrink-0">
-          <StatusCountTabs
-            size="sm"
-            fullWidth
-            value={filterTab}
-            onChange={(id) => setFilterTab(id as JobFilterTab)}
-            tabs={[
-              { id: "all", label: "全部", count: jobs.length },
-              {
-                id: "running",
-                label: "执行中",
-                count: jobs.filter(
-                  (j) => j.status === "running" || j.status === "pending"
-                ).length,
-              },
-              {
-                id: "pending_accept",
-                label: "待验收",
-                count: jobs.filter(
-                  (j) =>
-                    j.execution_state === "succeeded" &&
-                    j.acceptance_state === "pending"
-                ).length,
-              },
-              {
-                id: "failed",
-                label: "异常",
-                count: jobs.filter(
-                  (j) =>
-                    j.status === "failed" ||
-                    j.status === "rejected" ||
-                    j.status === "cancelled"
-                ).length,
-              },
-            ]}
+      <div className="px-3 py-2 border-b border-zinc-100 dark:border-zinc-800 shrink-0">
+        <StatusCountTabs
+          size="sm"
+          fullWidth
+          value={filterTab}
+          onChange={(id) => setFilterTab(id as JobFilterTab)}
+          tabs={[
+            { id: "all", label: "全部", count: jobs.length },
+            {
+              id: "running",
+              label: "执行中",
+              count: jobs.filter(
+                (j) => j.status === "running" || j.status === "pending"
+              ).length,
+            },
+            {
+              id: "pending_accept",
+              label: "待验收",
+              count: jobs.filter(
+                (j) =>
+                  j.execution_state === "succeeded" &&
+                  j.acceptance_state === "pending"
+              ).length,
+            },
+            {
+              id: "failed",
+              label: "异常",
+              count: jobs.filter(
+                (j) =>
+                  j.status === "failed" ||
+                  j.status === "rejected" ||
+                  j.status === "cancelled"
+              ).length,
+            },
+          ]}
+        />
+      </div>
+
+      <div className="flex-1 overflow-y-auto p-2.5 space-y-2">
+        {workflowsQuery.isLoading ? (
+          <div className="flex items-center justify-center gap-2 py-10 text-xs text-zinc-400">
+            <UiIcon name="loader" size={15} className="animate-spin" />
+            <span>正在加载协作流列表...</span>
+          </div>
+        ) : filteredJobs.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800 p-6 text-center text-xs text-zinc-400">
+            暂无符合条件的协作流任务
+          </div>
+        ) : (
+          filteredJobs.map((job) => {
+            const selected = job.id === selectedJobId;
+            return (
+              <button
+                key={job.id}
+                type="button"
+                onClick={() => {
+                  setSelectedJobId(job.id);
+                  setRejectOpen(false);
+                  setActionError(null);
+                  setMobileListOpen(false);
+                }}
+                className={`w-full rounded-xl border p-3 text-left transition-all ${
+                  selected
+                    ? "border-indigo-500 bg-indigo-50/70 dark:bg-indigo-950/40 shadow-sm"
+                    : "border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:border-zinc-300 dark:hover:border-zinc-700"
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 line-clamp-2">
+                    {job.title}
+                  </span>
+                  <StatusIndicator
+                    status={mapJobStatusIndicator(job.status)}
+                    label={job.status}
+                  />
+                </div>
+
+                <div className="mt-1.5 flex items-center justify-between text-[10.5px] text-zinc-500 dark:text-zinc-400">
+                  <span className="font-mono uppercase">{job.kind}</span>
+                  <span>{formatRelativeTime(job.updated_at || job.created_at)}</span>
+                </div>
+
+                {/* 3-State Badges */}
+                <div className="mt-2 flex flex-wrap gap-1">
+                  <Tag
+                    size="sm"
+                    tone={stateTone(job.execution_state)}
+                    label={`执行: ${job.execution_state}`}
+                  />
+                  <Tag
+                    size="sm"
+                    tone={stateTone(job.validation_state)}
+                    label={`验证: ${job.validation_state}`}
+                  />
+                  <Tag
+                    size="sm"
+                    tone={stateTone(job.acceptance_state)}
+                    label={`验收: ${job.acceptance_state}`}
+                  />
+                </div>
+              </button>
+            );
+          })
+        )}
+      </div>
+    </aside>
+  );
+
+  return (
+    <div className="relative flex h-full w-full overflow-hidden bg-zinc-50 dark:bg-zinc-950">
+      {/* Desktop Left Job List */}
+      <div className="hidden lg:flex h-full shrink-0">{jobListSidebar}</div>
+
+      {/* Mobile Job List Drawer */}
+      {mobileListOpen && (
+        <div className="fixed inset-0 z-40 flex lg:hidden">
+          <div
+            className="fixed inset-0 bg-black/40"
+            onClick={() => setMobileListOpen(false)}
           />
+          <div className="relative z-10 h-full bg-white dark:bg-zinc-900 shadow-2xl">
+            {jobListSidebar}
+          </div>
         </div>
-
-        <div className="flex-1 overflow-y-auto p-2.5 space-y-2">
-          {workflowsQuery.isLoading ? (
-            <div className="flex items-center justify-center gap-2 py-10 text-xs text-zinc-400">
-              <UiIcon name="loader" size={15} className="animate-spin" />
-              <span>正在加载协作流列表...</span>
-            </div>
-          ) : filteredJobs.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800 p-6 text-center text-xs text-zinc-400">
-              暂无符合条件的协作流任务
-            </div>
-          ) : (
-            filteredJobs.map((job) => {
-              const selected = job.id === selectedJobId;
-              return (
-                <button
-                  key={job.id}
-                  type="button"
-                  onClick={() => {
-                    setSelectedJobId(job.id);
-                    setRejectOpen(false);
-                    setActionError(null);
-                  }}
-                  className={`w-full rounded-xl border p-3 text-left transition-all ${
-                    selected
-                      ? "border-indigo-500 bg-indigo-50/70 dark:bg-indigo-950/40 shadow-sm"
-                      : "border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:border-zinc-300 dark:hover:border-zinc-700"
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 line-clamp-2">
-                      {job.title}
-                    </span>
-                    <StatusIndicator
-                      status={mapJobStatusIndicator(job.status)}
-                      label={job.status}
-                    />
-                  </div>
-
-                  <div className="mt-1.5 flex items-center justify-between text-[10.5px] text-zinc-500 dark:text-zinc-400">
-                    <span className="font-mono uppercase">{job.kind}</span>
-                    <span>{formatRelativeTime(job.updated_at || job.created_at)}</span>
-                  </div>
-
-                  {/* 3-State Badges */}
-                  <div className="mt-2 flex flex-wrap gap-1">
-                    <Tag
-                      size="sm"
-                      tone={stateTone(job.execution_state)}
-                      label={`执行: ${job.execution_state}`}
-                    />
-                    <Tag
-                      size="sm"
-                      tone={stateTone(job.validation_state)}
-                      label={`验证: ${job.validation_state}`}
-                    />
-                    <Tag
-                      size="sm"
-                      tone={stateTone(job.acceptance_state)}
-                      label={`验收: ${job.acceptance_state}`}
-                    />
-                  </div>
-                </button>
-              );
-            })
-          )}
-        </div>
-      </aside>
+      )}
 
       {/* Right Job Detail View */}
-      <section className="flex-1 min-w-0 h-full overflow-y-auto p-4 sm:p-6">
+      <section className="flex-1 min-w-0 h-full overflow-y-auto flex flex-col">
+        {/* Mobile Top Bar */}
+        <div className="lg:hidden flex items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-3 py-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setMobileListOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1 text-xs font-medium text-zinc-700 dark:text-zinc-200"
+          >
+            <UiIcon name="layers" size={13} />
+            <span>任务列表 ({filteredJobs.length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setCreateOpen(true)}
+            className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 px-2.5 py-1 text-xs font-semibold text-white"
+          >
+            <UiIcon name="plus" size={13} />
+            <span>新建</span>
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-4 sm:p-6">
         {!activeJob ? (
           <div className="flex h-full items-center justify-center">
             <div className="max-w-md w-full rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm">
@@ -877,6 +931,7 @@ export const WorkflowsPage: React.FC = () => {
             </div>
           </div>
         )}
+        </div>
       </section>
 
       <CreateWorkflowModal

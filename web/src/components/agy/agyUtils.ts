@@ -2,6 +2,7 @@ import type { AGYQuotaBucket, AGYSlotSummary } from "../../api/types";
 import type { TagTone } from "../ui/Tag";
 
 export const AGY_SLOT_NUMBERS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as const;
+export const AGY_ALL_SLOTS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as const;
 
 export const PRESET_ROTATION_GROUPS = ["Pro", "Free", "默认"] as const;
 
@@ -53,15 +54,29 @@ export function formatResetCountdown(resetTime?: string): string | null {
 
 export interface SlotStatusInfo {
   kind: "logged_in" | "ineligible" | "error" | "logged_out";
+  tone: "emerald" | "amber" | "rose" | "neutral";
   label: string;
   dotClass: string;
   textClass: string;
+}
+
+export function isHealthyAGYSlot(slot?: AGYSlotSummary): boolean {
+  if (!slot?.logged_in) return false;
+  const st = slot.quota?.status?.toLowerCase() ?? "";
+  return (
+    st !== "ineligible" &&
+    st !== "unsupported_region" &&
+    st !== "auth_failed" &&
+    st !== "unauthorized" &&
+    st !== "error"
+  );
 }
 
 export function getSlotStatus(slot?: AGYSlotSummary): SlotStatusInfo {
   if (!slot || !slot.logged_in) {
     return {
       kind: "logged_out",
+      tone: "neutral",
       label: "未登录",
       dotClass: "bg-zinc-300 dark:bg-zinc-600",
       textClass: "text-zinc-400 dark:text-zinc-500",
@@ -72,15 +87,35 @@ export function getSlotStatus(slot?: AGYSlotSummary): SlotStatusInfo {
   if (quotaStatus === "ineligible") {
     return {
       kind: "ineligible",
+      tone: "amber",
       label: "ineligible",
       dotClass: "bg-amber-500",
       textClass: "text-amber-600 dark:text-amber-400",
     };
   }
-  if (quotaStatus === "error" || quotaStatus === "unauthorized") {
+  if (quotaStatus === "unsupported_region") {
+    return {
+      kind: "ineligible",
+      tone: "amber",
+      label: "地区受限",
+      dotClass: "bg-amber-500",
+      textClass: "text-amber-600 dark:text-amber-400",
+    };
+  }
+  if (quotaStatus === "auth_failed" || quotaStatus === "unauthorized") {
     return {
       kind: "error",
-      label: quotaStatus === "unauthorized" ? "授权失效" : "异常",
+      tone: "rose",
+      label: "授权失效",
+      dotClass: "bg-rose-500",
+      textClass: "text-rose-600 dark:text-rose-400",
+    };
+  }
+  if (quotaStatus === "error") {
+    return {
+      kind: "error",
+      tone: "rose",
+      label: "异常",
       dotClass: "bg-rose-500",
       textClass: "text-rose-600 dark:text-rose-400",
     };
@@ -88,6 +123,7 @@ export function getSlotStatus(slot?: AGYSlotSummary): SlotStatusInfo {
 
   return {
     kind: "logged_in",
+    tone: "emerald",
     label: "已登录",
     dotClass: "bg-emerald-500",
     textClass: "text-emerald-600 dark:text-emerald-400",
@@ -140,6 +176,7 @@ export function getAvailableRotationGroups(
 ): RotationGroupOption[] {
   const map = new Map<string, RotationGroupOption>();
   for (const s of slots ?? []) {
+    if (s.slot === 0) continue;
     const g = s.rotation_group?.trim();
     if (!g) continue;
     const existing = map.get(g) ?? {
@@ -149,7 +186,7 @@ export function getAvailableRotationGroups(
       bestMinPct: null,
     };
     existing.totalCount += 1;
-    if (s.logged_in && s.quota?.status?.toLowerCase() !== "ineligible") {
+    if (isHealthyAGYSlot(s)) {
       existing.loggedInCount += 1;
       const { minPct } = getSlotQuotaSummary(s);
       if (minPct !== null) {

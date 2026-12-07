@@ -97,7 +97,7 @@ func (a *ZCodeAdapter) runViaCLI(ctx context.Context, opts RunOptions, emit Even
 		Model:    opts.Model,
 	}
 
-	var seq int64
+	seq := opts.StartSeq
 	nextSeq := func() int64 {
 		seq++
 		return seq
@@ -153,7 +153,12 @@ func (a *ZCodeAdapter) runViaCLI(ctx context.Context, opts RunOptions, emit Even
 			}
 		case "tool_call", "tool_result", "status", "error":
 			if emit != nil {
-				emit(newTranscriptEvent(opts.SessionID, nextSeq(), evType, obj, ts))
+				kind := evType
+				payloadObj := obj
+				if evType == "status" {
+					kind, payloadObj = normalizeStatusEventPayload(obj)
+				}
+				emit(newTranscriptEvent(opts.SessionID, nextSeq(), kind, payloadObj, ts))
 			}
 		case "result":
 			if summary := extractString(obj, "result", "summary", "text"); summary != "" {
@@ -161,7 +166,7 @@ func (a *ZCodeAdapter) runViaCLI(ctx context.Context, opts RunOptions, emit Even
 			}
 			if emit != nil {
 				emit(newTranscriptEvent(opts.SessionID, nextSeq(), "status", map[string]any{
-					"status":     "completed",
+					"status":     string(protocol.StatusIdle),
 					"session_id": res.NativeID,
 				}, ts))
 			}
@@ -180,7 +185,7 @@ func (a *ZCodeAdapter) sendViaDesktopBridge(ctx context.Context, bridge zcodeBri
 		reqID = uuid.NewString()
 	}
 
-	var seq int64
+	seq := opts.StartSeq
 	nextSeq := func() int64 {
 		seq++
 		return seq
@@ -208,7 +213,7 @@ func (a *ZCodeAdapter) sendViaDesktopBridge(ctx context.Context, bridge zcodeBri
 	}
 
 	if emit != nil {
-		emit(newTranscriptEvent(opts.SessionID, nextSeq(), "status", map[string]any{
+		emit(newTranscriptEvent(opts.SessionID, nextSeq(), "info", map[string]any{
 			"status":     "queued",
 			"request_id": reqID,
 			"delivery":   extractString(sendResp, "delivery"),
@@ -256,7 +261,7 @@ func (a *ZCodeAdapter) sendViaDesktopBridge(ctx context.Context, bridge zcodeBri
 
 	if emit != nil {
 		emit(newTranscriptEvent(opts.SessionID, nextSeq(), "status", map[string]any{
-			"status":     "completed",
+			"status":     string(protocol.StatusIdle),
 			"request_id": reqID,
 			"mechanism":  "zcode_desktop_bridge",
 		}, time.Now().UTC()))

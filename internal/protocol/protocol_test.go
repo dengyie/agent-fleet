@@ -632,3 +632,115 @@ func TestAGYPayloadRedaction(t *testing.T) {
 		t.Fatalf("secret leaked in RedactJSON(SessionStartArgs): %s", redactedStart)
 	}
 }
+
+func TestV62ProtocolStatusesFramesAndArgs(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	valid := []SessionStatus{StatusRunning, StatusIdle, StatusWaitingApproval, StatusError, StatusStopped}
+	for _, st := range valid {
+		if !IsValidSessionStatus(st) {
+			t.Fatalf("expected IsValidSessionStatus(%q) == true", st)
+		}
+		got, ok := NormalizeSessionStatus(st)
+		if !ok || got != st {
+			t.Fatalf("NormalizeSessionStatus(%q) = (%q, %v), want (%q, true)", st, got, ok, st)
+		}
+	}
+
+	if got, ok := NormalizeSessionStatus("completed"); !ok || got != StatusIdle {
+		t.Fatalf("NormalizeSessionStatus(completed) = (%q, %v), want (%q, true)", got, ok, StatusIdle)
+	}
+
+	for _, invalid := range []SessionStatus{"rotating", "queued", "unknown", "", StatusArchived} {
+		if IsValidSessionStatus(invalid) {
+			t.Fatalf("expected IsValidSessionStatus(%q) == false", invalid)
+		}
+		if got, ok := NormalizeSessionStatus(invalid); ok || got != "" {
+			t.Fatalf("NormalizeSessionStatus(%q) = (%q, %v), want (\"\", false)", invalid, got, ok)
+		}
+	}
+
+	assertJSONRoundtrip(t, "SessionStartArgsWithStartSeq", SessionStartArgs{
+		SessionID:     "s-start",
+		Engine:        EngineClaudeCode,
+		Project:       "agent-fleet",
+		Prompt:        "Go",
+		RotationGroup: "grp-a",
+		Model:         "claude-sonnet-4",
+		Effort:        "high",
+		Mode:          "plan",
+		StartSeq:      42,
+	})
+
+	assertJSONRoundtrip(t, "SessionSendArgsWithMeta", SessionSendArgs{
+		SessionID:     "s-send",
+		NativeID:      "nat-1",
+		Engine:        EngineCodex,
+		Project:       "agent-fleet",
+		Text:          "Next",
+		AccountSlot:   2,
+		RotationGroup: "grp-b",
+		Model:         "gpt-5",
+		Effort:        "medium",
+		Mode:          "auto",
+		WorkDir:       "/work/repo",
+		StartSeq:      100,
+	})
+
+	assertJSONRoundtrip(t, "TurnResultPayloadAlias", TurnResultPayload{
+		TurnID:      "turn-9",
+		SessionID:   "s-1",
+		TurnIndex:   2,
+		Status:      "completed",
+		AccountSlot: 3,
+		CreatedAt:   now,
+	})
+
+	assertJSONRoundtrip(t, "AGYLoginStartArgs", AGYLoginStartArgs{
+		Slot:         2,
+		SessionToken: "login-tok-123",
+	})
+	assertJSONRoundtrip(t, "AGYLoginCancelArgs", AGYLoginCancelArgs{
+		Slot:         2,
+		SessionToken: "login-tok-123",
+	})
+	assertJSONRoundtrip(t, "WorkflowCancelStepArgs", WorkflowCancelStepArgs{
+		CommandID: "cmd-1",
+		JobID:     "job-1",
+		StepID:    "step-1",
+	})
+
+	loginEv := AGYLoginEventPayload{
+		NodeID:       "node-1",
+		Slot:         2,
+		SessionToken: "login-tok-123",
+		Event:        "url",
+		URL:          "https://accounts.google.com/o/oauth2/v2/auth",
+		Email:        "user@example.com",
+		ExpiresIn:    300,
+		Message:      "open URL",
+		AGYSlots:     []AGYSlotSummary{{Slot: 2, LoggedIn: true, LastCheckedAt: now}},
+	}
+	f, err := NewFrame(FrameAGYLoginEvent, "agy-login-1", loginEv)
+	if err != nil {
+		t.Fatalf("NewFrame FrameAGYLoginEvent: %v", err)
+	}
+	raw, err := EncodeFrame(f)
+	if err != nil {
+		t.Fatalf("EncodeFrame FrameAGYLoginEvent: %v", err)
+	}
+	decoded, err := DecodeFrame(raw)
+	if err != nil {
+		t.Fatalf("DecodeFrame FrameAGYLoginEvent: %v", err)
+	}
+	if decoded.Type != FrameAGYLoginEvent || decoded.ID != "agy-login-1" {
+		t.Fatalf("unexpected decoded frame: %+v", decoded)
+	}
+	gotEv, err := DecodePayload[AGYLoginEventPayload](decoded)
+	if err != nil {
+		t.Fatalf("DecodePayload AGYLoginEventPayload: %v", err)
+	}
+	if !reflect.DeepEqual(gotEv, loginEv) {
+		t.Fatalf("AGYLoginEventPayload mismatch:\n got: %+v\nwant: %+v", gotEv, loginEv)
+	}
+}

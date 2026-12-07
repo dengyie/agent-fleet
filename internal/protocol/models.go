@@ -32,8 +32,31 @@ const (
 	StatusRunning         SessionStatus = "running"
 	StatusWaitingApproval SessionStatus = "waiting_approval"
 	StatusError           SessionStatus = "error"
+	StatusStopped         SessionStatus = "stopped"
 	StatusArchived        SessionStatus = "archived"
 )
+
+// IsValidSessionStatus reports whether st is one of the canonical active/terminal session statuses.
+func IsValidSessionStatus(st SessionStatus) bool {
+	switch st {
+	case StatusRunning, StatusIdle, StatusWaitingApproval, StatusError, StatusStopped:
+		return true
+	default:
+		return false
+	}
+}
+
+// NormalizeSessionStatus maps transient engine statuses (e.g. "completed" -> StatusIdle)
+// and rejects ephemeral/unknown statuses such as "rotating" or "queued".
+func NormalizeSessionStatus(st SessionStatus) (SessionStatus, bool) {
+	if st == "completed" {
+		return StatusIdle, true
+	}
+	if IsValidSessionStatus(st) {
+		return st, true
+	}
+	return "", false
+}
 
 type SessionCapabilities struct {
 	Send       bool `json:"send"`
@@ -169,6 +192,7 @@ type SessionStartArgs struct {
 	Model         string `json:"model,omitempty"`
 	Effort        string `json:"effort,omitempty"`
 	Mode          string `json:"mode,omitempty"`
+	StartSeq      int64  `json:"start_seq,omitempty"`
 }
 
 type SessionSendArgs struct {
@@ -179,7 +203,11 @@ type SessionSendArgs struct {
 	Text          string `json:"text"`
 	AccountSlot   int    `json:"account_slot,omitempty"`
 	RotationGroup string `json:"rotation_group,omitempty"`
+	Model         string `json:"model,omitempty"`
+	Effort        string `json:"effort,omitempty"`
+	Mode          string `json:"mode,omitempty"`
 	WorkDir       string `json:"work_dir,omitempty"`
+	StartSeq      int64  `json:"start_seq,omitempty"`
 }
 
 type SessionStopArgs struct {
@@ -236,6 +264,34 @@ type AGYSetGroupArgs struct {
 	Group string `json:"group"`
 }
 
+type AGYLoginStartArgs struct {
+	Slot         int    `json:"slot"`
+	SessionToken string `json:"session_token"`
+}
+
+type AGYLoginCancelArgs struct {
+	Slot         int    `json:"slot"`
+	SessionToken string `json:"session_token"`
+}
+
+type AGYLoginEventPayload struct {
+	NodeID       string           `json:"node_id,omitempty"`
+	Slot         int              `json:"slot"`
+	SessionToken string           `json:"session_token"`
+	Event        string           `json:"event"` // url | completed | error | cancelled
+	URL          string           `json:"url,omitempty"`
+	Email        string           `json:"email,omitempty"`
+	ExpiresIn    int              `json:"expires_in,omitempty"`
+	Message      string           `json:"message,omitempty"`
+	AGYSlots     []AGYSlotSummary `json:"agy_slots,omitempty"`
+}
+
+type WorkflowCancelStepArgs struct {
+	CommandID string `json:"command_id"`
+	JobID     string `json:"job_id,omitempty"`
+	StepID    string `json:"step_id,omitempty"`
+}
+
 type AGYSlotSummary struct {
 	Slot          int           `json:"slot"`
 	HomeDir       string        `json:"home_dir,omitempty"`
@@ -270,20 +326,24 @@ type DiffFileStat struct {
 }
 
 type TurnDiffPayload struct {
-	TurnID    string         `json:"turn_id"`
-	SessionID string         `json:"session_id"`
-	CommandID string         `json:"command_id,omitempty"`
-	TurnIndex int            `json:"turn_index"`
-	Status    string         `json:"status"`
-	Summary   string         `json:"summary,omitempty"`
-	Files     []DiffFileStat `json:"files,omitempty"`
-	DiffPatch string         `json:"diff_patch,omitempty"`
-	TokensIn  int64          `json:"tokens_in,omitempty"`
-	TokensOut int64          `json:"tokens_out,omitempty"`
-	CostUSD   float64        `json:"cost_usd,omitempty"`
-	Model     string         `json:"model,omitempty"`
-	CreatedAt time.Time      `json:"created_at"`
+	TurnID      string         `json:"turn_id"`
+	SessionID   string         `json:"session_id"`
+	CommandID   string         `json:"command_id,omitempty"`
+	TurnIndex   int            `json:"turn_index"`
+	Status      string         `json:"status"`
+	Summary     string         `json:"summary,omitempty"`
+	Files       []DiffFileStat `json:"files,omitempty"`
+	DiffPatch   string         `json:"diff_patch,omitempty"`
+	TokensIn    int64          `json:"tokens_in,omitempty"`
+	TokensOut   int64          `json:"tokens_out,omitempty"`
+	CostUSD     float64        `json:"cost_usd,omitempty"`
+	Model       string         `json:"model,omitempty"`
+	AccountSlot int            `json:"account_slot,omitempty"`
+	CreatedAt   time.Time      `json:"created_at"`
 }
+
+// TurnResultPayload aliases TurnDiffPayload for FrameTurnResult consumers.
+type TurnResultPayload = TurnDiffPayload
 
 type ApprovalRequestPayload struct {
 	RequestID string          `json:"request_id"`
