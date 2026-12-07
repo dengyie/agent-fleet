@@ -159,6 +159,16 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if auth.NeedsRehash(user.PasswordHash) {
+		if newHash, hashErr := auth.HashPassword(req.Password); hashErr != nil {
+			s.logger.Warn("failed to rehash legacy password", "user_id", user.ID, "err", hashErr)
+		} else if persistErr := s.store.UpdateUserPassword(r.Context(), user.ID, newHash); persistErr != nil {
+			s.logger.Warn("failed to persist rehashed password", "user_id", user.ID, "err", persistErr)
+		} else {
+			user.PasswordHash = newHash
+		}
+	}
+
 	if err := s.issueWebSession(w, r, user); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to create session")
 		return

@@ -160,6 +160,25 @@ func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
 	return out, nil
 }
 
+func (s *Store) UpdateUserPassword(ctx context.Context, id, passwordHash string) error {
+	now := formatTime(time.Now().UTC())
+	res, err := s.writer.ExecContext(ctx,
+		`UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`,
+		passwordHash, now, id,
+	)
+	if err != nil {
+		return fmt.Errorf("update user password: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("update user password rows: %w", err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (s *Store) CreateUserSession(ctx context.Context, sess UserSession) (UserSession, error) {
 	now := time.Now().UTC()
 	if sess.ID == "" {

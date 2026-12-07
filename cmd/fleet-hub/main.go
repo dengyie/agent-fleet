@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -14,6 +15,7 @@ import (
 	"github.com/dengyie/agent-fleet/internal/hub/api"
 	"github.com/dengyie/agent-fleet/internal/hub/auth"
 	"github.com/dengyie/agent-fleet/internal/hub/config"
+	"github.com/dengyie/agent-fleet/internal/hub/migrate"
 	"github.com/dengyie/agent-fleet/internal/hub/store"
 	"github.com/spf13/cobra"
 )
@@ -46,6 +48,7 @@ func newRootCmd() *cobra.Command {
 		newServeCmd(&configPath),
 		newInitAdminCmd(&configPath),
 		newSnapshotCmd(&configPath),
+		newMigrateV5Cmd(&configPath),
 		newVersionCmd(),
 	)
 	return rootCmd
@@ -212,6 +215,58 @@ func newSnapshotCmd(configPath *string) *cobra.Command {
 
 	cmd.Flags().StringVar(&outPath, "out", "", "output snapshot file path")
 	cmd.Flags().StringVar(&dataDir, "data-dir", "", "persistent data directory (overrides config)")
+	return cmd
+}
+
+func newMigrateV5Cmd(configPath *string) *cobra.Command {
+	var (
+		v5Dir    string
+		dataDir  string
+		dryRun   bool
+		jsonOut  bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "migrate-v5",
+		Short: "Migrate AgentFleet v5 databases into v6 fleet.db",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			v5Dir = strings.TrimSpace(v5Dir)
+			if v5Dir == "" {
+				return errors.New("--v5-dir is required")
+			}
+
+			cfg, err := loadHubConfig(cmd, *configPath)
+			if err != nil {
+				return err
+			}
+			if cmd.Flags().Changed("data-dir") {
+				cfg.DataDir = dataDir
+			}
+			cfg.ApplyDefaults()
+
+			report, err := migrate.RunV5Migration(cmd.Context(), migrate.V5Options{
+				V5Dir:   v5Dir,
+				DataDir: cfg.DataDir,
+				DryRun:  dryRun,
+			})
+			if err != nil {
+				return err
+			}
+
+			if jsonOut {
+				enc := json.NewEncoder(cmd.OutOrStdout())
+				enc.SetIndent("", "  ")
+				return enc.Encode(report)
+			}
+			fmt.Fprint(cmd.OutOrStdout(), migrate.FormatV5Report(report))
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&v5Dir, "v5-dir", "", "path to legacy AgentFleet v5 directory or volume")
+	cmd.Flags().StringVar(&dataDir, "data-dir", "", "persistent v6 data directory (overrides config)")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "validate and count v5 records without modifying data-dir")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "output migration report as JSON")
 	return cmd
 }
 

@@ -1,10 +1,10 @@
 # AgentFleet v6 Architecture
 
-This document is the canonical architectural reference for **AgentFleet v6** (`github.com/dengyie/agent-fleet`). It codifies the five locked engineering decisions that govern the Hub, Node Agent, Protocol, Storage, and Web UI.
+This document is the canonical architectural reference for **AgentFleet v6** (`github.com/dengyie/agent-fleet`). It covers the technology stack, engine matrix, zero-trust node security, storage layout, Hub subsystems, and Shadow Instance v5-to-v6 cutover SOP.
 
 ---
 
-## Decision 1: Technology Stack
+## 1. Technology Stack
 
 AgentFleet v6 standardizes on two zero-CGO single-binary Go executables and a modern React frontend:
 
@@ -14,115 +14,115 @@ AgentFleet v6 standardizes on two zero-CGO single-binary Go executables and a mo
 | **Database** | `modernc.org/sqlite` | Pure-Go embedded SQLite (WAL mode, FTS5) with zero C compiler dependency |
 | **Transport** | `github.com/coder/websocket` + `net/http` SSE | Outbound WSS node tunnel (`/api/v1/node/ws`) and Hub-to-browser SSE (`/api/v1/stream`) |
 | **CLI Framework** | `github.com/spf13/cobra` + `gopkg.in/yaml.v3` | Unified `fleet-hub` and `agf` subcommands and YAML configuration |
-| **Cryptography** | `crypto/ed25519` + `crypto/sha256` | Node identity, signed commands, and content-addressed artifacts |
+| **Cryptography** | `crypto/ed25519`, `crypto/sha256`, `Noise_XX_25519_AESGCM_SHA256` | Node identity, signed commands/releases, content-addressed artifacts, encrypted settings (`KeyRing`), and Muse Noise XX transport |
 | **Frontend** | React 19 + TypeScript + `awesome-ui` | Single-page application under `web/`, built to `web/dist` and served by `fleet-hub` |
 
 ---
 
-## Decision 2: Feature Scope & Engine Matrix
+## 2. Engine Matrix & Node Lifecycle
 
 ### Supported Engines (Web Bidirectional Control)
 
-Web users can inspect transcripts, send prompts, steer/queue, interrupt/stop, and approve actions across five engines:
+Web users can inspect transcripts, send prompts, queue/steer messages, interrupt/stop, and approve actions across five native engines:
 
 | Engine ID | Mode | Notes |
 | --- | --- | --- |
 | `claude_code` | Native CLI + rollout discovery | Bidirectional session start/resume and live transcript streaming |
 | `codex` | Native CLI + rollout discovery | Bidirectional session start/resume and live transcript streaming |
-| `zcode` | CLI + `integrations/zcode` desktop bridge | Supports CLI sessions and live ZCode desktop conversations via the local loopback extension bridge (`zcode_desktop_bridge`, `ctx.sessions.sendToSession`) |
+| `zcode` | CLI + `integrations/zcode` desktop bridge | Supports CLI sessions and live ZCode desktop conversations via `integrations/zcode/plugins/agent-fleet-bridge` (`extension.mjs`, `bridge.mjs`, `ctx.sessions.sendToSession`) |
 | `hermes` | Native adapter | Bidirectional session supervision and transcript streaming |
-| `agy` | Native adapter (slots `1`–`10`) | Supports 1–10 isolated account slots (`account_slot`); runs natively without ACP |
+| `agy` | Native adapter (slots `1`–`10`) | Isolated account homes (`slot-1`..`slot-10`), `agf agy -1..-10` / `login` / `accounts`; runs natively without ACP |
 
-### Working Directory Policy
+### Working Directory Policy & Lean Process Sandbox
 
-- **Default**: Sessions execute directly in the **original project directory** (`ProjectRef.Path`) so existing toolchains, caches, and dirty trees work naturally.
-- **Optional isolation**: Callers may opt into a `git worktree` per session (`use_worktree: true`) when parallel edits on the same repository need branch/tree isolation.
+- **Default Working Directory**: Sessions execute directly in the **original project directory** (`ProjectRef.Path`) so existing toolchains, caches, and dirty trees work naturally, with optional `git worktree` isolation (`use_worktree: true`).
+- **Lean Sandbox (`internal/node/sandbox`)**: Executes bounded node commands with workdir validation, configurable `Timeout` (default `5m`), `MaxOutputBytes` caps (default `256 KiB`), secret redaction on captured output, and OS-level process isolation (`sandbox_linux.go` / `sandbox_windows.go`).
+
+### Node CLI, OS Service Installer & Signed Upgrade
+
+- **Enrollment & Daemon**: `agf node init` enrolls via `/api/v1/nodes/enroll`, generates an Ed25519 keypair, and writes `node.yaml` / `node.key`; `agf daemon` maintains the single outbound WSS tunnel; `agf heartbeat --once` supports cron fallbacks.
+- **OS User Service Installer (`agf node install` / `uninstall`)**:
+  - **macOS (`darwin`)**: Installs `~/Library/LaunchAgents/com.agentfleet.agf.plist` with explicit `PATH` (`EnvironmentVariables`), `RunAtLoad`, `KeepAlive`, and logs in `~/Library/Logs/agent-fleet/{stdout,stderr}.log` via `launchctl bootstrap/bootout`.
+  - **Linux (`linux`)**: Installs `~/.config/systemd/user/agf-daemon.service` (`Restart=always`, `RestartSec=5`, `WantedBy=default.target`) via `systemctl --user`.
+  - **Windows (`windows`)**: Registers `AgentFleetDaemon` via `schtasks /Create ... /SC ONLOGON /RL LIMITED /F`.
+  - Supports `--dry-run` across all targets for safe previewing.
+- **Signed Self-Upgrade (`agf upgrade`)**: Fetches `/api/v1/releases/agf/{target}/manifest.json` and binary from `releases_dir`, verifies Hub Ed25519 signature and SHA-256 digest before replacing the `agf` executable (`internal/node/updater`).
 
 ### Explicitly Dropped from v6
 
-To keep the surface lean, maintainable, and reliable, the following legacy components are **not** carried into v6:
-- `browser-worker`
-- `dag_fixed_test`
-- `Delegation G`
-- `pi_rpc`
+Legacy v5 components removed in v6: `browser-worker`, `dag_fixed_test`, `Delegation G`, `pi_rpc`, and ACP wrapping for `agy`.
 
 ---
 
-## Decision 3: Node Architecture & Zero-Trust Security
+## 3. Zero-Trust Node Security
 
-### Single Binary, Single Daemon, Single Outbound WSS
-
-1. **One `agf` binary**: Every node installs a single static `agf` binary (`agf node init`, `agf daemon`, `agf heartbeat --once`, etc.).
-2. **One `agf daemon` process**: Manages local engine discovery, adapter lifecycles, transcript tailing, cold history serving, and telemetry collection.
-3. **One outbound WSS connection**: `agf daemon` initiates an outbound WebSocket connection to `wss://<hub>/api/v1/node/ws`. Nodes never open inbound listening ports for the Hub.
-4. **Optional cron fallback**: Environments without a long-lived supervisor may invoke `agf heartbeat --once` via cron/Task Scheduler to report node liveness and telemetry.
-
-### Ed25519 Identity & Signed Command Verification
-
-- **Enrollment (`EnrollRequest` / `EnrollResponse`)**: `agf node init` generates an Ed25519 keypair, stores the private key locally (`0600` on POSIX), submits its public key with a one-time enrollment token, and pins the Hub's `hub_public_key`.
-- **Signed Commands (`SignedCommand`)**: Every command sent from Hub to Node (`CommandPayload` with `command_id`, `node_id`, `session_id`, `action`, `args`, `nonce`, `issued_at`, `expires_at`) is signed with the Hub's Ed25519 private key.
-- **Replay & Skew Protection**: The node enforces signature verification against the pinned Hub public key, clock-skew bounds (`DefaultMaxClockSkew = 60s`), command expiration, and a bounded nonce cache (`DefaultNonceTTL = 10m`, `DefaultMaxNonces = 10000`).
-- **Two-phase Ack & Result**: Nodes respond immediately with `CommandAck` (`accepted` / `rejected`) and emit `CommandResult` (`succeeded` / `failed` / `cancelled` / `rejected`) upon completion.
-
-### Pre-flight Secret Redaction
-
-All text and JSON payloads emitted from a node pass through `internal/protocol` pre-flight secret redaction (`RedactText` / `RedactJSON`) before transmission. Redacted patterns include PEM private keys, `sk-*` API keys, GitHub tokens (`ghp_`/`github_pat_`), AWS access key IDs (`AKIA`/`ASIA`), `Bearer` tokens, and `API_KEY`/`SECRET`/`TOKEN`/`PASSWORD` key-value assignments, replaced with `[REDACTED]`.
+1. **Outbound WSS Only**: `agf daemon` initiates a single outbound connection to `/api/v1/node/ws`; nodes require zero inbound ports.
+2. **Ed25519 Signed Commands (`SignedCommand`)**: Every Hub-to-Node command carries `command_id`, `node_id`, `session_id`, `action`, `args`, `nonce`, `issued_at`, `expires_at`, and an Ed25519 signature verified against the pinned `hub_public_key` with clock-skew (`60s`) and bounded nonce replay protection (`10m` / `10,000` nonces).
+3. **Two-phase Ack & Result**: Nodes emit `CommandAck` (`accepted` / `rejected`) and `CommandResult` (`succeeded` / `failed` / `cancelled` / `rejected`).
+4. **Pre-flight Secret Redaction**: `RedactText` / `RedactJSON` in `internal/protocol` masks PEM keys, `sk-*`, `ghp_`/`github_pat_`, `AKIA`/`ASIA`, `Bearer` tokens, and `API_KEY`/`SECRET`/`TOKEN`/`PASSWORD` assignments before leaving the node.
 
 ---
 
-## Decision 4: Storage & Cold History Architecture
+## 4. Storage, Cache & Content-Addressed Artifacts
 
-Hub storage is split cleanly between **authoritative control-plane state**, **disposable bounded transcript cache**, and **immutable artifacts** inside `data_dir`:
+Hub storage inside `data_dir` separates authoritative state, bounded hot cache, releases, and immutable artifacts:
 
 ```text
 <data_dir>/
-├── fleet.db               # Authoritative SQLite DB (nodes, sessions, commands, workflows, users)
+├── fleet.db               # Authoritative SQLite DB (WAL: nodes, sessions, workflows, assistant, monitor, usage, users)
 ├── transcript_cache.db    # Disposable SQLite cache + FTS5 search index (bounded & evictable)
-└── artifacts/
-    └── <sha256>           # Content-addressed immutable blobs (diffs, logs, attachments)
+├── releases/              # Optional releases_dir: signed agf release manifests & binaries
+└── artifacts/             # Optional artifacts_dir: content-addressed <sha256> immutable blobs
 ```
 
-### 1. `fleet.db` (Authoritative State)
-
-Stores durable metadata: enrolled nodes and public keys, session registry and capabilities, command audit records, workflow definitions/runs, Muse threads, and Hub configuration/users.
-
-### 2. `transcript_cache.db` (Disposable Bounded Cache + FTS5)
-
-Caches recent hot transcript events for fast Web UI loading and full-text search without turning the Hub into an unbounded log warehouse.
-
-Default limits (configurable via Hub YAML):
-- **Retention**: `cache_retention_days: 3`
-- **Per-session cap**: `cache_max_events_per_session: 100`
-- **Total size cap**: `cache_max_bytes: 268435456` (256 MiB)
-- **Search**: SQLite `FTS5` virtual table over cached transcript text; safely rebuildable or droppable at any time without losing session identity.
-
-### 3. On-Demand Cold History RPC
-
-Full historical transcripts live on the originating node (in native engine rollouts or local session logs). When a user scrolls past the Hub's cached tail, the Hub issues a `FrameRPCRequest` (`ReadHistoryRequest` with `session_id`, `native_id`, `engine`, `before_seq`, `limit`) over the node's WSS tunnel and streams `ReadHistoryResponse` pages directly to the UI.
-
-### 4. Content-Addressed `artifacts/<sha256>`
-
-Large outputs, patches, and file attachments are stored once by SHA-256 digest under `<data_dir>/artifacts/<sha256>`, enabling deduplication and cache-friendly retrieval.
+- **Bounded `transcript_cache.db`**: Defaults to `cache_retention_days: 3`, `cache_max_events_per_session: 100`, `cache_max_bytes: 268435456` (256 MiB), with SQLite `FTS5` search.
+- **Cold History RPC**: Full transcripts remain on the originating node; scrolling past cached events triggers `ReadHistoryRequest` / `ReadHistoryResponse` over WSS.
+- **Content-Addressed Artifacts (`internal/hub/artifacts`)**: Immutable deduplicated blobs stored by SHA-256 under `artifacts_dir/<sha256>` and served via `/api/v1/artifacts/{id}/{preview,download}`.
 
 ---
 
-## Decision 5: Five Web UI Pillars & Shadow Instance Migration
+## 5. Hub Subsystems
 
-### Five Web UI Pillars
+### Hub Assistant (`internal/hub/assistant`)
 
-The `web/` application (`React 19` + `TypeScript` + `awesome-ui`) organizes all operator workflows into five top-level pillars:
+- Encrypted LLM model profiles (`SettingsKeyModels`, `openai` and `anthropic` providers) managed via `/api/v1/settings/models`.
+- Streaming SSE assistant chat (`/api/v1/assistant/sessions/*`) with multi-step tool execution (`internal/hub/assistant/tools.go`).
+- Persistent operator memories (`/api/v1/memories`) and cron scheduler (`/api/v1/schedules`) capable of triggering assistant prompts, workflows, or signed node commands.
 
-1. **Workspace**: Live multi-session chat & supervision console, transcript viewer with FTS5 search + cold history pagination, diff review, approval prompts, and engine/worktree launcher.
-2. **Workflows**: Multi-step task orchestration pipelines and repeatable automation across nodes and engines.
-3. **Fleet & Ops**: Node inventory, live CPU/memory/disk telemetry, available engine matrix (`engines`), `agy` slot health (`1`–`10`), active WSS connection status, and command audit logs.
-4. **Muse**: Dedicated supervisory assistant (`SourceMuse`) capable of coordinating sessions, summarizing fleet activity, and drafting workflows.
-5. **Settings**: Hub configuration, node enrollment token generation, Ed25519 key fingerprint inspection/rotation, and cache/retention controls.
+### Unified Workflow & DAG Engine (`internal/hub/workflow`)
 
-### Shadow Instance Migration Path
+- Supports single `task`, `preset` (`dev-review-test-accept`), and custom multi-node `dag` dependency graphs (`/api/v1/workflows/*`).
+- Dispatches `workflow.run_step` commands, streams `workflow.updated` SSE events, and enforces operator gates (`accept`, `reject`, `cancel`, `retry`).
 
-To migrate an existing v5 deployment to v6 without disrupting active agent sessions:
+### Go Native Muse (`internal/hub/muse`)
 
-1. **Parallel Bring-Up**: Deploy `fleet-hub` v6 on an isolated host/port (or dedicated `data_dir` and subdomain) alongside the legacy Hub.
-2. **Shadow Node Enrollment**: Install `agf` alongside legacy runners and enroll nodes into the v6 Hub (`agf node init`). Because `agf` only initiates an outbound WSS connection and discovers local rollouts non-destructively (and uses `integrations/zcode` bridge queueing for ZCode desktop), both planes can observe the same workstation safely.
-3. **Verification**: Validate live telemetry, read-only transcript sync, cold history RPC pagination, and controlled test prompts on non-critical sessions in the v6 Web UI.
-4. **Cutover**: Point the production reverse proxy (`nginx.conf.example`) to `fleet-hub` v6, decommission legacy v5 runner services, and retain only `agf daemon` on each managed node.
+- Implements `Noise_XX_25519_AESGCM_SHA256` handshake/transport and protobuf base-128 varint framing in pure Go (`internal/hub/muse/noise.go`).
+- Supports remote Muse accounts, confidential-VM recovery keys, session messaging, approval decisions, and browser screenshot inspection (`/api/v1/muse/*`).
+
+### 4D Service Monitoring, Alerts & Komari (`internal/hub/monitor`)
+
+- Evaluates services across four dimensions (`host_reachability`, `process_state`, `application_health`, `external_availability`) into `overall_status` (`healthy`, `degraded`, `unhealthy`, `unknown`).
+- Opens and auto-resolves incidents using consecutive failure/recovery thresholds (`3` failures / `2` recoveries by default), dispatches encrypted alert notifications (`/api/v1/settings/notifications`), and polls read-only Komari node summaries (`/api/v1/monitor/komari/summary`).
+
+### Read-Only MCP Server & Usage Analytics (`internal/hub/mcp`, `internal/hub/store/usage.go`)
+
+- Exposes a read-only JSON-RPC 2.0 MCP server (`MCPProtocolVersion = "2024-11-05"`, `agent-fleet-mcp`) at `POST /api/v1/mcp` plus encrypted external MCP connector management and probing (`/api/v1/mcp/connectors/*`).
+- Aggregates token/cost/session usage metrics via `/api/v1/usage/summary`.
+
+---
+
+## 6. Five Web UI Pillars & Shadow Instance Cutover
+
+The `web/` SPA (`React 19` + `TypeScript` + `awesome-ui`) organizes operator workflows into five top-level pillars:
+1. **Workspace**: Live multi-session supervision, FTS5 transcript search, cold history pagination, review comments/queueing, diff & artifact preview, and engine/worktree launcher.
+2. **Workflows**: Task, preset, and DAG pipeline creation, step progress tracking, and accept/reject/retry controls.
+3. **Fleet & Ops**: Node inventory, host telemetry, engine availability, AGY slot (`1`–`10`) status, 4D service health/incidents, Komari summary, and usage analytics.
+4. **Muse**: Go-native Noise XX Muse supervision, approvals, and Hub Assistant chat/memories/schedules.
+5. **Settings**: Enrollment tokens, Ed25519 key info, LLM model profiles, notification channels, Komari, and MCP connectors.
+
+### Shadow Instance Cutover (`deploy/shadow-cutover.sh` & `deploy/rollback.sh`)
+
+1. **Stage & Migrate**: `deploy/shadow-cutover.sh` stages `/opt/agent-fleet-v6`, runs `fleet-hub migrate-v5 --dry-run` followed by live import from the v5 database.
+2. **Shadow Bring-Up**: Deploys `fleet-hub-v6.service` (`MemoryMax=512M`) on `127.0.0.1:8791` alongside legacy v5 (`:8790`) and verifies `/healthz`, SPA `/`, and process RSS.
+3. **Atomic Nginx Switch**: Backs up the active Nginx config, switches upstream `127.0.0.1:8790` -> `127.0.0.1:8791`, runs `nginx -t && systemctl reload nginx`.
+4. **Instant Rollback**: `deploy/rollback.sh` verifies `:8790` health, restores the backed-up Nginx config, reloads Nginx, and re-verifies `:8790`.

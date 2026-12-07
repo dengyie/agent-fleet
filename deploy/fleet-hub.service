@@ -8,8 +8,8 @@ Wants=network-online.target
 Type=simple
 User=fleet
 Group=fleet
-WorkingDirectory=/var/lib/agent-fleet
-ExecStart=/usr/local/bin/fleet-hub serve --config /etc/agent-fleet/config.yaml
+WorkingDirectory=/opt/agent-fleet-v6
+ExecStart=/opt/agent-fleet-v6/bin/fleet-hub serve --config /opt/agent-fleet-v6/config.yaml
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=30s
@@ -23,7 +23,12 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/agent-fleet
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/opt/agent-fleet-v6/data
 
 [Install]
 WantedBy=multi-user.target

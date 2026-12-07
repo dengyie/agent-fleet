@@ -4,13 +4,13 @@
 
 AgentFleet v6 provides a lightweight, zero-trust control plane for supervising and interacting with local AI coding agents across servers, workstations, and laptops from a single Web console.
 
-- **Single-binary Go Hub (`fleet-hub`)**: Serves the Web UI, SSE live stream, REST API, SQLite state (`fleet.db` + `transcript_cache.db`), content-addressed artifacts, and node WebSocket gateway.
-- **Single-binary Node Agent & CLI (`agf`)**: Runs on each managed machine (`agf daemon`) with outbound-only WebSocket connectivity, native agent adapters, local rollout/session discovery, and pre-flight secret redaction.
+- **Single-binary Go Hub (`fleet-hub`)**: Serves the Web UI, SSE live stream, REST API, SQLite state (`fleet.db` + `transcript_cache.db`), content-addressed artifacts, Hub Assistant, Workflow/DAG engine, Go-native Muse (`Noise_XX_25519_AESGCM_SHA256`), 4D service monitor, read-only MCP server, and signed `agf` release distribution.
+- **Single-binary Node Agent & CLI (`agf`)**: Runs on each managed machine (`agf daemon`) with outbound-only WebSocket connectivity, native agent adapters, lean OS sandbox execution, local rollout/session discovery, pre-flight secret redaction, self-upgrade (`agf upgrade`), and OS user-service management (`agf node install`).
 - **React 19 + TypeScript + `awesome-ui` Frontend (`web/`)**: Responsive 5-pillar control plane (**Workspace**, **Workflows**, **Fleet & Ops**, **Muse**, **Settings**).
 
 ---
 
-## Architecture / 架构概览
+## Architecture & Capabilities / 架构与核心能力
 
 ```text
 +-----------------------------------------------------------------------+
@@ -21,8 +21,11 @@ AgentFleet v6 provides a lightweight, zero-trust control plane for supervising a
                     v                                   |
 +-----------------------------------------------------------------------+
 |  Hub: fleet-hub (Single Go Binary, CGO_ENABLED=0)                     |
-|  - Auth & Ed25519 Command Signer    - Artifact Store (artifacts/<sha>) |
-|  - fleet.db (WAL, authoritative)    - transcript_cache.db (FTS5, LRU)  |
+|  - Auth, Ed25519 Signer & KeyRing   - Artifacts (artifacts/<sha256>)  |
+|  - fleet.db (WAL, authoritative)    - transcript_cache.db (FTS5, LRU) |
+|  - Hub Assistant (OpenAI/Anthropic) - Unified Workflows & DAG Engine  |
+|  - Go Native Muse (Noise XX)        - 4D Monitor, Alerts & Komari     |
+|  - Read-only MCP & Usage Analytics  - Signed agf Releases             |
 +---------------------------------------^-------------------------------+
                                         |
            Outbound WSS ONLY            |  Push-only Zero-Trust
@@ -31,20 +34,23 @@ AgentFleet v6 provides a lightweight, zero-trust control plane for supervising a
                                         |
 +---------------------------------------+-------------------------------+
 |  Managed Node: agf (Single Go Binary, Linux / macOS / Windows)        |
-|  - agf daemon (1 process, 1 WSS)  |  optional cron: agf heartbeat --once
-|  - Adapters: claude_code | codex | zcode (CLI + desktop bridge)       |
-|              hermes | agy (1-10 isolated slots, native)               |
-|  - Local Transcripts & Cold History RPC (on-demand pagination)        |
+|  - agf daemon (1 process, 1 WSS)  |  agf node install (launchd/systemd/Task)
+|  - 5 Native Engines: claude_code | codex | zcode (CLI + bridge)       |
+|                      hermes | agy (1-10 isolated slots, no ACP)       |
+|  - Lean Process Sandbox & Cold History RPC (on-demand pagination)     |
 +-----------------------------------------------------------------------+
 ```
 
-### Core Design Highlights / 核心特性
+### Implemented v6 Capabilities / 已实现的核心能力
 
-- **Push-only Zero-Trust / 零信任出向连接**: Nodes open a single outbound `WSS` connection to `/api/v1/node/ws`; no inbound SSH or agent listening port is required.
-- **Ed25519 Signed Commands / Ed25519 指令签名**: Every Hub-to-Node command carries `command_id`, `nonce`, `issued_at`, `expires_at`, and an Ed25519 signature verified by the node before execution.
-- **Pre-flight Secret Redaction / 上传前脱敏**: Telemetry and transcript streams pass through secret pattern redaction before leaving the node.
-- **Bounded Hub Cache + Cold History RPC / 有界缓存与按需冷历史**: Hub keeps a disposable `transcript_cache.db` (default: 3 days, 100 events/session, 256 MiB max, FTS5 indexed); full historical turns remain on nodes and load on demand.
-- **Original Project Directory Default / 默认原项目目录**: Agents work directly in the original workspace path by default, with optional `git worktree` isolation per session.
+- **5 Native Engines + AGY 1–10 Slots (No ACP)**: Bidirectional control for `claude_code`, `codex`, `zcode`, `hermes`, and native `agy` with 10 isolated account slots (`agf agy -1..-10`, `agf agy login -1..-10`, `agf agy accounts`) plus CLI passthrough (`agf claude|codex|zcode|hermes`).
+- **ZCode Desktop Bridge**: Local extension bridge under `integrations/zcode/plugins/agent-fleet-bridge` (`extension.mjs`, `bridge.mjs`) supporting live ZCode desktop sessions alongside CLI sessions.
+- **Hub Assistant (OpenAI/Anthropic SSE + Memory + Cron)**: Configurable encrypted LLM profiles (`openai` / `anthropic`), SSE streaming tool-calling sessions (`/api/v1/assistant/*`), persistent memories (`/api/v1/memories`), and cron-scheduled fleet automation (`/api/v1/schedules`).
+- **Unified Workflow/DAG + Lean Sandbox + Content-Addressed Artifacts**: Single-task, preset (`dev-review-test-accept`), and custom DAG multi-step pipelines (`/api/v1/workflows/*`) with operator accept/reject/cancel/retry, bounded OS process sandboxing (`internal/node/sandbox`), and immutable SHA-256 deduplicated artifacts (`artifacts_dir/<sha256>`).
+- **Go Native Muse (`Noise_XX_25519_AESGCM_SHA256`)**: Pure-Go Noise XX encrypted transport and protobuf varint framing (`/api/v1/muse/*`) for remote Muse accounts, sessions, approvals, and browser screenshots.
+- **4D Service Monitoring & Alerts**: Evaluates `host_reachability`, `process_state`, `application_health`, and `external_availability`, manages incidents with configurable thresholds, exposes read-only Komari summaries, and dispatches encrypted alert notifications.
+- **Read-Only MCP & Usage Analytics**: JSON-RPC 2.0 (`2024-11-05`) read-only MCP endpoint (`POST /api/v1/mcp`), external MCP connector management/probing, and token/session usage aggregation (`/api/v1/usage/summary`).
+- **Lifecycle, Upgrade & Migration**: Zero-trust Ed25519-signed node self-upgrade (`agf upgrade` via `releases_dir`), cross-platform user-service installer (`agf node install` / `agf node uninstall`), and Shadow Instance v5 migration (`fleet-hub migrate-v5` + `deploy/shadow-cutover.sh` + `deploy/rollback.sh`).
 
 ---
 
@@ -66,46 +72,38 @@ cd ..
 # Copy and customize deploy/config.example.yaml -> config.yaml
 cp deploy/config.example.yaml config.yaml
 
-# Run Hub (serves API, /api/v1/node/ws, /api/v1/stream, and web/dist)
+# Create initial admin user and start Hub
+go run ./cmd/fleet-hub init-admin --config config.yaml --username admin --password "<password>"
 go run ./cmd/fleet-hub serve --config config.yaml
 ```
 
-### 3. Enroll & Run Node (`agf node init` & `agf daemon`)
+### 3. Enroll, Install Service & Upgrade Node (`agf`)
 
 ```bash
-# On each managed machine, enroll with a Hub-issued one-time token
-go run ./cmd/agf node init \
+# Enroll with a Hub-issued one-time token
+agf node init \
   --hub https://fleet.example.com \
   --token "<enrollment-token>" \
   --name "dev-workstation"
 
-# Start the single-process node daemon (outbound WSS + local adapters)
-go run ./cmd/agf daemon
-```
+# Preview or install OS user service (launchd on macOS, systemd --user on Linux, Task Scheduler on Windows)
+agf node install --dry-run
+agf node install
 
-Optional lightweight heartbeat fallback for cron/scheduled environments:
-
-```bash
+# Or run foreground daemon / one-shot heartbeat / signed self-upgrade
+agf daemon
 agf heartbeat --once
+agf upgrade --check
+agf upgrade
 ```
 
-### 4. Production Deployment / 生产部署
+### 4. Production Deployment & Shadow Cutover / 生产部署与影子迁移
 
-Reference templates are provided in `deploy/`:
-- [`deploy/config.example.yaml`](deploy/config.example.yaml) — Hub YAML configuration
-- [`deploy/fleet-hub.service`](deploy/fleet-hub.service) — systemd service unit (`MemoryMax=512M`, `Restart=on-failure`)
-- [`deploy/nginx.conf.example`](deploy/nginx.conf.example) — Nginx TLS reverse proxy (SSE `proxy_buffering off`, WSS upgrade, immutable `/assets/`, `no-cache` `index.html`)
+Reference templates and SOP scripts are provided in `deploy/`:
+- [`deploy/config.example.yaml`](deploy/config.example.yaml) — Hub YAML configuration (`releases_dir`, `artifacts_dir`, `3d / 100 events / 256 MiB` cache policy)
+- [`deploy/fleet-hub.service`](deploy/fleet-hub.service) — hardened systemd unit (`WorkingDirectory=/opt/agent-fleet-v6`, `MemoryMax=512M`)
+- [`deploy/nginx.conf.example`](deploy/nginx.conf.example) — Nginx TLS reverse proxy (upstream `:8791`, SSE `proxy_buffering off`, WSS upgrade headers)
+- [`deploy/shadow-cutover.sh`](deploy/shadow-cutover.sh) — repeatable side-by-side cutover script (`migrate-v5 --dry-run`, live import, `:8791` health + SPA `/` + RSS check, atomic Nginx switch)
+- [`deploy/rollback.sh`](deploy/rollback.sh) — instant Nginx rollback (`:8791` -> `:8790`) with `:8790` health verification
 
----
-
-## Roadmap / 开发路线图 (Phase 0–4)
-
-| Phase | Focus / 目标 | Key Deliverables / 核心交付 |
-| --- | --- | --- |
-| **Phase 0** | Foundation & Protocol / 底座与协议 | `internal/protocol` (WSS frames, Ed25519 signing/nonce replay guard, secret redaction), Hub/Node CLI skeletons, docs, deploy templates, GitHub Actions CI |
-| **Phase 1** | Hub Core & Node Daemon / Hub 核心与节点守护 | `fleet.db` + `transcript_cache.db` (FTS5), enrollment & `/api/v1/node/ws`, `agf daemon`, SSE `/api/v1/stream`, basic Workspace UI |
-| **Phase 2** | Bidirectional Agent Control / 双向 Agent 控制 | Adapters for `claude_code`, `codex`, `zcode` (CLI + `integrations/zcode` desktop bridge), `hermes`, native `agy` (slots 1–10), Cold History RPC |
-| **Phase 3** | Workflows, Muse & Artifacts / 工作流、Muse 与产物 | Multi-step Workflows DAG/pipelines, Muse persistent assistant, content-addressed `artifacts/<sha256>`, diff review & approvals |
-| **Phase 4** | Fleet & Ops Polish / 运维与影子迁移 | Fleet telemetry & health dashboards, Settings & key rotation, Shadow Instance side-by-side migration & cutover |
-
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full architectural specification and locked decisions.
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full architectural specification and subsystem details.

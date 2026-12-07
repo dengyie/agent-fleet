@@ -1,5 +1,5 @@
 # AgentFleet v6 Nginx Reverse Proxy Example
-# Terminates TLS and proxies Web UI, SSE streams, and Node outbound WSS to fleet-hub (:8790).
+# Terminates TLS and proxies Web UI, SSE streams, and Node outbound WSS to fleet-hub (127.0.0.1:8791).
 
 map $http_upgrade $connection_upgrade {
     default upgrade;
@@ -7,7 +7,7 @@ map $http_upgrade $connection_upgrade {
 }
 
 upstream fleet_hub {
-    server 127.0.0.1:8790;
+    server 127.0.0.1:8791;
     keepalive 32;
 }
 

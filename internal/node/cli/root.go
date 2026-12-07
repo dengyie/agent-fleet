@@ -219,7 +219,11 @@ func newNodeCmd(cfgPath *string) *cobra.Command {
 	initCmd.Flags().StringVar(&name, "name", "", "Node display name (defaults to hostname)")
 	initCmd.Flags().StringArrayVar(&rawProjects, "project", nil, "Allowlisted project in name=path or path form (repeatable)")
 
-	nodeCmd.AddCommand(initCmd)
+	nodeCmd.AddCommand(
+		initCmd,
+		newNodeInstallCmd(cfgPath),
+		newNodeUninstallCmd(),
+	)
 	return nodeCmd
 }
 
