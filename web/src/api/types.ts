@@ -79,6 +79,11 @@ export interface GHAuthStatus {
   checked_at: string;
 }
 
+export interface ProjectRoot {
+  name: string;
+  path: string;
+}
+
 export interface NodeTelemetry {
   os: string;
   arch: string;
@@ -90,6 +95,7 @@ export interface NodeTelemetry {
   disk_used_bytes: number;
   engines: Record<string, boolean>;
   projects: string[];
+  project_roots?: ProjectRoot[];
   agy_slots?: AGYSlotSummary[];
   gh_status?: GHAuthStatus;
   agent_version: string;
@@ -138,6 +144,8 @@ export interface SessionSummary {
   status: SessionStatus;
   capabilities: SessionCapabilities;
   use_worktree?: boolean;
+  archived?: boolean;
+  archived_at?: string | null;
   updated_at: string;
 }
 
@@ -496,6 +504,8 @@ export interface NotificationSettings {
   notify_on_incident: boolean;
   notify_on_resolve: boolean;
   notify_on_node_offline: boolean;
+  notify_on_approval?: boolean;
+  notify_on_workflow?: boolean;
 }
 
 export interface KomariConfig {

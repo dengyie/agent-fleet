@@ -15,6 +15,7 @@ import (
 
 	hubcrypto "github.com/dengyie/agent-fleet/internal/hub/crypto"
 	"github.com/dengyie/agent-fleet/internal/hub/store"
+	"github.com/dengyie/agent-fleet/internal/protocol"
 )
 
 const (
@@ -24,7 +25,7 @@ const (
 	defaultTelegramBaseURL = "https://api.telegram.org"
 )
 
-// NotificationSettings configures outbound incident and node-offline alert channels.
+// NotificationSettings configures outbound incident, node-offline, approval, and workflow alert channels.
 type NotificationSettings struct {
 	TelegramBotToken    string `json:"telegram_bot_token"`
 	TelegramChatID      string `json:"telegram_chat_id"`
@@ -32,17 +33,22 @@ type NotificationSettings struct {
 	NotifyOnIncident    bool   `json:"notify_on_incident"`
 	NotifyOnResolve     bool   `json:"notify_on_resolve"`
 	NotifyOnNodeOffline bool   `json:"notify_on_node_offline"`
+	NotifyOnApproval    bool   `json:"notify_on_approval"`
+	NotifyOnWorkflow    bool   `json:"notify_on_workflow"`
 }
 
-// AlertEvent describes a monitoring lifecycle event dispatched by Notifier.
+// AlertEvent describes a monitoring or lifecycle event dispatched by Notifier.
 type AlertEvent struct {
-	Kind       string    `json:"kind"` // "incident.opened", "incident.resolved", "node.offline", "test"
+	Kind       string    `json:"kind"` // "incident.opened", "incident.resolved", "node.offline", "approval.requested", "workflow.*", "test"
 	Severity   string    `json:"severity,omitempty"`
 	Title      string    `json:"title"`
 	Summary    string    `json:"summary,omitempty"`
 	ServiceID  string    `json:"service_id,omitempty"`
 	NodeID     string    `json:"node_id,omitempty"`
 	IncidentID string    `json:"incident_id,omitempty"`
+	SessionID  string    `json:"session_id,omitempty"`
+	JobID      string    `json:"job_id,omitempty"`
+	LinkURL    string    `json:"link_url,omitempty"`
 	Status     string    `json:"status,omitempty"`
 	OccurredAt time.Time `json:"occurred_at"`
 }
@@ -229,6 +235,10 @@ func shouldDeliverEvent(cfg NotificationSettings, kind string) bool {
 		return cfg.NotifyOnResolve
 	case "node.offline":
 		return cfg.NotifyOnNodeOffline
+	case "approval.requested":
+		return cfg.NotifyOnApproval
+	case "workflow.succeeded", "workflow.failed", "workflow.cancelled", "workflow.terminal":
+		return cfg.NotifyOnWorkflow
 	case "test":
 		return true
 	default:
@@ -240,21 +250,33 @@ func formatAlertText(ev AlertEvent) string {
 	var b strings.Builder
 	if ev.Severity != "" {
 		b.WriteString("[")
-		b.WriteString(strings.ToUpper(ev.Severity))
+		b.WriteString(strings.ToUpper(protocol.RedactText(ev.Severity)))
 		b.WriteString("] ")
 	}
-	b.WriteString(ev.Title)
+	b.WriteString(protocol.RedactText(ev.Title))
 	if ev.Summary != "" {
 		b.WriteString("\n")
-		b.WriteString(ev.Summary)
+		b.WriteString(protocol.RedactText(ev.Summary))
 	}
 	if ev.NodeID != "" {
 		b.WriteString("\nNode: ")
-		b.WriteString(ev.NodeID)
+		b.WriteString(protocol.RedactText(ev.NodeID))
 	}
 	if ev.ServiceID != "" {
 		b.WriteString("\nService: ")
-		b.WriteString(ev.ServiceID)
+		b.WriteString(protocol.RedactText(ev.ServiceID))
+	}
+	if ev.SessionID != "" {
+		b.WriteString("\nSession: ")
+		b.WriteString(protocol.RedactText(ev.SessionID))
+	}
+	if ev.JobID != "" {
+		b.WriteString("\nJob: ")
+		b.WriteString(protocol.RedactText(ev.JobID))
+	}
+	if ev.LinkURL != "" {
+		b.WriteString("\nLink: ")
+		b.WriteString(protocol.RedactText(ev.LinkURL))
 	}
 	return b.String()
 }

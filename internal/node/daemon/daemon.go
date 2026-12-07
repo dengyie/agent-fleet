@@ -73,6 +73,9 @@ type Daemon struct {
 	selfRestartMu    sync.Mutex
 	selfRestartDelay time.Duration
 	selfRestartExit  func(int)
+
+	cfgMu      sync.Mutex
+	configPath string
 }
 
 // New constructs a Daemon from a validated NodeConfig.
@@ -80,7 +83,7 @@ func New(cfg *config.NodeConfig, agentVersion string) (*Daemon, error) {
 	if cfg == nil {
 		return nil, errors.New("nil node config")
 	}
-	cfgCopy := *cfg
+	cfgCopy := cfg.Clone()
 	cfgCopy.ApplyDefaults()
 	if err := cfgCopy.Validate(); err != nil {
 		return nil, err
@@ -107,9 +110,9 @@ func New(cfg *config.NodeConfig, agentVersion string) (*Daemon, error) {
 		return nil, fmt.Errorf("decode hub_public_key: %w", err)
 	}
 
-	agentMgr := agents.NewManager(&cfgCopy)
+	agentMgr := agents.NewManager(cfgCopy)
 	d := &Daemon{
-		cfg:              &cfgCopy,
+		cfg:              cfgCopy,
 		agentVersion:     agentVersion,
 		startedAt:        time.Now().UTC(),
 		privKey:          privKey,
@@ -124,6 +127,13 @@ func New(cfg *config.NodeConfig, agentVersion string) (*Daemon, error) {
 	}
 	d.syncer = agents.NewSyncer(agentMgr, cfgCopy.NodeID, d.emitSessionSync)
 	return d, nil
+}
+
+// SetConfigPath records the node.yaml path used to persist remote project updates.
+func (d *Daemon) SetConfigPath(path string) {
+	d.cfgMu.Lock()
+	d.configPath = strings.TrimSpace(path)
+	d.cfgMu.Unlock()
 }
 
 // SetSelfRestartHook overrides the post-upgrade exit delay and exit function (for deterministic tests).
@@ -265,12 +275,7 @@ func (d *Daemon) runSession(ctx context.Context) error {
 			case <-sessCtx.Done():
 				return
 			case <-ticker.C:
-				hb := HeartbeatPayload{
-					NodeID:    d.cfg.NodeID,
-					NodeName:  d.cfg.NodeName,
-					Telemetry: CollectTelemetry(sessCtx, d.cfg, d.agentVersion, d.startedAt),
-				}
-				if err := sc.sendFrame(sessCtx, protocol.FrameHeartbeat, uuid.NewString(), hb); err != nil {
+				if err := d.sendHeartbeat(sessCtx, sc); err != nil {
 					select {
 					case errCh <- fmt.Errorf("send heartbeat: %w", err):
 					default:
@@ -614,6 +619,8 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 			Status: "succeeded",
 			Output: out,
 		}
+	case "node.update_projects":
+		return d.handleUpdateProjects(ctx, sc, cmd.Args)
 	case "node.upgrade":
 		var args struct {
 			Target      string `json:"target"`
@@ -1163,7 +1170,7 @@ func (d *Daemon) resolveWorkflowProjectDir(project, workDir string) (string, err
 		if err != nil {
 			return "", fmt.Errorf("resolve work_dir %q: %w", workDir, err)
 		}
-		for _, p := range d.cfg.Projects {
+		for _, p := range d.cfg.GetProjects() {
 			projDir, err := d.cfg.ResolveProject(p.Name)
 			if err != nil {
 				continue
@@ -1532,6 +1539,123 @@ func isWSDialAuthOrMissingError(err error) bool {
 		strings.Contains(lower, "401") ||
 		strings.Contains(lower, "403") ||
 		strings.Contains(lower, "404")
+}
+
+func (d *Daemon) sendHeartbeat(ctx context.Context, sc *sessionConn) error {
+	if sc == nil {
+		return nil
+	}
+	hb := HeartbeatPayload{
+		NodeID:    d.cfg.NodeID,
+		NodeName:  d.cfg.NodeName,
+		Telemetry: CollectTelemetry(ctx, d.cfg, d.agentVersion, d.startedAt),
+	}
+	return sc.sendFrame(ctx, protocol.FrameHeartbeat, uuid.NewString(), hb)
+}
+
+func (d *Daemon) handleUpdateProjects(ctx context.Context, sc *sessionConn, rawArgs json.RawMessage) protocol.CommandResult {
+	var args protocol.NodeProjectsUpdateArgs
+	if len(rawArgs) > 0 {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return invalidArgsResult("invalid node.update_projects args", err)
+		}
+	}
+
+	nextProjects, err := validateAndResolveProjectUpdates(args.Projects)
+	if err != nil {
+		return invalidArgsResult("invalid node.update_projects args", err)
+	}
+
+	d.cfgMu.Lock()
+	prevProjects := d.cfg.GetProjects()
+	if err := d.cfg.SetProjects(nextProjects); err != nil {
+		d.cfgMu.Unlock()
+		return invalidArgsResult("invalid projects", err)
+	}
+	if cfgPath := strings.TrimSpace(d.configPath); cfgPath != "" {
+		if err := config.Save(cfgPath, d.cfg); err != nil {
+			_ = d.cfg.SetProjects(prevProjects)
+			d.cfgMu.Unlock()
+			return protocol.CommandResult{
+				Status:    "failed",
+				ErrorCode: "config_save_failed",
+				Message:   fmt.Sprintf("save node config: %v", err),
+			}
+		}
+	}
+	projects := d.cfg.ProjectNames()
+	roots := CollectProjectRoots(d.cfg)
+	d.cfgMu.Unlock()
+
+	if sc != nil {
+		if err := d.sendHeartbeat(ctx, sc); err != nil && ctx.Err() == nil {
+			d.logger.Warn("failed to send heartbeat after node.update_projects", "err", err)
+		}
+	}
+
+	if projects == nil {
+		projects = []string{}
+	}
+	if roots == nil {
+		roots = []protocol.ProjectRoot{}
+	}
+	out, _ := json.Marshal(map[string]any{
+		"projects":      projects,
+		"project_roots": roots,
+	})
+	return protocol.CommandResult{
+		Status: "succeeded",
+		Output: out,
+	}
+}
+
+func validateAndResolveProjectUpdates(in []protocol.ProjectRoot) ([]config.ProjectConfig, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	next := make([]config.ProjectConfig, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for _, item := range in {
+		name := strings.TrimSpace(item.Name)
+		if name == "" {
+			return nil, errors.New("project name must not be empty")
+		}
+		if strings.ContainsAny(name, `/\`) || name == "." || name == ".." {
+			return nil, fmt.Errorf("invalid project name %q", item.Name)
+		}
+		if _, exists := seen[name]; exists {
+			return nil, fmt.Errorf("duplicate project %q", name)
+		}
+		seen[name] = struct{}{}
+
+		rawPath := strings.TrimSpace(item.Path)
+		if rawPath == "" {
+			return nil, fmt.Errorf("project %q path must not be empty", name)
+		}
+		expanded := config.ExpandTilde(rawPath)
+		absPath, err := filepath.Abs(filepath.Clean(expanded))
+		if err != nil {
+			return nil, fmt.Errorf("resolve project %q path: %w", name, err)
+		}
+		if agents.IsSensitivePath(absPath) {
+			return nil, fmt.Errorf("project %q path %q is sensitive and denied", name, item.Path)
+		}
+		if evalPath, evalErr := filepath.EvalSymlinks(absPath); evalErr == nil && agents.IsSensitivePath(evalPath) {
+			return nil, fmt.Errorf("project %q path %q is sensitive and denied", name, item.Path)
+		}
+		info, err := os.Stat(absPath)
+		if err != nil {
+			return nil, fmt.Errorf("stat project %q path %q: %w", name, absPath, err)
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("project %q path %q is not a directory", name, absPath)
+		}
+		next = append(next, config.ProjectConfig{
+			Name: name,
+			Path: absPath,
+		})
+	}
+	return next, nil
 }
 
 func (d *Daemon) publishAGYSlotSync(ctx context.Context, slots []protocol.AGYSlotSummary) {

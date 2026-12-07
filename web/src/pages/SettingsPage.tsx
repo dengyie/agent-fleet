@@ -925,6 +925,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
     notify_on_incident: true,
     notify_on_resolve: true,
     notify_on_node_offline: true,
+    notify_on_approval: false,
+    notify_on_workflow: false,
   });
   const [clearTgToken, setClearTgToken] = useState(false);
   const [clearWebhookSecret, setClearWebhookSecret] = useState(false);
@@ -942,6 +944,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
       notify_on_resolve: notificationsQuery.data.notify_on_resolve ?? true,
       notify_on_node_offline:
         notificationsQuery.data.notify_on_node_offline ?? true,
+      notify_on_approval: notificationsQuery.data.notify_on_approval ?? false,
+      notify_on_workflow: notificationsQuery.data.notify_on_workflow ?? false,
     });
     setClearTgToken(false);
     setClearWebhookSecret(false);
@@ -2841,6 +2845,38 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
                       className="h-3.5 w-3.5 rounded border-zinc-300 text-indigo-600"
                     />
                     <span>计算节点离线时通知 (notify_on_node_offline)</span>
+                  </label>
+                  <label className="flex items-start gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(notifForm.notify_on_approval)}
+                      onChange={(e) =>
+                        setNotifForm((p) => ({
+                          ...p,
+                          notify_on_approval: e.target.checked,
+                        }))
+                      }
+                      className="mt-0.5 h-3.5 w-3.5 rounded border-zinc-300 text-indigo-600"
+                    />
+                    <span>
+                      工具审批提醒 (notify_on_approval) — 节点触发高危操作/confirm 审批时推送 Telegram / Webhook（附工作台链接）
+                    </span>
+                  </label>
+                  <label className="flex items-start gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(notifForm.notify_on_workflow)}
+                      onChange={(e) =>
+                        setNotifForm((p) => ({
+                          ...p,
+                          notify_on_workflow: e.target.checked,
+                        }))
+                      }
+                      className="mt-0.5 h-3.5 w-3.5 rounded border-zinc-300 text-indigo-600"
+                    />
+                    <span>
+                      工作流终态通知 (notify_on_workflow) — DAG 工作流执行成功、失败或取消时推送通知
+                    </span>
                   </label>
                 </div>
 

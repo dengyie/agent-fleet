@@ -127,20 +127,19 @@ type Manager struct {
 }
 
 // NewManager creates a Manager registering adapters for claude_code, codex, zcode, hermes, and agy.
+// It stores the shared cfg pointer directly so live allowlist updates take effect immediately.
 func NewManager(cfg *config.NodeConfig) *Manager {
-	var cfgCopy config.NodeConfig
-	if cfg != nil {
-		cfgCopy = *cfg
+	if cfg == nil {
+		cfg = &config.NodeConfig{}
 	}
-	cfgCopy.ApplyDefaults()
 
-	maxParallel := cfgCopy.MaxParallelSessions
+	maxParallel := cfg.MaxParallelSessions
 	if maxParallel <= 0 {
 		maxParallel = config.DefaultMaxParallelSessions
 	}
 
 	m := &Manager{
-		cfg:          &cfgCopy,
+		cfg:          cfg,
 		adapters:     make(map[protocol.Engine]Adapter, 5),
 		sem:          make(chan struct{}, maxParallel),
 		sessionLocks: make(map[string]*sessionLockEntry),
@@ -516,7 +515,7 @@ func (m *Manager) resolveRunWorkDir(ctx context.Context, opts RunOptions) (RunOp
 			return opts, nil
 		}
 
-		for _, p := range m.cfg.Projects {
+		for _, p := range m.cfg.GetProjects() {
 			projDir, err := m.cfg.ResolveProject(p.Name)
 			if err != nil {
 				continue
@@ -541,8 +540,9 @@ func (m *Manager) resolveRunWorkDir(ctx context.Context, opts RunOptions) (RunOp
 	}
 
 	if isAGYNativeResume && isDefaultOrNativeProj {
-		if len(m.cfg.Projects) > 0 {
-			for _, p := range m.cfg.Projects {
+		projects := m.cfg.GetProjects()
+		if len(projects) > 0 {
+			for _, p := range projects {
 				if projDir, rerr := m.cfg.ResolveProject(p.Name); rerr == nil {
 					opts.Project = p.Name
 					opts.ProjectDir = projDir
@@ -583,12 +583,13 @@ func (m *Manager) resolveRunWorkDir(ctx context.Context, opts RunOptions) (RunOp
 
 // DiscoverSessions collects and redacts native session metadata across all registered adapters.
 func (m *Manager) DiscoverSessions(ctx context.Context) []protocol.SessionSyncEntry {
+	projects := m.cfg.GetProjects()
 	var all []protocol.SessionSyncEntry
 	for _, adapter := range m.adapters {
 		if ctx.Err() != nil {
 			break
 		}
-		entries, err := adapter.DiscoverSessions(ctx, m.cfg.Projects)
+		entries, err := adapter.DiscoverSessions(ctx, projects)
 		if err != nil {
 			continue
 		}
@@ -637,14 +638,15 @@ func (m *Manager) ReadHistory(ctx context.Context, req protocol.ReadHistoryReque
 	} else if strings.TrimSpace(req.WorkDir) != "" {
 		absWork, err := filepath.Abs(filepath.Clean(req.WorkDir))
 		if err == nil {
-			for _, p := range m.cfg.Projects {
+			projects := m.cfg.GetProjects()
+			for _, p := range projects {
 				projDir, rerr := m.cfg.ResolveProject(p.Name)
 				if rerr == nil && (isSubpathOrEqual(projDir, absWork) || isManagedWorktreeForProject(absWork, p.Name, projDir)) {
 					projectDir = projDir
 					break
 				}
 			}
-			if projectDir == "" && len(m.cfg.Projects) > 0 {
+			if projectDir == "" && len(projects) > 0 {
 				return protocol.ReadHistoryResponse{}, fmt.Errorf("%w: workdir %q does not match any allowlisted project", config.ErrProjectNotAllowed, req.WorkDir)
 			}
 			if projectDir == "" {

@@ -22,6 +22,10 @@ type sendMessageResponse struct {
 	QueuedItem *store.PromptQueueItem `json:"queued_item,omitempty"`
 }
 
+func toSessionDTO(sess store.SessionRecord) store.SessionRecord {
+	return sess
+}
+
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	filter := store.SessionFilter{
@@ -35,17 +39,126 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 			filter.Limit = n
 		}
 	}
+	rawInc := strings.TrimSpace(q.Get("include_archived"))
+	includeArchived := rawInc == "1" || strings.EqualFold(rawInc, "true")
 
-	sessions, err := s.store.ListSessions(r.Context(), filter)
+	sessions, archivedCount, err := s.store.ListSessionsWithOptions(r.Context(), filter, includeArchived)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to list sessions")
 		return
 	}
-	if sessions == nil {
-		sessions = []store.SessionRecord{}
+	dtos := make([]store.SessionRecord, 0, len(sessions))
+	for _, sess := range sessions {
+		dtos = append(dtos, toSessionDTO(sess))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"sessions": sessions,
+		"sessions":       dtos,
+		"archived_count": archivedCount,
+	})
+}
+
+func (s *Server) handleArchiveSession(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "session id is required")
+		return
+	}
+
+	var req struct {
+		Archived bool `json:"archived"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
+		return
+	}
+
+	updated, err := s.store.SetSessionArchived(r.Context(), id, req.Archived)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "session not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to update session archive state")
+		return
+	}
+
+	dto := toSessionDTO(updated)
+	s.broker.Publish("session.updated", dto)
+	s.recordAudit(r.Context(), r, &p.User, "session.archive", "session", id, map[string]any{
+		"archived": req.Archived,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session": dto,
+	})
+}
+
+func (s *Server) handleArchiveSessionsBatch(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+
+	var req struct {
+		SessionIDs    []string `json:"session_ids"`
+		OlderThanDays int      `json:"older_than_days"`
+		Engine        string   `json:"engine"`
+		Status        string   `json:"status"`
+		Archived      *bool    `json:"archived"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
+		return
+	}
+
+	cleanIDs := make([]string, 0, len(req.SessionIDs))
+	for _, rawID := range req.SessionIDs {
+		if trimmed := strings.TrimSpace(rawID); trimmed != "" {
+			cleanIDs = append(cleanIDs, trimmed)
+		}
+	}
+	if len(cleanIDs) == 0 && req.OlderThanDays <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "either session_ids or older_than_days > 0 is required")
+		return
+	}
+
+	var olderThan *time.Time
+	if req.OlderThanDays > 0 {
+		cutoff := time.Now().UTC().Add(-time.Duration(req.OlderThanDays) * 24 * time.Hour)
+		olderThan = &cutoff
+	}
+	archived := true
+	if req.Archived != nil {
+		archived = *req.Archived
+	}
+	engine := strings.TrimSpace(req.Engine)
+	status := strings.TrimSpace(req.Status)
+
+	affected, err := s.store.BatchArchiveSessions(r.Context(), cleanIDs, olderThan, engine, status, archived)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to batch archive sessions")
+		return
+	}
+
+	s.broker.Publish("session.updated", map[string]any{
+		"batch_archived": affected,
+	})
+	s.recordAudit(r.Context(), r, &p.User, "session.archive_batch", "session", "", map[string]any{
+		"session_ids":     cleanIDs,
+		"older_than_days": req.OlderThanDays,
+		"engine":          engine,
+		"status":          status,
+		"archived":        archived,
+		"affected":        affected,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"affected": affected,
 	})
 }
 
@@ -438,6 +551,15 @@ func (s *Server) handleSendSessionMessage(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.msgTokenMu.Unlock()
+
+	if sess.Archived {
+		if unarchived, unarchErr := s.store.SetSessionArchived(r.Context(), sess.ID, false); unarchErr != nil {
+			s.logger.Warn("failed to unarchive session before sending message", "session_id", sess.ID, "err", unarchErr)
+		} else {
+			sess = unarchived
+			s.broker.Publish("session.updated", toSessionDTO(sess))
+		}
+	}
 
 	if sess.Status == protocol.StatusRunning {
 		if sess.NodeID != "" {

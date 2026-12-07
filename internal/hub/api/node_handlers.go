@@ -227,6 +227,95 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func (s *Server) handleUpdateNodeProjects(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "node id is required")
+		return
+	}
+
+	node, err := s.store.GetNode(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "node not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load node")
+		return
+	}
+
+	var req struct {
+		Projects []protocol.ProjectRoot `json:"projects"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
+		return
+	}
+
+	normalized := make([]protocol.ProjectRoot, 0, len(req.Projects))
+	seen := make(map[string]struct{}, len(req.Projects))
+	for _, entry := range req.Projects {
+		name := strings.TrimSpace(entry.Name)
+		rootPath := strings.TrimSpace(entry.Path)
+		if name == "" || strings.ContainsAny(name, `/\`) || name == "." || name == ".." || rootPath == "" {
+			writeError(w, http.StatusBadRequest, "invalid_request", "each project entry requires a valid unique name (no slashes, '.' or '..') and non-empty path")
+			return
+		}
+		if _, dup := seen[name]; dup {
+			writeError(w, http.StatusBadRequest, "invalid_request", "duplicate project name: "+name)
+			return
+		}
+		seen[name] = struct{}{}
+		normalized = append(normalized, protocol.ProjectRoot{
+			Name: name,
+			Path: rootPath,
+		})
+	}
+
+	argsBytes, err := json.Marshal(protocol.NodeProjectsUpdateArgs{
+		Projects: normalized,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to encode project update command args")
+		return
+	}
+
+	cmdRec, _, err := s.store.CreateOrGetCommand(r.Context(), store.CommandRecord{
+		ClientToken: "projects-" + uuid.NewString(),
+		NodeID:      node.ID,
+		Action:      "node.update_projects",
+		Args:        argsBytes,
+		Status:      "pending",
+		CreatedBy:   p.User.ID,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to create node.update_projects command")
+		return
+	}
+
+	dispatched := s.tryDispatchCommand(r, cmdRec)
+	status := commandHTTPStatus(cmdRec.Status)
+	if dispatched {
+		status = "dispatched"
+	}
+
+	s.recordAudit(r.Context(), r, &p.User, "node.update_projects", "node", node.ID, map[string]any{
+		"command_id": cmdRec.ID,
+		"dispatched": dispatched,
+		"projects":   normalized,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"command_id": cmdRec.ID,
+		"status":     status,
+	})
+}
+
 func (s *Server) handleListNodeFS(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {

@@ -81,6 +81,7 @@ func newDaemonCmd(cfgPath, proxyMode *string, version string) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			d.SetConfigPath(*cfgPath)
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 			return d.Run(ctx)
@@ -102,6 +103,7 @@ func newHeartbeatCmd(cfgPath, proxyMode *string, version string) *cobra.Command 
 			if err != nil {
 				return err
 			}
+			d.SetConfigPath(*cfgPath)
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 

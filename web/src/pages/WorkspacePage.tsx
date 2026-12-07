@@ -31,10 +31,37 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
   const [focusedPane, setFocusedPane] = useState<0 | 1>(0);
   const [secondarySessionId, setSecondarySessionId] = useState<string | null>(null);
   const [diffDrawerOpen, setDiffDrawerOpen] = useState(false);
+  const [showArchived, setShowArchived] = useState(false);
 
   const sessionsQuery = useQuery({
-    queryKey: ["sessions"],
-    queryFn: api.listSessions,
+    queryKey: ["sessions", { includeArchived: showArchived }],
+    queryFn: () => api.listSessions({ include_archived: showArchived }),
+  });
+
+  const archiveMutation = useMutation({
+    mutationFn: ({
+      sessionId,
+      archived,
+    }: {
+      sessionId: string;
+      archived: boolean;
+    }) => api.archiveSession(sessionId, archived),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+    },
+  });
+
+  const batchArchiveMutation = useMutation({
+    mutationFn: (req: {
+      session_ids?: string[];
+      older_than_days?: number;
+      engine?: string;
+      status?: string;
+      archived?: boolean;
+    }) => api.batchArchiveSessions(req),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+    },
   });
 
   const assistantSessionsQuery = useQuery({
@@ -66,6 +93,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
       ),
     [sessionsQuery.data?.sessions]
   );
+  const archivedCount = sessionsQuery.data?.archived_count ?? 0;
   const assistantSessions = useMemo(
     () => assistantSessionsQuery.data?.sessions ?? [],
     [assistantSessionsQuery.data?.sessions]
@@ -170,6 +198,17 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
         setNewModalOpen(true);
       }}
       onOpenSettings={() => navigate("/settings")}
+      showArchived={showArchived}
+      archivedCount={archivedCount}
+      onToggleShowArchived={() => setShowArchived((prev) => !prev)}
+      onArchiveSession={(sessionId, archived) =>
+        archiveMutation.mutate({ sessionId, archived })
+      }
+      archivingSessionId={
+        archiveMutation.isPending ? archiveMutation.variables?.sessionId ?? null : null
+      }
+      onBatchArchive={(req) => batchArchiveMutation.mutateAsync(req)}
+      batchArchiving={batchArchiveMutation.isPending}
     />
   );
 

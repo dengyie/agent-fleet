@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../../api/client";
 import type { Engine, NodeRecord, SessionSummary, TranscriptEvent, UserInfo } from "../../api/types";
@@ -35,6 +35,19 @@ export interface SessionSidebarProps {
   onSelectSession: (sessionId: string) => void;
   onNewSession: () => void;
   onOpenSettings: () => void;
+  showArchived?: boolean;
+  archivedCount?: number;
+  onToggleShowArchived?: () => void;
+  onArchiveSession?: (sessionId: string, archived: boolean) => void;
+  archivingSessionId?: string | null;
+  onBatchArchive?: (req: {
+    session_ids?: string[];
+    older_than_days?: number;
+    engine?: string;
+    status?: string;
+    archived?: boolean;
+  }) => Promise<{ affected: number }>;
+  batchArchiving?: boolean;
 }
 
 function extractSnippet(payload: unknown): string {
@@ -62,12 +75,66 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
   onSelectSession,
   onNewSession,
   onOpenSettings,
+  showArchived = false,
+  archivedCount = 0,
+  onToggleShowArchived,
+  onArchiveSession,
+  archivingSessionId = null,
+  onBatchArchive,
+  batchArchiving = false,
 }) => {
   const [activeTab, setActiveTab] = useState<FilterTab>("all");
   const [nodeFilter, setNodeFilter] = useState<string>("all");
   const [engineFilter, setEngineFilter] = useState<EngineFilter>("all");
   const [searchInput, setSearchInput] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [cleanupOpen, setCleanupOpen] = useState(false);
+  const [batchFeedback, setBatchFeedback] = useState<{
+    text: string;
+    error?: boolean;
+  } | null>(null);
+  const cleanupRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!cleanupOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (cleanupRef.current && !cleanupRef.current.contains(e.target as Node)) {
+        setCleanupOpen(false);
+      }
+    };
+    const handleEscape = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setCleanupOpen(false);
+    };
+    document.addEventListener("mousedown", handleOutside);
+    document.addEventListener("keydown", handleEscape);
+    return () => {
+      document.removeEventListener("mousedown", handleOutside);
+      document.removeEventListener("keydown", handleEscape);
+    };
+  }, [cleanupOpen]);
+
+  const handleBatchPreset = async (days: number) => {
+    if (!onBatchArchive || batchArchiving) return;
+    setBatchFeedback(null);
+    try {
+      const res = await onBatchArchive({
+        older_than_days: days,
+        archived: true,
+      });
+      const count = res?.affected ?? 0;
+      setBatchFeedback({
+        text:
+          count > 0
+            ? `已归档 ${count} 个 ${days} 天前空闲会话`
+            : `暂无超过 ${days} 天的空闲会话可归档`,
+      });
+    } catch (err) {
+      setBatchFeedback({
+        text: err instanceof Error ? err.message : "批量归档失败",
+        error: true,
+      });
+    }
+  };
 
   useEffect(() => {
     const trimmed = searchInput.trim();
@@ -165,8 +232,10 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
     return filteredSessions.map((s) => {
       const nodeName = s.node_id ? nodeById.get(s.node_id)?.name : undefined;
       const isNativeTerminal = s.source === "native_agent" && Boolean(s.native_id);
-      const group =
-        s.status === "running"
+      const isArchived = Boolean(s.archived);
+      const group = isArchived
+        ? "已归档"
+        : s.status === "running"
           ? "运行中"
           : s.status === "waiting_approval"
             ? "待审批"
@@ -179,19 +248,38 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
           s.updated_at
         )}`,
         group,
-        badge: isNativeTerminal ? (
-          <Tag label="本地终端 · 可接管" tone="amber" size="sm" icon="terminal" />
-        ) : (
-          <Tag
-            label={s.source === "muse" ? "Muse" : "Web 会话"}
-            tone={s.source === "muse" ? "sky" : "indigo"}
-            size="sm"
-            icon="globe"
-          />
+        badge: (
+          <>
+            {isNativeTerminal ? (
+              <Tag label="本地终端 · 可接管" tone="amber" size="sm" icon="terminal" />
+            ) : (
+              <Tag
+                label={s.source === "muse" ? "Muse" : "Web 会话"}
+                tone={s.source === "muse" ? "sky" : "indigo"}
+                size="sm"
+                icon="globe"
+              />
+            )}
+            {isArchived && <Tag label="已归档" tone="neutral" size="sm" />}
+          </>
         ),
+        actions: onArchiveSession ? (
+          <button
+            type="button"
+            disabled={archivingSessionId === s.id}
+            onClick={(e) => {
+              e.stopPropagation();
+              onArchiveSession(s.id, !isArchived);
+            }}
+            title={isArchived ? "恢复该会话" : "归档该会话"}
+            className="opacity-70 group-hover:opacity-100 focus:opacity-100 rounded-md border border-zinc-200/80 dark:border-zinc-700/80 bg-white/80 dark:bg-zinc-900/80 px-1.5 py-0.5 text-[10px] font-medium text-zinc-500 hover:border-indigo-400 hover:text-indigo-600 dark:text-zinc-400 dark:hover:text-indigo-300 transition-all shrink-0 disabled:opacity-40"
+          >
+            {isArchived ? "恢复" : "归档"}
+          </button>
+        ) : undefined,
       };
     });
-  }, [filteredSessions, nodeById]);
+  }, [filteredSessions, nodeById, onArchiveSession, archivingSessionId]);
 
   const assistantSessionItems = useMemo<ChatSessionItem[]>(() => {
     return assistantSessions.map((s) => ({
@@ -392,6 +480,95 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
           { id: "pending", label: "待处理", count: pendingCount },
         ]}
       />
+
+      {/* Archive filter toggle & Batch cleanup popover */}
+      {(onToggleShowArchived || onBatchArchive) && (
+        <div className="flex items-center justify-between gap-1.5">
+          {onToggleShowArchived && (archivedCount > 0 || showArchived) ? (
+            <button
+              type="button"
+              onClick={onToggleShowArchived}
+              aria-pressed={showArchived}
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10.5px] font-medium transition-colors ${
+                showArchived
+                  ? "border-indigo-500 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300"
+                  : "border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+              }`}
+            >
+              <UiIcon name="layers" size={11} />
+              <span>已归档 ({archivedCount})</span>
+            </button>
+          ) : (
+            <span />
+          )}
+
+          {onBatchArchive && (
+            <div className="relative" ref={cleanupRef}>
+              <button
+                type="button"
+                onClick={() => {
+                  setBatchFeedback(null);
+                  setCleanupOpen((v) => !v);
+                }}
+                aria-expanded={cleanupOpen}
+                className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-1 text-[10.5px] font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
+              >
+                <UiIcon name="trash" size={11} />
+                <span>批量清理</span>
+              </button>
+
+              {cleanupOpen && (
+                <div
+                  role="dialog"
+                  aria-label="批量清理空闲会话"
+                  className="absolute right-0 top-full z-30 mt-1 w-56 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 p-2.5 shadow-xl space-y-2"
+                >
+                  <div className="flex items-center justify-between border-b border-zinc-100 dark:border-zinc-800 pb-1.5">
+                    <span className="text-[11px] font-semibold text-zinc-800 dark:text-zinc-100">
+                      批量归档空闲会话
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setCleanupOpen(false)}
+                      aria-label="关闭批量清理"
+                      className="rounded p-0.5 text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200"
+                    >
+                      <UiIcon name="x" size={12} />
+                    </button>
+                  </div>
+
+                  <div className="space-y-1">
+                    {[7, 14, 30].map((days) => (
+                      <button
+                        key={days}
+                        type="button"
+                        disabled={batchArchiving}
+                        onClick={() => void handleBatchPreset(days)}
+                        className="flex w-full items-center justify-between rounded-lg border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 px-2.5 py-1.5 text-left text-[11px] font-medium text-zinc-700 dark:text-zinc-200 hover:border-indigo-400 hover:bg-indigo-50/60 dark:hover:bg-indigo-950/40 disabled:opacity-50 transition-colors"
+                      >
+                        <span>归档 {days} 天前空闲会话</span>
+                        <UiIcon name="chevron-right" size={12} className="text-zinc-400" />
+                      </button>
+                    ))}
+                  </div>
+
+                  {batchFeedback && (
+                    <div
+                      className={`rounded-lg px-2 py-1.5 text-[10.5px] ${
+                        batchFeedback.error
+                          ? "bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-300"
+                          : "bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300"
+                      }`}
+                    >
+                      {batchFeedback.text}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       <ChatSessionList
         sessions={chatSessionItems}

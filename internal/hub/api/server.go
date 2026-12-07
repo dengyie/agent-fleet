@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/dengyie/agent-fleet/internal/hub/artifacts"
 	"github.com/dengyie/agent-fleet/internal/hub/assistant"
@@ -91,6 +92,7 @@ type Server struct {
 
 	approvalsMu      sync.RWMutex
 	pendingApprovals map[string]map[string]protocol.ApprovalRequestPayload
+	notifierMu       sync.RWMutex
 }
 
 type keyedLockEntry struct {
@@ -225,6 +227,7 @@ func NewServer(deps ServerDependencies) (*Server, error) {
 			})
 		}
 	}
+	s.AttachWorkflowTerminalHook()
 	s.registerRoutes()
 	return s, nil
 }
@@ -237,6 +240,85 @@ func (s *Server) SetArtifacts(a *artifacts.Store) {
 // SetWorkflow sets the workflow engine used by workflow HTTP and WebSocket handlers.
 func (s *Server) SetWorkflow(w *workflow.Engine) {
 	s.workflow = w
+	s.AttachWorkflowTerminalHook()
+}
+
+// AttachWorkflowTerminalHook binds the workflow engine's terminal hook to dispatch alerts via s.notifier.
+func (s *Server) AttachWorkflowTerminalHook() {
+	if s == nil || s.workflow == nil {
+		return
+	}
+	s.workflow.SetTerminalHook(s.handleWorkflowTerminal)
+}
+
+func (s *Server) currentNotifier() *monitor.Notifier {
+	if s == nil {
+		return nil
+	}
+	s.notifierMu.RLock()
+	n := s.notifier
+	s.notifierMu.RUnlock()
+	return n
+}
+
+func (s *Server) handleWorkflowTerminal(ctx context.Context, job store.JobRecord) {
+	notifier := s.currentNotifier()
+	if notifier == nil {
+		return
+	}
+
+	status := strings.ToLower(strings.TrimSpace(job.Status))
+	var severity, label string
+	switch status {
+	case "succeeded":
+		severity = "info"
+		label = "成功"
+	case "failed":
+		severity = "error"
+		label = "失败"
+	case "cancelled":
+		severity = "warning"
+		label = "已取消"
+	default:
+		return
+	}
+
+	title := strings.TrimSpace(job.Title)
+	if title == "" {
+		title = job.ID
+	}
+
+	var summaryParts []string
+	if errMsg := strings.TrimSpace(job.Error); errMsg != "" {
+		summaryParts = append(summaryParts, errMsg)
+	}
+	if job.NodeID != "" {
+		summaryParts = append(summaryParts, "node="+job.NodeID)
+	}
+	if job.Kind != "" {
+		summaryParts = append(summaryParts, "kind="+job.Kind)
+	}
+	summary := protocol.RedactText(strings.Join(summaryParts, " · "))
+
+	var linkURL string
+	if pub := strings.TrimSpace(s.cfg.PublicURL); pub != "" {
+		linkURL = strings.TrimRight(pub, "/") + "/workflows"
+	}
+
+	ev := monitor.AlertEvent{
+		Kind:       "workflow." + status,
+		Severity:   severity,
+		Title:      fmt.Sprintf("工作流%s: %s", label, title),
+		Summary:    summary,
+		JobID:      job.ID,
+		NodeID:     job.NodeID,
+		Status:     status,
+		LinkURL:    linkURL,
+		OccurredAt: time.Now().UTC(),
+	}
+	if err := notifier.Notify(ctx, ev); err != nil {
+		s.logger.Warn("failed to dispatch workflow terminal notification", "job_id", job.ID, "status", status, "err", err)
+	}
 }
 
 // SetAssistant sets the assistant service used by assistant HTTP handlers.
@@ -256,7 +338,9 @@ func (s *Server) SetMonitor(m *monitor.Manager) {
 
 // SetNotifier sets the monitor notifier used by notification test HTTP handlers.
 func (s *Server) SetNotifier(n *monitor.Notifier) {
+	s.notifierMu.Lock()
 	s.notifier = n
+	s.notifierMu.Unlock()
 }
 
 // SetMCP sets the MCP service used by MCP HTTP handlers and the Hub Assistant.
@@ -613,6 +697,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/v1/nodes", authWrap(s.handleListNodes))
 	s.mux.Handle("GET /api/v1/nodes/{id}", authWrap(s.handleGetNode))
 	s.mux.Handle("GET /api/v1/nodes/{id}/fs", authWrap(s.handleListNodeFS))
+	s.mux.Handle("PUT /api/v1/nodes/{id}/projects", adminWrap(s.handleUpdateNodeProjects))
 	s.mux.Handle("POST /api/v1/nodes/enroll-token", adminWrap(s.handleCreateEnrollToken))
 	s.mux.Handle("POST /api/v1/nodes/{id}/upgrade", adminWrap(s.handleUpgradeNode))
 	s.mux.Handle("POST /api/v1/nodes/{id}/agy/refresh-quota", authWrap(s.handleRefreshNodeAGYQuota))
@@ -627,8 +712,10 @@ func (s *Server) registerRoutes() {
 	// Operator session & search endpoints.
 	s.mux.Handle("GET /api/v1/sessions", authWrap(s.handleListSessions))
 	s.mux.Handle("POST /api/v1/sessions", authWrap(s.handleCreateSession))
+	s.mux.Handle("POST /api/v1/sessions/archive-batch", authWrap(s.handleArchiveSessionsBatch))
 	s.mux.Handle("GET /api/v1/sessions/search", authWrap(s.handleSearchSessions))
 	s.mux.Handle("GET /api/v1/sessions/{id}", authWrap(s.handleGetSession))
+	s.mux.Handle("POST /api/v1/sessions/{id}/archive", authWrap(s.handleArchiveSession))
 	s.mux.Handle("GET /api/v1/sessions/{id}/events", authWrap(s.handleGetSessionEvents))
 	s.mux.Handle("GET /api/v1/sessions/{id}/files", authWrap(s.handleSearchSessionFiles))
 	s.mux.Handle("POST /api/v1/sessions/{id}/messages", authWrap(s.handleSendSessionMessage))

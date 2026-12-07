@@ -73,6 +73,15 @@ type ProjectRef struct {
 	Path string `json:"path,omitempty"`
 }
 
+type ProjectRoot struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
+type NodeProjectsUpdateArgs struct {
+	Projects []ProjectRoot `json:"projects"`
+}
+
 type NodeTelemetry struct {
 	OS             string           `json:"os"`
 	Arch           string           `json:"arch"`
@@ -84,6 +93,7 @@ type NodeTelemetry struct {
 	DiskUsedBytes  uint64           `json:"disk_used_bytes"`
 	Engines        map[Engine]bool  `json:"engines"`
 	Projects       []string         `json:"projects"`
+	ProjectRoots   []ProjectRoot    `json:"project_roots,omitempty"`
 	AGYSlots       []AGYSlotSummary `json:"agy_slots,omitempty"`
 	GHStatus       *GHAuthStatus    `json:"gh_status,omitempty"`
 	AgentVersion   string           `json:"agent_version"`
@@ -92,18 +102,20 @@ type NodeTelemetry struct {
 }
 
 type SessionSummary struct {
-	ID            string              `json:"id"`
-	NodeID        string              `json:"node_id,omitempty"`
-	Source        SessionSource       `json:"source"`
-	Engine        Engine              `json:"engine"`
-	Project       string              `json:"project,omitempty"`
-	NativeID      string              `json:"native_id,omitempty"`
-	AccountSlot   int                 `json:"account_slot,omitempty"`
-	Title         string              `json:"title"`
-	Status        SessionStatus       `json:"status"`
-	Capabilities  SessionCapabilities `json:"capabilities"`
-	UseWorktree   bool                `json:"use_worktree,omitempty"`
-	UpdatedAt     time.Time           `json:"updated_at"`
+	ID           string              `json:"id"`
+	NodeID       string              `json:"node_id,omitempty"`
+	Source       SessionSource       `json:"source"`
+	Engine       Engine              `json:"engine"`
+	Project      string              `json:"project,omitempty"`
+	NativeID     string              `json:"native_id,omitempty"`
+	AccountSlot  int                 `json:"account_slot,omitempty"`
+	Title        string              `json:"title"`
+	Status       SessionStatus       `json:"status"`
+	Capabilities SessionCapabilities `json:"capabilities"`
+	UseWorktree  bool                `json:"use_worktree,omitempty"`
+	Archived     bool                `json:"archived,omitempty"`
+	ArchivedAt   *time.Time          `json:"archived_at,omitempty"`
+	UpdatedAt    time.Time           `json:"updated_at"`
 }
 
 type TranscriptEvent struct {

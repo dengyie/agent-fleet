@@ -42,8 +42,9 @@ var fsSearchSkipDirs = map[string]bool{
 // enforcing project allowlist containment when projects are configured and
 // rejecting sensitive filesystem paths.
 func ListDir(cfg *config.NodeConfig, req protocol.FSListDirRequest) (protocol.FSListDirResponse, error) {
-	roots := buildFSRoots(cfg)
-	hasAllowlist := cfg != nil && len(cfg.Projects) > 0
+	projects := cfg.GetProjects()
+	roots := buildFSRoots(cfg, projects)
+	hasAllowlist := len(projects) > 0
 
 	rawPath := strings.TrimSpace(req.Path)
 	if rawPath == "" {
@@ -52,17 +53,17 @@ func ListDir(cfg *config.NodeConfig, req protocol.FSListDirRequest) (protocol.FS
 		}
 		rawPath = roots[0].Path
 	} else if !hasAllowlist {
-		rawPath = expandUserTilde(rawPath)
+		rawPath = config.ExpandTilde(rawPath)
 	}
 
 	targetPath, err := filepath.Abs(filepath.Clean(rawPath))
 	if err != nil {
 		return protocol.FSListDirResponse{}, fmt.Errorf("resolve path %q: %w", req.Path, err)
 	}
-	if isSensitivePath(targetPath) {
+	if IsSensitivePath(targetPath) {
 		return protocol.FSListDirResponse{}, fmt.Errorf("access to sensitive path %q is denied", req.Path)
 	}
-	if evalPath, evalErr := filepath.EvalSymlinks(targetPath); evalErr == nil && isSensitivePath(evalPath) {
+	if evalPath, evalErr := filepath.EvalSymlinks(targetPath); evalErr == nil && IsSensitivePath(evalPath) {
 		return protocol.FSListDirResponse{}, fmt.Errorf("access to sensitive path %q is denied", req.Path)
 	}
 
@@ -144,7 +145,7 @@ func ListDir(cfg *config.NodeConfig, req protocol.FSListDirRequest) (protocol.FS
 
 	var parent string
 	candParent := filepath.Dir(targetPath)
-	if candParent != targetPath && !isSensitivePath(candParent) {
+	if candParent != targetPath && !IsSensitivePath(candParent) {
 		if !hasAllowlist || isPathWithinRoots(candParent, roots) {
 			parent = candParent
 		}
@@ -165,8 +166,9 @@ func ListDir(cfg *config.NodeConfig, req protocol.FSListDirRequest) (protocol.FS
 // SearchFiles walks a resolved project or working directory with bounded traversal
 // to match relative file paths for `@file` autocomplete RPCs.
 func SearchFiles(cfg *config.NodeConfig, req protocol.FSSearchFilesRequest) (protocol.FSSearchFilesResponse, error) {
-	roots := buildFSRoots(cfg)
-	hasAllowlist := cfg != nil && len(cfg.Projects) > 0
+	projects := cfg.GetProjects()
+	roots := buildFSRoots(cfg, projects)
+	hasAllowlist := len(projects) > 0
 
 	rawWorkDir := strings.TrimSpace(req.WorkDir)
 	if rawWorkDir == "" {
@@ -175,21 +177,21 @@ func SearchFiles(cfg *config.NodeConfig, req protocol.FSSearchFilesRequest) (pro
 		}
 		rawWorkDir = roots[0].Path
 	} else if !hasAllowlist {
-		rawWorkDir = expandUserTilde(rawWorkDir)
+		rawWorkDir = config.ExpandTilde(rawWorkDir)
 	}
 
 	workDir, err := filepath.Abs(filepath.Clean(rawWorkDir))
 	if err != nil {
 		return protocol.FSSearchFilesResponse{}, fmt.Errorf("resolve work_dir %q: %w", req.WorkDir, err)
 	}
-	if isSensitivePath(workDir) {
+	if IsSensitivePath(workDir) {
 		return protocol.FSSearchFilesResponse{}, fmt.Errorf("access to sensitive path %q is denied", req.WorkDir)
 	}
-	if evalWork, evalErr := filepath.EvalSymlinks(workDir); evalErr == nil && isSensitivePath(evalWork) {
+	if evalWork, evalErr := filepath.EvalSymlinks(workDir); evalErr == nil && IsSensitivePath(evalWork) {
 		return protocol.FSSearchFilesResponse{}, fmt.Errorf("access to sensitive path %q is denied", req.WorkDir)
 	}
 
-	if hasAllowlist && !isWorkDirAllowedForSearch(cfg, workDir, roots) {
+	if hasAllowlist && !isWorkDirAllowedForSearch(cfg, projects, workDir, roots) {
 		return protocol.FSSearchFilesResponse{}, fmt.Errorf("%w: work_dir %q outside allowlisted project roots", config.ErrProjectNotAllowed, req.WorkDir)
 	}
 
@@ -271,10 +273,10 @@ func SearchFiles(cfg *config.NodeConfig, req protocol.FSSearchFilesRequest) (pro
 	}, nil
 }
 
-func buildFSRoots(cfg *config.NodeConfig) []protocol.FSRoot {
-	if cfg != nil && len(cfg.Projects) > 0 {
-		roots := make([]protocol.FSRoot, 0, len(cfg.Projects))
-		for _, p := range cfg.Projects {
+func buildFSRoots(cfg *config.NodeConfig, projects []config.ProjectConfig) []protocol.FSRoot {
+	if len(projects) > 0 {
+		roots := make([]protocol.FSRoot, 0, len(projects))
+		for _, p := range projects {
 			resolved, err := cfg.ResolveProject(p.Name)
 			if err != nil {
 				continue
@@ -328,14 +330,14 @@ func isPathWithinRoots(target string, roots []protocol.FSRoot) bool {
 	return false
 }
 
-func isWorkDirAllowedForSearch(cfg *config.NodeConfig, workDir string, roots []protocol.FSRoot) bool {
+func isWorkDirAllowedForSearch(cfg *config.NodeConfig, projects []config.ProjectConfig, workDir string, roots []protocol.FSRoot) bool {
 	if isPathWithinRoots(workDir, roots) {
 		return true
 	}
 	if cfg == nil {
 		return false
 	}
-	for _, p := range cfg.Projects {
+	for _, p := range projects {
 		projDir, err := cfg.ResolveProject(p.Name)
 		if err != nil {
 			continue
@@ -347,7 +349,8 @@ func isWorkDirAllowedForSearch(cfg *config.NodeConfig, workDir string, roots []p
 	return false
 }
 
-func isSensitivePath(p string) bool {
+// IsSensitivePath reports whether p targets a sensitive credential or system directory.
+func IsSensitivePath(p string) bool {
 	clean := filepath.ToSlash(strings.ToLower(filepath.Clean(p)))
 	for _, seg := range strings.Split(clean, "/") {
 		switch seg {
@@ -362,16 +365,4 @@ func isSensitivePath(p string) bool {
 		return true
 	}
 	return false
-}
-
-func expandUserTilde(p string) string {
-	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			if p == "~" {
-				return home
-			}
-			return filepath.Join(home, p[2:])
-		}
-	}
-	return p
 }

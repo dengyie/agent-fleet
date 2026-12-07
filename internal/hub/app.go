@@ -144,6 +144,7 @@ func NewApp(cfg *config.Config, buildInfo api.BuildInfo, logger *slog.Logger) (*
 		return nil, fmt.Errorf("create api server: %w", err)
 	}
 	bridge.server = srv
+	srv.AttachWorkflowTerminalHook()
 
 	scheduler := assistant.NewScheduler(assistant.SchedulerConfig{
 		Store:       st,

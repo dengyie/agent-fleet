@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -12,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/coder/websocket"
+	"github.com/dengyie/agent-fleet/internal/hub/monitor"
 	"github.com/dengyie/agent-fleet/internal/hub/realtime"
 	"github.com/dengyie/agent-fleet/internal/hub/store"
 	"github.com/dengyie/agent-fleet/internal/protocol"
@@ -273,6 +276,15 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 				s.updateNodeAGYSlots(ctx, nodeID, agyOut.AGYSlots)
 			}
 		}
+		if cmdErr == nil && res.Status == "succeeded" && cmd.Action == "node.update_projects" && len(res.Output) > 0 {
+			var projOut struct {
+				Projects     []string               `json:"projects"`
+				ProjectRoots []protocol.ProjectRoot `json:"project_roots"`
+			}
+			if json.Unmarshal(res.Output, &projOut) == nil && (projOut.Projects != nil || projOut.ProjectRoots != nil) {
+				s.updateNodeProjects(ctx, nodeID, projOut.Projects, projOut.ProjectRoots)
+			}
+		}
 		cmdPayload := map[string]any{
 			"command_id": res.CommandID,
 			"session_id": sessionID,
@@ -468,6 +480,44 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			}
 		}
 		s.broker.Publish("approval.requested", req)
+		if notifier := s.currentNotifier(); notifier != nil {
+			toolLabel := strings.TrimSpace(req.ToolName)
+			if toolLabel == "" {
+				toolLabel = strings.TrimSpace(req.Tool)
+			}
+			if toolLabel == "" {
+				toolLabel = "tool"
+			}
+			summaryDetail := strings.TrimSpace(req.Summary)
+			if summaryDetail == "" {
+				summaryDetail = strings.TrimSpace(req.Command)
+			}
+			summaryParts := []string{"node=" + req.NodeID, "tool=" + toolLabel}
+			if summaryDetail != "" {
+				summaryParts = append(summaryParts, summaryDetail)
+			}
+			var linkURL string
+			if pub := strings.TrimSpace(s.cfg.PublicURL); pub != "" {
+				linkURL = strings.TrimRight(pub, "/") + "/workspace?session=" + url.QueryEscape(req.SessionID)
+			}
+			ev := monitor.AlertEvent{
+				Kind:       "approval.requested",
+				Severity:   "warning",
+				Title:      fmt.Sprintf("工具审批请求: %s", toolLabel),
+				Summary:    protocol.RedactText(strings.Join(summaryParts, " · ")),
+				NodeID:     req.NodeID,
+				SessionID:  req.SessionID,
+				LinkURL:    linkURL,
+				OccurredAt: time.Now().UTC(),
+			}
+			go func(ev monitor.AlertEvent) {
+				nCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				if err := notifier.Notify(nCtx, ev); err != nil {
+					s.logger.Warn("failed to dispatch approval notification", "request_id", req.RequestID, "err", err)
+				}
+			}(ev)
+		}
 
 	case protocol.FrameWorkflowStepLog:
 		ev, err := protocol.DecodePayload[protocol.WorkflowStepLogPayload](frame)
@@ -534,6 +584,26 @@ func (s *Server) updateNodeAGYSlots(ctx context.Context, nodeID string, slots []
 	}
 	if err := s.store.UpdateNodeHeartbeat(ctx, nodeID, status, telemetry, time.Now().UTC()); err != nil {
 		s.logger.Warn("failed to update agy_slots telemetry", "node_id", nodeID, "err", err)
+		return
+	}
+	s.publishNodeUpdated(nodeID)
+}
+
+func (s *Server) updateNodeProjects(ctx context.Context, nodeID string, projects []string, projectRoots []protocol.ProjectRoot) {
+	node, err := s.store.GetNode(ctx, nodeID)
+	if err != nil {
+		s.logger.Warn("failed to load node for projects update", "node_id", nodeID, "err", err)
+		return
+	}
+	telemetry := node.Telemetry
+	telemetry.Projects = projects
+	telemetry.ProjectRoots = projectRoots
+	status := node.Status
+	if status == "" {
+		status = "online"
+	}
+	if err := s.store.UpdateNodeHeartbeat(ctx, nodeID, status, telemetry, time.Now().UTC()); err != nil {
+		s.logger.Warn("failed to update projects telemetry", "node_id", nodeID, "err", err)
 		return
 	}
 	s.publishNodeUpdated(nodeID)

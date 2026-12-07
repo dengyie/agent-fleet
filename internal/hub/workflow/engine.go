@@ -78,6 +78,9 @@ type Engine struct {
 	logMu        sync.RWMutex
 	stepLogs     map[string][]protocol.WorkflowStepLogPayload
 	stepLogOrder []string
+
+	terminalHookMu sync.RWMutex
+	terminalHook   func(context.Context, store.JobRecord)
 }
 
 // NewEngine constructs a workflow Engine backed by db, dispatcher, and realtime broker.
@@ -89,6 +92,34 @@ func NewEngine(db *store.Store, dispatcher Dispatcher, broker *realtime.Broker) 
 		jobLocks:   make(map[string]*jobLockEntry),
 		stepLogs:   make(map[string][]protocol.WorkflowStepLogPayload),
 	}
+}
+
+// SetTerminalHook registers a callback invoked asynchronously whenever a workflow job
+// transitions to a terminal execution state ("succeeded", "failed", or "cancelled").
+func (e *Engine) SetTerminalHook(fn func(context.Context, store.JobRecord)) {
+	if e == nil {
+		return
+	}
+	e.terminalHookMu.Lock()
+	e.terminalHook = fn
+	e.terminalHookMu.Unlock()
+}
+
+func (e *Engine) notifyTerminalHook(job store.JobRecord) {
+	if e == nil {
+		return
+	}
+	e.terminalHookMu.RLock()
+	fn := e.terminalHook
+	e.terminalHookMu.RUnlock()
+	if fn == nil {
+		return
+	}
+	go func(j store.JobRecord) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		fn(ctx, j)
+	}(job)
 }
 
 // AppendStepLog stores a bounded per-job workflow step log entry in memory (max 1000 entries/job across 64 jobs).
@@ -294,6 +325,7 @@ func (e *Engine) OnCommandResult(ctx context.Context, commandID string, status s
 			return true, err
 		}
 		e.publishUpdated(updatedJob, updatedSteps)
+		e.notifyTerminalHook(updatedJob)
 		return true, nil
 	}
 
@@ -376,6 +408,7 @@ func (e *Engine) RejectJob(ctx context.Context, jobID, reason string) (store.Job
 		return store.JobRecord{}, err
 	}
 	e.publishUpdated(updatedJob, updatedSteps)
+	e.notifyTerminalHook(updatedJob)
 	return updatedJob, nil
 }
 
@@ -425,6 +458,7 @@ func (e *Engine) CancelJob(ctx context.Context, jobID string) (store.JobRecord, 
 		return store.JobRecord{}, err
 	}
 	e.publishUpdated(updatedJob, updatedSteps)
+	e.notifyTerminalHook(updatedJob)
 	return updatedJob, nil
 }
 
@@ -596,6 +630,7 @@ func (e *Engine) failJobAndSkipPending(ctx context.Context, job store.JobRecord,
 		return err
 	}
 	e.publishUpdated(updatedJob, updatedSteps)
+	e.notifyTerminalHook(updatedJob)
 	return nil
 }
 

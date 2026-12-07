@@ -9,6 +9,8 @@ export interface ChatSessionItem {
   group?: string;
   /** Optional status/source badge rendered under the title. */
   badge?: React.ReactNode;
+  /** Optional trailing row actions (must call e.stopPropagation()). */
+  actions?: React.ReactNode;
 }
 
 export interface ChatSessionUser {
@@ -122,6 +124,7 @@ export const ChatSessionList: React.FC<ChatSessionListProps> = ({
                               {s.timeLabel && <span className="block text-[11px] text-zinc-400">{s.timeLabel}</span>}
                               {s.badge && <span className="mt-1 flex flex-wrap items-center gap-1">{s.badge}</span>}
                             </span>
+                            {s.actions}
                             {onDelete && (
                               <button
                                 type="button"

@@ -25,6 +25,7 @@ import {
   isHealthyAGYSlot,
   quotaTextColorClass,
 } from "../components/agy/agyUtils";
+import { NodeProjectsModal } from "../components/fleet/NodeProjectsModal";
 import {
   calcPercent,
   formatBytes,
@@ -138,6 +139,7 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [refreshingAgyNodeId, setRefreshingAgyNodeId] = useState<string | null>(null);
+  const [projectsModalNode, setProjectsModalNode] = useState<NodeRecord | null>(null);
 
   // --- Services & Incidents state ---
   const [svcModalOpen, setSvcModalOpen] = useState(false);
@@ -678,7 +680,15 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
                       tel?.disk_total_bytes
                     );
                     const engines = Object.entries(tel?.engines ?? {});
-                    const projects = tel?.projects ?? [];
+                    const projectRoots = tel?.project_roots ?? [];
+                    const projects =
+                      projectRoots.length > 0
+                        ? projectRoots.map((r) => r.name)
+                        : (tel?.projects ?? []);
+                    const rootPathByName = new Map<string, string>();
+                    for (const r of projectRoots) {
+                      rootPathByName.set(r.name, r.path);
+                    }
                     const slotMap = new Map<number, AGYSlotSummary>();
                     for (const slot of tel?.agy_slots ?? []) {
                       slotMap.set(slot.slot, slot);
@@ -1019,8 +1029,20 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
 
                           {/* Allowed Projects */}
                           <div>
-                            <div className="mb-1.5 text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
-                              授权项目目录 ({projects.length})
+                            <div className="mb-1.5 flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
+                                授权项目目录 ({projects.length})
+                              </span>
+                              {isAdmin && (
+                                <button
+                                  type="button"
+                                  onClick={() => setProjectsModalNode(node)}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-0.5 text-[10.5px] font-medium text-zinc-700 dark:text-zinc-300 hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors"
+                                >
+                                  <UiIcon name="folder" size={11} />
+                                  <span>项目白名单</span>
+                                </button>
+                              )}
                             </div>
                             {projects.length === 0 ? (
                               <span className="text-xs text-zinc-400">
@@ -1031,6 +1053,7 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
                                 {projects.map((proj) => (
                                   <span
                                     key={proj}
+                                    title={rootPathByName.get(proj) || proj}
                                     className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-800/70 px-2 py-0.5 font-mono text-[11px] text-zinc-700 dark:text-zinc-300"
                                   >
                                     {proj}
@@ -1786,6 +1809,12 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
           </div>
         </div>
       )}
+      {/* Remote Node Allowed Projects Modal */}
+      <NodeProjectsModal
+        node={projectsModalNode}
+        isOpen={Boolean(projectsModalNode)}
+        onClose={() => setProjectsModalNode(null)}
+      />
     </div>
   );
 };

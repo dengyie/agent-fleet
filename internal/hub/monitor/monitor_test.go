@@ -547,3 +547,113 @@ func TestKomariReadOnlySummary(t *testing.T) {
 		t.Fatalf("unexpected Komari nodes: %+v", summary.Nodes)
 	}
 }
+
+func TestV64ApprovalWorkflowNotificationsAndRedaction(t *testing.T) {
+	st, kr, _ := openMonitorTestDeps(t)
+	ctx := context.Background()
+
+	var (
+		webhookEvents  []AlertEvent
+		telegramBodies []map[string]string
+	)
+	webhookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ev AlertEvent
+		if err := json.NewDecoder(r.Body).Decode(&ev); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		webhookEvents = append(webhookEvents, ev)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer webhookSrv.Close()
+
+	telegramSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		telegramBodies = append(telegramBodies, body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer telegramSrv.Close()
+
+	notifier := NewNotifier(NotifierConfig{
+		Store:           st,
+		KeyRing:         kr,
+		TelegramBaseURL: telegramSrv.URL,
+		AllowPrivate:    true,
+	})
+
+	// Initially disabled -> should NOT deliver approval or workflow events.
+	if err := SaveNotificationSettings(ctx, st, kr, NotificationSettings{
+		TelegramBotToken: "tg-token-v64",
+		TelegramChatID:   "777",
+		WebhookURL:       webhookSrv.URL,
+		NotifyOnApproval: false,
+		NotifyOnWorkflow: false,
+	}); err != nil {
+		t.Fatalf("SaveNotificationSettings (disabled): %v", err)
+	}
+
+	if err := notifier.Notify(ctx, AlertEvent{Kind: "approval.requested", Title: "Need approval"}); err != nil {
+		t.Fatalf("Notify approval disabled: %v", err)
+	}
+	if err := notifier.Notify(ctx, AlertEvent{Kind: "workflow.failed", Title: "Workflow failed"}); err != nil {
+		t.Fatalf("Notify workflow disabled: %v", err)
+	}
+	if len(webhookEvents) != 0 || len(telegramBodies) != 0 {
+		t.Fatalf("expected 0 notifications when toggles disabled, got webhook=%d tg=%d", len(webhookEvents), len(telegramBodies))
+	}
+
+	// Enable NotifyOnApproval and NotifyOnWorkflow.
+	if err := SaveNotificationSettings(ctx, st, kr, NotificationSettings{
+		TelegramBotToken: "tg-token-v64",
+		TelegramChatID:   "777",
+		WebhookURL:       webhookSrv.URL,
+		NotifyOnApproval: true,
+		NotifyOnWorkflow: true,
+	}); err != nil {
+		t.Fatalf("SaveNotificationSettings (enabled): %v", err)
+	}
+
+	if err := notifier.Notify(ctx, AlertEvent{
+		Kind:      "approval.requested",
+		Severity:  "warning",
+		Title:     "Approval needed with Bearer super_secret_bearer_token",
+		Summary:   "Command uses OPENAI_API_KEY=sk-proj-1234567890abcdef123456",
+		NodeID:    "node-1",
+		SessionID: "sess-123",
+		LinkURL:   "https://fleet.example.com/sessions/sess-123",
+	}); err != nil {
+		t.Fatalf("Notify approval enabled: %v", err)
+	}
+
+	for _, kind := range []string{"workflow.succeeded", "workflow.failed", "workflow.cancelled", "workflow.terminal"} {
+		if err := notifier.Notify(ctx, AlertEvent{
+			Kind:    kind,
+			Title:   "Workflow " + kind,
+			JobID:   "job-999",
+			LinkURL: "https://fleet.example.com/workflows/job-999",
+		}); err != nil {
+			t.Fatalf("Notify %s: %v", kind, err)
+		}
+	}
+
+	if len(webhookEvents) != 5 || len(telegramBodies) != 5 {
+		t.Fatalf("expected 5 notifications delivered, got webhook=%d tg=%d", len(webhookEvents), len(telegramBodies))
+	}
+
+	approvalText := telegramBodies[0]["text"]
+	if strings.Contains(approvalText, "super_secret_bearer_token") || strings.Contains(approvalText, "sk-proj-1234567890abcdef123456") {
+		t.Fatalf("secret leaked in formatted alert text: %s", approvalText)
+	}
+	if !strings.Contains(approvalText, "Session: sess-123") || !strings.Contains(approvalText, "Link: https://fleet.example.com/sessions/sess-123") {
+		t.Fatalf("expected Session and Link in approval text: %s", approvalText)
+	}
+
+	wfText := telegramBodies[2]["text"]
+	if !strings.Contains(wfText, "Job: job-999") || !strings.Contains(wfText, "Link: https://fleet.example.com/workflows/job-999") {
+		t.Fatalf("expected Job and Link in workflow text: %s", wfText)
+	}
+}

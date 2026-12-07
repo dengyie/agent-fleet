@@ -28,6 +28,7 @@ import type {
   NodeUpgradeResponse,
   NotificationSettings,
   PendingApproval,
+  ProjectRoot,
   PromptQueueItem,
   ProviderAccountRecord,
   ReviewComment,
@@ -169,6 +170,15 @@ export const api = {
       }
     ),
 
+  updateNodeProjects: (nodeId: string, projects: ProjectRoot[]) =>
+    apiFetch<{ command_id: string; status: string }>(
+      `/api/v1/nodes/${encodeURIComponent(nodeId)}/projects`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ projects }),
+      }
+    ),
+
   refreshNodeAGYQuota: (nodeId: string, slot?: number) =>
     apiFetch<{
       ok?: boolean;
@@ -220,7 +230,35 @@ export const api = {
       `/api/v1/commands/${encodeURIComponent(id)}`
     ),
 
-  listSessions: () => apiFetch<{ sessions: SessionSummary[] }>("/api/v1/sessions"),
+  listSessions: (opts?: { include_archived?: boolean }) => {
+    const qs = new URLSearchParams();
+    if (opts?.include_archived === true) qs.set("include_archived", "1");
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiFetch<{ sessions: SessionSummary[]; archived_count?: number }>(
+      `/api/v1/sessions${suffix}`
+    );
+  },
+
+  archiveSession: (sessionId: string, archived: boolean) =>
+    apiFetch<{ session: SessionSummary }>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/archive`,
+      {
+        method: "POST",
+        body: JSON.stringify({ archived }),
+      }
+    ),
+
+  batchArchiveSessions: (req: {
+    session_ids?: string[];
+    older_than_days?: number;
+    engine?: string;
+    status?: string;
+    archived?: boolean;
+  }) =>
+    apiFetch<{ affected: number }>("/api/v1/sessions/archive-batch", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
 
   searchSessions: (q: string, limit?: number) => {
     const qs = new URLSearchParams();

@@ -41,6 +41,7 @@ var coreMigrations = []migration{
 	{version: 2, file: "migrations/002_phase1.sql"},
 	{version: 3, file: "migrations/003_phase2.sql"},
 	{version: 4, file: "migrations/004_v62_enhancements.sql"},
+	{version: 5, file: "migrations/005_v64_session_archive.sql"},
 }
 
 var cacheMigrations = []migration{

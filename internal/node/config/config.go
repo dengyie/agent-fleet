@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 
 	"gopkg.in/yaml.v3"
 )
@@ -29,6 +30,8 @@ type ProjectConfig struct {
 }
 
 type NodeConfig struct {
+	mu sync.RWMutex `yaml:"-" json:"-"`
+
 	HubURL              string          `yaml:"hub_url" json:"hub_url"`
 	NodeID              string          `yaml:"node_id" json:"node_id"`
 	NodeName            string          `yaml:"node_name" json:"node_name"`
@@ -84,13 +87,13 @@ func Save(path string, cfg *NodeConfig) error {
 	if cfg == nil {
 		return fmt.Errorf("%w: nil config", ErrInvalidConfig)
 	}
-	copyCfg := *cfg
+	copyCfg := cfg.cloneSnapshot()
 	copyCfg.ApplyDefaults()
 	if err := copyCfg.Validate(); err != nil {
 		return err
 	}
 
-	data, err := yaml.Marshal(&copyCfg)
+	data, err := yaml.Marshal(copyCfg)
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
 	}
@@ -134,14 +137,79 @@ func Save(path string, cfg *NodeConfig) error {
 	return nil
 }
 
+// Clone returns a heap-allocated deep copy of NodeConfig without copying the internal mutex.
+func (c *NodeConfig) Clone() *NodeConfig {
+	return c.cloneSnapshot()
+}
+
+func (c *NodeConfig) cloneSnapshot() *NodeConfig {
+	if c == nil {
+		return &NodeConfig{}
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	var projectsCopy []ProjectConfig
+	if c.Projects != nil {
+		projectsCopy = make([]ProjectConfig, len(c.Projects))
+		copy(projectsCopy, c.Projects)
+	}
+	return &NodeConfig{
+		HubURL:              c.HubURL,
+		NodeID:              c.NodeID,
+		NodeName:            c.NodeName,
+		PrivateKeyPath:      c.PrivateKeyPath,
+		HubPublicKey:        c.HubPublicKey,
+		Projects:            projectsCopy,
+		MaxParallelSessions: c.MaxParallelSessions,
+		ProxyMode:           c.ProxyMode,
+		DisableSelfRestart:  c.DisableSelfRestart,
+	}
+}
+
+// GetProjects returns a defensive copy of the configured projects allowlist.
+func (c *NodeConfig) GetProjects() []ProjectConfig {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if len(c.Projects) == 0 {
+		return nil
+	}
+	out := make([]ProjectConfig, len(c.Projects))
+	copy(out, c.Projects)
+	return out
+}
+
+// SetProjects validates, cleans, and atomically replaces the configured projects allowlist.
+func (c *NodeConfig) SetProjects(projects []ProjectConfig) error {
+	if c == nil {
+		return fmt.Errorf("%w: nil config", ErrInvalidConfig)
+	}
+	cleaned, err := cleanAndValidateProjects(projects)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.Projects = cleaned
+	c.mu.Unlock()
+	return nil
+}
+
 // ApplyDefaults populates missing default values on cfg.
 func (c *NodeConfig) ApplyDefaults() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.HubURL = strings.TrimRight(strings.TrimSpace(c.HubURL), "/")
 	c.NodeID = strings.TrimSpace(c.NodeID)
 	c.NodeName = strings.TrimSpace(c.NodeName)
 	c.HubPublicKey = strings.TrimSpace(c.HubPublicKey)
 	if c.PrivateKeyPath != "" {
-		c.PrivateKeyPath = expandTilde(strings.TrimSpace(c.PrivateKeyPath))
+		c.PrivateKeyPath = ExpandTilde(strings.TrimSpace(c.PrivateKeyPath))
 	}
 	if c.MaxParallelSessions <= 0 {
 		c.MaxParallelSessions = DefaultMaxParallelSessions
@@ -154,29 +222,52 @@ func (c *NodeConfig) ApplyDefaults() {
 
 // Validate checks static invariants of NodeConfig.
 func (c *NodeConfig) Validate() error {
-	switch c.ProxyMode {
+	if c == nil {
+		return fmt.Errorf("%w: nil config", ErrInvalidConfig)
+	}
+	c.mu.RLock()
+	proxyMode := c.ProxyMode
+	projects := make([]ProjectConfig, len(c.Projects))
+	copy(projects, c.Projects)
+	c.mu.RUnlock()
+
+	switch proxyMode {
 	case ProxyModeAuto, ProxyModeDirect, ProxyModeSystem:
 	default:
-		return fmt.Errorf("%w: unsupported proxy_mode %q (expected auto, direct, or system)", ErrInvalidConfig, c.ProxyMode)
+		return fmt.Errorf("%w: unsupported proxy_mode %q (expected auto, direct, or system)", ErrInvalidConfig, proxyMode)
 	}
-	seen := make(map[string]struct{}, len(c.Projects))
-	for _, p := range c.Projects {
+	_, err := cleanAndValidateProjects(projects)
+	return err
+}
+
+func cleanAndValidateProjects(projects []ProjectConfig) ([]ProjectConfig, error) {
+	if len(projects) == 0 {
+		return nil, nil
+	}
+	cleaned := make([]ProjectConfig, 0, len(projects))
+	seen := make(map[string]struct{}, len(projects))
+	for _, p := range projects {
 		name := strings.TrimSpace(p.Name)
 		if name == "" {
-			return fmt.Errorf("%w: project name must not be empty", ErrInvalidConfig)
+			return nil, fmt.Errorf("%w: project name must not be empty", ErrInvalidConfig)
 		}
 		if strings.ContainsAny(name, `/\`) || name == "." || name == ".." {
-			return fmt.Errorf("%w: invalid project name %q", ErrInvalidConfig, p.Name)
+			return nil, fmt.Errorf("%w: invalid project name %q", ErrInvalidConfig, p.Name)
 		}
-		if strings.TrimSpace(p.Path) == "" {
-			return fmt.Errorf("%w: project %q path must not be empty", ErrInvalidConfig, p.Name)
+		path := strings.TrimSpace(p.Path)
+		if path == "" {
+			return nil, fmt.Errorf("%w: project %q path must not be empty", ErrInvalidConfig, p.Name)
 		}
 		if _, exists := seen[name]; exists {
-			return fmt.Errorf("%w: duplicate project %q", ErrInvalidConfig, name)
+			return nil, fmt.Errorf("%w: duplicate project %q", ErrInvalidConfig, name)
 		}
 		seen[name] = struct{}{}
+		cleaned = append(cleaned, ProjectConfig{
+			Name: name,
+			Path: path,
+		})
 	}
-	return nil
+	return cleaned, nil
 }
 
 // ResolveProject checks whether name is in the configured project allowlist
@@ -189,25 +280,40 @@ func (c *NodeConfig) ResolveProject(name string) (string, error) {
 	if cleanName == "" || cleanName == "." || cleanName == ".." || strings.ContainsAny(cleanName, `/\`) {
 		return "", fmt.Errorf("%w: %q", ErrProjectNotAllowed, name)
 	}
+	c.mu.RLock()
+	var matchedPath string
+	var found bool
 	for _, p := range c.Projects {
 		if strings.TrimSpace(p.Name) == cleanName {
-			if strings.TrimSpace(p.Path) == "" {
-				return "", fmt.Errorf("%w: project %q has empty path", ErrInvalidConfig, cleanName)
-			}
-			expanded := expandTilde(strings.TrimSpace(p.Path))
-			abs, err := filepath.Abs(filepath.Clean(expanded))
-			if err != nil {
-				return "", fmt.Errorf("resolve project %q path: %w", cleanName, err)
-			}
-			return abs, nil
+			matchedPath = strings.TrimSpace(p.Path)
+			found = true
+			break
 		}
 	}
-	return "", fmt.Errorf("%w: %q", ErrProjectNotAllowed, name)
+	c.mu.RUnlock()
+
+	if !found {
+		return "", fmt.Errorf("%w: %q", ErrProjectNotAllowed, name)
+	}
+	if matchedPath == "" {
+		return "", fmt.Errorf("%w: project %q has empty path", ErrInvalidConfig, cleanName)
+	}
+	expanded := ExpandTilde(matchedPath)
+	abs, err := filepath.Abs(filepath.Clean(expanded))
+	if err != nil {
+		return "", fmt.Errorf("resolve project %q path: %w", cleanName, err)
+	}
+	return abs, nil
 }
 
 // ProjectNames returns the configured allowlisted project names in order.
 func (c *NodeConfig) ProjectNames() []string {
-	if c == nil || len(c.Projects) == 0 {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if len(c.Projects) == 0 {
 		return nil
 	}
 	names := make([]string, 0, len(c.Projects))
@@ -219,7 +325,8 @@ func (c *NodeConfig) ProjectNames() []string {
 	return names
 }
 
-func expandTilde(p string) string {
+// ExpandTilde expands a leading "~", "~/", or "~\" to the current user's home directory.
+func ExpandTilde(p string) string {
 	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
 			if p == "~" {

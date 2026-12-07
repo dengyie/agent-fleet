@@ -525,6 +525,8 @@ func (s *Server) handlePutNotificationSettings(w http.ResponseWriter, r *http.Re
 		"notify_on_incident":     cfg.NotifyOnIncident,
 		"notify_on_resolve":      cfg.NotifyOnResolve,
 		"notify_on_node_offline": cfg.NotifyOnNodeOffline,
+		"notify_on_approval":     cfg.NotifyOnApproval,
+		"notify_on_workflow":     cfg.NotifyOnWorkflow,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"notifications": monitor.MaskedNotificationSettings(cfg),
@@ -542,7 +544,7 @@ func (s *Server) handleTestNotificationSettings(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	notifier := s.notifier
+	notifier := s.currentNotifier()
 	if notifier == nil {
 		notifier = monitor.NewNotifier(monitor.NotifierConfig{
 			Store:   s.store,

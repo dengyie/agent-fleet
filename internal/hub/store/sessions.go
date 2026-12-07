@@ -31,6 +31,8 @@ type SessionRecord struct {
 	Capabilities  protocol.SessionCapabilities `json:"capabilities"`
 	UseWorktree   bool                         `json:"use_worktree,omitempty"`
 	LastSeq       int64                        `json:"last_seq"`
+	Archived      bool                         `json:"archived,omitempty"`
+	ArchivedAt    *time.Time                   `json:"archived_at,omitempty"`
 	CreatedAt     time.Time                    `json:"created_at"`
 	UpdatedAt     time.Time                    `json:"updated_at"`
 }
@@ -52,12 +54,17 @@ type DiscoveredSessionInput struct {
 }
 
 type SessionFilter struct {
-	NodeID string
-	Source protocol.SessionSource
-	Engine protocol.Engine
-	Status protocol.SessionStatus
-	Limit  int
+	NodeID          string
+	Source          protocol.SessionSource
+	Engine          protocol.Engine
+	Status          protocol.SessionStatus
+	IncludeArchived bool
+	Limit           int
 }
+
+const sessionSelectColumns = `id, node_id, source, engine, project, native_id, work_dir, account_slot,
+	rotation_group, model, effort, mode, title,
+	status, capabilities_json, use_worktree, last_seq, archived, archived_at, created_at, updated_at`
 
 type PromptQueueItem struct {
 	ID        string    `json:"id"`
@@ -122,13 +129,17 @@ func (s *Store) UpsertSession(ctx context.Context, sess SessionRecord) (SessionR
 	if sess.UseWorktree {
 		useWorktree = 1
 	}
+	archived := 0
+	if sess.Archived {
+		archived = 1
+	}
 
 	_, err = s.writer.ExecContext(ctx,
 		`INSERT INTO sessions (
 		     id, node_id, source, engine, project, native_id, work_dir, account_slot,
 		     rotation_group, model, effort, mode, title,
-		     status, capabilities_json, use_worktree, last_seq, created_at, updated_at
-		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		     status, capabilities_json, use_worktree, last_seq, archived, archived_at, created_at, updated_at
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET
 		     node_id = excluded.node_id,
 		     source = excluded.source,
@@ -146,11 +157,14 @@ func (s *Store) UpsertSession(ctx context.Context, sess SessionRecord) (SessionR
 		     capabilities_json = excluded.capabilities_json,
 		     use_worktree = excluded.use_worktree,
 		     last_seq = MAX(sessions.last_seq, excluded.last_seq),
+		     archived = excluded.archived,
+		     archived_at = excluded.archived_at,
 		     updated_at = excluded.updated_at`,
 		sess.ID, nullString(sess.NodeID), string(sess.Source), string(sess.Engine),
 		sess.Project, sess.NativeID, sess.WorkDir, sess.AccountSlot,
 		sess.RotationGroup, sess.Model, sess.Effort, sess.Mode, sess.Title,
 		string(sess.Status), string(capsBytes), useWorktree, sess.LastSeq,
+		archived, formatNullTime(sess.ArchivedAt),
 		formatTime(sess.CreatedAt), formatTime(sess.UpdatedAt),
 	)
 	if err != nil {
@@ -198,9 +212,7 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 	}()
 
 	row := tx.QueryRowContext(ctx,
-		`SELECT id, node_id, source, engine, project, native_id, work_dir, account_slot,
-		        rotation_group, model, effort, mode, title,
-		        status, capabilities_json, use_worktree, last_seq, created_at, updated_at
+		`SELECT `+sessionSelectColumns+`
 		 FROM sessions
 		 WHERE node_id = ? AND engine = ? AND native_id = ?`,
 		nodeID, string(entry.Engine), entry.NativeID,
@@ -293,8 +305,8 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 		`INSERT INTO sessions (
 		     id, node_id, source, engine, project, native_id, work_dir, account_slot,
 		     rotation_group, model, effort, mode, title,
-		     status, capabilities_json, use_worktree, last_seq, created_at, updated_at
-		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`,
+		     status, capabilities_json, use_worktree, last_seq, archived, archived_at, created_at, updated_at
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, NULL, ?, ?)`,
 		rec.ID, rec.NodeID, string(rec.Source), string(rec.Engine), rec.Project,
 		rec.NativeID, rec.WorkDir, rec.AccountSlot,
 		rec.RotationGroup, rec.Model, rec.Effort, rec.Mode, rec.Title, string(rec.Status),
@@ -342,13 +354,15 @@ func scanSession(row interface{ Scan(...any) error }) (SessionRecord, error) {
 		status      string
 		capsJSON    string
 		useWorktree int
+		archived    int
+		archivedAt  sql.NullString
 		createdAt   string
 		updatedAt   string
 	)
 	if err := row.Scan(
 		&s.ID, &nodeID, &source, &engine, &s.Project, &s.NativeID, &s.WorkDir, &s.AccountSlot,
 		&s.RotationGroup, &s.Model, &s.Effort, &s.Mode, &s.Title,
-		&status, &capsJSON, &useWorktree, &s.LastSeq, &createdAt, &updatedAt,
+		&status, &capsJSON, &useWorktree, &s.LastSeq, &archived, &archivedAt, &createdAt, &updatedAt,
 	); err != nil {
 		return SessionRecord{}, err
 	}
@@ -357,12 +371,16 @@ func scanSession(row interface{ Scan(...any) error }) (SessionRecord, error) {
 	s.Engine = protocol.Engine(engine)
 	s.Status = protocol.SessionStatus(status)
 	s.UseWorktree = useWorktree != 0
+	s.Archived = archived != 0
 	if capsJSON != "" {
 		if err := json.Unmarshal([]byte(capsJSON), &s.Capabilities); err != nil {
 			return SessionRecord{}, fmt.Errorf("unmarshal session capabilities: %w", err)
 		}
 	}
 	var err error
+	if s.ArchivedAt, err = parseNullTime(archivedAt); err != nil {
+		return SessionRecord{}, err
+	}
 	if s.CreatedAt, err = parseTime(createdAt); err != nil {
 		return SessionRecord{}, err
 	}
@@ -374,9 +392,7 @@ func scanSession(row interface{ Scan(...any) error }) (SessionRecord, error) {
 
 func (s *Store) GetSession(ctx context.Context, id string) (SessionRecord, error) {
 	row := s.reader.QueryRowContext(ctx,
-		`SELECT id, node_id, source, engine, project, native_id, work_dir, account_slot,
-		        rotation_group, model, effort, mode, title,
-		        status, capabilities_json, use_worktree, last_seq, created_at, updated_at
+		`SELECT `+sessionSelectColumns+`
 		 FROM sessions WHERE id = ?`, id,
 	)
 	sess, err := scanSession(row)
@@ -390,9 +406,19 @@ func (s *Store) GetSession(ctx context.Context, id string) (SessionRecord, error
 }
 
 func (s *Store) ListSessions(ctx context.Context, filter SessionFilter) ([]SessionRecord, error) {
+	sessions, _, err := s.ListSessionsWithOptions(ctx, filter, filter.IncludeArchived)
+	return sessions, err
+}
+
+// ListSessionsWithOptions lists sessions matching filter (optionally including archived sessions)
+// and always returns the total count of archived sessions across the sessions table.
+func (s *Store) ListSessionsWithOptions(ctx context.Context, filter SessionFilter, includeArchived bool) ([]SessionRecord, int, error) {
 	var clauses []string
 	var args []any
 
+	if !includeArchived && !filter.IncludeArchived {
+		clauses = append(clauses, "archived = 0")
+	}
 	if filter.NodeID != "" {
 		clauses = append(clauses, "node_id = ?")
 		args = append(args, filter.NodeID)
@@ -410,10 +436,7 @@ func (s *Store) ListSessions(ctx context.Context, filter SessionFilter) ([]Sessi
 		args = append(args, string(filter.Status))
 	}
 
-	query := `SELECT id, node_id, source, engine, project, native_id, work_dir, account_slot,
-	                 rotation_group, model, effort, mode, title,
-	                 status, capabilities_json, use_worktree, last_seq, created_at, updated_at
-	          FROM sessions`
+	query := `SELECT ` + sessionSelectColumns + ` FROM sessions`
 	if len(clauses) > 0 {
 		query += " WHERE " + strings.Join(clauses, " AND ")
 	}
@@ -423,9 +446,22 @@ func (s *Store) ListSessions(ctx context.Context, filter SessionFilter) ([]Sessi
 		args = append(args, filter.Limit)
 	}
 
-	rows, err := s.reader.QueryContext(ctx, query, args...)
+	tx, err := s.reader.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil, fmt.Errorf("list sessions: %w", err)
+		return nil, 0, fmt.Errorf("begin list sessions read tx: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	var archivedCount int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE archived = 1`).Scan(&archivedCount); err != nil {
+		return nil, 0, fmt.Errorf("count archived sessions: %w", err)
+	}
+
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, 0, fmt.Errorf("list sessions: %w", err)
 	}
 	defer rows.Close()
 
@@ -433,14 +469,177 @@ func (s *Store) ListSessions(ctx context.Context, filter SessionFilter) ([]Sessi
 	for rows.Next() {
 		sess, err := scanSession(rows)
 		if err != nil {
-			return nil, fmt.Errorf("scan session: %w", err)
+			return nil, 0, fmt.Errorf("scan session: %w", err)
 		}
 		out = append(out, sess)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate sessions: %w", err)
+		return nil, 0, fmt.Errorf("iterate sessions: %w", err)
 	}
-	return out, nil
+	return out, archivedCount, nil
+}
+
+// SetSessionArchived marks a session as archived or unarchived and returns the updated record.
+func (s *Store) SetSessionArchived(ctx context.Context, sessionID string, archived bool) (SessionRecord, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return SessionRecord{}, ErrNotFound
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return SessionRecord{}, fmt.Errorf("begin set session archived: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	var res sql.Result
+	if archived {
+		nowStr := formatTime(time.Now().UTC())
+		res, err = tx.ExecContext(ctx,
+			`UPDATE sessions
+			 SET archived = 1,
+			     archived_at = COALESCE(archived_at, ?)
+			 WHERE id = ?`,
+			nowStr, sessionID,
+		)
+	} else {
+		res, err = tx.ExecContext(ctx,
+			`UPDATE sessions
+			 SET archived = 0,
+			     archived_at = NULL
+			 WHERE id = ?`,
+			sessionID,
+		)
+	}
+	if err != nil {
+		return SessionRecord{}, fmt.Errorf("update session archived: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return SessionRecord{}, fmt.Errorf("update session archived rows: %w", err)
+	}
+	if n == 0 {
+		return SessionRecord{}, ErrNotFound
+	}
+
+	row := tx.QueryRowContext(ctx, `SELECT `+sessionSelectColumns+` FROM sessions WHERE id = ?`, sessionID)
+	updated, err := scanSession(row)
+	if err != nil {
+		return SessionRecord{}, fmt.Errorf("reload archived session: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return SessionRecord{}, fmt.Errorf("commit set session archived: %w", err)
+	}
+	return updated, nil
+}
+
+// BatchArchiveSessions archives or unarchives either an explicit list of session IDs
+// or sessions older than olderThan (never auto-archiving running or waiting_approval sessions).
+func (s *Store) BatchArchiveSessions(ctx context.Context, sessionIDs []string, olderThan *time.Time, engine string, status string, archived bool) (int64, error) {
+	cleanIDs := normalizeNonEmptyUnique(sessionIDs)
+	if len(cleanIDs) == 0 && (olderThan == nil || olderThan.IsZero()) {
+		return 0, errors.New("either session_ids or older_than must be provided")
+	}
+
+	archivedInt := 0
+	var archivedAt sql.NullString
+	if archived {
+		archivedInt = 1
+		archivedAt = sql.NullString{String: formatTime(time.Now().UTC()), Valid: true}
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin batch archive sessions: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	var totalAffected int64
+	if len(cleanIDs) > 0 {
+		const chunkSize = 500
+		for start := 0; start < len(cleanIDs); start += chunkSize {
+			end := start + chunkSize
+			if end > len(cleanIDs) {
+				end = len(cleanIDs)
+			}
+			chunk := cleanIDs[start:end]
+			placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
+			args := make([]any, 0, 3+len(chunk))
+			args = append(args, archivedInt, archivedAt)
+			for _, id := range chunk {
+				args = append(args, id)
+			}
+			args = append(args, archivedInt)
+
+			query := fmt.Sprintf(
+				`UPDATE sessions SET archived = ?, archived_at = ? WHERE id IN (%s) AND archived != ?`,
+				placeholders,
+			)
+			res, err := tx.ExecContext(ctx, query, args...)
+			if err != nil {
+				return 0, fmt.Errorf("batch archive sessions by id: %w", err)
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return 0, fmt.Errorf("batch archive sessions by id rows: %w", err)
+			}
+			totalAffected += n
+		}
+	} else {
+		clauses := []string{"updated_at < ?", "archived != ?"}
+		args := []any{archivedInt, archivedAt, formatTime(olderThan.UTC()), archivedInt}
+		if archived {
+			clauses = append(clauses, "status NOT IN ('running', 'waiting_approval')")
+		}
+		if eng := strings.TrimSpace(engine); eng != "" {
+			clauses = append(clauses, "engine = ?")
+			args = append(args, eng)
+		}
+		if st := strings.TrimSpace(status); st != "" {
+			clauses = append(clauses, "status = ?")
+			args = append(args, st)
+		}
+
+		query := `UPDATE sessions SET archived = ?, archived_at = ? WHERE ` + strings.Join(clauses, " AND ")
+		res, err := tx.ExecContext(ctx, query, args...)
+		if err != nil {
+			return 0, fmt.Errorf("batch archive sessions by age: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, fmt.Errorf("batch archive sessions by age rows: %w", err)
+		}
+		totalAffected = n
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit batch archive sessions: %w", err)
+	}
+	return totalAffected, nil
+}
+
+func normalizeNonEmptyUnique(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, raw := range items {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := seen[trimmed]; ok {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
 }
 
 func (s *Store) UpdateSessionStatus(ctx context.Context, id string, status protocol.SessionStatus, lastSeq int64) error {

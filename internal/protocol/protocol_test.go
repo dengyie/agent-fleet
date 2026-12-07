@@ -824,3 +824,46 @@ func TestWave1ProtocolPayloads(t *testing.T) {
 		Truncated: false,
 	})
 }
+
+func TestV64ProtocolTypes(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	assertJSONRoundtrip(t, "ProjectRoot", ProjectRoot{
+		Name: "agent-fleet",
+		Path: "/workspace/agent-fleet",
+	})
+
+	assertJSONRoundtrip(t, "NodeProjectsUpdateArgs", NodeProjectsUpdateArgs{
+		Projects: []ProjectRoot{
+			{Name: "agent-fleet", Path: "/workspace/agent-fleet"},
+			{Name: "docs", Path: "/workspace/docs"},
+		},
+	})
+
+	assertJSONRoundtrip(t, "NodeTelemetryWithProjectRoots", NodeTelemetry{
+		OS:       "linux",
+		Arch:     "amd64",
+		Hostname: "worker-1",
+		Engines:  map[Engine]bool{EngineClaudeCode: true},
+		Projects: []string{"agent-fleet"},
+		ProjectRoots: []ProjectRoot{
+			{Name: "agent-fleet", Path: "/workspace/agent-fleet"},
+		},
+		AgentVersion: "v6.4.0",
+		CollectedAt:  now,
+	})
+
+	assertJSONRoundtrip(t, "SessionSummaryArchived", SessionSummary{
+		ID:           "sess-arch-1",
+		NodeID:       "node-1",
+		Source:       SourceNativeAgent,
+		Engine:       EngineCodex,
+		Project:      "agent-fleet",
+		Title:        "Archived session",
+		Status:       StatusIdle,
+		Capabilities: SessionCapabilities{Send: true},
+		Archived:     true,
+		ArchivedAt:   &now,
+		UpdatedAt:    now,
+	})
+}

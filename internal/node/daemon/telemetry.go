@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -127,6 +128,37 @@ func (c *telemetryProbeCache) getEngines(ctx context.Context, cfg *config.NodeCo
 	return engines
 }
 
+// CollectProjectRoots returns the resolved allowlisted project name/path pairs in order.
+func CollectProjectRoots(cfg *config.NodeConfig) []protocol.ProjectRoot {
+	if cfg == nil {
+		return nil
+	}
+	projects := cfg.GetProjects()
+	if len(projects) == 0 {
+		return nil
+	}
+	roots := make([]protocol.ProjectRoot, 0, len(projects))
+	for _, p := range projects {
+		name := strings.TrimSpace(p.Name)
+		if name == "" {
+			continue
+		}
+		resolved, err := cfg.ResolveProject(name)
+		if err != nil {
+			rawPath := strings.TrimSpace(p.Path)
+			if rawPath == "" {
+				continue
+			}
+			resolved = filepath.Clean(config.ExpandTilde(rawPath))
+		}
+		roots = append(roots, protocol.ProjectRoot{
+			Name: name,
+			Path: resolved,
+		})
+	}
+	return roots
+}
+
 // CollectTelemetry gathers cross-platform host, engine, and project telemetry.
 // Engine probes only report booleans and never expose filesystem paths.
 func CollectTelemetry(ctx context.Context, cfg *config.NodeConfig, agentVersion string, startedAt time.Time) protocol.NodeTelemetry {
@@ -135,17 +167,11 @@ func CollectTelemetry(ctx context.Context, cfg *config.NodeConfig, agentVersion 
 		hostname = "unknown"
 	}
 
-	var projects []string
-	if cfg != nil {
-		projects = make([]string, 0, len(cfg.Projects))
-		for _, p := range cfg.Projects {
-			if p.Name != "" {
-				projects = append(projects, p.Name)
-			}
-		}
-	} else {
+	projects := cfg.ProjectNames()
+	if projects == nil {
 		projects = []string{}
 	}
+	projectRoots := CollectProjectRoots(cfg)
 
 	uptime := int64(time.Since(startedAt).Seconds())
 	if uptime < 0 {
@@ -176,6 +202,7 @@ func CollectTelemetry(ctx context.Context, cfg *config.NodeConfig, agentVersion 
 		DiskUsedBytes:  diskUsed,
 		Engines:        engines,
 		Projects:       projects,
+		ProjectRoots:   projectRoots,
 		AGYSlots:       agents.ListAGYSlots(),
 		GHStatus:       ghStatus,
 		AgentVersion:   agentVersion,
@@ -199,10 +226,14 @@ func probeEngines(ctx context.Context, lookPath func(string) (string, error)) ma
 
 func pickDiskProbePath(cfg *config.NodeConfig) string {
 	if cfg != nil {
-		for _, p := range cfg.Projects {
-			if p.Path != "" {
-				if _, err := os.Stat(p.Path); err == nil {
-					return p.Path
+		for _, p := range cfg.GetProjects() {
+			probePath := strings.TrimSpace(p.Path)
+			if resolved, err := cfg.ResolveProject(p.Name); err == nil {
+				probePath = resolved
+			}
+			if probePath != "" {
+				if _, err := os.Stat(probePath); err == nil {
+					return probePath
 				}
 			}
 		}

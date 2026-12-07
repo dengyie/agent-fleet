@@ -41,7 +41,7 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
 
   const { data: sessionsData } = useQuery({
     queryKey: ["sessions"],
-    queryFn: api.listSessions,
+    queryFn: () => api.listSessions(),
   });
 
   const { data: nodesData } = useQuery({

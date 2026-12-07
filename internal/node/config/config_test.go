@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 )
 
@@ -112,5 +113,118 @@ func TestValidationRejectsBadConfig(t *testing.T) {
 	}
 	if err := Save(cfgPath, dupProj); err == nil {
 		t.Fatalf("expected Save to reject duplicate project names")
+	}
+}
+
+func TestGetSetProjectsValidationAndConcurrency(t *testing.T) {
+	dir := t.TempDir()
+	alphaDir := filepath.Join(dir, "alpha")
+	betaDir := filepath.Join(dir, "beta")
+	cfgPath := filepath.Join(dir, "node.yaml")
+
+	cfg := &NodeConfig{
+		HubURL:         "https://hub.example.com",
+		NodeID:         "node-1",
+		NodeName:       "box",
+		PrivateKeyPath: filepath.Join(dir, "node.key"),
+		HubPublicKey:   "pub",
+		ProxyMode:      ProxyModeAuto,
+		Projects: []ProjectConfig{
+			{Name: "alpha", Path: alphaDir},
+		},
+	}
+
+	// GetProjects returns a defensive copy.
+	got := cfg.GetProjects()
+	if len(got) != 1 || got[0].Name != "alpha" || got[0].Path != alphaDir {
+		t.Fatalf("unexpected GetProjects: %+v", got)
+	}
+	got[0].Name = "mutated"
+	if again := cfg.GetProjects(); again[0].Name != "alpha" {
+		t.Fatalf("mutating GetProjects slice leaked into config: %+v", again)
+	}
+
+	// SetProjects trims valid entries and updates atomically.
+	if err := cfg.SetProjects([]ProjectConfig{
+		{Name: " beta ", Path: " " + betaDir + " "},
+	}); err != nil {
+		t.Fatalf("SetProjects valid failed: %v", err)
+	}
+	got = cfg.GetProjects()
+	if len(got) != 1 || got[0].Name != "beta" || got[0].Path != betaDir {
+		t.Fatalf("unexpected cleaned SetProjects result: %+v", got)
+	}
+
+	// SetProjects rejects invalid entries without mutating existing projects.
+	badCases := [][]ProjectConfig{
+		{{Name: "", Path: alphaDir}},
+		{{Name: "a/b", Path: alphaDir}},
+		{{Name: `a\b`, Path: alphaDir}},
+		{{Name: ".", Path: alphaDir}},
+		{{Name: "..", Path: alphaDir}},
+		{{Name: "ok", Path: "   "}},
+		{{Name: "dup", Path: alphaDir}, {Name: "dup", Path: betaDir}},
+	}
+	for i, tc := range badCases {
+		if err := cfg.SetProjects(tc); err == nil {
+			t.Fatalf("case %d: expected SetProjects error for %+v", i, tc)
+		}
+		after := cfg.GetProjects()
+		if len(after) != 1 || after[0].Name != "beta" {
+			t.Fatalf("case %d: failed SetProjects mutated existing projects: %+v", i, after)
+		}
+	}
+
+	// Concurrent readers, writers, and Save must be race-free.
+	var wg sync.WaitGroup
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				if (i+idx)%2 == 0 {
+					_ = cfg.SetProjects([]ProjectConfig{
+						{Name: "alpha", Path: alphaDir},
+						{Name: "beta", Path: betaDir},
+					})
+				} else {
+					_ = cfg.SetProjects([]ProjectConfig{
+						{Name: "beta", Path: betaDir},
+					})
+				}
+			}
+		}(w)
+	}
+	for r := 0; r < 6; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				_ = cfg.GetProjects()
+				_ = cfg.ProjectNames()
+				_, _ = cfg.ResolveProject("beta")
+				if err := cfg.Validate(); err != nil {
+					t.Errorf("concurrent Validate failed: %v", err)
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 10; i++ {
+			if err := Save(cfgPath, cfg); err != nil {
+				t.Errorf("concurrent Save failed: %v", err)
+			}
+		}
+	}()
+	wg.Wait()
+
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load after concurrent Save failed: %v", err)
+	}
+	if len(loaded.GetProjects()) == 0 {
+		t.Fatalf("expected non-empty saved projects after concurrent Save")
 	}
 }
