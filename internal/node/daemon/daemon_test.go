@@ -538,6 +538,30 @@ func TestMain(m *testing.M) {
 }
 
 func runDaemonHelperProcess() {
+	for i := 1; i < len(os.Args)-1; i++ {
+		if os.Args[i] == "usage" && os.Args[i+1] == "--json" {
+			_, _ = os.Stdout.WriteString(`{"conversation_id":"","status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini 4 Neon","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.80,"reset_time":"2026-12-12T21:54:13Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.90,"reset_time":"2026-12-07T16:57:22Z"}]},{"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":0.75,"reset_time":"2026-12-09T00:53:56Z"},{"id":"3p-5h","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}` + "\n")
+			os.Exit(0)
+		}
+	}
+	if os.Getenv("AGF_DAEMON_AGY_HELPER") == "1" {
+		home := os.Getenv("HOME")
+		slot := "0"
+		for n := 1; n <= 10; n++ {
+			if strings.Contains(home, "slot-"+strconv.Itoa(n)) {
+				slot = strconv.Itoa(n)
+				break
+			}
+		}
+		for _, line := range []map[string]any{
+			{"type": "assistant_message", "session_id": "agy-daemon-slot-" + slot, "text": "agy ran on slot-" + slot},
+			{"type": "result", "session_id": "agy-daemon-slot-" + slot, "result": "agy done slot-" + slot},
+		} {
+			b, _ := json.Marshal(line)
+			_, _ = os.Stdout.Write(append(b, '\n'))
+		}
+		os.Exit(0)
+	}
 	lines := []map[string]any{
 		{
 			"type":       "system",

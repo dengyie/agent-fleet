@@ -17,6 +17,13 @@ import { Tabs } from "../components/ui/Tabs";
 import { Tag, type TagTone } from "../components/ui/Tag";
 import { UiIcon } from "../components/ui/UiIcon";
 import {
+  AGY_SLOT_NUMBERS,
+  formatResetCountdown,
+  getSlotQuotaSummary,
+  getSlotStatus,
+  quotaTextColorClass,
+} from "../components/agy/agyUtils";
+import {
   calcPercent,
   formatBytes,
   formatEngine,
@@ -29,8 +36,6 @@ export interface FleetPageProps {
 }
 
 type FleetTabId = "nodes" | "services";
-
-const AGY_SLOTS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as const;
 
 const ResourceBar: React.FC<{
   label: string;
@@ -130,6 +135,7 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [refreshingAgyNodeId, setRefreshingAgyNodeId] = useState<string | null>(null);
 
   // --- Services & Incidents state ---
   const [svcModalOpen, setSvcModalOpen] = useState(false);
@@ -204,6 +210,25 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
     },
     onError: (err) => {
       setActionError(err instanceof Error ? err.message : "派发远程升级失败");
+    },
+  });
+
+  const refreshAGYQuotaMutation = useMutation({
+    mutationFn: (nodeId: string) => {
+      setRefreshingAgyNodeId(nodeId);
+      return api.refreshNodeAGYQuota(nodeId);
+    },
+    onSuccess: (_res, nodeId) => {
+      setActionError(null);
+      const name = nodeNameById.get(nodeId) || nodeId.slice(0, 8);
+      setActionNotice(`已向节点 ${name} 派发 AGY 额度刷新指令`);
+      void queryClient.invalidateQueries({ queryKey: ["nodes"] });
+    },
+    onError: (err) => {
+      setActionError(err instanceof Error ? err.message : "刷新 AGY 额度失败");
+    },
+    onSettled: () => {
+      setRefreshingAgyNodeId(null);
     },
   });
 
@@ -682,36 +707,90 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
                             />
                           </div>
 
-                          {/* Native AGY 1-10 Slot Status Chips */}
+                          {/* Native AGY 1-10 Slot Status Chips & Compact Quota Summary */}
                           <div>
-                            <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
-                              <span>AGY 原生账号槽位 (1–10)</span>
-                              <span className="font-mono text-[10.5px]">
-                                已登录{" "}
-                                {(tel?.agy_slots ?? []).filter((s) => s.logged_in).length}{" "}
-                                / 10
-                              </span>
+                            <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
+                              <div className="flex items-center gap-2">
+                                <span>AGY 原生账号槽位 (1–10)</span>
+                                <span className="font-mono text-[10.5px] font-normal">
+                                  已登录{" "}
+                                  {(tel?.agy_slots ?? []).filter((s) => s.logged_in).length}{" "}
+                                  / 10
+                                </span>
+                              </div>
+                              {(tel?.agy_slots ?? []).length > 0 && (
+                                <button
+                                  type="button"
+                                  disabled={
+                                    node.status !== "online" ||
+                                    refreshAGYQuotaMutation.isPending
+                                  }
+                                  onClick={() => refreshAGYQuotaMutation.mutate(node.id)}
+                                  title={
+                                    node.status === "online"
+                                      ? "刷新该节点 AGY 1–10 账号实时额度"
+                                      : "节点离线时无法刷新 AGY 额度"
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 dark:border-indigo-800/60 bg-indigo-50/70 dark:bg-indigo-950/40 px-2 py-0.5 text-[10.5px] font-medium text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 disabled:opacity-45 transition-colors"
+                                >
+                                  <UiIcon
+                                    name="refresh"
+                                    size={10}
+                                    className={
+                                      refreshingAgyNodeId === node.id
+                                        ? "animate-spin"
+                                        : ""
+                                    }
+                                  />
+                                  <span>
+                                    {refreshingAgyNodeId === node.id
+                                      ? "刷新中..."
+                                      : "刷新 AGY 额度"}
+                                  </span>
+                                </button>
+                              )}
                             </div>
+
                             <div className="grid grid-cols-5 sm:grid-cols-10 gap-1.5">
-                              {AGY_SLOTS.map((slotNum) => {
+                              {AGY_SLOT_NUMBERS.map((slotNum) => {
                                 const info = slotMap.get(slotNum);
-                                const loggedIn = Boolean(info?.logged_in);
+                                const slotStatus = getSlotStatus(info);
+                                const quotaSummary = getSlotQuotaSummary(info);
+                                const gReset = formatResetCountdown(
+                                  info?.quota?.gemini_5h?.reset_time
+                                );
+                                const cReset = formatResetCountdown(
+                                  info?.quota?.claude_5h?.reset_time
+                                );
+                                const tooltipParts = [
+                                  `Slot #${slotNum}: ${slotStatus.label}`,
+                                  info?.account_hint ? info.account_hint : null,
+                                  info?.rotation_group
+                                    ? `分组: ${info.rotation_group}`
+                                    : null,
+                                  info?.quota?.tier_name
+                                    ? `Tier: ${info.quota.tier_name}`
+                                    : null,
+                                  quotaSummary.gemini5h !== null
+                                    ? `Gemini 5h: ${quotaSummary.gemini5h}%${gReset ? ` (${gReset})` : ""}`
+                                    : null,
+                                  quotaSummary.claude5h !== null
+                                    ? `Claude 5h: ${quotaSummary.claude5h}%${cReset ? ` (${cReset})` : ""}`
+                                    : null,
+                                ].filter(Boolean);
+
                                 return (
                                   <span
                                     key={slotNum}
-                                    title={
-                                      info
-                                        ? `Slot ${slotNum}: ${
-                                            loggedIn
-                                              ? info.account_hint || "已登录"
-                                              : "未登录"
-                                          }`
-                                        : `Slot ${slotNum}: 未配置`
-                                    }
+                                    title={tooltipParts.join(" · ")}
                                     className={`inline-flex items-center justify-center gap-0.5 rounded-lg border px-1.5 py-1 font-mono text-[10.5px] font-semibold ${
-                                      loggedIn
+                                      slotStatus.kind === "logged_in"
                                         ? "border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300"
-                                        : "border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-400 dark:text-zinc-600"
+                                        : slotStatus.kind === "ineligible"
+                                          ? "border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300"
+                                          : slotStatus.kind === "error"
+                                            ? "border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300"
+                                            : "border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-400 dark:text-zinc-600"
                                     }`}
                                   >
                                     <span>#{slotNum}</span>
@@ -719,6 +798,61 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
                                 );
                               })}
                             </div>
+
+                            {/* Compact AGY Quota Summary Pills */}
+                            {(() => {
+                              const activeSlots = (tel?.agy_slots ?? [])
+                                .filter((s) => s.logged_in || Boolean(s.rotation_group))
+                                .sort((a, b) => a.slot - b.slot);
+                              if (activeSlots.length === 0) return null;
+                              return (
+                                <div className="mt-2 flex flex-wrap gap-1.5">
+                                  {activeSlots.map((s) => {
+                                    const st = getSlotStatus(s);
+                                    const qs = getSlotQuotaSummary(s);
+                                    return (
+                                      <span
+                                        key={s.slot}
+                                        title={`${s.account_hint || `Slot #${s.slot}`}${
+                                          s.quota?.tier_name ? ` (${s.quota.tier_name})` : ""
+                                        }`}
+                                        className="inline-flex items-center gap-1 rounded-full border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950/60 px-2 py-0.5 font-mono text-[10px] text-zinc-700 dark:text-zinc-300"
+                                      >
+                                        <span
+                                          className={`h-1.5 w-1.5 rounded-full shrink-0 ${st.dotClass}`}
+                                        />
+                                        <span className="font-semibold">#{s.slot}</span>
+                                        {s.rotation_group && (
+                                          <span className="rounded bg-indigo-50 dark:bg-indigo-950/60 px-1 text-[9.5px] font-sans font-medium text-indigo-600 dark:text-indigo-300">
+                                            {s.rotation_group}
+                                          </span>
+                                        )}
+                                        {st.kind === "ineligible" ? (
+                                          <span className="text-amber-600 dark:text-amber-400">
+                                            ineligible
+                                          </span>
+                                        ) : qs.gemini5h !== null || qs.claude5h !== null ? (
+                                          <span className="flex items-center gap-1">
+                                            {qs.gemini5h !== null && (
+                                              <span className={quotaTextColorClass(qs.gemini5h)}>
+                                                G:{qs.gemini5h}%
+                                              </span>
+                                            )}
+                                            {qs.claude5h !== null && (
+                                              <span className={quotaTextColorClass(qs.claude5h)}>
+                                                C:{qs.claude5h}%
+                                              </span>
+                                            )}
+                                          </span>
+                                        ) : (
+                                          <span className="text-zinc-400">待刷新</span>
+                                        )}
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                              );
+                            })()}
                           </div>
 
                           {/* Detected Engines */}

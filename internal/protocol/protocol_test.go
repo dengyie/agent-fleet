@@ -484,3 +484,151 @@ func TestPhase1PayloadRedaction(t *testing.T) {
 		t.Fatalf("secret leaked in malformed JSON redaction: %s", redactedBad)
 	}
 }
+
+func TestAGYQuotaAndRotationJSONRoundtrips(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	bucket := AGYQuotaBucket{
+		Pct:         75,
+		ResetTime:   "2026-12-08T00:00:00Z",
+		Description: "Weekly Gemini Pro quota",
+	}
+	assertJSONRoundtrip(t, "AGYQuotaBucket", bucket)
+
+	quota := AGYSlotQuota{
+		Status:   "ok",
+		TierID:   "g1-pro-tier",
+		TierName: "Google AI Pro",
+		GeminiWeekly: &AGYQuotaBucket{
+			Pct:         80,
+			ResetTime:   "2026-12-10T12:00:00Z",
+			Description: "Gemini weekly",
+		},
+		Gemini5h: &AGYQuotaBucket{
+			Pct:         100,
+			ResetTime:   "2026-12-07T17:00:00Z",
+			Description: "Gemini 5h",
+		},
+		ClaudeWeekly: &AGYQuotaBucket{
+			Pct:         65,
+			ResetTime:   "2026-12-10T12:00:00Z",
+			Description: "Claude weekly",
+		},
+		Claude5h: &AGYQuotaBucket{
+			Pct:       90,
+			ResetTime: "2026-12-07T17:00:00Z",
+		},
+		Models: map[string][]string{
+			"gemini": {"gemini-2.5-pro", "gemini-2.5-flash"},
+			"claude": {"claude-sonnet-4"},
+		},
+		Message:   "quota refreshed",
+		UpdatedAt: now,
+	}
+	assertJSONRoundtrip(t, "AGYSlotQuota", quota)
+
+	slot := AGYSlotSummary{
+		Slot:          2,
+		HomeDir:       "/home/runner/.agy-2",
+		GeminiDir:     "/home/runner/.agy-2/.gemini",
+		RotationGroup: "team-alpha",
+		LoggedIn:      true,
+		AccountHint:   "alpha@example.com",
+		Quota:         &quota,
+		LastCheckedAt: now,
+	}
+	assertJSONRoundtrip(t, "AGYSlotSummaryWithQuota", slot)
+
+	assertJSONRoundtrip(t, "SessionStartArgsWithRotationGroup", SessionStartArgs{
+		SessionID:     "sess-agy-1",
+		Engine:        EngineAGY,
+		Project:       "agent-fleet",
+		Prompt:        "Check quota",
+		AccountSlot:   2,
+		RotationGroup: "team-alpha",
+		Model:         "gemini-2.5-pro",
+	})
+
+	assertJSONRoundtrip(t, "SessionSendArgsWithRotationGroup", SessionSendArgs{
+		SessionID:     "sess-agy-1",
+		NativeID:      "nat-agy-1",
+		Engine:        EngineAGY,
+		Project:       "agent-fleet",
+		Text:          "Follow up",
+		AccountSlot:   2,
+		RotationGroup: "team-alpha",
+		WorkDir:       "/repo/agent-fleet",
+	})
+
+	assertJSONRoundtrip(t, "AGYRefreshQuotaArgsAll", AGYRefreshQuotaArgs{})
+	assertJSONRoundtrip(t, "AGYRefreshQuotaArgsSlot", AGYRefreshQuotaArgs{Slot: 3})
+
+	assertJSONRoundtrip(t, "AGYSetGroupArgsSet", AGYSetGroupArgs{Slot: 2, Group: "team-alpha"})
+	clearGroup := AGYSetGroupArgs{Slot: 2, Group: ""}
+	assertJSONRoundtrip(t, "AGYSetGroupArgsClear", clearGroup)
+	clearBytes, err := json.Marshal(clearGroup)
+	if err != nil {
+		t.Fatalf("marshal AGYSetGroupArgsClear: %v", err)
+	}
+	if !strings.Contains(string(clearBytes), `"group":""`) {
+		t.Fatalf("expected explicit empty group field in JSON, got %s", string(clearBytes))
+	}
+
+	assertJSONRoundtrip(t, "NodeTelemetryWithAGYQuota", NodeTelemetry{
+		OS:       "linux",
+		Arch:     "amd64",
+		Hostname: "worker-agy",
+		Engines:  map[Engine]bool{EngineAGY: true},
+		Projects: []string{"agent-fleet"},
+		AGYSlots: []AGYSlotSummary{slot},
+	})
+}
+
+func TestAGYPayloadRedaction(t *testing.T) {
+	quota := AGYSlotQuota{
+		Status:  "auth_failed",
+		Message: "token refresh failed: Authorization: Bearer agy_oauth_secret_token_999 OPENAI_API_KEY=sk-proj-1234567890abcdef123456",
+	}
+	redactedMsg := RedactText(quota.Message)
+	for _, secret := range []string{"agy_oauth_secret_token_999", "sk-proj-1234567890abcdef123456"} {
+		if strings.Contains(redactedMsg, secret) {
+			t.Fatalf("secret %q leaked in RedactText(AGYSlotQuota.Message): %s", secret, redactedMsg)
+		}
+	}
+
+	slot := AGYSlotSummary{
+		Slot:          1,
+		HomeDir:       "/home/user/.agy-1",
+		GeminiDir:     "/home/user/.agy-1/.gemini",
+		RotationGroup: "prod",
+		LoggedIn:      true,
+		Quota:         &quota,
+	}
+	rawSlot, err := json.Marshal(slot)
+	if err != nil {
+		t.Fatalf("marshal AGYSlotSummary: %v", err)
+	}
+	redactedSlot := string(RedactJSON(rawSlot))
+	for _, secret := range []string{"agy_oauth_secret_token_999", "sk-proj-1234567890abcdef123456"} {
+		if strings.Contains(redactedSlot, secret) {
+			t.Fatalf("secret %q leaked in RedactJSON(AGYSlotSummary): %s", secret, redactedSlot)
+		}
+	}
+	if !strings.Contains(redactedSlot, redactedMarker) {
+		t.Fatalf("expected redacted marker in AGYSlotSummary JSON: %s", redactedSlot)
+	}
+
+	startArgs := SessionStartArgs{
+		Engine:        EngineAGY,
+		RotationGroup: "prod",
+		Prompt:        "Use GITHUB_TOKEN=ghp_1234567890abcdefghij123456 to clone",
+	}
+	rawStart, err := json.Marshal(startArgs)
+	if err != nil {
+		t.Fatalf("marshal SessionStartArgs: %v", err)
+	}
+	redactedStart := string(RedactJSON(rawStart))
+	if strings.Contains(redactedStart, "ghp_1234567890abcdefghij123456") {
+		t.Fatalf("secret leaked in RedactJSON(SessionStartArgs): %s", redactedStart)
+	}
+}

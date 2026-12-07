@@ -159,25 +159,27 @@ type ReadHistoryResponse struct {
 }
 
 type SessionStartArgs struct {
-	SessionID   string `json:"session_id,omitempty"`
-	Engine      Engine `json:"engine"`
-	Project     string `json:"project,omitempty"`
-	Prompt      string `json:"prompt"`
-	UseWorktree bool   `json:"use_worktree,omitempty"`
-	AccountSlot int    `json:"account_slot,omitempty"`
-	Model       string `json:"model,omitempty"`
-	Effort      string `json:"effort,omitempty"`
-	Mode        string `json:"mode,omitempty"`
+	SessionID     string `json:"session_id,omitempty"`
+	Engine        Engine `json:"engine"`
+	Project       string `json:"project,omitempty"`
+	Prompt        string `json:"prompt"`
+	UseWorktree   bool   `json:"use_worktree,omitempty"`
+	AccountSlot   int    `json:"account_slot,omitempty"`
+	RotationGroup string `json:"rotation_group,omitempty"`
+	Model         string `json:"model,omitempty"`
+	Effort        string `json:"effort,omitempty"`
+	Mode          string `json:"mode,omitempty"`
 }
 
 type SessionSendArgs struct {
-	SessionID   string `json:"session_id"`
-	NativeID    string `json:"native_id,omitempty"`
-	Engine      Engine `json:"engine"`
-	Project     string `json:"project,omitempty"`
-	Text        string `json:"text"`
-	AccountSlot int    `json:"account_slot,omitempty"`
-	WorkDir     string `json:"work_dir,omitempty"`
+	SessionID     string `json:"session_id"`
+	NativeID      string `json:"native_id,omitempty"`
+	Engine        Engine `json:"engine"`
+	Project       string `json:"project,omitempty"`
+	Text          string `json:"text"`
+	AccountSlot   int    `json:"account_slot,omitempty"`
+	RotationGroup string `json:"rotation_group,omitempty"`
+	WorkDir       string `json:"work_dir,omitempty"`
 }
 
 type SessionStopArgs struct {
@@ -206,12 +208,43 @@ type SessionSyncEntry struct {
 	RecentEvents []TranscriptEvent   `json:"recent_events,omitempty"`
 }
 
+type AGYQuotaBucket struct {
+	Pct         int    `json:"pct"`
+	ResetTime   string `json:"reset_time,omitempty"`
+	Description string `json:"description,omitempty"`
+}
+
+type AGYSlotQuota struct {
+	Status       string              `json:"status"`
+	TierID       string              `json:"tier_id,omitempty"`
+	TierName     string              `json:"tier_name,omitempty"`
+	GeminiWeekly *AGYQuotaBucket     `json:"gemini_weekly,omitempty"`
+	Gemini5h     *AGYQuotaBucket     `json:"gemini_5h,omitempty"`
+	ClaudeWeekly *AGYQuotaBucket     `json:"claude_weekly,omitempty"`
+	Claude5h     *AGYQuotaBucket     `json:"claude_5h,omitempty"`
+	Models       map[string][]string `json:"models,omitempty"`
+	Message      string              `json:"message,omitempty"`
+	UpdatedAt    time.Time           `json:"updated_at,omitempty"`
+}
+
+type AGYRefreshQuotaArgs struct {
+	Slot int `json:"slot,omitempty"`
+}
+
+type AGYSetGroupArgs struct {
+	Slot  int    `json:"slot"`
+	Group string `json:"group"`
+}
+
 type AGYSlotSummary struct {
-	Slot          int       `json:"slot"`
-	HomeDir       string    `json:"home_dir,omitempty"`
-	LoggedIn      bool      `json:"logged_in"`
-	AccountHint   string    `json:"account_hint,omitempty"`
-	LastCheckedAt time.Time `json:"last_checked_at"`
+	Slot          int           `json:"slot"`
+	HomeDir       string        `json:"home_dir,omitempty"`
+	GeminiDir     string        `json:"gemini_dir,omitempty"`
+	RotationGroup string        `json:"rotation_group,omitempty"`
+	LoggedIn      bool          `json:"logged_in"`
+	AccountHint   string        `json:"account_hint,omitempty"`
+	Quota         *AGYSlotQuota `json:"quota,omitempty"`
+	LastCheckedAt time.Time     `json:"last_checked_at"`
 }
 
 type GHAuthStatus struct {

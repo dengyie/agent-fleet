@@ -3,7 +3,6 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
 import type {
-  AGYSlotSummary,
   KomariConfig,
   MCPConnector,
   MemoryRecord,
@@ -36,6 +35,7 @@ import TokenCostBreakdown, {
   type TokenUsageRow,
 } from "../components/ui/TokenCostBreakdown";
 import { UiIcon } from "../components/ui/UiIcon";
+import { AGYControlMatrix } from "../components/agy/AGYControlMatrix";
 import { formatBytes, formatEngine, formatRelativeTime } from "../utils/format";
 
 export interface SettingsPageProps {
@@ -60,8 +60,6 @@ const VALID_TABS: SettingsTabId[] = [
   "usage",
   "system",
 ];
-
-const AGY_SLOTS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as const;
 
 const SCHEDULE_FREQUENCIES: ScheduleFrequency[] = [
   { id: "hourly", label: "每小时", expression: "0 * * * *" },
@@ -286,50 +284,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
 
   // --- Tab 2: AGY 1-10 Slots state ---
   const [agyHintCopied, setAgyHintCopied] = useState(false);
-
-  const agyAggregated = useMemo(() => {
-    const onlineNodes = nodes.filter((n) => n.status === "online");
-    return AGY_SLOTS.map((slotNum) => {
-      const entries: {
-        nodeId: string;
-        nodeName: string;
-        online: boolean;
-        slot: AGYSlotSummary;
-      }[] = [];
-      for (const n of nodes) {
-        const match = (n.telemetry?.agy_slots ?? []).find(
-          (s) => s.slot === slotNum
-        );
-        if (match) {
-          entries.push({
-            nodeId: n.id,
-            nodeName: n.name,
-            online: n.status === "online",
-            slot: match,
-          });
-        }
-      }
-      const loggedInOnline = entries.filter(
-        (e) => e.online && e.slot.logged_in
-      ).length;
-      const loggedInTotal = entries.filter((e) => e.slot.logged_in).length;
-      const hints = Array.from(
-        new Set(
-          entries
-            .map((e) => e.slot.account_hint)
-            .filter((h): h is string => Boolean(h))
-        )
-      );
-      return {
-        slot: slotNum,
-        onlineNodeCount: onlineNodes.length,
-        loggedInOnline,
-        loggedInTotal,
-        hints,
-        entries,
-      };
-    });
-  }, [nodes]);
 
   // --- Tab 3: Memories & Schedules state ---
   const [memoryScopeFilter, setMemoryScopeFilter] = useState("");
@@ -1345,114 +1299,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
               </button>
             </div>
 
-            {/* Aggregated 1-10 Slot Overview */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
-              {agyAggregated.map((item) => (
-                <div
-                  key={item.slot}
-                  className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-3.5 shadow-sm space-y-2"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="font-mono text-xs font-bold text-zinc-900 dark:text-zinc-100">
-                      Slot #{item.slot}
-                    </span>
-                    <Tag
-                      size="sm"
-                      tone={item.loggedInOnline > 0 ? "emerald" : "neutral"}
-                      label={
-                        item.loggedInOnline > 0
-                          ? `${item.loggedInOnline} 在线可用`
-                          : "未登录"
-                      }
-                    />
-                  </div>
-                  <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                    在线节点命中: {item.loggedInOnline} / {item.onlineNodeCount}
-                    {item.loggedInTotal > item.loggedInOnline
-                      ? ` (含离线 ${item.loggedInTotal - item.loggedInOnline})`
-                      : ""}
-                  </div>
-                  {item.hints.length > 0 ? (
-                    <div className="text-[11px] font-mono text-zinc-700 dark:text-zinc-300 truncate">
-                      {item.hints.join(", ")}
-                    </div>
-                  ) : (
-                    <div className="text-[11px] font-mono text-zinc-400">
-                      agf agy login -{item.slot}
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-
-            {/* Per-Node Matrix */}
-            <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-3">
-              <h3 className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
-                节点维度 AGY 槽位矩阵 ({nodes.length} 节点)
-              </h3>
-              {nodes.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800 py-6 text-center text-xs text-zinc-400">
-                  暂无接入计算节点
-                </div>
-              ) : (
-                <div className="space-y-2.5">
-                  {nodes.map((node) => {
-                    const slotMap = new Map<number, AGYSlotSummary>();
-                    for (const s of node.telemetry?.agy_slots ?? []) {
-                      slotMap.set(s.slot, s);
-                    }
-                    return (
-                      <div
-                        key={node.id}
-                        className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/60 dark:bg-zinc-950/40 p-3 space-y-2"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
-                            <StatusIndicator
-                              status={
-                                node.status === "online" ? "online" : "offline"
-                              }
-                              label={node.status === "online" ? "在线" : "离线"}
-                            />
-                            <span className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
-                              {node.name}
-                            </span>
-                          </div>
-                          <span className="text-[11px] font-mono text-zinc-400">
-                            {node.telemetry?.os}/{node.telemetry?.arch}
-                          </span>
-                        </div>
-                        <div className="grid grid-cols-5 sm:grid-cols-10 gap-1.5">
-                          {AGY_SLOTS.map((slotNum) => {
-                            const s = slotMap.get(slotNum);
-                            const ok = Boolean(s?.logged_in);
-                            return (
-                              <div
-                                key={slotNum}
-                                title={
-                                  s
-                                    ? `${s.logged_in ? "已登录" : "未登录"}${
-                                        s.account_hint ? ` (${s.account_hint})` : ""
-                                      }`
-                                    : "未探测"
-                                }
-                                className={`rounded-lg border px-2 py-1 text-center font-mono text-[10.5px] ${
-                                  ok
-                                    ? "border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 font-semibold"
-                                    : "border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-400"
-                                }`}
-                              >
-                                #{slotNum}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
+            {/* Per-Node AGY Quota & Rotation Control Matrix */}
+            <AGYControlMatrix nodes={nodes} />
           </div>
         )}
 

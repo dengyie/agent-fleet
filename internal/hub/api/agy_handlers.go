@@ -1,0 +1,150 @@
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+
+	"github.com/dengyie/agent-fleet/internal/hub/auth"
+	"github.com/dengyie/agent-fleet/internal/hub/store"
+	"github.com/dengyie/agent-fleet/internal/protocol"
+	"github.com/google/uuid"
+)
+
+func (s *Server) handleRefreshNodeAGYQuota(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+
+	node, ok := s.loadNodeForAGY(w, r)
+	if !ok {
+		return
+	}
+
+	var req struct {
+		Slot int `json:"slot"`
+	}
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
+		return
+	}
+	if req.Slot < 0 || req.Slot > 10 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "slot must be between 0 and 10")
+		return
+	}
+
+	s.dispatchNodeAGYCommand(w, r, p, node, "agy.refresh_quota", protocol.AGYRefreshQuotaArgs{
+		Slot: req.Slot,
+	}, map[string]any{
+		"slot": req.Slot,
+	})
+}
+
+func (s *Server) handleSetNodeAGYGroup(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+
+	node, ok := s.loadNodeForAGY(w, r)
+	if !ok {
+		return
+	}
+
+	var req struct {
+		Slot  int    `json:"slot"`
+		Group string `json:"group"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
+		return
+	}
+	if req.Slot < 1 || req.Slot > 10 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "slot must be between 1 and 10")
+		return
+	}
+	group := strings.TrimSpace(req.Group)
+	if len([]rune(group)) > 24 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "group must be at most 24 characters")
+		return
+	}
+
+	s.dispatchNodeAGYCommand(w, r, p, node, "agy.set_group", protocol.AGYSetGroupArgs{
+		Slot:  req.Slot,
+		Group: group,
+	}, map[string]any{
+		"slot":  req.Slot,
+		"group": group,
+	})
+}
+
+func (s *Server) loadNodeForAGY(w http.ResponseWriter, r *http.Request) (store.NodeRecord, bool) {
+	nodeID := strings.TrimSpace(r.PathValue("id"))
+	if nodeID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "node id is required")
+		return store.NodeRecord{}, false
+	}
+	node, err := s.store.GetNode(r.Context(), nodeID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "node not found")
+			return store.NodeRecord{}, false
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load node")
+		return store.NodeRecord{}, false
+	}
+	return node, true
+}
+
+func (s *Server) dispatchNodeAGYCommand(
+	w http.ResponseWriter,
+	r *http.Request,
+	p auth.Principal,
+	node store.NodeRecord,
+	action string,
+	args any,
+	auditDetail map[string]any,
+) {
+	argsBytes, err := json.Marshal(args)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to encode command args")
+		return
+	}
+
+	cmdRec, _, err := s.store.CreateOrGetCommand(r.Context(), store.CommandRecord{
+		ClientToken: "agy-" + uuid.NewString(),
+		NodeID:      node.ID,
+		Action:      action,
+		Args:        argsBytes,
+		Status:      "pending",
+		CreatedBy:   p.User.ID,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to create agy command")
+		return
+	}
+
+	dispatched := s.tryDispatchCommand(r, cmdRec)
+	status := commandHTTPStatus(cmdRec.Status)
+	if dispatched {
+		status = "dispatched"
+	}
+
+	audit := map[string]any{
+		"command_id": cmdRec.ID,
+		"dispatched": dispatched,
+	}
+	for k, v := range auditDetail {
+		audit[k] = v
+	}
+	s.recordAudit(r.Context(), r, &p.User, action, "node", node.ID, audit)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"command_id": cmdRec.ID,
+		"status":     status,
+	})
+}

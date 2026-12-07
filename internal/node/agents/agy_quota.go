@@ -1,0 +1,629 @@
+package agents
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/dengyie/agent-fleet/internal/protocol"
+)
+
+const (
+	agyQuotaCacheFileName = "quota-cache.json"
+	agyQuotaProbeTimeout  = 15 * time.Second
+	agyModelsPrefix       = "Models within this group:"
+)
+
+var agyQuotaCacheMu sync.Mutex
+
+type rawAGYUsageEnvelope struct {
+	ConversationID string `json:"conversation_id"`
+	Status         string `json:"status"`
+	Message        string `json:"message"`
+	Error          any    `json:"error"`
+	Groups         []rawAGYUsageGroup `json:"groups"`
+	Command        *struct {
+		Name string `json:"name"`
+		Data *struct {
+			TierID   string             `json:"tier_id"`
+			TierName string             `json:"tier_name"`
+			Groups   []rawAGYUsageGroup `json:"groups"`
+		} `json:"data"`
+	} `json:"command"`
+}
+
+type rawAGYUsageGroup struct {
+	Name        string               `json:"name"`
+	Description string               `json:"description"`
+	Buckets     []rawAGYUsageBucket  `json:"buckets"`
+}
+
+type rawAGYUsageBucket struct {
+	ID                string  `json:"id"`
+	Window            string  `json:"window"`
+	RemainingFraction float64 `json:"remaining_fraction"`
+	ResetTime         string  `json:"reset_time"`
+}
+
+// ParseAGYUsageJSON parses `agy usage --json` stdout into a structured AGYSlotQuota.
+// It tolerates non-JSON prefix/suffix lines by locating the JSON object containing "command" or "groups",
+// and classifies known account/auth/region errors.
+func ParseAGYUsageJSON(raw []byte) (*protocol.AGYSlotQuota, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, errors.New("empty agy usage output")
+	}
+
+	env, foundJSON := extractAGYUsageEnvelope(trimmed)
+	if foundJSON {
+		var groups []rawAGYUsageGroup
+		var tierID, tierName string
+		if env.Command != nil && env.Command.Data != nil {
+			groups = env.Command.Data.Groups
+			tierID = strings.TrimSpace(env.Command.Data.TierID)
+			tierName = strings.TrimSpace(env.Command.Data.TierName)
+		} else if len(env.Groups) > 0 {
+			groups = env.Groups
+		}
+
+		if len(groups) > 0 {
+			return buildQuotaFromGroups(groups, tierID, tierName), nil
+		}
+
+		errMsg := extractAGYEnvelopeError(env)
+		if status := classifyAGYQuotaError(errMsg); status != "" {
+			return &protocol.AGYSlotQuota{
+				Status:    status,
+				Message:   protocol.RedactText(errMsg),
+				UpdatedAt: time.Now().UTC(),
+			}, nil
+		}
+		if strings.EqualFold(strings.TrimSpace(env.Status), "ERROR") || strings.EqualFold(strings.TrimSpace(env.Status), "FAILED") || env.Error != nil {
+			if errMsg == "" {
+				errMsg = "agy usage returned status " + env.Status
+			}
+			return &protocol.AGYSlotQuota{
+				Status:    "error",
+				Message:   protocol.RedactText(errMsg),
+				UpdatedAt: time.Now().UTC(),
+			}, nil
+		}
+	}
+
+	rawStr := string(trimmed)
+	if status := classifyAGYQuotaError(rawStr); status != "" {
+		return &protocol.AGYSlotQuota{
+			Status:    status,
+			Message:   protocol.RedactText(strings.TrimSpace(rawStr)),
+			UpdatedAt: time.Now().UTC(),
+		}, nil
+	}
+
+	return nil, errors.New("agy usage output did not contain valid quota JSON")
+}
+
+func extractAGYUsageEnvelope(raw []byte) (rawAGYUsageEnvelope, bool) {
+	var fallback rawAGYUsageEnvelope
+	var hasFallback bool
+
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '{' {
+			continue
+		}
+		dec := json.NewDecoder(bytes.NewReader(raw[i:]))
+		var obj rawAGYUsageEnvelope
+		if err := dec.Decode(&obj); err != nil {
+			continue
+		}
+		// Require complete JSON object with relevant AGY usage fields.
+		if obj.Command != nil || len(obj.Groups) > 0 {
+			return obj, true
+		}
+		if !hasFallback && (obj.Status != "" || obj.Error != nil || obj.Message != "") {
+			fallback = obj
+			hasFallback = true
+		}
+	}
+	return fallback, hasFallback
+}
+
+func extractAGYEnvelopeError(env rawAGYUsageEnvelope) string {
+	var parts []string
+	if s := strings.TrimSpace(env.Message); s != "" {
+		parts = append(parts, s)
+	}
+	switch e := env.Error.(type) {
+	case string:
+		if strings.TrimSpace(e) != "" {
+			parts = append(parts, strings.TrimSpace(e))
+		}
+	case map[string]any:
+		if s := extractString(e, "message", "error", "reason", "code", "status"); s != "" {
+			parts = append(parts, s)
+		}
+	}
+	return strings.Join(parts, ": ")
+}
+
+func buildQuotaFromGroups(groups []rawAGYUsageGroup, tierID, tierName string) *protocol.AGYSlotQuota {
+	q := &protocol.AGYSlotQuota{
+		Status:    "ok",
+		TierID:    tierID,
+		TierName:  tierName,
+		UpdatedAt: time.Now().UTC(),
+	}
+	models := make(map[string][]string)
+
+	for _, g := range groups {
+		family := detectAGYGroupFamily(g)
+		if extracted := extractAGYGroupModels(g.Description); len(extracted) > 0 && family != "" {
+			models[family] = append(models[family], extracted...)
+		}
+
+		for _, b := range g.Buckets {
+			pct := int(math.Round(b.RemainingFraction * 100))
+			if pct < 0 {
+				pct = 0
+			} else if pct > 100 {
+				pct = 100
+			}
+			bucket := &protocol.AGYQuotaBucket{
+				Pct:         pct,
+				ResetTime:   strings.TrimSpace(b.ResetTime),
+				Description: strings.TrimSpace(g.Description),
+			}
+			assignAGYBucket(q, family, b.ID, b.Window, bucket)
+		}
+	}
+
+	if len(models) > 0 {
+		q.Models = models
+	}
+	return q
+}
+
+func detectAGYGroupFamily(g rawAGYUsageGroup) string {
+	lowerName := strings.ToLower(g.Name)
+	if strings.Contains(lowerName, "gemini") {
+		return "gemini"
+	}
+	if strings.Contains(lowerName, "claude") || strings.Contains(lowerName, "gpt") || strings.Contains(lowerName, "3p") {
+		return "claude"
+	}
+	for _, b := range g.Buckets {
+		id := strings.ToLower(b.ID)
+		if strings.HasPrefix(id, "gemini") {
+			return "gemini"
+		}
+		if strings.HasPrefix(id, "3p") || strings.HasPrefix(id, "claude") {
+			return "claude"
+		}
+	}
+	return ""
+}
+
+func assignAGYBucket(q *protocol.AGYSlotQuota, family, id, window string, bucket *protocol.AGYQuotaBucket) {
+	lowerID := strings.ToLower(strings.TrimSpace(id))
+	lowerWin := strings.ToLower(strings.TrimSpace(window))
+
+	switch lowerID {
+	case "gemini-weekly":
+		q.GeminiWeekly = bucket
+		return
+	case "gemini-5h":
+		q.Gemini5h = bucket
+		return
+	case "3p-weekly", "claude-weekly":
+		q.ClaudeWeekly = bucket
+		return
+	case "3p-5h", "claude-5h":
+		q.Claude5h = bucket
+		return
+	}
+
+	switch family {
+	case "gemini":
+		if lowerWin == "weekly" || strings.Contains(lowerID, "weekly") {
+			q.GeminiWeekly = bucket
+		} else if lowerWin == "5h" || strings.Contains(lowerID, "5h") {
+			q.Gemini5h = bucket
+		}
+	case "claude":
+		if lowerWin == "weekly" || strings.Contains(lowerID, "weekly") {
+			q.ClaudeWeekly = bucket
+		} else if lowerWin == "5h" || strings.Contains(lowerID, "5h") {
+			q.Claude5h = bucket
+		}
+	}
+}
+
+func extractAGYGroupModels(description string) []string {
+	idx := strings.Index(strings.ToLower(description), strings.ToLower(agyModelsPrefix))
+	if idx < 0 {
+		return nil
+	}
+	rest := strings.TrimSpace(description[idx+len(agyModelsPrefix):])
+	if rest == "" {
+		return nil
+	}
+	parts := strings.Split(rest, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		m := strings.TrimSpace(p)
+		if m != "" {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func classifyAGYQuotaError(msg string) string {
+	lower := strings.ToLower(msg)
+	if lower == "" {
+		return ""
+	}
+	if strings.Contains(lower, "ineligible") || strings.Contains(lower, "not eligible") {
+		return "ineligible"
+	}
+	if strings.Contains(lower, "unsupported_region") ||
+		strings.Contains(lower, "unsupported region") ||
+		strings.Contains(lower, "region not supported") ||
+		strings.Contains(lower, "not available in your region") ||
+		(strings.Contains(lower, "region") && strings.Contains(lower, "unsupported")) {
+		return "unsupported_region"
+	}
+	if strings.Contains(lower, "auth_failed") ||
+		strings.Contains(lower, "unauthenticated") ||
+		strings.Contains(lower, "unauthorized") ||
+		strings.Contains(lower, "not logged in") ||
+		strings.Contains(lower, "login required") ||
+		strings.Contains(lower, "invalid_grant") ||
+		strings.Contains(lower, "authentication failed") {
+		return "auth_failed"
+	}
+	return ""
+}
+
+// ProbeAGYSlotQuota executes `agy --gemini_dir <dir> usage --json` in the isolated slot environment
+// and kills the child process as soon as stdout contains complete parseable quota JSON.
+func ProbeAGYSlotQuota(ctx context.Context, slot int) *protocol.AGYSlotQuota {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	env, _, err := BuildAGYSlotEnv(slot)
+	if err != nil {
+		return &protocol.AGYSlotQuota{
+			Status:    "error",
+			Message:   err.Error(),
+			UpdatedAt: time.Now().UTC(),
+		}
+	}
+	geminiDir, err := AGYSlotGeminiDir(slot)
+	if err != nil {
+		return &protocol.AGYSlotQuota{
+			Status:    "error",
+			Message:   err.Error(),
+			UpdatedAt: time.Now().UTC(),
+		}
+	}
+
+	probeEnv := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		key, _, hasEq := strings.Cut(kv, "=")
+		if hasEq && strings.EqualFold(key, "TERM") {
+			continue
+		}
+		probeEnv = append(probeEnv, kv)
+	}
+	probeEnv = append(probeEnv, "TERM=dumb")
+
+	probeCtx, cancel := context.WithTimeout(ctx, agyQuotaProbeTimeout)
+	defer cancel()
+
+	bin := resolveBinary("AGF_AGY_BIN", "agy")
+	cmd := exec.CommandContext(probeCtx, bin, "--gemini_dir", geminiDir, "usage", "--json")
+	cmd.Env = probeEnv
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return &protocol.AGYSlotQuota{
+			Status:    "error",
+			Message:   fmt.Sprintf("stdout pipe: %v", err),
+			UpdatedAt: time.Now().UTC(),
+		}
+	}
+	var stderrBuf cappedBuffer
+	stderrBuf.limit = maxStderrBytes
+	cmd.Stderr = &stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		return &protocol.AGYSlotQuota{
+			Status:    "error",
+			Message:   protocol.RedactText(err.Error()),
+			UpdatedAt: time.Now().UTC(),
+		}
+	}
+
+	var stdoutBuf bytes.Buffer
+	buf := make([]byte, 4096)
+	var parsedQuota *protocol.AGYSlotQuota
+	var readErr error
+
+	for {
+		n, rerr := stdout.Read(buf)
+		if n > 0 {
+			stdoutBuf.Write(buf[:n])
+			if q, perr := ParseAGYUsageJSON(stdoutBuf.Bytes()); perr == nil && q != nil {
+				parsedQuota = q
+				break
+			}
+		}
+		if rerr != nil {
+			if !errors.Is(rerr, io.EOF) {
+				readErr = rerr
+			}
+			break
+		}
+	}
+
+	if parsedQuota != nil {
+		// Kill immediately to prevent agy helper/node background handle teardown stalls.
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = stdout.Close()
+		waitCh := make(chan error, 1)
+		go func() {
+			waitCh <- cmd.Wait()
+		}()
+		select {
+		case <-waitCh:
+		case <-time.After(500 * time.Millisecond):
+		}
+		return parsedQuota
+	}
+
+	waitErr := cmd.Wait()
+	combined := strings.TrimSpace(stdoutBuf.String() + "\n" + stderrBuf.String())
+	if q, perr := ParseAGYUsageJSON([]byte(combined)); perr == nil && q != nil {
+		return q
+	}
+	if status := classifyAGYQuotaError(combined); status != "" {
+		return &protocol.AGYSlotQuota{
+			Status:    status,
+			Message:   protocol.RedactText(combined),
+			UpdatedAt: time.Now().UTC(),
+		}
+	}
+
+	errMsg := combined
+	if errMsg == "" && probeCtx.Err() != nil {
+		errMsg = probeCtx.Err().Error()
+	}
+	if errMsg == "" && readErr != nil {
+		errMsg = readErr.Error()
+	}
+	if errMsg == "" && waitErr != nil {
+		errMsg = waitErr.Error()
+	}
+	if errMsg == "" {
+		errMsg = "agy usage probe failed"
+	}
+	return &protocol.AGYSlotQuota{
+		Status:    "error",
+		Message:   protocol.RedactText(errMsg),
+		UpdatedAt: time.Now().UTC(),
+	}
+}
+
+func agyQuotaCachePath() string {
+	return filepath.Join(AGYSlotsRoot(), agyQuotaCacheFileName)
+}
+
+// LoadQuotaCache loads cached AGY slot quotas from disk without spawning subprocesses.
+func LoadQuotaCache() map[int]*protocol.AGYSlotQuota {
+	agyQuotaCacheMu.Lock()
+	defer agyQuotaCacheMu.Unlock()
+	return loadQuotaCacheLocked()
+}
+
+func loadQuotaCacheLocked() map[int]*protocol.AGYSlotQuota {
+	out := make(map[int]*protocol.AGYSlotQuota)
+	data, err := os.ReadFile(agyQuotaCachePath())
+	if err != nil {
+		return out
+	}
+	var raw map[string]*protocol.AGYSlotQuota
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return out
+	}
+	for k, v := range raw {
+		slot, err := strconv.Atoi(strings.TrimSpace(k))
+		if err != nil || slot < agyMinSlot || slot > agyMaxSlot || v == nil {
+			continue
+		}
+		out[slot] = v
+	}
+	return out
+}
+
+// SaveQuotaCache persists the AGY quota cache atomically with 0600 permissions.
+func SaveQuotaCache(cache map[int]*protocol.AGYSlotQuota) error {
+	agyQuotaCacheMu.Lock()
+	defer agyQuotaCacheMu.Unlock()
+	return saveQuotaCacheLocked(cache)
+}
+
+func saveQuotaCacheLocked(cache map[int]*protocol.AGYSlotQuota) error {
+	serializable := make(map[string]*protocol.AGYSlotQuota, len(cache))
+	for slot, q := range cache {
+		if slot >= agyMinSlot && slot <= agyMaxSlot && q != nil {
+			serializable[strconv.Itoa(slot)] = q
+		}
+	}
+	data, err := json.MarshalIndent(serializable, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal quota cache: %w", err)
+	}
+	data = append(data, '\n')
+	return writePrivateAtomicFile(agyQuotaCachePath(), data)
+}
+
+// RefreshAGYQuota probes quota for a single slot (1..10) or all logged-in slots (slot == 0),
+// persists the updated cache, and returns the updated ListAGYSlots() summary.
+func RefreshAGYQuota(ctx context.Context, slot int) ([]protocol.AGYSlotSummary, error) {
+	if slot != 0 && (slot < agyMinSlot || slot > agyMaxSlot) {
+		return nil, fmt.Errorf("agy account slot %d out of range [%d, %d]", slot, agyMinSlot, agyMaxSlot)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	var targetSlots []int
+	if slot > 0 {
+		targetSlots = []int{slot}
+	} else {
+		for _, s := range ListAGYSlots() {
+			if s.LoggedIn {
+				targetSlots = append(targetSlots, s.Slot)
+			}
+		}
+	}
+
+	results := make(map[int]*protocol.AGYSlotQuota, len(targetSlots))
+	var resMu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 3)
+
+	for _, sl := range targetSlots {
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		go func(slotNum int) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			q := ProbeAGYSlotQuota(ctx, slotNum)
+			resMu.Lock()
+			results[slotNum] = q
+			resMu.Unlock()
+		}(sl)
+	}
+	wg.Wait()
+
+	if len(results) > 0 {
+		agyQuotaCacheMu.Lock()
+		cache := loadQuotaCacheLocked()
+		for sl, q := range results {
+			cache[sl] = q
+		}
+		err := saveQuotaCacheLocked(cache)
+		agyQuotaCacheMu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return ListAGYSlots(), nil
+}
+
+func markAGYSlotExhausted(slot int, model string) {
+	if slot < agyMinSlot || slot > agyMaxSlot {
+		return
+	}
+	family := targetAGYModelFamily(model)
+
+	agyQuotaCacheMu.Lock()
+	defer agyQuotaCacheMu.Unlock()
+
+	cache := loadQuotaCacheLocked()
+	q := cache[slot]
+	if q == nil {
+		q = &protocol.AGYSlotQuota{Status: "ok"}
+	} else {
+		copyQ := *q
+		q = &copyQ
+	}
+	if q.Status == "" || q.Status == "error" {
+		q.Status = "ok"
+	}
+	q.UpdatedAt = time.Now().UTC()
+
+	if family == "claude" {
+		if q.Claude5h != nil {
+			b := *q.Claude5h
+			b.Pct = 0
+			q.Claude5h = &b
+		} else {
+			q.Claude5h = &protocol.AGYQuotaBucket{Pct: 0}
+		}
+	} else {
+		if q.Gemini5h != nil {
+			b := *q.Gemini5h
+			b.Pct = 0
+			q.Gemini5h = &b
+		} else {
+			q.Gemini5h = &protocol.AGYQuotaBucket{Pct: 0}
+		}
+	}
+
+	cache[slot] = q
+	_ = saveQuotaCacheLocked(cache)
+}
+
+func writePrivateAtomicFile(targetPath string, data []byte) error {
+	dir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create dir %q: %w", dir, err)
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temp file in %q: %w", dir, err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if runtime.GOOS != "windows" {
+		if err := tmp.Chmod(0o600); err != nil {
+			_ = tmp.Close()
+			return fmt.Errorf("chmod temp file: %w", err)
+		}
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp file: %w", err)
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return fmt.Errorf("rename temp file to %q: %w", targetPath, err)
+	}
+	cleanup = false
+	if runtime.GOOS != "windows" {
+		_ = os.Chmod(targetPath, 0o600)
+	}
+	return nil
+}

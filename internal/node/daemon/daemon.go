@@ -31,7 +31,8 @@ import (
 const (
 	heartbeatInterval = 30 * time.Second
 	initialBackoff    = 1 * time.Second
-	maxBackoff        = 30 * time.Second
+	maxBackoff        = 5 * time.Minute
+	authErrorBackoff  = 60 * time.Second
 	writeTimeout      = 10 * time.Second
 	dialTimeout       = 15 * time.Second
 	defaultHistLimit  = 50
@@ -136,6 +137,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		if time.Since(connectedAt) >= 15*time.Second {
 			backoff = initialBackoff
 		}
+		backoff = applyWSDialBackoffPolicy(backoff, err)
 
 		wait := jitteredBackoff(backoff)
 		if err != nil {
@@ -186,9 +188,15 @@ func (d *Daemon) runSession(ctx context.Context) error {
 	}
 
 	dialCtx, cancelDial := context.WithTimeout(ctx, dialTimeout)
-	conn, _, err := d.transport.DialWS(dialCtx, wsURL, headers)
+	conn, resp, err := d.transport.DialWS(dialCtx, wsURL, headers)
 	cancelDial()
 	if err != nil {
+		if resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound) {
+			return &wsDialHTTPStatusError{
+				statusCode: resp.StatusCode,
+				err:        fmt.Errorf("dial ws %s: %w", wsURL, err),
+			}
+		}
 		return fmt.Errorf("dial ws %s: %w", wsURL, err)
 	}
 	defer conn.CloseNow()
@@ -440,18 +448,19 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 			args.SessionID = cmd.SessionID
 		}
 		return d.runAgentTurn(ctx, sc, cmd.CommandID, agents.RunOptions{
-			SessionID:   args.SessionID,
-			NativeID:    args.NativeID,
-			Engine:      args.Engine,
-			Project:     args.Project,
-			WorkDir:     args.WorkDir,
-			Prompt:      args.Prompt,
-			UseWorktree: args.UseWorktree,
-			AccountSlot: args.AccountSlot,
-			Model:       args.Model,
-			Effort:      args.Effort,
-			Mode:        args.Mode,
-			CommandID:   cmd.CommandID,
+			SessionID:     args.SessionID,
+			NativeID:      args.NativeID,
+			Engine:        args.Engine,
+			Project:       args.Project,
+			WorkDir:       args.WorkDir,
+			Prompt:        args.Prompt,
+			UseWorktree:   args.UseWorktree,
+			AccountSlot:   args.AccountSlot,
+			RotationGroup: args.RotationGroup,
+			Model:         args.Model,
+			Effort:        args.Effort,
+			Mode:          args.Mode,
+			CommandID:     cmd.CommandID,
 		})
 	case "session.send":
 		var args struct {
@@ -474,17 +483,18 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 			prompt = args.Prompt
 		}
 		return d.runAgentTurn(ctx, sc, cmd.CommandID, agents.RunOptions{
-			SessionID:   args.SessionID,
-			NativeID:    args.NativeID,
-			Engine:      args.Engine,
-			Project:     args.Project,
-			WorkDir:     args.WorkDir,
-			Prompt:      prompt,
-			AccountSlot: args.AccountSlot,
-			Model:       args.Model,
-			Effort:      args.Effort,
-			Mode:        args.Mode,
-			CommandID:   cmd.CommandID,
+			SessionID:     args.SessionID,
+			NativeID:      args.NativeID,
+			Engine:        args.Engine,
+			Project:       args.Project,
+			WorkDir:       args.WorkDir,
+			Prompt:        prompt,
+			AccountSlot:   args.AccountSlot,
+			RotationGroup: args.RotationGroup,
+			Model:         args.Model,
+			Effort:        args.Effort,
+			Mode:          args.Mode,
+			CommandID:     cmd.CommandID,
 		})
 	case "session.stop":
 		var args protocol.SessionStopArgs
@@ -622,6 +632,54 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 				Message:   err.Error(),
 			}
 		}
+		return protocol.CommandResult{
+			Status: "succeeded",
+			Output: out,
+		}
+	case "agy.refresh_quota":
+		var args protocol.AGYRefreshQuotaArgs
+		if len(cmd.Args) > 0 {
+			if err := json.Unmarshal(cmd.Args, &args); err != nil {
+				return invalidArgsResult("invalid agy.refresh_quota args", err)
+			}
+		}
+		slots, err := agents.RefreshAGYQuota(ctx, args.Slot)
+		if err != nil {
+			return protocol.CommandResult{
+				Status:    "failed",
+				ErrorCode: "agy_quota_failed",
+				Message:   err.Error(),
+			}
+		}
+		d.publishAGYSlotSync(ctx, slots)
+		out, _ := json.Marshal(map[string]any{"agy_slots": slots})
+		return protocol.CommandResult{
+			Status: "succeeded",
+			Output: out,
+		}
+	case "agy.set_group":
+		var args protocol.AGYSetGroupArgs
+		if len(cmd.Args) > 0 {
+			if err := json.Unmarshal(cmd.Args, &args); err != nil {
+				return invalidArgsResult("invalid agy.set_group args", err)
+			}
+		}
+		var setErr error
+		if strings.TrimSpace(args.Group) == "" {
+			setErr = agents.ClearSlotRotationGroup(args.Slot)
+		} else {
+			setErr = agents.SetSlotRotationGroup(args.Slot, args.Group)
+		}
+		if setErr != nil {
+			return protocol.CommandResult{
+				Status:    "failed",
+				ErrorCode: "invalid_args",
+				Message:   setErr.Error(),
+			}
+		}
+		slots := agents.ListAGYSlots()
+		d.publishAGYSlotSync(ctx, slots)
+		out, _ := json.Marshal(map[string]any{"agy_slots": slots})
 		return protocol.CommandResult{
 			Status: "succeeded",
 			Output: out,
@@ -1082,4 +1140,60 @@ func jitteredBackoff(base time.Duration) time.Duration {
 		return 250 * time.Millisecond
 	}
 	return d
+}
+
+type wsDialHTTPStatusError struct {
+	statusCode int
+	err        error
+}
+
+func (e *wsDialHTTPStatusError) Error() string {
+	return e.err.Error()
+}
+
+func (e *wsDialHTTPStatusError) Unwrap() error {
+	return e.err
+}
+
+func applyWSDialBackoffPolicy(backoff time.Duration, err error) time.Duration {
+	if isWSDialAuthOrMissingError(err) && backoff < authErrorBackoff {
+		return authErrorBackoff
+	}
+	return backoff
+}
+
+func isWSDialAuthOrMissingError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var statusErr *wsDialHTTPStatusError
+	if errors.As(err, &statusErr) {
+		switch statusErr.statusCode {
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
+			return true
+		}
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "bad status") ||
+		strings.Contains(lower, "401") ||
+		strings.Contains(lower, "403") ||
+		strings.Contains(lower, "404")
+}
+
+func (d *Daemon) publishAGYSlotSync(ctx context.Context, slots []protocol.AGYSlotSummary) {
+	if d.syncer != nil && d.syncer.SyncOnce(ctx) {
+		return
+	}
+	var sessions []protocol.SessionSyncEntry
+	if d.agentMgr != nil {
+		sessions = d.agentMgr.DiscoverSessions(ctx)
+	}
+	for i := range slots {
+		slots[i].AccountHint = protocol.RedactText(slots[i].AccountHint)
+	}
+	d.emitSessionSync(protocol.SessionSyncPayload{
+		NodeID:   d.cfg.NodeID,
+		Sessions: sessions,
+		AGYSlots: slots,
+	})
 }

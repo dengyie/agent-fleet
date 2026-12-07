@@ -260,6 +260,14 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 				}
 			}
 		}
+		if cmdErr == nil && res.Status == "succeeded" && (cmd.Action == "agy.refresh_quota" || cmd.Action == "agy.set_group") && len(res.Output) > 0 {
+			var agyOut struct {
+				AGYSlots []protocol.AGYSlotSummary `json:"agy_slots"`
+			}
+			if json.Unmarshal(res.Output, &agyOut) == nil && agyOut.AGYSlots != nil {
+				s.updateNodeAGYSlots(ctx, nodeID, agyOut.AGYSlots)
+			}
+		}
 		s.broker.Publish("command.updated", map[string]any{
 			"command_id": res.CommandID,
 			"session_id": sessionID,
@@ -493,6 +501,25 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 	default:
 		s.logger.Debug("unhandled node frame type", "node_id", nodeID, "type", frame.Type)
 	}
+}
+
+func (s *Server) updateNodeAGYSlots(ctx context.Context, nodeID string, slots []protocol.AGYSlotSummary) {
+	node, err := s.store.GetNode(ctx, nodeID)
+	if err != nil {
+		s.logger.Warn("failed to load node for agy_slots update", "node_id", nodeID, "err", err)
+		return
+	}
+	telemetry := node.Telemetry
+	telemetry.AGYSlots = slots
+	status := node.Status
+	if status == "" {
+		status = "online"
+	}
+	if err := s.store.UpdateNodeHeartbeat(ctx, nodeID, status, telemetry, time.Now().UTC()); err != nil {
+		s.logger.Warn("failed to update agy_slots telemetry", "node_id", nodeID, "err", err)
+		return
+	}
+	s.publishNodeUpdated(nodeID)
 }
 
 func (s *Server) publishNodeUpdated(nodeID string) {

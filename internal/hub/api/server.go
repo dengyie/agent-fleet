@@ -454,6 +454,8 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/v1/nodes/{id}", authWrap(s.handleGetNode))
 	s.mux.Handle("POST /api/v1/nodes/enroll-token", adminWrap(s.handleCreateEnrollToken))
 	s.mux.Handle("POST /api/v1/nodes/{id}/upgrade", adminWrap(s.handleUpgradeNode))
+	s.mux.Handle("POST /api/v1/nodes/{id}/agy/refresh-quota", authWrap(s.handleRefreshNodeAGYQuota))
+	s.mux.Handle("POST /api/v1/nodes/{id}/agy/group", authWrap(s.handleSetNodeAGYGroup))
 	s.mux.Handle("DELETE /api/v1/nodes/{id}", adminWrap(s.handleDeleteNode))
 
 	// Operator session & search endpoints.

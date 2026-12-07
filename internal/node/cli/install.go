@@ -248,7 +248,8 @@ func BuildInstallSpec(opts InstallOptions) (ServiceSpec, error) {
 		logDir := joinOSPath(targetOS, homeDir, "Library", "Logs", "agent-fleet")
 		stdoutLog := joinOSPath(targetOS, logDir, "stdout.log")
 		stderrLog := joinOSPath(targetOS, logDir, "stderr.log")
-		content, err := renderDarwinPlist(exePath, cfgPath, stdoutLog, stderrLog)
+		pathEnv := joinOSPath(targetOS, homeDir, ".local", "bin") + ":" + darwinDefaultPathEnv
+		content, err := renderDarwinPlist(exePath, cfgPath, stdoutLog, stderrLog, pathEnv)
 		if err != nil {
 			return ServiceSpec{}, err
 		}
@@ -461,9 +462,12 @@ func joinOSPath(targetOS string, parts ...string) string {
 	return path.Join(cleaned...)
 }
 
-func renderDarwinPlist(exePath, cfgPath, stdoutLog, stderrLog string) (string, error) {
+func renderDarwinPlist(exePath, cfgPath, stdoutLog, stderrLog, pathEnv string) (string, error) {
 	if strings.ContainsAny(exePath, "\r\n\x00") || strings.ContainsAny(cfgPath, "\r\n\x00") {
 		return "", fmt.Errorf("executable and config paths must not contain control characters")
+	}
+	if strings.TrimSpace(pathEnv) == "" {
+		pathEnv = darwinDefaultPathEnv
 	}
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
@@ -482,7 +486,7 @@ func renderDarwinPlist(exePath, cfgPath, stdoutLog, stderrLog string) (string, e
 	b.WriteString("\t<key>EnvironmentVariables</key>\n")
 	b.WriteString("\t<dict>\n")
 	b.WriteString("\t\t<key>PATH</key>\n")
-	b.WriteString("\t\t<string>" + xmlEscape(darwinDefaultPathEnv) + "</string>\n")
+	b.WriteString("\t\t<string>" + xmlEscape(pathEnv) + "</string>\n")
 	b.WriteString("\t</dict>\n")
 	b.WriteString("\t<key>RunAtLoad</key>\n")
 	b.WriteString("\t<true/>\n")

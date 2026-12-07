@@ -5,11 +5,18 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/dengyie/agent-fleet/internal/node/agents"
 	"github.com/dengyie/agent-fleet/internal/node/config"
 	"github.com/dengyie/agent-fleet/internal/protocol"
+)
+
+const (
+	ghAuthCacheTTL  = 10 * time.Minute
+	enginesCacheTTL = 5 * time.Minute
 )
 
 var engineBinaries = map[protocol.Engine]string{
@@ -19,6 +26,105 @@ var engineBinaries = map[protocol.Engine]string{
 	protocol.EngineAGY:        "agy",
 	protocol.EngineHermes:     "hermes",
 	protocol.EnginePi:         "pi",
+}
+
+type telemetryProbeCache struct {
+	mu sync.Mutex
+
+	ghKey      string
+	ghStatus   *protocol.GHAuthStatus
+	ghCachedAt time.Time
+
+	engKey      string
+	engines     map[protocol.Engine]bool
+	engCachedAt time.Time
+}
+
+var defaultTelemetryCache = &telemetryProbeCache{}
+
+func ghCacheKey() string {
+	return strings.Join([]string{
+		os.Getenv("AGF_GH_BIN"),
+		os.Getenv("AGF_TEST_HELPER_MODE"),
+		os.Getenv("AGF_SERVICE_TEST_HELPER"),
+		os.Getenv("PATH"),
+	}, "\x00")
+}
+
+func enginesCacheKey() string {
+	return strings.Join([]string{
+		os.Getenv("PATH"),
+		os.Getenv("AGF_CLAUDE_BIN"),
+		os.Getenv("AGF_CODEX_BIN"),
+		os.Getenv("AGF_ZCODE_BIN"),
+		os.Getenv("AGF_AGY_BIN"),
+		os.Getenv("AGF_HERMES_BIN"),
+		os.Getenv("AGF_PI_BIN"),
+		os.Getenv("AGF_ZCODE_BRIDGE_FILE"),
+	}, "\x00")
+}
+
+func (c *telemetryProbeCache) getGHStatus(ctx context.Context) *protocol.GHAuthStatus {
+	key := ghCacheKey()
+	now := time.Now()
+
+	c.mu.Lock()
+	if c.ghStatus != nil && c.ghKey == key && now.Sub(c.ghCachedAt) < ghAuthCacheTTL {
+		copyStatus := *c.ghStatus
+		c.mu.Unlock()
+		return &copyStatus
+	}
+	c.mu.Unlock()
+
+	fresh := ProbeGHAuthStatus(ctx)
+	if fresh == nil {
+		return nil
+	}
+
+	c.mu.Lock()
+	stored := *fresh
+	c.ghKey = key
+	c.ghStatus = &stored
+	c.ghCachedAt = time.Now()
+	c.mu.Unlock()
+
+	copyStatus := *fresh
+	return &copyStatus
+}
+
+func (c *telemetryProbeCache) getEngines(ctx context.Context, cfg *config.NodeConfig) map[protocol.Engine]bool {
+	key := enginesCacheKey()
+	now := time.Now()
+
+	c.mu.Lock()
+	if c.engines != nil && c.engKey == key && now.Sub(c.engCachedAt) < enginesCacheTTL {
+		out := make(map[protocol.Engine]bool, len(c.engines))
+		for k, v := range c.engines {
+			out[k] = v
+		}
+		c.mu.Unlock()
+		return out
+	}
+	c.mu.Unlock()
+
+	engines := probeEngines(ctx, exec.LookPath)
+	if ctx == nil || ctx.Err() == nil {
+		for eng, avail := range agents.NewManager(cfg).AvailableEngines() {
+			engines[eng] = avail
+		}
+	}
+
+	c.mu.Lock()
+	stored := make(map[protocol.Engine]bool, len(engines))
+	for k, v := range engines {
+		stored[k] = v
+	}
+	c.engKey = key
+	c.engines = stored
+	c.engCachedAt = time.Now()
+	c.mu.Unlock()
+
+	return engines
 }
 
 // CollectTelemetry gathers cross-platform host, engine, and project telemetry.
@@ -49,12 +155,7 @@ func CollectTelemetry(ctx context.Context, cfg *config.NodeConfig, agentVersion 
 	memTotal, memUsed := readMemoryStats()
 	diskTotal, diskUsed := readDiskStats(pickDiskProbePath(cfg))
 
-	engines := probeEngines(ctx, exec.LookPath)
-	if ctx == nil || ctx.Err() == nil {
-		for eng, avail := range agents.NewManager(cfg).AvailableEngines() {
-			engines[eng] = avail
-		}
-	}
+	engines := defaultTelemetryCache.getEngines(ctx, cfg)
 
 	probeBase := ctx
 	if probeBase == nil {
@@ -62,7 +163,7 @@ func CollectTelemetry(ctx context.Context, cfg *config.NodeConfig, agentVersion 
 	}
 	probeCtx, cancel := context.WithTimeout(probeBase, 2*time.Second)
 	defer cancel()
-	ghStatus := ProbeGHAuthStatus(probeCtx)
+	ghStatus := defaultTelemetryCache.getGHStatus(probeCtx)
 
 	return protocol.NodeTelemetry{
 		OS:             runtime.GOOS,

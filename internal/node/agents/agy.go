@@ -56,9 +56,22 @@ func agySlotHomeDir(slot int) (string, error) {
 	return filepath.Join(AGYSlotsRoot(), fmt.Sprintf("slot-%d", slot), "native-home"), nil
 }
 
+// AGYSlotGeminiDir returns the isolated .gemini/antigravity-cli directory for AGY slot 1..10.
+func AGYSlotGeminiDir(slot int) (string, error) {
+	homeDir, err := agySlotHomeDir(slot)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(homeDir, ".gemini", "antigravity-cli"), nil
+}
+
 // BuildAGYSlotEnv prepares an isolated process environment and native-home directory for AGY slot 1..10.
 func BuildAGYSlotEnv(slot int) ([]string, string, error) {
 	homeDir, err := agySlotHomeDir(slot)
+	if err != nil {
+		return nil, "", err
+	}
+	geminiDir, err := AGYSlotGeminiDir(slot)
 	if err != nil {
 		return nil, "", err
 	}
@@ -67,14 +80,22 @@ func BuildAGYSlotEnv(slot int) ([]string, string, error) {
 	xdgData := filepath.Join(homeDir, ".local", "share")
 	xdgCache := filepath.Join(homeDir, ".cache")
 	xdgState := filepath.Join(homeDir, ".local", "state")
+	geminiCache := filepath.Join(geminiDir, "cache")
 
-	for _, dir := range []string{homeDir, xdgConfig, xdgData, xdgCache, xdgState} {
+	for _, dir := range []string{homeDir, xdgConfig, xdgData, xdgCache, xdgState, geminiDir, geminiCache} {
 		if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
 			return nil, "", fmt.Errorf("create agy slot %d dir %q: %w", slot, dir, mkErr)
 		}
 	}
 
-	env := make([]string, 0, len(os.Environ())+6)
+	keyringMarker := filepath.Join(geminiCache, "antigravity-keyring-unavailable")
+	if _, statErr := os.Stat(keyringMarker); os.IsNotExist(statErr) {
+		if wErr := os.WriteFile(keyringMarker, []byte{}, 0o600); wErr != nil {
+			return nil, "", fmt.Errorf("create agy slot %d keyring marker %q: %w", slot, keyringMarker, wErr)
+		}
+	}
+
+	env := make([]string, 0, len(os.Environ())+8)
 	for _, kv := range os.Environ() {
 		key, _, hasEq := strings.Cut(kv, "=")
 		if !hasEq {
@@ -87,7 +108,8 @@ func BuildAGYSlotEnv(slot int) ([]string, string, error) {
 			continue
 		}
 		switch upper {
-		case "HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME":
+		case "HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+			"AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "AGY_CLI_DISABLE_AUTO_UPDATE":
 			continue
 		}
 		env = append(env, kv)
@@ -100,25 +122,33 @@ func BuildAGYSlotEnv(slot int) ([]string, string, error) {
 		"XDG_DATA_HOME="+xdgData,
 		"XDG_CACHE_HOME="+xdgCache,
 		"XDG_STATE_HOME="+xdgState,
+		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
+		"AGY_CLI_DISABLE_AUTO_UPDATE=true",
 	)
 	return env, homeDir, nil
 }
 
-// ListAGYSlots inspects isolated native AGY slots 1..10 and reports login status and non-secret hints.
+// ListAGYSlots inspects isolated native AGY slots 1..10 and reports login status, rotation group, and cached quota.
 func ListAGYSlots() []protocol.AGYSlotSummary {
 	now := time.Now().UTC()
+	groups := LoadRotationGroups()
+	quotas := LoadQuotaCache()
 	out := make([]protocol.AGYSlotSummary, 0, agyMaxSlot)
 	for slot := agyMinSlot; slot <= agyMaxSlot; slot++ {
 		homeDir, err := agySlotHomeDir(slot)
 		if err != nil {
 			continue
 		}
+		geminiDir, _ := AGYSlotGeminiDir(slot)
 		loggedIn, hint := inspectAGYSlotAuth(homeDir)
 		out = append(out, protocol.AGYSlotSummary{
 			Slot:          slot,
 			HomeDir:       homeDir,
+			GeminiDir:     geminiDir,
+			RotationGroup: groups[slot],
 			LoggedIn:      loggedIn,
 			AccountHint:   protocol.RedactText(hint),
+			Quota:         quotas[slot],
 			LastCheckedAt: now,
 		})
 	}
@@ -130,6 +160,7 @@ func inspectAGYSlotAuth(homeDir string) (bool, string) {
 		return false, ""
 	}
 	accountFiles := []string{
+		filepath.Join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
 		filepath.Join(homeDir, ".gemini", "google_accounts.json"),
 		filepath.Join(homeDir, ".gemini", "antigravity", "accounts.json"),
 		filepath.Join(homeDir, ".gemini", "antigravity-cli", "accounts.json"),
@@ -142,13 +173,14 @@ func inspectAGYSlotAuth(homeDir string) (bool, string) {
 		}
 		var obj map[string]any
 		if json.Unmarshal(data, &obj) == nil && obj != nil {
-			if hint := extractString(obj, "active", "email", "account", "user"); hint != "" {
+			if hint := extractString(obj, "active", "email", "account", "user", "account_email"); hint != "" {
 				return true, hint
 			}
 		}
 	}
 
 	credFiles := []string{
+		filepath.Join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
 		filepath.Join(homeDir, ".gemini", "oauth_creds.json"),
 		filepath.Join(homeDir, ".gemini", "antigravity", "oauth_creds.json"),
 		filepath.Join(homeDir, ".gemini", "antigravity-cli", "oauth_creds.json"),
@@ -180,13 +212,82 @@ func (a *AGYAdapter) Available() bool {
 }
 
 func (a *AGYAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit EventEmitter) (RunResult, error) {
+	const maxFailoverAttempts = 2
+	canRotate := opts.AccountSlot == 0 && strings.TrimSpace(opts.RotationGroup) != ""
+
 	slot := opts.AccountSlot
-	if slot == 0 {
+	if canRotate {
+		selected, err := SelectBestAGYSlot(opts.RotationGroup, opts.Model)
+		if err != nil {
+			return RunResult{}, err
+		}
+		slot = selected
+	} else if slot == 0 {
 		slot = 1
 	}
+
+	var seq int64
+	nextSeq := func() int64 {
+		seq++
+		return seq
+	}
+
+	currentOpts := opts
+	var excluded []int
+	failovers := 0
+
+	for {
+		res, errDetail, runErr := a.runSingleAGYAttempt(ctx, slot, currentOpts, nextSeq, emit)
+		if runErr == nil {
+			return res, nil
+		}
+		if !canRotate || ctx.Err() != nil || failovers >= maxFailoverAttempts {
+			return res, runErr
+		}
+		if !isAGYQuotaExhaustedError(runErr, errDetail) {
+			return res, runErr
+		}
+
+		failovers++
+		excluded = append(excluded, slot)
+		markAGYSlotExhausted(slot, opts.Model)
+
+		nextSlot, selErr := SelectBestAGYSlot(opts.RotationGroup, opts.Model, excluded...)
+		if selErr != nil {
+			return res, runErr
+		}
+
+		if emit != nil {
+			emit(newTranscriptEvent(opts.SessionID, nextSeq(), "status", map[string]any{
+				"status":         "rotating",
+				"from_slot":      slot,
+				"to_slot":        nextSlot,
+				"rotation_group": opts.RotationGroup,
+				"reason":         "quota_exhausted",
+			}, time.Now().UTC()))
+		}
+
+		slot = nextSlot
+		if strings.TrimSpace(res.NativeID) != "" {
+			currentOpts.NativeID = res.NativeID
+		}
+	}
+}
+
+func (a *AGYAdapter) runSingleAGYAttempt(
+	ctx context.Context,
+	slot int,
+	opts RunOptions,
+	nextSeq func() int64,
+	emit EventEmitter,
+) (RunResult, string, error) {
 	env, _, err := BuildAGYSlotEnv(slot)
 	if err != nil {
-		return RunResult{}, err
+		return RunResult{}, "", err
+	}
+	geminiDir, err := AGYSlotGeminiDir(slot)
+	if err != nil {
+		return RunResult{}, "", err
 	}
 
 	bin := resolveBinary("AGF_AGY_BIN", "agy")
@@ -204,18 +305,14 @@ func (a *AGYAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit Even
 		args = append(args, "--mode", opts.Mode)
 	}
 	args = append(args, opts.Prompt)
+	args = append([]string{"--gemini_dir", geminiDir}, args...)
 
 	res := RunResult{
 		NativeID: opts.NativeID,
 		WorkDir:  opts.WorkDir,
 		Model:    opts.Model,
 	}
-
-	var seq int64
-	nextSeq := func() int64 {
-		seq++
-		return seq
-	}
+	var errDetail strings.Builder
 
 	_, runErr := streamCLI(ctx, bin, args, opts.WorkDir, env, func(line []byte) {
 		var obj map[string]any
@@ -265,7 +362,15 @@ func (a *AGYAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit Even
 					"text": extractString(obj, "text", "thinking"),
 				}, ts))
 			}
-		case "tool_call", "tool_result", "status", "error":
+		case "error":
+			if msg := extractString(obj, "message", "error", "text", "code"); msg != "" {
+				errDetail.WriteString(msg)
+				errDetail.WriteByte('\n')
+			}
+			if emit != nil {
+				emit(newTranscriptEvent(opts.SessionID, nextSeq(), evType, obj, ts))
+			}
+		case "tool_call", "tool_result", "status":
 			if emit != nil {
 				emit(newTranscriptEvent(opts.SessionID, nextSeq(), evType, obj, ts))
 			}
@@ -294,10 +399,22 @@ func (a *AGYAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit Even
 		}
 	})
 
+	return res, errDetail.String(), runErr
+}
+
+func isAGYQuotaExhaustedError(runErr error, detail string) bool {
+	var combined strings.Builder
 	if runErr != nil {
-		return res, runErr
+		combined.WriteString(runErr.Error())
+		combined.WriteByte('\n')
 	}
-	return res, nil
+	combined.WriteString(detail)
+	lower := strings.ToLower(combined.String())
+	return strings.Contains(lower, "resource_exhausted") ||
+		strings.Contains(lower, "quota") ||
+		strings.Contains(lower, "429") ||
+		strings.Contains(lower, "rate_limit") ||
+		strings.Contains(lower, "rate limit")
 }
 
 type agySearchRoot struct {
@@ -360,7 +477,9 @@ func (a *AGYAdapter) DiscoverSessions(ctx context.Context, projects []config.Pro
 				if !agyUUIDPattern.MatchString(stem) {
 					return nil
 				}
-				entry, ok := projectAGYSQLiteSummary(path, root.slot, projects)
+				entry, ok := cachedSessionParse(path, root.slot, projects, func() (protocol.SessionSyncEntry, bool) {
+					return projectAGYSQLiteSummary(path, root.slot, projects)
+				})
 				if !ok {
 					return nil
 				}
@@ -368,7 +487,9 @@ func (a *AGYAdapter) DiscoverSessions(ctx context.Context, projects []config.Pro
 					byID[entry.NativeID] = entry
 				}
 			case ".jsonl":
-				entry, ok := parseAGYJSONLSummary(path, root.slot, projects)
+				entry, ok := cachedSessionParse(path, root.slot, projects, func() (protocol.SessionSyncEntry, bool) {
+					return parseAGYJSONLSummary(path, root.slot, projects)
+				})
 				if !ok {
 					return nil
 				}

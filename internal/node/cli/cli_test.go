@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dengyie/agent-fleet/internal/node/agents"
 	"github.com/dengyie/agent-fleet/internal/node/config"
 	"github.com/dengyie/agent-fleet/internal/node/updater"
 	"github.com/dengyie/agent-fleet/internal/protocol"
@@ -31,6 +32,14 @@ func TestMain(m *testing.M) {
 }
 
 func runCLIHelperProcess() {
+	if os.Getenv("AGF_CLI_TEST_NAME") == "agy" && len(os.Args) > 1 {
+		for i := 1; i < len(os.Args)-1; i++ {
+			if os.Args[i] == "usage" && os.Args[i+1] == "--json" {
+				_, _ = os.Stdout.WriteString(`{"conversation_id":"","status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini 4 Neon, Gemini 2.5 Pro","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.70,"reset_time":"2026-12-12T21:54:13Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.95,"reset_time":"2026-12-07T16:57:22Z"}]},{"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":0.56,"reset_time":"2026-12-09T00:53:56Z"},{"id":"3p-5h","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}` + "\n")
+				os.Exit(0)
+			}
+		}
+	}
 	wd, _ := os.Getwd()
 	out := struct {
 		Name   string   `json:"name"`
@@ -90,8 +99,9 @@ func TestAgySlotShorthandAndLoginAndAccounts(t *testing.T) {
 	if !strings.Contains(got.Home, filepath.Join("slot-3", "native-home")) {
 		t.Fatalf("expected slot-3 home, got %q", got.Home)
 	}
-	if len(got.Args) != 2 || got.Args[0] != "--model" || got.Args[1] != "gemini-2.5-pro" {
-		t.Fatalf("unexpected passthrough args: %v", got.Args)
+	wantGemini3, _ := agents.AGYSlotGeminiDir(3)
+	if len(got.Args) != 4 || got.Args[0] != "--gemini_dir" || got.Args[1] != wantGemini3 || got.Args[2] != "--model" || got.Args[3] != "gemini-2.5-pro" {
+		t.Fatalf("unexpected passthrough args: %v (want --gemini_dir %q --model gemini-2.5-pro)", got.Args, wantGemini3)
 	}
 
 	// 2. agf agy login -10
@@ -109,8 +119,25 @@ func TestAgySlotShorthandAndLoginAndAccounts(t *testing.T) {
 	if !strings.Contains(got.Home, filepath.Join("slot-10", "native-home")) {
 		t.Fatalf("expected slot-10 home, got %q", got.Home)
 	}
-	if len(got.Args) != 1 || got.Args[0] != "login" {
-		t.Fatalf("expected [login] args, got %v", got.Args)
+	wantGemini10, _ := agents.AGYSlotGeminiDir(10)
+	if len(got.Args) != 3 || got.Args[0] != "--gemini_dir" || got.Args[1] != wantGemini10 || got.Args[2] != "login" {
+		t.Fatalf("expected [--gemini_dir %q login] args, got %v", wantGemini10, got.Args)
+	}
+
+	// 2b. --gemini_dir already supplied is not duplicated
+	stdout.Reset()
+	root = newRootCmd(BuildInfo{Version: "test"})
+	root.SetOut(&stdout)
+	root.SetErr(&stdout)
+	root.SetArgs([]string{"agy", "-3", "--gemini_dir", "/custom/dir", "-p", "hi"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("agy -3 custom gemini_dir execute: %v", err)
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal helper output %q: %v", stdout.String(), err)
+	}
+	if len(got.Args) != 4 || got.Args[0] != "--gemini_dir" || got.Args[1] != "/custom/dir" {
+		t.Fatalf("expected custom --gemini_dir preserved without duplicate, got %v", got.Args)
 	}
 
 	// 3. Invalid slot -11 rejected
@@ -291,4 +318,129 @@ func TestRootNonTTYShowsHelpAndInteractiveMenu(t *testing.T) {
 		t.Fatalf("unexpected interactive menu output:\n%s", menuOut.String())
 	}
 	_ = runtime.GOOS
+}
+
+func TestAgyQuotaGroupsAndAutoCLI(t *testing.T) {
+	slotsRoot := filepath.Join(t.TempDir(), "agy-slots")
+	t.Setenv("AGF_AGY_SLOTS_DIR", slotsRoot)
+	t.Setenv("GO_WANT_CLI_HELPER_PROCESS", "1")
+	t.Setenv("AGF_AGY_BIN", os.Args[0])
+	t.Setenv("AGF_CLI_TEST_NAME", "agy")
+
+	// Mark slots 2 and 5 logged in via antigravity-oauth-token.
+	for slot, email := range map[int]string{2: "two@example.com", 5: "five@example.com"} {
+		gdir, err := agents.AGYSlotGeminiDir(slot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(gdir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		tokBytes, _ := json.Marshal(map[string]string{"email": email, "access_token": "tok"})
+		if err := os.WriteFile(filepath.Join(gdir, "antigravity-oauth-token"), tokBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. agf agy group set 2 team-alpha && agf agy group set 5 team-alpha
+	for _, slotStr := range []string{"2", "5"} {
+		var out bytes.Buffer
+		root := newRootCmd(BuildInfo{Version: "test"})
+		root.SetOut(&out)
+		root.SetArgs([]string{"agy", "group", "set", slotStr, "team-alpha"})
+		if err := root.Execute(); err != nil {
+			t.Fatalf("agy group set %s: %v", slotStr, err)
+		}
+		if !strings.Contains(out.String(), "assigned to rotation group") {
+			t.Fatalf("unexpected group set output: %q", out.String())
+		}
+	}
+
+	// 2. agf agy groups (table & --json)
+	var groupsOut bytes.Buffer
+	root := newRootCmd(BuildInfo{Version: "test"})
+	root.SetOut(&groupsOut)
+	root.SetArgs([]string{"agy", "groups"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("agy groups: %v", err)
+	}
+	if !strings.Contains(groupsOut.String(), "team-alpha") || !strings.Contains(groupsOut.String(), "two@example.com") {
+		t.Fatalf("unexpected agy groups table:\n%s", groupsOut.String())
+	}
+
+	groupsOut.Reset()
+	root = newRootCmd(BuildInfo{Version: "test"})
+	root.SetOut(&groupsOut)
+	root.SetArgs([]string{"agy", "groups", "--json"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("agy groups --json: %v", err)
+	}
+	var grouped []protocol.AGYSlotSummary
+	if err := json.Unmarshal(groupsOut.Bytes(), &grouped); err != nil || len(grouped) != 2 {
+		t.Fatalf("expected 2 grouped slots in json, got %+v (err=%v)", grouped, err)
+	}
+
+	// 3. agf agy quota --refresh --slot 2 && agf agy quota
+	var quotaOut bytes.Buffer
+	root = newRootCmd(BuildInfo{Version: "test"})
+	root.SetOut(&quotaOut)
+	root.SetArgs([]string{"agy", "quota", "--refresh", "--slot", "2"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("agy quota --refresh --slot 2: %v", err)
+	}
+	if !strings.Contains(quotaOut.String(), "95%/70%") || !strings.Contains(quotaOut.String(), "100%/56%") {
+		t.Fatalf("unexpected quota table output:\n%s", quotaOut.String())
+	}
+
+	// Seed slot 5 with higher Claude quota (100/90) vs slot 2 (100/56), then verify auto picks slot 5 for Claude.
+	cache := agents.LoadQuotaCache()
+	cache[5] = &protocol.AGYSlotQuota{
+		Status:       "ok",
+		Gemini5h:     &protocol.AGYQuotaBucket{Pct: 10},
+		GeminiWeekly: &protocol.AGYQuotaBucket{Pct: 10},
+		Claude5h:     &protocol.AGYQuotaBucket{Pct: 100},
+		ClaudeWeekly: &protocol.AGYQuotaBucket{Pct: 90},
+	}
+	if err := agents.SaveQuotaCache(cache); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. agf agy auto --group team-alpha --model claude-opus-4-5 -p hello
+	var autoOut bytes.Buffer
+	root = newRootCmd(BuildInfo{Version: "test"})
+	root.SetOut(&autoOut)
+	root.SetErr(&autoOut)
+	root.SetArgs([]string{"agy", "auto", "--group", "team-alpha", "--model", "claude-opus-4-5", "-p", "hello"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("agy auto execute: %v", err)
+	}
+	var launched struct {
+		Args []string `json:"args"`
+		Home string   `json:"home"`
+	}
+	if err := json.Unmarshal(autoOut.Bytes(), &launched); err != nil {
+		t.Fatalf("unmarshal agy auto output %q: %v", autoOut.String(), err)
+	}
+	if !strings.Contains(launched.Home, filepath.Join("slot-5", "native-home")) {
+		t.Fatalf("expected agy auto to pick slot 5 for claude, got home=%q", launched.Home)
+	}
+	wantGDir5, _ := agents.AGYSlotGeminiDir(5)
+	if len(launched.Args) < 4 || launched.Args[0] != "--gemini_dir" || launched.Args[1] != wantGDir5 {
+		t.Fatalf("expected --gemini_dir %q in auto launch args, got %v", wantGDir5, launched.Args)
+	}
+
+	// 5. agf agy group clear 5
+	var clearOut bytes.Buffer
+	root = newRootCmd(BuildInfo{Version: "test"})
+	root.SetOut(&clearOut)
+	root.SetArgs([]string{"agy", "group", "clear", "5"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("agy group clear 5: %v", err)
+	}
+	if !strings.Contains(clearOut.String(), "Cleared rotation group for slot 5") {
+		t.Fatalf("unexpected group clear output: %q", clearOut.String())
+	}
+	if g := agents.LoadRotationGroups(); g[5] != "" || g[2] != "team-alpha" {
+		t.Fatalf("unexpected rotation groups after clear: %+v", g)
+	}
 }

@@ -58,14 +58,15 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		NodeID      string                 `json:"node_id"`
-		Source      protocol.SessionSource `json:"source"`
-		Engine      protocol.Engine        `json:"engine"`
-		Project     string                 `json:"project"`
-		Title       string                 `json:"title"`
-		Prompt      string                 `json:"prompt"`
-		UseWorktree bool                   `json:"use_worktree"`
-		AccountSlot int                    `json:"account_slot"`
+		NodeID        string                 `json:"node_id"`
+		Source        protocol.SessionSource `json:"source"`
+		Engine        protocol.Engine        `json:"engine"`
+		Project       string                 `json:"project"`
+		Title         string                 `json:"title"`
+		Prompt        string                 `json:"prompt"`
+		UseWorktree   bool                   `json:"use_worktree"`
+		AccountSlot   int                    `json:"account_slot"`
+		RotationGroup string                 `json:"rotation_group"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
@@ -75,12 +76,17 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	req.NodeID = strings.TrimSpace(req.NodeID)
 	req.Project = strings.TrimSpace(req.Project)
 	req.Title = strings.TrimSpace(req.Title)
+	req.RotationGroup = strings.TrimSpace(req.RotationGroup)
 	if req.NodeID == "" || req.Engine == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request", "node_id and engine are required")
 		return
 	}
 	if req.AccountSlot < 0 {
 		writeError(w, http.StatusBadRequest, "invalid_request", "account_slot must be non-negative")
+		return
+	}
+	if len([]rune(req.RotationGroup)) > 24 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "rotation_group must be at most 24 characters")
 		return
 	}
 	if _, err := s.store.GetNode(r.Context(), req.NodeID); err != nil {
@@ -136,11 +142,15 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.broker.Publish("session.updated", sess)
-	s.recordAudit(r.Context(), r, &p.User, "session.create", "session", sess.ID, map[string]any{
+	auditDetail := map[string]any{
 		"node_id": sess.NodeID,
 		"engine":  sess.Engine,
 		"project": sess.Project,
-	})
+	}
+	if req.RotationGroup != "" {
+		auditDetail["rotation_group"] = req.RotationGroup
+	}
+	s.recordAudit(r.Context(), r, &p.User, "session.create", "session", sess.ID, auditDetail)
 
 	resp := map[string]any{
 		"session": sess,
@@ -148,12 +158,13 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 
 	if strings.TrimSpace(req.Prompt) != "" {
 		argsBytes, _ := json.Marshal(protocol.SessionStartArgs{
-			SessionID:   sess.ID,
-			Engine:      sess.Engine,
-			Project:     sess.Project,
-			Prompt:      req.Prompt,
-			UseWorktree: sess.UseWorktree,
-			AccountSlot: sess.AccountSlot,
+			SessionID:     sess.ID,
+			Engine:        sess.Engine,
+			Project:       sess.Project,
+			Prompt:        req.Prompt,
+			UseWorktree:   sess.UseWorktree,
+			AccountSlot:   sess.AccountSlot,
+			RotationGroup: req.RotationGroup,
 		})
 		cmdRec, _, err := s.store.CreateOrGetCommand(r.Context(), store.CommandRecord{
 			ClientToken: uuid.NewString(),

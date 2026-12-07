@@ -1,4 +1,5 @@
 import type {
+  AGYSlotSummary,
   ArtifactPreviewResponse,
   ArtifactRecord,
   AssistantChatResult,
@@ -144,6 +145,32 @@ export const api = {
       }
     ),
 
+  refreshNodeAGYQuota: (nodeId: string, slot?: number) =>
+    apiFetch<{
+      ok?: boolean;
+      command_id?: string;
+      dispatched?: boolean;
+      agy_slots?: AGYSlotSummary[];
+      [key: string]: unknown;
+    }>(`/api/v1/nodes/${encodeURIComponent(nodeId)}/agy/refresh-quota`, {
+      method: "POST",
+      body: JSON.stringify(slot !== undefined && slot > 0 ? { slot } : {}),
+    }),
+
+  setNodeAGYGroup: (nodeId: string, slot: number, group: string) =>
+    apiFetch<{
+      ok?: boolean;
+      command_id?: string;
+      dispatched?: boolean;
+      slot?: number;
+      group?: string;
+      agy_slots?: AGYSlotSummary[];
+      [key: string]: unknown;
+    }>(`/api/v1/nodes/${encodeURIComponent(nodeId)}/agy/group`, {
+      method: "POST",
+      body: JSON.stringify({ slot, group }),
+    }),
+
   listSessions: () => apiFetch<{ sessions: SessionSummary[] }>("/api/v1/sessions"),
 
   searchSessions: (q: string, limit?: number) => {
@@ -161,6 +188,7 @@ export const api = {
     prompt?: string;
     use_worktree?: boolean;
     account_slot?: number;
+    rotation_group?: string;
   }) =>
     apiFetch<{ session: SessionSummary; command_id?: string }>("/api/v1/sessions", {
       method: "POST",

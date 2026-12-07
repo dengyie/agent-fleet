@@ -3,6 +3,14 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../api/client";
 import type { AGYSlotSummary, Engine, NodeRecord } from "../../api/types";
 import { formatEngine, SELECTABLE_ENGINES } from "../../utils/format";
+import {
+  AGY_SLOT_NUMBERS,
+  getAvailableRotationGroups,
+  getSlotQuotaSummary,
+  getSlotStatus,
+  quotaTextColorClass,
+} from "../agy/agyUtils";
+import { Tag } from "../ui/Tag";
 import { UiIcon } from "../ui/UiIcon";
 
 export interface NewSessionModalProps {
@@ -11,8 +19,6 @@ export interface NewSessionModalProps {
   onClose: () => void;
   onCreated: (sessionId: string) => void;
 }
-
-const AGY_SLOT_NUMBERS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as const;
 
 export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   isOpen,
@@ -27,6 +33,8 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const [selectedProject, setSelectedProject] = useState("");
   const [customProject, setCustomProject] = useState("");
   const [accountSlot, setAccountSlot] = useState<number | undefined>(undefined);
+  const [agyMode, setAgyMode] = useState<"slot" | "group">("slot");
+  const [rotationGroup, setRotationGroup] = useState("");
   const [sessionTitle, setSessionTitle] = useState("");
   const [initialPrompt, setInitialPrompt] = useState("");
   const [useWorktree, setUseWorktree] = useState(false);
@@ -68,16 +76,35 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     return map;
   }, [selectedModalNode]);
 
-  // Pre-select first logged-in AGY slot if none chosen yet when switching to agy
+  const availableRotationGroups = useMemo(
+    () => getAvailableRotationGroups(selectedModalNode?.telemetry?.agy_slots),
+    [selectedModalNode]
+  );
+
+  // Pre-select first logged-in AGY slot or rotation group when switching to agy
   useEffect(() => {
     if (selectedEngine !== "agy") return;
-    if (accountSlot !== undefined) return;
-    const slots = selectedModalNode?.telemetry?.agy_slots ?? [];
-    const firstLoggedIn = slots.find((s) => s.logged_in);
-    if (firstLoggedIn) {
-      setAccountSlot(firstLoggedIn.slot);
+    if (agyMode === "slot") {
+      if (accountSlot !== undefined) return;
+      const slots = selectedModalNode?.telemetry?.agy_slots ?? [];
+      const firstLoggedIn = slots.find((s) => s.logged_in);
+      if (firstLoggedIn) {
+        setAccountSlot(firstLoggedIn.slot);
+      }
+    } else if (agyMode === "group") {
+      if (rotationGroup && availableRotationGroups.some((g) => g.group === rotationGroup)) {
+        return;
+      }
+      setRotationGroup(availableRotationGroups[0]?.group ?? "");
     }
-  }, [selectedEngine, accountSlot, selectedModalNode]);
+  }, [
+    selectedEngine,
+    agyMode,
+    accountSlot,
+    rotationGroup,
+    selectedModalNode,
+    availableRotationGroups,
+  ]);
 
   const createSessionMutation = useMutation({
     mutationFn: () => {
@@ -89,6 +116,9 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
 
       if (!selectedNodeId) throw new Error("请选择目标计算节点");
       if (!finalProject) throw new Error("请选择或输入项目目录");
+      if (selectedEngine === "agy" && agyMode === "group" && !rotationGroup.trim()) {
+        throw new Error("请选择一个自动轮换分组");
+      }
 
       return api.createSession({
         node_id: selectedNodeId,
@@ -97,7 +127,16 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
         title: sessionTitle.trim() || undefined,
         prompt: initialPrompt.trim() || undefined,
         use_worktree: useWorktree,
-        account_slot: selectedEngine === "agy" ? accountSlot : undefined,
+        account_slot:
+          selectedEngine === "agy"
+            ? agyMode === "group"
+              ? 0
+              : accountSlot
+            : undefined,
+        rotation_group:
+          selectedEngine === "agy" && agyMode === "group"
+            ? rotationGroup.trim()
+            : undefined,
       });
     },
     onSuccess: (res) => {
@@ -130,7 +169,9 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       aria-label="新建对话"
     >
       <div
-        className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 shadow-2xl space-y-4"
+        className={`w-full ${
+          selectedEngine === "agy" ? "max-w-xl" : "max-w-lg"
+        } max-h-[90vh] overflow-y-auto rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 shadow-2xl space-y-4`}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between">
@@ -179,6 +220,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                 const nextProjects = nextNode?.telemetry?.projects ?? [];
                 setSelectedProject(nextProjects[0] || "__custom__");
                 setAccountSlot(undefined);
+                setRotationGroup("");
               }}
               className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 text-xs text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
             >
@@ -261,68 +303,234 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
             </div>
           </div>
 
-          {/* Native AGY 1-10 Account Slot Selector */}
+          {/* Native AGY 1-10 Account Slot / Rotation Group Selector */}
           {selectedEngine === "agy" && (
-            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 p-3 space-y-2">
-              <div className="flex items-center justify-between">
+            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 p-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-medium text-zinc-800 dark:text-zinc-200 flex items-center gap-1.5">
                   <UiIcon name="users" size={13} className="text-indigo-500" />
-                  <span>Native AGY 账号槽位 (1–10)</span>
+                  <span>Native AGY 账号调度</span>
                 </span>
-                {accountSlot !== undefined && (
+
+                <div className="inline-flex rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 p-0.5 text-[11px]">
                   <button
                     type="button"
-                    onClick={() => setAccountSlot(undefined)}
-                    className="text-[11px] text-zinc-500 hover:text-zinc-700 dark:hover:text-zinc-300"
+                    onClick={() => setAgyMode("slot")}
+                    className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
+                      agyMode === "slot"
+                        ? "bg-indigo-600 text-white"
+                        : "text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200"
+                    }`}
                   >
-                    清除槽位选择
+                    指定账号位 (#1–#10)
                   </button>
-                )}
+                  <button
+                    type="button"
+                    onClick={() => setAgyMode("group")}
+                    className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
+                      agyMode === "group"
+                        ? "bg-indigo-600 text-white"
+                        : "text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200"
+                    }`}
+                  >
+                    自动轮换分组
+                    {availableRotationGroups.length > 0
+                      ? ` (${availableRotationGroups.length})`
+                      : ""}
+                  </button>
+                </div>
               </div>
-              <div className="grid grid-cols-5 gap-1.5">
-                {AGY_SLOT_NUMBERS.map((slotNum) => {
-                  const info = agySlotMap.get(slotNum);
-                  const loggedIn = info?.logged_in ?? false;
-                  const active = accountSlot === slotNum;
-                  return (
-                    <button
-                      key={slotNum}
-                      type="button"
-                      title={
-                        info?.account_hint
-                          ? `Slot ${slotNum}: ${info.account_hint}`
-                          : `Slot ${slotNum}`
-                      }
-                      onClick={() =>
-                        setAccountSlot(active ? undefined : slotNum)
-                      }
-                      className={`flex flex-col items-center rounded-lg border px-1.5 py-1.5 text-[10px] transition-all ${
-                        active
-                          ? "border-indigo-500 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300"
-                          : "border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-400 hover:border-zinc-300 dark:hover:border-zinc-700"
-                      }`}
-                    >
-                      <span className="font-mono font-semibold">#{slotNum}</span>
-                      <span
-                        className={`mt-0.5 inline-flex items-center gap-1 text-[9px] truncate max-w-full ${
-                          loggedIn
-                            ? "text-emerald-600 dark:text-emerald-400"
-                            : "text-zinc-400"
-                        }`}
+
+              {agyMode === "slot" ? (
+                <>
+                  <div className="flex items-center justify-between text-[11px] text-zinc-500 dark:text-zinc-400">
+                    <span>点击选择指定槽位，查看各账号实时额度与轮换分组</span>
+                    {accountSlot !== undefined && (
+                      <button
+                        type="button"
+                        onClick={() => setAccountSlot(undefined)}
+                        className="text-indigo-600 dark:text-indigo-400 hover:underline"
                       >
-                        <span
-                          className={`h-1.5 w-1.5 rounded-full shrink-0 ${
-                            loggedIn ? "bg-emerald-500" : "bg-zinc-300 dark:bg-zinc-700"
+                        清除槽位选择
+                      </button>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-60 overflow-y-auto pr-0.5">
+                    {AGY_SLOT_NUMBERS.map((slotNum) => {
+                      const info = agySlotMap.get(slotNum);
+                      const status = getSlotStatus(info);
+                      const quotaSummary = getSlotQuotaSummary(info);
+                      const active = accountSlot === slotNum;
+                      const group = info?.rotation_group?.trim();
+                      const tierName = info?.quota?.tier_name;
+
+                      return (
+                        <button
+                          key={slotNum}
+                          type="button"
+                          title={
+                            info?.account_hint
+                              ? `Slot ${slotNum}: ${info.account_hint}`
+                              : `Slot ${slotNum}`
+                          }
+                          onClick={() =>
+                            setAccountSlot(active ? undefined : slotNum)
+                          }
+                          className={`flex flex-col gap-1 rounded-lg border px-2.5 py-2 text-left transition-all ${
+                            active
+                              ? "border-indigo-500 bg-indigo-50/90 dark:bg-indigo-950/50 text-indigo-900 dark:text-indigo-100 ring-1 ring-indigo-500/40"
+                              : "border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 hover:border-zinc-300 dark:hover:border-zinc-700"
                           }`}
-                        />
-                        <span className="truncate">
-                          {loggedIn ? info?.account_hint || "已登录" : "未登录"}
-                        </span>
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
+                        >
+                          <div className="flex items-center justify-between gap-1.5">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="font-mono text-[11px] font-bold">
+                                #{slotNum}
+                              </span>
+                              <span
+                                className={`h-1.5 w-1.5 rounded-full shrink-0 ${status.dotClass}`}
+                              />
+                              <span className={`text-[10px] font-medium ${status.textClass}`}>
+                                {status.label}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              {group && (
+                                <Tag size="sm" tone="indigo" label={group} />
+                              )}
+                              {tierName && (
+                                <Tag size="sm" tone="sky" label={tierName} />
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2 text-[10px]">
+                            <span className="font-mono truncate text-zinc-500 dark:text-zinc-400">
+                              {info?.logged_in
+                                ? info.account_hint || "已绑定原生账号"
+                                : "未登录"}
+                            </span>
+                            {info?.logged_in &&
+                              (quotaSummary.gemini5h !== null ||
+                                quotaSummary.claude5h !== null) && (
+                                <span className="font-mono shrink-0 flex items-center gap-1.5">
+                                  <span>
+                                    G:{" "}
+                                    <span
+                                      className={
+                                        quotaSummary.gemini5h !== null
+                                          ? `font-semibold ${quotaTextColorClass(
+                                              quotaSummary.gemini5h
+                                            )}`
+                                          : "text-zinc-400"
+                                      }
+                                    >
+                                      {quotaSummary.gemini5h !== null
+                                        ? `${quotaSummary.gemini5h}%`
+                                        : "--"}
+                                    </span>
+                                    {quotaSummary.geminiWeekly !== null && (
+                                      <span className="text-zinc-400">
+                                        /{quotaSummary.geminiWeekly}%
+                                      </span>
+                                    )}
+                                  </span>
+                                  <span>
+                                    C:{" "}
+                                    <span
+                                      className={
+                                        quotaSummary.claude5h !== null
+                                          ? `font-semibold ${quotaTextColorClass(
+                                              quotaSummary.claude5h
+                                            )}`
+                                          : "text-zinc-400"
+                                      }
+                                    >
+                                      {quotaSummary.claude5h !== null
+                                        ? `${quotaSummary.claude5h}%`
+                                        : "--"}
+                                    </span>
+                                    {quotaSummary.claudeWeekly !== null && (
+                                      <span className="text-zinc-400">
+                                        /{quotaSummary.claudeWeekly}%
+                                      </span>
+                                    )}
+                                  </span>
+                                </span>
+                              )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              ) : (
+                <div className="space-y-2">
+                  {availableRotationGroups.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-3 text-[11px] text-zinc-500 dark:text-zinc-400">
+                      该节点暂未配置轮换分组。请先在「控制平面设置 → AGY 1–10 账号位」为槽位分配分组（如 Pro / Free / 默认），或切换回「指定账号位」。
+                    </div>
+                  ) : (
+                    <>
+                      <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-300">
+                        选择轮换分组（将自动从该组高额度可用账号中调度，account_slot=0）
+                      </label>
+                      <select
+                        value={rotationGroup}
+                        onChange={(e) => setRotationGroup(e.target.value)}
+                        className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-xs text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                      >
+                        {availableRotationGroups.map((g) => (
+                          <option key={g.group} value={g.group}>
+                            {g.group}（{g.loggedInCount}/{g.totalCount} 槽位可用
+                            {g.bestMinPct !== null
+                              ? ` · 最高剩余 ${g.bestMinPct}%`
+                              : ""}
+                            ）
+                          </option>
+                        ))}
+                      </select>
+
+                      {rotationGroup && (
+                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                          <span className="text-[10.5px] text-zinc-500 dark:text-zinc-400">
+                            组内槽位:
+                          </span>
+                          {AGY_SLOT_NUMBERS.map((slotNum) => {
+                            const s = agySlotMap.get(slotNum);
+                            if (s?.rotation_group?.trim() !== rotationGroup) {
+                              return null;
+                            }
+                            const { minPct } = getSlotQuotaSummary(s);
+                            return (
+                              <span
+                                key={slotNum}
+                                className="inline-flex items-center gap-1 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-0.5 font-mono text-[10.5px] text-zinc-700 dark:text-zinc-300"
+                              >
+                                <span>#{slotNum}</span>
+                                <span
+                                  className={
+                                    s.logged_in
+                                      ? "text-emerald-600 dark:text-emerald-400"
+                                      : "text-zinc-400"
+                                  }
+                                >
+                                  {s.logged_in ? s.account_hint || "已登录" : "未登录"}
+                                </span>
+                                {minPct !== null && (
+                                  <span className={quotaTextColorClass(minPct)}>
+                                    {minPct}%
+                                  </span>
+                                )}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
             </div>
           )}
 

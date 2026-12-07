@@ -5,13 +5,115 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/dengyie/agent-fleet/internal/node/config"
 	"github.com/dengyie/agent-fleet/internal/protocol"
 )
 
-const defaultSyncInterval = 10 * time.Second
+const (
+	defaultSyncInterval    = 30 * time.Second
+	maxSessionParseEntries = 4096
+)
+
+type sessionParseCacheKey struct {
+	path string
+	slot int
+}
+
+type sessionParseCacheValue struct {
+	size        int64
+	modTimeNano int64
+	projectsSig string
+	entry       protocol.SessionSyncEntry
+	ok          bool
+}
+
+var (
+	sessionParseMu    sync.Mutex
+	sessionParseCache = make(map[sessionParseCacheKey]sessionParseCacheValue)
+)
+
+func projectsSignature(projects []config.ProjectConfig) string {
+	if len(projects) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i, p := range projects {
+		if i > 0 {
+			b.WriteByte('|')
+		}
+		b.WriteString(p.Name)
+		b.WriteByte('=')
+		b.WriteString(p.Path)
+	}
+	return b.String()
+}
+
+func cloneSyncEntry(e protocol.SessionSyncEntry) protocol.SessionSyncEntry {
+	if len(e.RecentEvents) > 0 {
+		eventsCopy := make([]protocol.TranscriptEvent, len(e.RecentEvents))
+		copy(eventsCopy, e.RecentEvents)
+		e.RecentEvents = eventsCopy
+	}
+	return e
+}
+
+// cachedSessionParse avoids re-reading and re-parsing unchanged .jsonl and .db files
+// across periodic DiscoverSessions ticks by keying on path, slot, file size, modTimeUnixNano,
+// and the configured projects allowlist.
+func cachedSessionParse(
+	path string,
+	slot int,
+	projects []config.ProjectConfig,
+	parseFn func() (protocol.SessionSyncEntry, bool),
+) (protocol.SessionSyncEntry, bool) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return protocol.SessionSyncEntry{}, false
+	}
+	size := info.Size()
+	modNano := info.ModTime().UnixNano()
+	pSig := projectsSignature(projects)
+	key := sessionParseCacheKey{path: path, slot: slot}
+
+	sessionParseMu.Lock()
+	if cached, found := sessionParseCache[key]; found &&
+		cached.size == size &&
+		cached.modTimeNano == modNano &&
+		cached.projectsSig == pSig {
+		sessionParseMu.Unlock()
+		if !cached.ok {
+			return protocol.SessionSyncEntry{}, false
+		}
+		return cloneSyncEntry(cached.entry), true
+	}
+	sessionParseMu.Unlock()
+
+	entry, ok := parseFn()
+
+	sessionParseMu.Lock()
+	if len(sessionParseCache) >= maxSessionParseEntries {
+		sessionParseCache = make(map[sessionParseCacheKey]sessionParseCacheValue)
+	}
+	stored := entry
+	if ok {
+		stored = cloneSyncEntry(entry)
+	}
+	sessionParseCache[key] = sessionParseCacheValue{
+		size:        size,
+		modTimeNano: modNano,
+		projectsSig: pSig,
+		entry:       stored,
+		ok:          ok,
+	}
+	sessionParseMu.Unlock()
+
+	return entry, ok
+}
 
 // Syncer periodically polls local session discovery and AGY slot status, emitting redacted deltas.
 type Syncer struct {
@@ -24,7 +126,7 @@ type Syncer struct {
 	lastHash string
 }
 
-// NewSyncer constructs a Syncer polling every 10s by default.
+// NewSyncer constructs a Syncer polling every 30s by default.
 func NewSyncer(manager *Manager, nodeID string, emit func(protocol.SessionSyncPayload)) *Syncer {
 	return &Syncer{
 		manager:  manager,
@@ -34,7 +136,7 @@ func NewSyncer(manager *Manager, nodeID string, emit func(protocol.SessionSyncPa
 	}
 }
 
-// SetInterval overrides the polling interval (primarily for tests); non-positive values restore 10s.
+// SetInterval overrides the polling interval (primarily for tests); non-positive values restore 30s.
 func (s *Syncer) SetInterval(d time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -108,20 +210,26 @@ func (s *Syncer) SyncOnce(ctx context.Context) bool {
 }
 
 type slotFingerprint struct {
-	Slot        int    `json:"slot"`
-	HomeDir     string `json:"home_dir"`
-	LoggedIn    bool   `json:"logged_in"`
-	AccountHint string `json:"account_hint"`
+	Slot          int                    `json:"slot"`
+	HomeDir       string                 `json:"home_dir"`
+	GeminiDir     string                 `json:"gemini_dir,omitempty"`
+	RotationGroup string                 `json:"rotation_group,omitempty"`
+	LoggedIn      bool                   `json:"logged_in"`
+	AccountHint   string                 `json:"account_hint"`
+	Quota         *protocol.AGYSlotQuota `json:"quota,omitempty"`
 }
 
 func fingerprintSyncState(nodeID string, sessions []protocol.SessionSyncEntry, slots []protocol.AGYSlotSummary) string {
 	stableSlots := make([]slotFingerprint, 0, len(slots))
 	for _, sl := range slots {
 		stableSlots = append(stableSlots, slotFingerprint{
-			Slot:        sl.Slot,
-			HomeDir:     sl.HomeDir,
-			LoggedIn:    sl.LoggedIn,
-			AccountHint: sl.AccountHint,
+			Slot:          sl.Slot,
+			HomeDir:       sl.HomeDir,
+			GeminiDir:     sl.GeminiDir,
+			RotationGroup: sl.RotationGroup,
+			LoggedIn:      sl.LoggedIn,
+			AccountHint:   sl.AccountHint,
+			Quota:         sl.Quota,
 		})
 	}
 	blob, _ := json.Marshal(struct {

@@ -225,7 +225,9 @@ func (a *CodexAdapter) DiscoverSessions(ctx context.Context, projects []config.P
 		if d.IsDir() || filepath.Ext(d.Name()) != ".jsonl" {
 			return nil
 		}
-		entry, ok := parseCodexSessionFile(path, projects)
+		entry, ok := cachedSessionParse(path, 0, projects, func() (protocol.SessionSyncEntry, bool) {
+			return parseCodexSessionFile(path, projects)
+		})
 		if !ok {
 			return nil
 		}

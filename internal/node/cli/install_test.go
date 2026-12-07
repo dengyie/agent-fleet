@@ -37,7 +37,7 @@ func TestBuildInstallAndUninstallSpecsAllOS(t *testing.T) {
 			"<string>/Users/alice/.config/agent-fleet/node.yaml</string>",
 			"<key>EnvironmentVariables</key>",
 			"<key>PATH</key>",
-			"<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>",
+			"<string>/Users/alice/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>",
 			"<key>RunAtLoad</key>",
 			"<key>KeepAlive</key>",
 			"<true/>",

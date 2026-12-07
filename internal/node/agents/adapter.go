@@ -39,19 +39,20 @@ type TurnCallback func(protocol.TurnDiffPayload)
 
 // RunOptions describes a single agent turn execution request.
 type RunOptions struct {
-	SessionID   string
-	NativeID    string
-	Engine      protocol.Engine
-	Project     string
-	ProjectDir  string
-	WorkDir     string
-	Prompt      string
-	UseWorktree bool
-	AccountSlot int
-	Model       string
-	Effort      string
-	Mode        string
-	CommandID   string
+	SessionID     string
+	NativeID      string
+	Engine        protocol.Engine
+	Project       string
+	ProjectDir    string
+	WorkDir       string
+	Prompt        string
+	UseWorktree   bool
+	AccountSlot   int
+	RotationGroup string
+	Model         string
+	Effort        string
+	Mode          string
+	CommandID     string
 }
 
 // RunResult holds the summary and accounting metrics returned by an adapter turn.

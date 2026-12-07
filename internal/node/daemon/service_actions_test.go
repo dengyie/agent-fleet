@@ -32,6 +32,12 @@ func runServiceActionTestHelper() {
 
 	switch mode {
 	case "gh-logged-in":
+		if logPath := os.Getenv("AGF_GH_CALL_LOG"); logPath != "" {
+			if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+				_, _ = f.WriteString("call\n")
+				_ = f.Close()
+			}
+		}
 		if os.Getenv("GH_PROMPT_DISABLED") != "1" {
 			fmt.Fprintln(os.Stderr, "expected GH_PROMPT_DISABLED=1")
 			os.Exit(2)

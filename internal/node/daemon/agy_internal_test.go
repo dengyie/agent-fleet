@@ -1,0 +1,82 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestBackoffConstantsAndWSDialAuthPolicy(t *testing.T) {
+	if maxBackoff != 5*time.Minute {
+		t.Fatalf("maxBackoff = %v, want 5m", maxBackoff)
+	}
+
+	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound} {
+		err := &wsDialHTTPStatusError{statusCode: code, err: errors.New("handshake failed")}
+		got := applyWSDialBackoffPolicy(1*time.Second, err)
+		if got != 60*time.Second {
+			t.Fatalf("HTTP %d backoff = %v, want 60s", code, got)
+		}
+	}
+
+	if got := applyWSDialBackoffPolicy(2*time.Second, errors.New("dial ws: bad status 403")); got != 60*time.Second {
+		t.Fatalf("bad status backoff = %v, want 60s", got)
+	}
+
+	// Already > 60s stays at current backoff.
+	if got := applyWSDialBackoffPolicy(2*time.Minute, errors.New("401 unauthorized")); got != 2*time.Minute {
+		t.Fatalf("existing 2m backoff = %v, want 2m", got)
+	}
+
+	// Transient dial errors keep normal backoff.
+	if got := applyWSDialBackoffPolicy(2*time.Second, errors.New("connection refused")); got != 2*time.Second {
+		t.Fatalf("connection refused backoff = %v, want 2s", got)
+	}
+}
+
+func TestTelemetryProbeCacheTTLAndEnvInvalidation(t *testing.T) {
+	if ghAuthCacheTTL != 10*time.Minute {
+		t.Fatalf("ghAuthCacheTTL = %v, want 10m", ghAuthCacheTTL)
+	}
+	if enginesCacheTTL != 5*time.Minute {
+		t.Fatalf("enginesCacheTTL = %v, want 5m", enginesCacheTTL)
+	}
+
+	// Reset cache state for isolated deterministic assertion.
+	defaultTelemetryCache = &telemetryProbeCache{}
+	t.Cleanup(func() { defaultTelemetryCache = &telemetryProbeCache{} })
+
+	exe := testExePath(t)
+	logPath := filepath.Join(t.TempDir(), "gh-calls.log")
+	t.Setenv("AGF_SERVICE_TEST_HELPER", "1")
+	t.Setenv("AGF_TEST_HELPER_MODE", "gh-logged-in")
+	t.Setenv("AGF_GH_BIN", exe)
+	t.Setenv("AGF_GH_CALL_LOG", logPath)
+
+	tel1 := CollectTelemetry(context.Background(), nil, "test", time.Now())
+	tel2 := CollectTelemetry(context.Background(), nil, "test", time.Now())
+	if tel1.GHStatus == nil || !tel1.GHStatus.LoggedIn || tel2.GHStatus == nil || !tel2.GHStatus.LoggedIn {
+		t.Fatalf("unexpected GHStatus: %+v / %+v", tel1.GHStatus, tel2.GHStatus)
+	}
+
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read call log: %v", err)
+	}
+	calls := strings.Count(string(data), "call\n")
+	if calls != 1 {
+		t.Fatalf("expected 1 gh subprocess invocation due to 10m TTL cache, got %d", calls)
+	}
+
+	// Changing AGF_GH_BIN or AGF_TEST_HELPER_MODE must bypass/invalidate stale cache immediately.
+	t.Setenv("AGF_GH_BIN", filepath.Join(t.TempDir(), "missing-gh"))
+	tel3 := CollectTelemetry(context.Background(), nil, "test", time.Now())
+	if tel3.GHStatus == nil || tel3.GHStatus.Installed {
+		t.Fatalf("expected missing binary after AGF_GH_BIN change, got %+v", tel3.GHStatus)
+	}
+}

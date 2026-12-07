@@ -40,11 +40,33 @@ export interface CliApproveResponse {
   state: string;
 }
 
+export interface AGYQuotaBucket {
+  pct: number;
+  reset_time?: string;
+  description?: string;
+}
+
+export interface AGYSlotQuota {
+  status: string;
+  tier_id?: string;
+  tier_name?: string;
+  gemini_weekly?: AGYQuotaBucket;
+  gemini_5h?: AGYQuotaBucket;
+  claude_weekly?: AGYQuotaBucket;
+  claude_5h?: AGYQuotaBucket;
+  models?: Record<string, string[]>;
+  message?: string;
+  updated_at?: string;
+}
+
 export interface AGYSlotSummary {
   slot: number;
   home_dir?: string;
+  gemini_dir?: string;
+  rotation_group?: string;
   logged_in: boolean;
   account_hint?: string;
+  quota?: AGYSlotQuota;
   last_checked_at: string;
 }
 
@@ -108,6 +130,7 @@ export interface SessionSummary {
   native_id?: string;
   work_dir?: string;
   account_slot?: number;
+  rotation_group?: string;
   title: string;
   status: SessionStatus;
   capabilities: SessionCapabilities;

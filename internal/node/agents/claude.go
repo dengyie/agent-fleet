@@ -252,7 +252,9 @@ func (a *ClaudeAdapter) DiscoverSessions(ctx context.Context, projects []config.
 		if d.IsDir() || filepath.Ext(d.Name()) != ".jsonl" {
 			return nil
 		}
-		entry, ok := parseClaudeSessionFile(path, projects)
+		entry, ok := cachedSessionParse(path, 0, projects, func() (protocol.SessionSyncEntry, bool) {
+			return parseClaudeSessionFile(path, projects)
+		})
 		if !ok {
 			return nil
 		}

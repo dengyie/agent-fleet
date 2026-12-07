@@ -8,13 +8,17 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/dengyie/agent-fleet/internal/hub"
 	"github.com/dengyie/agent-fleet/internal/hub/api"
+	"github.com/dengyie/agent-fleet/internal/hub/assistant"
 	"github.com/dengyie/agent-fleet/internal/hub/auth"
 	"github.com/dengyie/agent-fleet/internal/hub/config"
+	hubcrypto "github.com/dengyie/agent-fleet/internal/hub/crypto"
 	"github.com/dengyie/agent-fleet/internal/hub/migrate"
 	"github.com/dengyie/agent-fleet/internal/hub/store"
 	"github.com/spf13/cobra"
@@ -47,6 +51,8 @@ func newRootCmd() *cobra.Command {
 	rootCmd.AddCommand(
 		newServeCmd(&configPath),
 		newInitAdminCmd(&configPath),
+		newEnrollTokenCmd(&configPath),
+		newSetModelKeysCmd(&configPath),
 		newSnapshotCmd(&configPath),
 		newMigrateV5Cmd(&configPath),
 		newVersionCmd(),
@@ -278,4 +284,169 @@ func newVersionCmd() *cobra.Command {
 			fmt.Fprintf(cmd.OutOrStdout(), "fleet-hub %s (commit %s, built %s)\n", Version, Commit, BuildDate)
 		},
 	}
+}
+
+func resolveHubConfig(cmd *cobra.Command, configPath, dataDir string) (*config.Config, error) {
+	cfg, err := loadHubConfig(cmd, configPath)
+	if err != nil {
+		return nil, err
+	}
+	if cmd.Flags().Changed("data-dir") {
+		cfg.DataDir = dataDir
+	}
+	cfg.ApplyDefaults()
+	return cfg, nil
+}
+
+func commandContext(cmd *cobra.Command) context.Context {
+	if ctx := cmd.Context(); ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
+func newEnrollTokenCmd(configPath *string) *cobra.Command {
+	var (
+		dataDir string
+		label   string
+		ttl     time.Duration
+		jsonOut bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "enroll-token",
+		Short: "Create a one-time node enrollment token in fleet.db",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if ttl <= 0 {
+				return errors.New("--ttl must be positive")
+			}
+			cfg, err := resolveHubConfig(cmd, *configPath, dataDir)
+			if err != nil {
+				return err
+			}
+
+			rawToken, err := auth.GenerateToken(32)
+			if err != nil {
+				return err
+			}
+
+			st, err := store.Open(cfg.DataDir)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+
+			expiresAt := time.Now().UTC().Add(ttl)
+			if _, err := st.CreateEnrollToken(
+				commandContext(cmd),
+				auth.HashToken(rawToken),
+				strings.TrimSpace(label),
+				"",
+				expiresAt,
+			); err != nil {
+				return err
+			}
+
+			if jsonOut {
+				enc := json.NewEncoder(cmd.OutOrStdout())
+				enc.SetIndent("", "  ")
+				return enc.Encode(map[string]any{
+					"token":      rawToken,
+					"expires_at": expiresAt,
+				})
+			}
+			fmt.Fprintln(cmd.OutOrStdout(), rawToken)
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&dataDir, "data-dir", "", "persistent data directory (overrides config)")
+	cmd.Flags().StringVar(&label, "label", "", "optional label for the enrollment token")
+	cmd.Flags().DurationVar(&ttl, "ttl", time.Hour, "time-to-live for the enrollment token")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "output token and expiration as JSON")
+	return cmd
+}
+
+func newSetModelKeysCmd(configPath *string) *cobra.Command {
+	var (
+		dataDir   string
+		apiKeyEnv string
+		provider  string
+		overwrite bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "set-model-keys",
+		Short: "Populate encrypted LLM model profile API keys from an environment variable",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			apiKeyEnv = strings.TrimSpace(apiKeyEnv)
+			if apiKeyEnv == "" {
+				return errors.New("--api-key-env is required")
+			}
+			targetProvider := strings.ToLower(strings.TrimSpace(provider))
+			if targetProvider == "" {
+				targetProvider = "all"
+			}
+			switch targetProvider {
+			case "all", assistant.ProviderOpenAI, assistant.ProviderAnthropic:
+			default:
+				return fmt.Errorf("unsupported --provider %q (must be all, openai, or anthropic)", provider)
+			}
+
+			apiKey := strings.TrimSpace(os.Getenv(apiKeyEnv))
+			if apiKey == "" {
+				return fmt.Errorf("environment variable %q is empty or unset", apiKeyEnv)
+			}
+
+			cfg, err := resolveHubConfig(cmd, *configPath, dataDir)
+			if err != nil {
+				return err
+			}
+
+			st, err := store.Open(cfg.DataDir)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+
+			kr, err := hubcrypto.LoadOrCreateKeyRing(filepath.Join(cfg.DataDir, "hub_aead.key"))
+			if err != nil {
+				return err
+			}
+
+			ctx := commandContext(cmd)
+			models, err := assistant.LoadModels(ctx, st, kr)
+			if err != nil {
+				return err
+			}
+
+			updated := 0
+			for i := range models {
+				mProvider := strings.ToLower(strings.TrimSpace(models[i].Provider))
+				if targetProvider != "all" && mProvider != targetProvider {
+					continue
+				}
+				if !overwrite && strings.TrimSpace(models[i].APIKey) != "" {
+					continue
+				}
+				models[i].APIKey = apiKey
+				updated++
+			}
+
+			if updated > 0 {
+				if err := assistant.SaveModels(ctx, st, kr, models); err != nil {
+					return err
+				}
+			}
+
+			fmt.Fprintf(cmd.OutOrStdout(), "Updated %d model(s)\n", updated)
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&dataDir, "data-dir", "", "persistent data directory (overrides config)")
+	cmd.Flags().StringVar(&apiKeyEnv, "api-key-env", "", "environment variable name containing the API key")
+	cmd.Flags().StringVar(&provider, "provider", "all", "target provider filter (all, openai, anthropic)")
+	cmd.Flags().BoolVar(&overwrite, "overwrite", false, "overwrite existing non-empty API keys")
+	return cmd
 }

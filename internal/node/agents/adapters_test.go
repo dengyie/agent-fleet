@@ -192,6 +192,8 @@ func runHelperProcess() {
 			"result":     "AGY done",
 			"usage":      map[string]any{"input_tokens": 90, "output_tokens": 40},
 		})
+	default:
+		runAGYControlHelper(mode, args)
 	}
 	os.Exit(0)
 }
