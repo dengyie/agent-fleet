@@ -2,6 +2,7 @@ package agents
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -77,23 +78,51 @@ func TestAGYSlotGeminiDirEnvMarkersAndOAuthTokenAuth(t *testing.T) {
 	if _, err := AGYSlotGeminiDir(0); err == nil {
 		t.Fatal("expected AGYSlotGeminiDir(0) to error")
 	}
+	if _, err := AGYSlotCLIDir(0); err == nil {
+		t.Fatal("expected AGYSlotCLIDir(0) to error")
+	}
 	geminiDir, err := AGYSlotGeminiDir(4)
 	if err != nil {
 		t.Fatalf("AGYSlotGeminiDir(4): %v", err)
 	}
-	wantSuffix := filepath.Join("slot-4", "native-home", ".gemini", "antigravity-cli")
-	if !strings.HasSuffix(geminiDir, wantSuffix) {
-		t.Fatalf("AGYSlotGeminiDir(4) = %q, want suffix %q", geminiDir, wantSuffix)
+	wantGeminiSuffix := filepath.Join("slot-4", "native-home", ".gemini")
+	if !strings.HasSuffix(geminiDir, wantGeminiSuffix) {
+		t.Fatalf("AGYSlotGeminiDir(4) = %q, want suffix %q", geminiDir, wantGeminiSuffix)
+	}
+
+	cliDir4, err := AGYSlotCLIDir(4)
+	if err != nil {
+		t.Fatalf("AGYSlotCLIDir(4): %v", err)
+	}
+	wantCLISuffix := filepath.Join("slot-4", "native-home", ".gemini", "antigravity-cli")
+	if !strings.HasSuffix(cliDir4, wantCLISuffix) {
+		t.Fatalf("AGYSlotCLIDir(4) = %q, want suffix %q", cliDir4, wantCLISuffix)
 	}
 
 	env, _, err := BuildAGYSlotEnv(4)
 	if err != nil {
 		t.Fatalf("BuildAGYSlotEnv(4): %v", err)
 	}
-	marker := filepath.Join(geminiDir, "cache", "antigravity-keyring-unavailable")
-	if _, err := os.Stat(marker); err != nil {
+	marker := filepath.Join(cliDir4, "cache", "antigravity-keyring-unavailable")
+	info, err := os.Stat(marker)
+	if err != nil {
 		t.Fatalf("expected keyring unavailable marker at %q: %v", marker, err)
 	}
+	if !info.ModTime().After(time.Now().Add(365 * 24 * time.Hour)) {
+		t.Fatalf("expected keyring marker mtime > 1y in future, got %v", info.ModTime())
+	}
+	// Stale/expired marker mtime should also be refreshed into the future by BuildAGYSlotEnv.
+	past := time.Now().Add(-24 * time.Hour)
+	if err := os.Chtimes(marker, past, past); err != nil {
+		t.Fatalf("Chtimes past: %v", err)
+	}
+	if _, _, err := BuildAGYSlotEnv(4); err != nil {
+		t.Fatalf("BuildAGYSlotEnv(4) refresh: %v", err)
+	}
+	if refreshed, err := os.Stat(marker); err != nil || !refreshed.ModTime().After(time.Now().Add(365*24*time.Hour)) {
+		t.Fatalf("expected BuildAGYSlotEnv to refresh stale marker mtime, got %v (err=%v)", refreshed, err)
+	}
+
 	envMap := make(map[string]string)
 	for _, kv := range env {
 		k, v, _ := strings.Cut(kv, "=")
@@ -106,15 +135,26 @@ func TestAGYSlotGeminiDirEnvMarkersAndOAuthTokenAuth(t *testing.T) {
 		t.Fatalf("AGY_CLI_DISABLE_AUTO_UPDATE = %q, want true", envMap["AGY_CLI_DISABLE_AUTO_UPDATE"])
 	}
 
-	// Verify antigravity-oauth-token detection (JSON with email & opaque token without email).
-	if err := os.WriteFile(filepath.Join(geminiDir, "antigravity-oauth-token"), []byte(`{"email":"slot4@example.com","token":"secret"}`), 0o600); err != nil {
+	// Verify antigravity-oauth-token detection:
+	// - raw JSON with id_token_email (slot 4)
+	// - opaque JSON without email (slot 5)
+	// - go-keyring-base64:... wrapped JSON with id_token_email (slot 6)
+	if err := os.WriteFile(filepath.Join(cliDir4, "antigravity-oauth-token"), []byte(`{"id_token_email":"u@example.com","token":"secret"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	gdir5, _ := AGYSlotGeminiDir(5)
-	if err := os.MkdirAll(gdir5, 0o700); err != nil {
+	cliDir5, _ := AGYSlotCLIDir(5)
+	if err := os.MkdirAll(cliDir5, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(gdir5, "antigravity-oauth-token"), []byte(`{"access_token":"opaque"}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(cliDir5, "antigravity-oauth-token"), []byte(`{"access_token":"opaque"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cliDir6, _ := AGYSlotCLIDir(6)
+	if err := os.MkdirAll(cliDir6, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	b64Payload := "go-keyring-base64:" + base64.StdEncoding.EncodeToString([]byte(`{"id_token_email":"slot6@example.com","refresh_token":"tok"}`))
+	if err := os.WriteFile(filepath.Join(cliDir6, "antigravity-oauth-token"), []byte(b64Payload), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -134,7 +174,7 @@ func TestAGYSlotGeminiDirEnvMarkersAndOAuthTokenAuth(t *testing.T) {
 		t.Fatalf("expected 10 slots, got %d", len(slots))
 	}
 	s4 := slots[3]
-	if !s4.LoggedIn || s4.AccountHint != "slot4@example.com" || s4.GeminiDir != geminiDir || s4.RotationGroup != "prod" {
+	if !s4.LoggedIn || s4.AccountHint != "u@example.com" || s4.GeminiDir != geminiDir || s4.RotationGroup != "prod" {
 		t.Fatalf("unexpected slot 4 summary: %+v", s4)
 	}
 	if s4.Quota == nil || s4.Quota.Gemini5h == nil || s4.Quota.Gemini5h.Pct != 88 {
@@ -143,6 +183,51 @@ func TestAGYSlotGeminiDirEnvMarkersAndOAuthTokenAuth(t *testing.T) {
 	s5 := slots[4]
 	if !s5.LoggedIn {
 		t.Fatalf("expected slot 5 logged in via opaque antigravity-oauth-token, got %+v", s5)
+	}
+	s6 := slots[5]
+	if !s6.LoggedIn || s6.AccountHint != "slot6@example.com" {
+		t.Fatalf("expected slot 6 logged in via go-keyring-base64 antigravity-oauth-token, got %+v", s6)
+	}
+}
+
+func TestResolveAGYBinary(t *testing.T) {
+	customBin := filepath.Join(t.TempDir(), "custom-agy")
+	t.Setenv("AGF_AGY_BIN", "  "+customBin+"  ")
+	if got := ResolveAGYBinary(); got != customBin {
+		t.Fatalf("ResolveAGYBinary() with AGF_AGY_BIN = %q, want %q", got, customBin)
+	}
+
+	// Verify restricted-PATH resolution falls back to well-known location or "agy".
+	t.Setenv("AGF_AGY_BIN", "")
+	t.Setenv("PATH", t.TempDir())
+	if runtime.GOOS == "windows" {
+		localApp := t.TempDir()
+		t.Setenv("LOCALAPPDATA", localApp)
+		wellKnown := filepath.Join(localApp, "agy", "bin", "agy.exe")
+		if err := os.MkdirAll(filepath.Dir(wellKnown), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(wellKnown, []byte("stub"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if got := ResolveAGYBinary(); got != wellKnown {
+			t.Fatalf("ResolveAGYBinary() well-known windows path = %q, want %q", got, wellKnown)
+		}
+	} else {
+		homeDir := t.TempDir()
+		t.Setenv("HOME", homeDir)
+		wellKnown := filepath.Join(homeDir, ".local", "bin", "agy")
+		if err := os.MkdirAll(filepath.Dir(wellKnown), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(wellKnown, []byte("#!/bin/sh\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		got := ResolveAGYBinary()
+		// Accept wellKnown or /opt/homebrew/bin/agy or /usr/local/bin/agy if installed on host.
+		if got != wellKnown && got != "/opt/homebrew/bin/agy" && got != "/usr/local/bin/agy" {
+			t.Fatalf("ResolveAGYBinary() with restricted PATH = %q, want %q or system well-known path", got, wellKnown)
+		}
 	}
 }
 
@@ -204,11 +289,11 @@ func TestProbeAGYSlotQuotaKillsHangingChildAndRefreshCache(t *testing.T) {
 
 	// Mark slot 1 and slot 3 logged in.
 	for _, slot := range []int{1, 3} {
-		gdir, _ := AGYSlotGeminiDir(slot)
-		if err := os.MkdirAll(gdir, 0o700); err != nil {
+		cdir, _ := AGYSlotCLIDir(slot)
+		if err := os.MkdirAll(cdir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(gdir, "antigravity-oauth-token"), []byte(`{"email":"u@example.com"}`), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(cdir, "antigravity-oauth-token"), []byte(`{"id_token_email":"u@example.com"}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -261,11 +346,11 @@ func TestAGYRotationGroupsAndSelectBestSlot(t *testing.T) {
 
 	// Setup slots 1..5 logged in, all in "pool-a" except slot 5 in "pool-b".
 	for _, slot := range []int{1, 2, 3, 4, 5} {
-		gdir, _ := AGYSlotGeminiDir(slot)
-		if err := os.MkdirAll(gdir, 0o700); err != nil {
+		cdir, _ := AGYSlotCLIDir(slot)
+		if err := os.MkdirAll(cdir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(gdir, "antigravity-oauth-token"), []byte(`{"email":"u@example.com"}`), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(cdir, "antigravity-oauth-token"), []byte(`{"id_token_email":"u@example.com"}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		grp := "pool-a"
@@ -331,11 +416,11 @@ func TestAGYAdapterFailoverAndPinnedNoRotate(t *testing.T) {
 	t.Setenv("AGF_TEST_MODE", "agy_rotate_failover")
 
 	for _, slot := range []int{1, 2, 3, 4} {
-		gdir, _ := AGYSlotGeminiDir(slot)
-		if err := os.MkdirAll(gdir, 0o700); err != nil {
+		cdir, _ := AGYSlotCLIDir(slot)
+		if err := os.MkdirAll(cdir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(gdir, "antigravity-oauth-token"), []byte(`{"email":"u@example.com"}`), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(cdir, "antigravity-oauth-token"), []byte(`{"id_token_email":"u@example.com"}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if err := SetSlotRotationGroup(slot, "rot-grp"); err != nil {

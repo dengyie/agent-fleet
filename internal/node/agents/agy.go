@@ -3,14 +3,17 @@ package agents
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -75,8 +78,17 @@ func agySlotHomeDir(slot int) (string, error) {
 	return filepath.Join(AGYSlotsRoot(), fmt.Sprintf("slot-%d", slot), "native-home"), nil
 }
 
-// AGYSlotGeminiDir returns the isolated .gemini/antigravity-cli directory for AGY slot 1..10.
+// AGYSlotGeminiDir returns the isolated .gemini directory passed to agy --gemini_dir for AGY slot 1..10.
 func AGYSlotGeminiDir(slot int) (string, error) {
+	homeDir, err := agySlotHomeDir(slot)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(homeDir, ".gemini"), nil
+}
+
+// AGYSlotCLIDir returns the isolated .gemini/antigravity-cli directory for AGY slot 1..10.
+func AGYSlotCLIDir(slot int) (string, error) {
 	homeDir, err := agySlotHomeDir(slot)
 	if err != nil {
 		return "", err
@@ -94,23 +106,32 @@ func BuildAGYSlotEnv(slot int) ([]string, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
+	cliDir, err := AGYSlotCLIDir(slot)
+	if err != nil {
+		return nil, "", err
+	}
 
 	xdgConfig := filepath.Join(homeDir, ".config")
 	xdgData := filepath.Join(homeDir, ".local", "share")
 	xdgCache := filepath.Join(homeDir, ".cache")
 	xdgState := filepath.Join(homeDir, ".local", "state")
-	geminiCache := filepath.Join(geminiDir, "cache")
+	cliCache := filepath.Join(cliDir, "cache")
 
-	for _, dir := range []string{homeDir, xdgConfig, xdgData, xdgCache, xdgState, geminiDir, geminiCache} {
+	for _, dir := range []string{homeDir, xdgConfig, xdgData, xdgCache, xdgState, geminiDir, cliDir, cliCache} {
 		if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
 			return nil, "", fmt.Errorf("create agy slot %d dir %q: %w", slot, dir, mkErr)
 		}
 	}
 
-	keyringMarker := filepath.Join(geminiCache, "antigravity-keyring-unavailable")
-	if _, statErr := os.Stat(keyringMarker); os.IsNotExist(statErr) {
+	keyringMarker := filepath.Join(cliCache, "antigravity-keyring-unavailable")
+	now := time.Now()
+	if info, statErr := os.Stat(keyringMarker); statErr != nil || info.ModTime().Before(now.Add(365*24*time.Hour)) {
 		if wErr := os.WriteFile(keyringMarker, []byte{}, 0o600); wErr != nil {
 			return nil, "", fmt.Errorf("create agy slot %d keyring marker %q: %w", slot, keyringMarker, wErr)
+		}
+		future := now.Add(10 * 365 * 24 * time.Hour)
+		if chErr := os.Chtimes(keyringMarker, future, future); chErr != nil {
+			return nil, "", fmt.Errorf("set agy slot %d keyring marker mtime %q: %w", slot, keyringMarker, chErr)
 		}
 	}
 
@@ -190,9 +211,8 @@ func inspectAGYSlotAuth(homeDir string) (bool, string) {
 		if err != nil {
 			continue
 		}
-		var obj map[string]any
-		if json.Unmarshal(data, &obj) == nil && obj != nil {
-			if hint := extractString(obj, "active", "email", "account", "user", "account_email"); hint != "" {
+		if obj := decodeAGYAuthPayload(data); obj != nil {
+			if hint := extractString(obj, "id_token_email", "active", "email", "account", "user", "account_email"); hint != "" {
 				return true, hint
 			}
 		}
@@ -214,6 +234,75 @@ func inspectAGYSlotAuth(homeDir string) (bool, string) {
 	return false, ""
 }
 
+func decodeAGYAuthPayload(data []byte) map[string]any {
+	raw := strings.TrimSpace(string(data))
+	if raw == "" {
+		return nil
+	}
+	const keyringPrefix = "go-keyring-base64:"
+	if strings.HasPrefix(raw, keyringPrefix) {
+		encoded := strings.TrimSpace(strings.TrimPrefix(raw, keyringPrefix))
+		decoded, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			decoded, err = base64.RawStdEncoding.DecodeString(encoded)
+		}
+		if err != nil {
+			decoded, err = base64.URLEncoding.DecodeString(encoded)
+		}
+		if err != nil {
+			decoded, err = base64.RawURLEncoding.DecodeString(encoded)
+		}
+		if err != nil {
+			return nil
+		}
+		raw = strings.TrimSpace(string(decoded))
+	}
+	var obj map[string]any
+	if json.Unmarshal([]byte(raw), &obj) != nil {
+		return nil
+	}
+	return obj
+}
+
+// ResolveAGYBinary resolves the agy CLI executable path, checking AGF_AGY_BIN, PATH,
+// and well-known installation locations for restricted-PATH daemon environments.
+func ResolveAGYBinary() string {
+	if v := strings.TrimSpace(os.Getenv("AGF_AGY_BIN")); v != "" {
+		return v
+	}
+	if p, err := exec.LookPath("agy"); err == nil && p != "" {
+		return p
+	}
+
+	home, homeErr := os.UserHomeDir()
+	if homeErr != nil {
+		home = ""
+	}
+	home = strings.TrimSpace(home)
+
+	var candidates []string
+	if runtime.GOOS == "windows" {
+		if localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localAppData != "" {
+			candidates = append(candidates, filepath.Join(localAppData, "agy", "bin", "agy.exe"))
+		}
+		if home != "" {
+			candidates = append(candidates, filepath.Join(home, "AppData", "Local", "agy", "bin", "agy.exe"))
+		}
+	} else {
+		candidates = append(candidates, "/opt/homebrew/bin/agy", "/usr/local/bin/agy")
+		if home != "" {
+			candidates = append(candidates, filepath.Join(home, ".local", "bin", "agy"))
+		}
+	}
+
+	for _, candidate := range candidates {
+		if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
+			return candidate
+		}
+	}
+	return "agy"
+}
+
 // AGYAdapter executes and inspects native-only Antigravity CLI sessions.
 type AGYAdapter struct{}
 
@@ -227,7 +316,7 @@ func (a *AGYAdapter) Engine() protocol.Engine {
 }
 
 func (a *AGYAdapter) Available() bool {
-	return commandAvailable(resolveBinary("AGF_AGY_BIN", "agy"))
+	return commandAvailable(ResolveAGYBinary())
 }
 
 func (a *AGYAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit EventEmitter) (RunResult, error) {
@@ -309,7 +398,7 @@ func (a *AGYAdapter) runSingleAGYAttempt(
 		return RunResult{}, "", err
 	}
 
-	bin := resolveBinary("AGF_AGY_BIN", "agy")
+	bin := ResolveAGYBinary()
 	args := []string{"-p", "--output-format", "stream-json"}
 	if strings.TrimSpace(opts.NativeID) != "" {
 		args = append(args, "--resume", opts.NativeID)

@@ -35,14 +35,14 @@ func TestDaemonAGYSetGroupRefreshQuotaAndRotationStart(t *testing.T) {
 	t.Setenv("AGF_ZCODE_HOME", filepath.Join(dir, "zcode-home"))
 
 	// Mark slot 3 logged in.
-	gdir3, err := agents.AGYSlotGeminiDir(3)
+	cdir3, err := agents.AGYSlotCLIDir(3)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(gdir3, 0o700); err != nil {
+	if err := os.MkdirAll(cdir3, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(gdir3, "antigravity-oauth-token"), []byte(`{"email":"slot3@example.com"}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(cdir3, "antigravity-oauth-token"), []byte(`{"id_token_email":"slot3@example.com"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 

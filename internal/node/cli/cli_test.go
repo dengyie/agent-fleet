@@ -120,8 +120,8 @@ func TestAgySlotShorthandAndLoginAndAccounts(t *testing.T) {
 		t.Fatalf("expected slot-10 home, got %q", got.Home)
 	}
 	wantGemini10, _ := agents.AGYSlotGeminiDir(10)
-	if len(got.Args) != 3 || got.Args[0] != "--gemini_dir" || got.Args[1] != wantGemini10 || got.Args[2] != "login" {
-		t.Fatalf("expected [--gemini_dir %q login] args, got %v", wantGemini10, got.Args)
+	if len(got.Args) != 2 || got.Args[0] != "--gemini_dir" || got.Args[1] != wantGemini10 {
+		t.Fatalf("expected [--gemini_dir %q] args, got %v", wantGemini10, got.Args)
 	}
 
 	// 2b. --gemini_dir already supplied is not duplicated
@@ -329,15 +329,15 @@ func TestAgyQuotaGroupsAndAutoCLI(t *testing.T) {
 
 	// Mark slots 2 and 5 logged in via antigravity-oauth-token.
 	for slot, email := range map[int]string{2: "two@example.com", 5: "five@example.com"} {
-		gdir, err := agents.AGYSlotGeminiDir(slot)
+		cdir, err := agents.AGYSlotCLIDir(slot)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.MkdirAll(gdir, 0o700); err != nil {
+		if err := os.MkdirAll(cdir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		tokBytes, _ := json.Marshal(map[string]string{"email": email, "access_token": "tok"})
-		if err := os.WriteFile(filepath.Join(gdir, "antigravity-oauth-token"), tokBytes, 0o600); err != nil {
+		tokBytes, _ := json.Marshal(map[string]string{"id_token_email": email, "access_token": "tok"})
+		if err := os.WriteFile(filepath.Join(cdir, "antigravity-oauth-token"), tokBytes, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}

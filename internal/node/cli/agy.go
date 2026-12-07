@@ -50,7 +50,7 @@ func newAgyCmd() *cobra.Command {
 func newAgyLoginCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:                "login [-1..-10] [args...]",
-		Short:              "Authenticate an isolated AGY account slot (1-10) via native agy login",
+		Short:              "Authenticate an isolated AGY account slot (1-10) via native agy interactive sign-in",
 		DisableFlagParsing: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			slot, passthrough, showHelp, err := parseAGYSlotArgs(args)
@@ -60,8 +60,7 @@ func newAgyLoginCmd() *cobra.Command {
 			if showHelp {
 				return cmd.Help()
 			}
-			fullArgs := append([]string{"login"}, passthrough...)
-			return launchNativeAGY(cmd.Context(), slot, fullArgs, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr())
+			return launchNativeAGY(cmd.Context(), slot, passthrough, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr())
 		},
 	}
 }
@@ -348,7 +347,7 @@ func launchNativeAGY(
 		launchArgs = append(launchArgs, args...)
 	}
 
-	bin := resolveEnvBinary("AGF_AGY_BIN", "agy")
+	bin := agents.ResolveAGYBinary()
 	return runInteractiveCommand(parentCtx, bin, launchArgs, env, stdin, stdout, stderr)
 }
 

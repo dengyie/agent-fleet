@@ -332,7 +332,7 @@ func ProbeAGYSlotQuota(ctx context.Context, slot int) *protocol.AGYSlotQuota {
 	probeCtx, cancel := context.WithTimeout(ctx, agyQuotaProbeTimeout)
 	defer cancel()
 
-	bin := resolveBinary("AGF_AGY_BIN", "agy")
+	bin := ResolveAGYBinary()
 	cmd := exec.CommandContext(probeCtx, bin, "--gemini_dir", geminiDir, "usage", "--json")
 	cmd.Env = probeEnv
 
