@@ -132,9 +132,9 @@ func TestBuildInstallAndUninstallSpecsAllOS(t *testing.T) {
 			t.Fatalf("expected 1 windows install command, got %d", len(spec.Commands))
 		}
 		gotCmd := spec.Commands[0].String()
-		wantCmd := `schtasks /Create /TN AgentFleetDaemon /TR "\"C:\Program Files\AgentFleet\agf.exe\" daemon --config \"C:\Users\alice\.config\agent-fleet\node.yaml\"" /SC ONLOGON /RL LIMITED /F`
+		wantCmd := `powershell -NoProfile -NonInteractive -Command "$action = New-ScheduledTaskAction -Execute 'C:\Program Files\AgentFleet\agf.exe' -Argument 'daemon --config \"C:\Users\alice\.config\agent-fleet\node.yaml\"'; $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited; Register-ScheduledTask -TaskName 'AgentFleetDaemon' -Action $action -Trigger $trigger -Principal $principal -Force | Out-Null"`
 		if gotCmd != wantCmd {
-			t.Fatalf("windows schtasks command =\n  %s\nwant:\n  %s", gotCmd, wantCmd)
+			t.Fatalf("windows scheduled task command =\n  %s\nwant:\n  %s", gotCmd, wantCmd)
 		}
 
 		unSpec, err := BuildUninstallSpec(InstallOptions{
@@ -144,7 +144,8 @@ func TestBuildInstallAndUninstallSpecsAllOS(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BuildUninstallSpec(windows): %v", err)
 		}
-		if len(unSpec.Commands) != 1 || unSpec.Commands[0].String() != "schtasks /Delete /TN AgentFleetDaemon /F" {
+		wantUnCmd := `powershell -NoProfile -NonInteractive -Command "Unregister-ScheduledTask -TaskName 'AgentFleetDaemon' -Confirm:$false"`
+		if len(unSpec.Commands) != 1 || unSpec.Commands[0].String() != wantUnCmd {
 			t.Fatalf("unexpected windows uninstall commands: %+v", unSpec.Commands)
 		}
 	})
@@ -185,7 +186,19 @@ func TestInstallEscapingAndValidation(t *testing.T) {
 		t.Fatalf("systemd ExecStart escaping mismatch:\ngot:\n%s\nwant line: %s", linuxSpec.FileContent, wantExecStart)
 	}
 
-	// Windows schtasks rejects embedded double quotes or control characters.
+	// Windows PowerShell single-quote escaping and rejection of embedded double quotes / control chars.
+	winSpec, err := BuildInstallSpec(InstallOptions{
+		TargetOS:   "windows",
+		HomeDir:    `C:\Users\O'Brien`,
+		ExePath:    `C:\Apps\O'Brien\agf.exe`,
+		ConfigPath: `C:\Users\O'Brien\.config\node.yaml`,
+	})
+	if err != nil {
+		t.Fatalf("windows single-quote escaping spec: %v", err)
+	}
+	if len(winSpec.Commands) != 1 || !strings.Contains(winSpec.Commands[0].Args[3], `'C:\Apps\O''Brien\agf.exe'`) || !strings.Contains(winSpec.Commands[0].Args[3], `"C:\Users\O''Brien\.config\node.yaml"`) {
+		t.Fatalf("expected PowerShell single-quote doubling in Windows command: %+v", winSpec.Commands)
+	}
 	if _, err := BuildInstallSpec(InstallOptions{
 		TargetOS:   "windows",
 		HomeDir:    `C:\Users\alice`,
@@ -286,8 +299,9 @@ func TestNodeInstallAndUninstallDryRunCLI(t *testing.T) {
 			osName: "windows",
 			wants: []string{
 				"Dry-run (install, os=windows, service=AgentFleetDaemon):",
-				"schtasks /Create /TN AgentFleetDaemon /TR",
-				"/SC ONLOGON /RL LIMITED /F",
+				"powershell -NoProfile -NonInteractive -Command",
+				"Register-ScheduledTask -TaskName 'AgentFleetDaemon'",
+				"-LogonType Interactive -RunLevel Limited",
 				cfgPath,
 			},
 		},

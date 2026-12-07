@@ -236,35 +236,36 @@ func (a *ClaudeAdapter) handleUserMessage(sessionID string, obj map[string]any, 
 	}
 }
 
+var claudeSkipDirs = map[string]bool{
+	"subagents": true,
+}
+
 func (a *ClaudeAdapter) DiscoverSessions(ctx context.Context, projects []config.ProjectConfig) ([]protocol.SessionSyncEntry, error) {
 	projectsRoot := filepath.Join(resolveHomeDir("AGF_CLAUDE_HOME", ".claude"), "projects")
 	if _, err := os.Stat(projectsRoot); err != nil {
 		return nil, nil
 	}
 
+	files := collectRecentFiles(ctx, projectsRoot, []string{".jsonl"}, claudeSkipDirs, discoveryMaxFiles, discoveryMaxAge())
 	var entries []protocol.SessionSyncEntry
-	seen := make(map[string]struct{})
+	seen := make(map[string]struct{}, len(files))
 
-	_ = filepath.WalkDir(projectsRoot, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || ctx.Err() != nil {
-			return nil
-		}
-		if d.IsDir() || filepath.Ext(d.Name()) != ".jsonl" {
-			return nil
+	for _, path := range files {
+		if ctx.Err() != nil {
+			break
 		}
 		entry, ok := cachedSessionParse(path, 0, projects, func() (protocol.SessionSyncEntry, bool) {
 			return parseClaudeSessionFile(path, projects)
 		})
 		if !ok {
-			return nil
+			continue
 		}
 		if _, dup := seen[entry.NativeID]; dup {
-			return nil
+			continue
 		}
 		seen[entry.NativeID] = struct{}{}
 		entries = append(entries, entry)
-		return nil
-	})
+	}
 
 	return entries, nil
 }
@@ -289,7 +290,7 @@ func (a *ClaudeAdapter) ReadHistory(ctx context.Context, req protocol.ReadHistor
 
 func parseClaudeSessionFile(path string, projects []config.ProjectConfig) (protocol.SessionSyncEntry, bool) {
 	stem := strings.TrimSuffix(filepath.Base(path), ".jsonl")
-	nativeID, workDir, title, events := parseClaudeEvents(path, stem)
+	nativeID, workDir, title, events := parseClaudeEventsBounded(path, stem)
 	if nativeID == "" {
 		nativeID = stem
 	}
@@ -328,8 +329,21 @@ func parseClaudeSessionFile(path string, projects []config.ProjectConfig) (proto
 }
 
 func parseClaudeEvents(path, sessionID string) (nativeID, workDir, title string, events []protocol.TranscriptEvent) {
+	return parseClaudeEventsWithReader(path, sessionID, readJSONLLines)
+}
+
+func parseClaudeEventsBounded(path, sessionID string) (nativeID, workDir, title string, events []protocol.TranscriptEvent) {
+	return parseClaudeEventsWithReader(path, sessionID, func(p string, fn func(int, map[string]any)) error {
+		return readJSONLHeadTail(p, discoveryHeadBytes, discoveryTailBytes, fn)
+	})
+}
+
+func parseClaudeEventsWithReader(
+	path, sessionID string,
+	readFn func(string, func(int, map[string]any)) error,
+) (nativeID, workDir, title string, events []protocol.TranscriptEvent) {
 	var seq int64
-	_ = readJSONLLines(path, func(_ int, obj map[string]any) {
+	_ = readFn(path, func(_ int, obj map[string]any) {
 		if nativeID == "" {
 			nativeID = extractString(obj, "sessionId", "session_id")
 		}

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,9 +27,13 @@ import (
 )
 
 const (
-	defaultHistoryLimit = 50
-	maxHistoryLimit     = 200
-	maxStderrBytes      = 64 * 1024
+	defaultHistoryLimit    = 50
+	maxHistoryLimit        = 200
+	maxStderrBytes         = 64 * 1024
+	discoveryMaxFiles      = 60
+	defaultDiscoveryMaxAge = 14 * 24 * time.Hour
+	discoveryHeadBytes     = 64 * 1024
+	discoveryTailBytes     = 128 * 1024
 )
 
 // EventEmitter receives redacted transcript events produced during a turn.
@@ -698,23 +703,102 @@ func matchProjectForWorkDir(workDir string, projects []config.ProjectConfig) str
 	return ""
 }
 
-func readJSONLLines(path string, fn func(lineNum int, obj map[string]any)) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
+func discoveryMaxAge() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("AGF_DISCOVERY_MAX_AGE_DAYS")); raw != "" {
+		if days, err := strconv.Atoi(raw); err == nil && days > 0 {
+			return time.Duration(days) * 24 * time.Hour
+		}
 	}
-	defer f.Close()
+	return defaultDiscoveryMaxAge
+}
 
-	reader := bufio.NewReaderSize(f, 64*1024)
-	lineNum := 0
+func collectRecentFiles(
+	ctx context.Context,
+	root string,
+	exts []string,
+	skipDirs map[string]bool,
+	maxFiles int,
+	maxAge time.Duration,
+) []string {
+	if strings.TrimSpace(root) == "" {
+		return nil
+	}
+	if _, err := os.Stat(root); err != nil {
+		return nil
+	}
+
+	extSet := make(map[string]bool, len(exts))
+	for _, ext := range exts {
+		extSet[strings.ToLower(ext)] = true
+	}
+
+	type candidate struct {
+		path    string
+		modTime time.Time
+	}
+
+	now := time.Now()
+	cleanRoot := filepath.Clean(root)
+	var candidates []candidate
+
+	_ = filepath.WalkDir(cleanRoot, func(path string, d fs.DirEntry, err error) error {
+		if ctx != nil && ctx.Err() != nil {
+			return fs.SkipAll
+		}
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if path != cleanRoot {
+				base := strings.ToLower(d.Name())
+				if base == ".git" || base == "node_modules" || skipDirs[base] {
+					return filepath.SkipDir
+				}
+			}
+			return nil
+		}
+		if len(extSet) > 0 && !extSet[strings.ToLower(filepath.Ext(d.Name()))] {
+			return nil
+		}
+		info, ierr := d.Info()
+		if ierr != nil || info.IsDir() {
+			return nil
+		}
+		modTime := info.ModTime()
+		if maxAge > 0 && now.Sub(modTime) > maxAge {
+			return nil
+		}
+		candidates = append(candidates, candidate{path: path, modTime: modTime})
+		return nil
+	})
+
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].modTime.Equal(candidates[j].modTime) {
+			return candidates[i].path < candidates[j].path
+		}
+		return candidates[i].modTime.After(candidates[j].modTime)
+	})
+
+	if maxFiles > 0 && len(candidates) > maxFiles {
+		candidates = candidates[:maxFiles]
+	}
+
+	out := make([]string, len(candidates))
+	for i, c := range candidates {
+		out[i] = c.path
+	}
+	return out
+}
+
+func decodeJSONLFromReader(reader *bufio.Reader, lineNum *int, fn func(lineNum int, obj map[string]any)) error {
 	for {
 		line, readErr := reader.ReadBytes('\n')
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) > 0 {
-			lineNum++
+			*lineNum++
 			var obj map[string]any
 			if err := json.Unmarshal(trimmed, &obj); err == nil && obj != nil {
-				fn(lineNum, obj)
+				fn(*lineNum, obj)
 			}
 		}
 		if readErr != nil {
@@ -724,6 +808,81 @@ func readJSONLLines(path string, fn func(lineNum int, obj map[string]any)) error
 			return readErr
 		}
 	}
+}
+
+func readJSONLLines(path string, fn func(lineNum int, obj map[string]any)) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	reader := bufio.NewReaderSize(f, 64*1024)
+	lineNum := 0
+	return decodeJSONLFromReader(reader, &lineNum, fn)
+}
+
+func readJSONLHeadTail(path string, headBytes, tailBytes int64, onLine func(idx int, obj map[string]any)) error {
+	if onLine == nil {
+		return nil
+	}
+	if headBytes < 0 {
+		headBytes = 0
+	}
+	if tailBytes < 0 {
+		tailBytes = 0
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	info, statErr := f.Stat()
+	if statErr != nil {
+		_ = f.Close()
+		return statErr
+	}
+	size := info.Size()
+	if size <= headBytes+tailBytes {
+		_ = f.Close()
+		return readJSONLLines(path, onLine)
+	}
+	defer f.Close()
+
+	lineNum := 0
+	if headBytes > 0 {
+		headBuf := make([]byte, headBytes)
+		n, readErr := io.ReadFull(f, headBuf)
+		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			return readErr
+		}
+		headBuf = headBuf[:n]
+		if lastNL := bytes.LastIndexByte(headBuf, '\n'); lastNL >= 0 {
+			headSlice := headBuf[:lastNL+1]
+			if err := decodeJSONLFromReader(bufio.NewReaderSize(bytes.NewReader(headSlice), 64*1024), &lineNum, onLine); err != nil {
+				return err
+			}
+		}
+	}
+
+	if tailBytes > 0 {
+		if _, err := f.Seek(size-tailBytes, io.SeekStart); err != nil {
+			return err
+		}
+		tailReader := bufio.NewReaderSize(f, 64*1024)
+		// Skip through the first newline so a partial leading line is not decoded.
+		if _, err := tailReader.ReadBytes('\n'); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+		if err := decodeJSONLFromReader(tailReader, &lineNum, onLine); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 func extractString(m map[string]any, keys ...string) string {

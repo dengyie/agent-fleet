@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -215,29 +214,26 @@ func (a *CodexAdapter) DiscoverSessions(ctx context.Context, projects []config.P
 		return nil, nil
 	}
 
+	files := collectRecentFiles(ctx, sessionsRoot, []string{".jsonl"}, nil, discoveryMaxFiles, discoveryMaxAge())
 	var entries []protocol.SessionSyncEntry
-	seen := make(map[string]struct{})
+	seen := make(map[string]struct{}, len(files))
 
-	_ = filepath.WalkDir(sessionsRoot, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || ctx.Err() != nil {
-			return nil
-		}
-		if d.IsDir() || filepath.Ext(d.Name()) != ".jsonl" {
-			return nil
+	for _, path := range files {
+		if ctx.Err() != nil {
+			break
 		}
 		entry, ok := cachedSessionParse(path, 0, projects, func() (protocol.SessionSyncEntry, bool) {
 			return parseCodexSessionFile(path, projects)
 		})
 		if !ok {
-			return nil
+			continue
 		}
 		if _, dup := seen[entry.NativeID]; dup {
-			return nil
+			continue
 		}
 		seen[entry.NativeID] = struct{}{}
 		entries = append(entries, entry)
-		return nil
-	})
+	}
 
 	return entries, nil
 }
@@ -262,7 +258,7 @@ func (a *CodexAdapter) ReadHistory(ctx context.Context, req protocol.ReadHistory
 
 func parseCodexSessionFile(path string, projects []config.ProjectConfig) (protocol.SessionSyncEntry, bool) {
 	stem := strings.TrimSuffix(filepath.Base(path), ".jsonl")
-	nativeID, workDir, title, events := parseCodexEvents(path, stem)
+	nativeID, workDir, title, events := parseCodexEventsBounded(path, stem)
 	if nativeID == "" {
 		nativeID = stem
 	}
@@ -301,8 +297,21 @@ func parseCodexSessionFile(path string, projects []config.ProjectConfig) (protoc
 }
 
 func parseCodexEvents(path, sessionID string) (nativeID, workDir, title string, events []protocol.TranscriptEvent) {
+	return parseCodexEventsWithReader(path, sessionID, readJSONLLines)
+}
+
+func parseCodexEventsBounded(path, sessionID string) (nativeID, workDir, title string, events []protocol.TranscriptEvent) {
+	return parseCodexEventsWithReader(path, sessionID, func(p string, fn func(int, map[string]any)) error {
+		return readJSONLHeadTail(p, discoveryHeadBytes, discoveryTailBytes, fn)
+	})
+}
+
+func parseCodexEventsWithReader(
+	path, sessionID string,
+	readFn func(string, func(int, map[string]any)) error,
+) (nativeID, workDir, title string, events []protocol.TranscriptEvent) {
 	var seq int64
-	_ = readJSONLLines(path, func(_ int, obj map[string]any) {
+	_ = readFn(path, func(_ int, obj map[string]any) {
 		ts := parseTimestampAny(obj["timestamp"])
 		typ := extractString(obj, "type")
 		payload, _ := obj["payload"].(map[string]any)

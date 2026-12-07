@@ -284,7 +284,7 @@ func BuildInstallSpec(opts InstallOptions) (ServiceSpec, error) {
 		}, nil
 
 	case "windows":
-		taskRun, err := buildWindowsTaskRunCommand(exePath, cfgPath)
+		psScript, err := buildWindowsInstallTaskScript(exePath, cfgPath)
 		if err != nil {
 			return ServiceSpec{}, err
 		}
@@ -293,14 +293,12 @@ func BuildInstallSpec(opts InstallOptions) (ServiceSpec, error) {
 			ServiceName: windowsTaskName,
 			Commands: []ServiceCommandSpec{
 				{
-					Binary: "schtasks",
+					Binary: "powershell",
 					Args: []string{
-						"/Create",
-						"/TN", windowsTaskName,
-						"/TR", taskRun,
-						"/SC", "ONLOGON",
-						"/RL", "LIMITED",
-						"/F",
+						"-NoProfile",
+						"-NonInteractive",
+						"-Command",
+						psScript,
 					},
 				},
 			},
@@ -353,7 +351,15 @@ func BuildUninstallSpec(opts InstallOptions) (ServiceSpec, error) {
 			TargetOS:    targetOS,
 			ServiceName: windowsTaskName,
 			Commands: []ServiceCommandSpec{
-				{Binary: "schtasks", Args: []string{"/Delete", "/TN", windowsTaskName, "/F"}},
+				{
+					Binary: "powershell",
+					Args: []string{
+						"-NoProfile",
+						"-NonInteractive",
+						"-Command",
+						buildWindowsUninstallTaskScript(),
+					},
+				},
 			},
 		}, nil
 
@@ -521,11 +527,27 @@ func renderLinuxSystemdUnit(exePath, cfgPath string) (string, error) {
 	return b.String(), nil
 }
 
-func buildWindowsTaskRunCommand(exePath, cfgPath string) (string, error) {
+func escapePowerShellSingleQuoted(s string) string {
+	return strings.ReplaceAll(s, "'", "''")
+}
+
+func buildWindowsInstallTaskScript(exePath, cfgPath string) (string, error) {
 	if strings.ContainsAny(exePath, "\r\n\x00\"") || strings.ContainsAny(cfgPath, "\r\n\x00\"") {
 		return "", fmt.Errorf("executable and config paths must not contain quotes or control characters")
 	}
-	return fmt.Sprintf(`"%s" daemon --config "%s"`, exePath, cfgPath), nil
+	return fmt.Sprintf(
+		`$action = New-ScheduledTaskAction -Execute '%s' -Argument 'daemon --config "%s"'; $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited; Register-ScheduledTask -TaskName '%s' -Action $action -Trigger $trigger -Principal $principal -Force | Out-Null`,
+		escapePowerShellSingleQuoted(exePath),
+		escapePowerShellSingleQuoted(cfgPath),
+		escapePowerShellSingleQuoted(windowsTaskName),
+	), nil
+}
+
+func buildWindowsUninstallTaskScript() string {
+	return fmt.Sprintf(
+		`Unregister-ScheduledTask -TaskName '%s' -Confirm:$false`,
+		escapePowerShellSingleQuoted(windowsTaskName),
+	)
 }
 
 func xmlEscape(s string) string {

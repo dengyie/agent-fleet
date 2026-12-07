@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
@@ -307,25 +306,20 @@ func (a *ZCodeAdapter) DiscoverSessions(ctx context.Context, projects []config.P
 	}
 
 	rolloutRoot := filepath.Join(resolveHomeDir("AGF_ZCODE_HOME", ".zcode"), "cli", "rollout")
-	if _, err := os.Stat(rolloutRoot); err == nil {
-		_ = filepath.WalkDir(rolloutRoot, func(path string, d fs.DirEntry, err error) error {
-			if err != nil || ctx.Err() != nil {
-				return nil
-			}
-			if d.IsDir() || filepath.Ext(d.Name()) != ".jsonl" {
-				return nil
-			}
-			entry, ok := cachedSessionParse(path, 0, projects, func() (protocol.SessionSyncEntry, bool) {
-				return parseZCodeRolloutFile(path, projects)
-			})
-			if !ok {
-				return nil
-			}
-			if _, exists := byID[entry.NativeID]; !exists {
-				byID[entry.NativeID] = entry
-			}
-			return nil
+	files := collectRecentFiles(ctx, rolloutRoot, []string{".jsonl"}, nil, discoveryMaxFiles, discoveryMaxAge())
+	for _, path := range files {
+		if ctx.Err() != nil {
+			break
+		}
+		entry, ok := cachedSessionParse(path, 0, projects, func() (protocol.SessionSyncEntry, bool) {
+			return parseZCodeRolloutFile(path, projects)
 		})
+		if !ok {
+			continue
+		}
+		if _, exists := byID[entry.NativeID]; !exists {
+			byID[entry.NativeID] = entry
+		}
 	}
 
 	out := make([]protocol.SessionSyncEntry, 0, len(byID))
@@ -595,7 +589,7 @@ func parseBridgeSessions(resp map[string]any, projects []config.ProjectConfig) [
 
 func parseZCodeRolloutFile(path string, projects []config.ProjectConfig) (protocol.SessionSyncEntry, bool) {
 	stem := strings.TrimSuffix(filepath.Base(path), ".jsonl")
-	nativeID, workDir, title, events := parseGenericJSONLEvents(path, stem)
+	nativeID, workDir, title, events := parseGenericJSONLEventsBounded(path, stem)
 	if nativeID == "" {
 		nativeID = stem
 	}

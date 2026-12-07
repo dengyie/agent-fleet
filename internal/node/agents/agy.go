@@ -37,6 +37,21 @@ var agyValidStatuses = map[uint64]bool{
 	7: true, 8: true, 9: true, 11: true, 12: true,
 }
 
+var agySkipDirs = map[string]bool{
+	"brain":        true,
+	"builtin":      true,
+	"implicit":     true,
+	"code_tracker": true,
+	"cache":        true,
+	"mcp":          true,
+	"log":          true,
+	"logs":         true,
+	"annotations":  true,
+	"presence":     true,
+	"updater":      true,
+	"bin":          true,
+}
+
 // AGYSlotsRoot returns the base directory holding isolated AGY account slot homes.
 func AGYSlotsRoot() string {
 	if v := strings.TrimSpace(os.Getenv("AGF_AGY_SLOTS_DIR")); v != "" {
@@ -460,28 +475,31 @@ func agyStorageRoots(preferredSlot int) []agySearchRoot {
 
 func (a *AGYAdapter) DiscoverSessions(ctx context.Context, projects []config.ProjectConfig) ([]protocol.SessionSyncEntry, error) {
 	byID := make(map[string]protocol.SessionSyncEntry)
+	maxAge := discoveryMaxAge()
 
 	for _, root := range agyStorageRoots(0) {
 		if ctx.Err() != nil {
 			break
 		}
-		_ = filepath.WalkDir(root.dir, func(path string, d fs.DirEntry, err error) error {
-			if err != nil || ctx.Err() != nil || d.IsDir() {
-				return nil
+		files := collectRecentFiles(ctx, root.dir, []string{".db", ".jsonl"}, agySkipDirs, discoveryMaxFiles, maxAge)
+		for _, path := range files {
+			if ctx.Err() != nil {
+				break
 			}
-			ext := filepath.Ext(d.Name())
-			stem := strings.TrimSuffix(d.Name(), ext)
+			base := filepath.Base(path)
+			ext := strings.ToLower(filepath.Ext(base))
+			stem := strings.TrimSuffix(base, filepath.Ext(base))
 
 			switch ext {
 			case ".db":
 				if !agyUUIDPattern.MatchString(stem) {
-					return nil
+					continue
 				}
 				entry, ok := cachedSessionParse(path, root.slot, projects, func() (protocol.SessionSyncEntry, bool) {
 					return projectAGYSQLiteSummary(path, root.slot, projects)
 				})
 				if !ok {
-					return nil
+					continue
 				}
 				if _, exists := byID[entry.NativeID]; !exists {
 					byID[entry.NativeID] = entry
@@ -491,14 +509,13 @@ func (a *AGYAdapter) DiscoverSessions(ctx context.Context, projects []config.Pro
 					return parseAGYJSONLSummary(path, root.slot, projects)
 				})
 				if !ok {
-					return nil
+					continue
 				}
 				if _, exists := byID[entry.NativeID]; !exists {
 					byID[entry.NativeID] = entry
 				}
 			}
-			return nil
-		})
+		}
 	}
 
 	out := make([]protocol.SessionSyncEntry, 0, len(byID))
@@ -522,8 +539,21 @@ func (a *AGYAdapter) ReadHistory(ctx context.Context, req protocol.ReadHistoryRe
 			return protocol.ReadHistoryResponse{}, ctx.Err()
 		}
 		var dbMatch, jsonlMatch string
-		_ = filepath.WalkDir(root.dir, func(path string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
+		cleanRoot := filepath.Clean(root.dir)
+		_ = filepath.WalkDir(cleanRoot, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if ctx.Err() != nil {
+				return fs.SkipAll
+			}
+			if d.IsDir() {
+				if path != cleanRoot {
+					base := strings.ToLower(d.Name())
+					if base == ".git" || base == "node_modules" || agySkipDirs[base] {
+						return filepath.SkipDir
+					}
+				}
 				return nil
 			}
 			ext := filepath.Ext(d.Name())
@@ -556,7 +586,7 @@ func (a *AGYAdapter) ReadHistory(ctx context.Context, req protocol.ReadHistoryRe
 
 func parseAGYJSONLSummary(path string, slot int, projects []config.ProjectConfig) (protocol.SessionSyncEntry, bool) {
 	stem := strings.TrimSuffix(filepath.Base(path), ".jsonl")
-	nativeID, workDir, title, events := parseGenericJSONLEvents(path, stem)
+	nativeID, workDir, title, events := parseGenericJSONLEventsBounded(path, stem)
 	if nativeID == "" {
 		nativeID = stem
 	}
