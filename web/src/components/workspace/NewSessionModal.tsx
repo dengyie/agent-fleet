@@ -548,7 +548,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                 <div className="space-y-2">
                   {availableRotationGroups.length === 0 ? (
                     <div className="rounded-lg border border-dashed border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-3 text-[11px] text-zinc-500 dark:text-zinc-400">
-                      该节点暂未配置轮换分组。请先在「控制平面设置 → AGY 1–10 账号位」为槽位分配分组（如 Pro / Free / 默认），或切换回「指定账号位」。
+                      该节点暂未配置轮换分组。请先在「控制平面设置 → AGY 1–10 账号位」为槽位分配分组（默认均为 default，也可自定义如 Pro / Free），或切换回「指定账号位」。
                     </div>
                   ) : (
                     <>

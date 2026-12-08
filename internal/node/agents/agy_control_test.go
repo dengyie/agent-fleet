@@ -253,6 +253,9 @@ func TestAGYSlotGeminiDirEnvMarkersAndOAuthTokenAuth(t *testing.T) {
 	if len(slots) != 11 {
 		t.Fatalf("expected 11 slots (0..10), got %d", len(slots))
 	}
+	if slots[0].RotationGroup != "" {
+		t.Fatalf("expected slot 0 RotationGroup empty, got %q", slots[0].RotationGroup)
+	}
 	s4 := slots[4]
 	if s4.Slot != 4 || !s4.LoggedIn || s4.AccountHint != "u@example.com" || s4.GeminiDir != geminiDir || s4.RotationGroup != "prod" {
 		t.Fatalf("unexpected slot 4 summary: %+v", s4)
@@ -261,8 +264,8 @@ func TestAGYSlotGeminiDirEnvMarkersAndOAuthTokenAuth(t *testing.T) {
 		t.Fatalf("expected cached quota on slot 4, got %+v", s4.Quota)
 	}
 	s5 := slots[5]
-	if s5.Slot != 5 || !s5.LoggedIn {
-		t.Fatalf("expected slot 5 logged in via opaque antigravity-oauth-token, got %+v", s5)
+	if s5.Slot != 5 || !s5.LoggedIn || s5.RotationGroup != DefaultAGYRotationGroup {
+		t.Fatalf("expected slot 5 logged in with default rotation group via opaque antigravity-oauth-token, got %+v", s5)
 	}
 	s6 := slots[6]
 	if s6.Slot != 6 || !s6.LoggedIn || s6.AccountHint != "slot6@example.com" {
@@ -490,6 +493,139 @@ func TestAGYRotationGroupsAndSelectBestSlot(t *testing.T) {
 	}
 	if _, err := SelectBestAGYSlot("pool-a", "gemini-2.5-pro", 4); err == nil {
 		t.Fatal("expected error when no healthy slots remain in pool-a")
+	}
+}
+
+func TestAGYDefaultRotationGroupAndPersistentOptOut(t *testing.T) {
+	slotsRoot := filepath.Join(t.TempDir(), "agy-slots")
+	defaultHome := t.TempDir()
+	t.Setenv("AGF_AGY_SLOTS_DIR", slotsRoot)
+	t.Setenv("AGF_AGY_DEFAULT_HOME", defaultHome)
+
+	// Mark slot 0 logged in as well to prove it still stays ungrouped and never participates in rotation.
+	slot0CLIDir := filepath.Join(defaultHome, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(slot0CLIDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(slot0CLIDir, "antigravity-oauth-token"), []byte(`{"id_token_email":"slot0@example.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Fresh AGF_AGY_SLOTS_DIR (no rotation-groups.json): LoadRotationGroups returns "default" for 1..10;
+	// ListAGYSlots returns "" for slot 0 and "default" for slots 1..10.
+	groups := LoadRotationGroups()
+	for slot := 1; slot <= 10; slot++ {
+		if groups[slot] != DefaultAGYRotationGroup {
+			t.Fatalf("LoadRotationGroups()[%d] = %q, want %q", slot, groups[slot], DefaultAGYRotationGroup)
+		}
+	}
+	slots := ListAGYSlots()
+	if len(slots) != 11 {
+		t.Fatalf("expected 11 slots, got %d", len(slots))
+	}
+	if slots[0].RotationGroup != "" {
+		t.Fatalf("slot 0 RotationGroup = %q, want empty", slots[0].RotationGroup)
+	}
+	for slot := 1; slot <= 10; slot++ {
+		if slots[slot].RotationGroup != DefaultAGYRotationGroup {
+			t.Fatalf("slots[%d].RotationGroup = %q, want %q", slot, slots[slot].RotationGroup, DefaultAGYRotationGroup)
+		}
+	}
+
+	// 2. Logged-in slots 2 and 4 (without SetSlotRotationGroup) are immediately selectable under "default".
+	for _, slot := range []int{2, 4} {
+		cdir, err := AGYSlotCLIDir(slot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(cdir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cdir, "antigravity-oauth-token"), []byte(`{"id_token_email":"u@example.com"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := SaveQuotaCache(map[int]*protocol.AGYSlotQuota{
+		0: {Status: "ok", Gemini5h: &protocol.AGYQuotaBucket{Pct: 100}, GeminiWeekly: &protocol.AGYQuotaBucket{Pct: 100}},
+		2: {Status: "ok", Gemini5h: &protocol.AGYQuotaBucket{Pct: 45}, GeminiWeekly: &protocol.AGYQuotaBucket{Pct: 60}},
+		4: {Status: "ok", Gemini5h: &protocol.AGYQuotaBucket{Pct: 85}, GeminiWeekly: &protocol.AGYQuotaBucket{Pct: 80}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	best, err := SelectBestAGYSlot(DefaultAGYRotationGroup, "gemini-2.5-pro")
+	if err != nil || best != 4 {
+		t.Fatalf("SelectBestAGYSlot(default) = %d (err=%v), want 4", best, err)
+	}
+	bestExcl4, err := SelectBestAGYSlot(DefaultAGYRotationGroup, "gemini-2.5-pro", 4)
+	if err != nil || bestExcl4 != 2 {
+		t.Fatalf("SelectBestAGYSlot(default, exclude 4) = %d (err=%v), want 2", bestExcl4, err)
+	}
+
+	// 5. Slot 0 is never returned by SelectBestAGYSlot even when all default slots are excluded or empty group is passed.
+	if _, err := SelectBestAGYSlot(DefaultAGYRotationGroup, "gemini-2.5-pro", 2, 4); err == nil {
+		t.Fatal("expected error when all logged-in default slots are excluded; slot 0 must not be selected")
+	}
+	if _, err := SelectBestAGYSlot("", "gemini-2.5-pro", 2, 4); err == nil {
+		t.Fatal("expected error when all logged-in isolated slots are excluded; slot 0 must not be selected")
+	}
+
+	// 3. ClearSlotRotationGroup(3) persists {"3": ""} in rotation-groups.json and keeps slot 3 opted-out across reloads.
+	if err := ClearSlotRotationGroup(3); err != nil {
+		t.Fatalf("ClearSlotRotationGroup(3): %v", err)
+	}
+	rawBytes, err := os.ReadFile(filepath.Join(slotsRoot, agyRotationGroupsFileName))
+	if err != nil {
+		t.Fatalf("read rotation-groups.json: %v", err)
+	}
+	var persisted map[string]string
+	if err := json.Unmarshal(rawBytes, &persisted); err != nil {
+		t.Fatalf("unmarshal rotation-groups.json: %v", err)
+	}
+	if val, ok := persisted["3"]; !ok || val != "" {
+		t.Fatalf("expected persisted {\"3\": \"\"} in rotation-groups.json, got %+v", persisted)
+	}
+
+	reloaded := LoadRotationGroups()
+	if reloaded[3] != "" {
+		t.Fatalf("reloaded[3] = %q, want empty (persistent opt-out)", reloaded[3])
+	}
+	for slot := 1; slot <= 10; slot++ {
+		if slot == 3 {
+			continue
+		}
+		if reloaded[slot] != DefaultAGYRotationGroup {
+			t.Fatalf("reloaded[%d] = %q, want %q", slot, reloaded[slot], DefaultAGYRotationGroup)
+		}
+	}
+	reloadedSlots := ListAGYSlots()
+	if reloadedSlots[0].RotationGroup != "" {
+		t.Fatalf("reloadedSlots[0].RotationGroup = %q, want empty", reloadedSlots[0].RotationGroup)
+	}
+	if reloadedSlots[3].RotationGroup != "" {
+		t.Fatalf("reloadedSlots[3].RotationGroup = %q, want empty", reloadedSlots[3].RotationGroup)
+	}
+	for slot := 1; slot <= 10; slot++ {
+		if slot == 3 {
+			continue
+		}
+		if reloadedSlots[slot].RotationGroup != DefaultAGYRotationGroup {
+			t.Fatalf("reloadedSlots[%d].RotationGroup = %q, want %q", slot, reloadedSlots[slot].RotationGroup, DefaultAGYRotationGroup)
+		}
+	}
+
+	// 4. SetSlotRotationGroup(3, "custom") overrides opt-out; SetSlotRotationGroup(3, "default") rejoins "default".
+	if err := SetSlotRotationGroup(3, "custom"); err != nil {
+		t.Fatalf("SetSlotRotationGroup(3, custom): %v", err)
+	}
+	if g := LoadRotationGroups(); g[3] != "custom" {
+		t.Fatalf("expected slot 3 group custom, got %q", g[3])
+	}
+	if err := SetSlotRotationGroup(3, DefaultAGYRotationGroup); err != nil {
+		t.Fatalf("SetSlotRotationGroup(3, default): %v", err)
+	}
+	if g := LoadRotationGroups(); g[3] != DefaultAGYRotationGroup {
+		t.Fatalf("expected slot 3 group default, got %q", g[3])
 	}
 }
 

@@ -126,6 +126,18 @@ func TestDaemonAGYSetGroupRefreshQuotaAndRotationStart(t *testing.T) {
 					}
 					if err := json.Unmarshal(res.Output, &out); err != nil || len(out.AGYSlots) != 11 || out.AGYSlots[3].RotationGroup != "prod-team" {
 						t.Errorf("unexpected agy.set_group output: %s (err=%v)", string(res.Output), err)
+					} else {
+						if out.AGYSlots[0].RotationGroup != "" {
+							t.Errorf("expected slot 0 RotationGroup empty, got %q", out.AGYSlots[0].RotationGroup)
+						}
+						for slot := 1; slot <= 10; slot++ {
+							if slot == 3 {
+								continue
+							}
+							if out.AGYSlots[slot].RotationGroup != agents.DefaultAGYRotationGroup {
+								t.Errorf("expected untouched slot %d RotationGroup=%q, got %q", slot, agents.DefaultAGYRotationGroup, out.AGYSlots[slot].RotationGroup)
+							}
+						}
 					}
 					gotSetGroupRes = true
 				}
@@ -204,6 +216,49 @@ func TestDaemonAGYSetGroupRefreshQuotaAndRotationStart(t *testing.T) {
 			}
 		}
 
+		// 4. Send agy.set_group with empty Group ("") to opt-out slot 3 persistently while other isolated slots stay "default".
+		sendCmd("cmd-clr-grp", "agy.set_group", protocol.AGYSetGroupArgs{Slot: 3, Group: ""}, "n-4")
+
+		var gotClrGroupRes, gotClrGroupSync bool
+		for !gotClrGroupRes || !gotClrGroupSync {
+			_, msg, err := conn.Read(ctx)
+			if err != nil {
+				wsDone <- err
+				return
+			}
+			f, _ := protocol.DecodeFrame(msg)
+			switch f.Type {
+			case protocol.FrameCommandResult:
+				res, _ := protocol.DecodePayload[protocol.CommandResult](f)
+				if res.CommandID == "cmd-clr-grp" {
+					if res.Status != "succeeded" {
+						t.Errorf("agy.set_group clear failed: %+v", res)
+					}
+					var out struct {
+						AGYSlots []protocol.AGYSlotSummary `json:"agy_slots"`
+					}
+					if err := json.Unmarshal(res.Output, &out); err != nil || len(out.AGYSlots) != 11 || out.AGYSlots[3].RotationGroup != "" || out.AGYSlots[0].RotationGroup != "" {
+						t.Errorf("unexpected agy.set_group clear output: %s (err=%v)", string(res.Output), err)
+					} else {
+						for slot := 1; slot <= 10; slot++ {
+							if slot == 3 {
+								continue
+							}
+							if out.AGYSlots[slot].RotationGroup != agents.DefaultAGYRotationGroup {
+								t.Errorf("expected slot %d RotationGroup=%q after clearing slot 3, got %q", slot, agents.DefaultAGYRotationGroup, out.AGYSlots[slot].RotationGroup)
+							}
+						}
+					}
+					gotClrGroupRes = true
+				}
+			case protocol.FrameSessionSync:
+				sp, _ := protocol.DecodePayload[protocol.SessionSyncPayload](f)
+				if len(sp.AGYSlots) == 11 && sp.AGYSlots[3].RotationGroup == "" && sp.AGYSlots[1].RotationGroup == agents.DefaultAGYRotationGroup {
+					gotClrGroupSync = true
+				}
+			}
+		}
+
 		wsDone <- nil
 	})
 
@@ -242,5 +297,12 @@ func TestDaemonAGYSetGroupRefreshQuotaAndRotationStart(t *testing.T) {
 	cancelRun()
 	if err := <-runErrCh; err != nil {
 		t.Fatalf("daemon.Run error: %v", err)
+	}
+	reloaded := agents.LoadRotationGroups()
+	if reloaded[3] != "" {
+		t.Fatalf("expected slot 3 to remain opted-out (\"\") after reload, got %q", reloaded[3])
+	}
+	if reloaded[1] != agents.DefaultAGYRotationGroup {
+		t.Fatalf("expected slot 1 to remain %q after reload, got %q", agents.DefaultAGYRotationGroup, reloaded[1])
 	}
 }

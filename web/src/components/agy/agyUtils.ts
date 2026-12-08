@@ -4,7 +4,7 @@ import type { TagTone } from "../ui/Tag";
 export const AGY_SLOT_NUMBERS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as const;
 export const AGY_ALL_SLOTS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as const;
 
-export const PRESET_ROTATION_GROUPS = ["Pro", "Free", "默认"] as const;
+export const PRESET_ROTATION_GROUPS = ["default", "Pro", "Free"] as const;
 
 export function clampQuotaPct(pct?: number): number {
   if (typeof pct !== "number" || Number.isNaN(pct)) return 0;
@@ -196,5 +196,15 @@ export function getAvailableRotationGroups(
     }
     map.set(g, existing);
   }
-  return Array.from(map.values());
+  const defaultOption = map.get("default");
+  if (!defaultOption) {
+    return Array.from(map.values());
+  }
+  const rest: RotationGroupOption[] = [];
+  for (const [key, val] of map.entries()) {
+    if (key !== "default") {
+      rest.push(val);
+    }
+  }
+  return [defaultOption, ...rest];
 }

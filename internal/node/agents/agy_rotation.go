@@ -15,6 +15,10 @@ import (
 )
 
 const (
+	// DefaultAGYRotationGroup is the default rotation group assigned to isolated AGY slots 1..10
+	// unless explicitly reassigned or opted out.
+	DefaultAGYRotationGroup = "default"
+
 	agyRotationGroupsFileName = "rotation-groups.json"
 	agyMaxRotationGroupRunes  = 24
 )
@@ -25,42 +29,40 @@ func agyRotationGroupsPath() string {
 	return filepath.Join(AGYSlotsRoot(), agyRotationGroupsFileName)
 }
 
-// LoadRotationGroups loads the slot-to-group assignments from disk.
+// LoadRotationGroups loads the effective slot-to-group assignments from disk,
+// defaulting unconfigured isolated slots (1..10) to DefaultAGYRotationGroup
+// while respecting explicit opt-outs ("").
 func LoadRotationGroups() map[int]string {
 	agyRotationMu.Lock()
 	defer agyRotationMu.Unlock()
 	return loadRotationGroupsLocked()
 }
 
-func loadRotationGroupsLocked() map[int]string {
-	out := make(map[int]string)
+func loadRawRotationGroupsLocked() map[int]string {
+	rawOut := make(map[int]string)
 	data, err := os.ReadFile(agyRotationGroupsPath())
 	if err != nil {
-		return out
+		return rawOut
 	}
 	var raw map[string]string
 	if err := json.Unmarshal(data, &raw); err != nil {
-		return out
+		return rawOut
 	}
 	for k, v := range raw {
 		slot, err := strconv.Atoi(strings.TrimSpace(k))
 		if err != nil || slot < agyMinSlot || slot > agyMaxSlot {
 			continue
 		}
-		group := strings.TrimSpace(v)
-		if group != "" {
-			out[slot] = group
-		}
+		rawOut[slot] = strings.TrimSpace(v)
 	}
-	return out
+	return rawOut
 }
 
-func saveRotationGroupsLocked(groups map[int]string) error {
-	serializable := make(map[string]string, len(groups))
-	for slot, group := range groups {
-		trimmed := strings.TrimSpace(group)
-		if slot >= agyMinSlot && slot <= agyMaxSlot && trimmed != "" {
-			serializable[strconv.Itoa(slot)] = trimmed
+func saveRawRotationGroupsLocked(raw map[int]string) error {
+	serializable := make(map[string]string, len(raw))
+	for slot, group := range raw {
+		if slot >= agyMinSlot && slot <= agyMaxSlot {
+			serializable[strconv.Itoa(slot)] = strings.TrimSpace(group)
 		}
 	}
 	data, err := json.MarshalIndent(serializable, "", "  ")
@@ -69,6 +71,21 @@ func saveRotationGroupsLocked(groups map[int]string) error {
 	}
 	data = append(data, '\n')
 	return writePrivateAtomicFile(agyRotationGroupsPath(), data)
+}
+
+func loadRotationGroupsLocked() map[int]string {
+	raw := loadRawRotationGroupsLocked()
+	out := make(map[int]string, agyMaxSlot)
+	for slot := agyMinSlot; slot <= agyMaxSlot; slot++ {
+		if val, exists := raw[slot]; exists {
+			if val != "" {
+				out[slot] = val
+			}
+		} else {
+			out[slot] = DefaultAGYRotationGroup
+		}
+	}
+	return out
 }
 
 // SetSlotRotationGroup assigns an AGY slot (1..10) to a rotation group name (max 24 runes).
@@ -90,12 +107,12 @@ func SetSlotRotationGroup(slot int, group string) error {
 	agyRotationMu.Lock()
 	defer agyRotationMu.Unlock()
 
-	groups := loadRotationGroupsLocked()
-	groups[slot] = trimmed
-	return saveRotationGroupsLocked(groups)
+	raw := loadRawRotationGroupsLocked()
+	raw[slot] = trimmed
+	return saveRawRotationGroupsLocked(raw)
 }
 
-// ClearSlotRotationGroup removes any rotation group assignment from the given AGY slot (1..10).
+// ClearSlotRotationGroup marks the given AGY slot (1..10) as explicitly opted out of rotation.
 func ClearSlotRotationGroup(slot int) error {
 	if slot < agyMinSlot || slot > agyMaxSlot {
 		return fmt.Errorf("agy account slot %d out of range [%d, %d]", slot, agyMinSlot, agyMaxSlot)
@@ -104,9 +121,9 @@ func ClearSlotRotationGroup(slot int) error {
 	agyRotationMu.Lock()
 	defer agyRotationMu.Unlock()
 
-	groups := loadRotationGroupsLocked()
-	delete(groups, slot)
-	return saveRotationGroupsLocked(groups)
+	raw := loadRawRotationGroupsLocked()
+	raw[slot] = ""
+	return saveRawRotationGroupsLocked(raw)
 }
 
 func targetAGYModelFamily(model string) string {

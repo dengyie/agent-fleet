@@ -330,8 +330,9 @@ func TestAgyQuotaGroupsAndAutoCLI(t *testing.T) {
 	t.Setenv("AGF_AGY_BIN", os.Args[0])
 	t.Setenv("AGF_CLI_TEST_NAME", "agy")
 
-	// Mark slots 2 and 5 logged in via antigravity-oauth-token.
-	for slot, email := range map[int]string{2: "two@example.com", 5: "five@example.com"} {
+	// Mark slots 2, 3, and 5 logged in via antigravity-oauth-token.
+	// Slot 3 remains untouched in the default "default" rotation group.
+	for slot, email := range map[int]string{2: "two@example.com", 3: "three@example.com", 5: "five@example.com"} {
 		cdir, err := agents.AGYSlotCLIDir(slot)
 		if err != nil {
 			t.Fatal(err)
@@ -342,6 +343,27 @@ func TestAgyQuotaGroupsAndAutoCLI(t *testing.T) {
 		tokBytes, _ := json.Marshal(map[string]string{"id_token_email": email, "access_token": "tok"})
 		if err := os.WriteFile(filepath.Join(cdir, "antigravity-oauth-token"), tokBytes, 0o600); err != nil {
 			t.Fatal(err)
+		}
+	}
+
+	// 0. agf agy accounts --json shows slot 0 has empty rotation group and untouched slots 1..10 default to "default".
+	var accountsOut bytes.Buffer
+	root := newRootCmd(BuildInfo{Version: "test"})
+	root.SetOut(&accountsOut)
+	root.SetArgs([]string{"agy", "accounts", "--json"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("agy accounts --json: %v", err)
+	}
+	var acctSlots []protocol.AGYSlotSummary
+	if err := json.Unmarshal(accountsOut.Bytes(), &acctSlots); err != nil || len(acctSlots) != 11 {
+		t.Fatalf("expected 11 slots from agy accounts --json, got %d (err=%v)", len(acctSlots), err)
+	}
+	if acctSlots[0].RotationGroup != "" {
+		t.Fatalf("expected slot 0 RotationGroup empty, got %q", acctSlots[0].RotationGroup)
+	}
+	for i := 1; i <= 10; i++ {
+		if acctSlots[i].RotationGroup != agents.DefaultAGYRotationGroup {
+			t.Fatalf("expected untouched slot %d RotationGroup=%q, got %q", i, agents.DefaultAGYRotationGroup, acctSlots[i].RotationGroup)
 		}
 	}
 
@@ -361,7 +383,7 @@ func TestAgyQuotaGroupsAndAutoCLI(t *testing.T) {
 
 	// 2. agf agy groups (table & --json)
 	var groupsOut bytes.Buffer
-	root := newRootCmd(BuildInfo{Version: "test"})
+	root = newRootCmd(BuildInfo{Version: "test"})
 	root.SetOut(&groupsOut)
 	root.SetArgs([]string{"agy", "groups"})
 	if err := root.Execute(); err != nil {
@@ -379,8 +401,21 @@ func TestAgyQuotaGroupsAndAutoCLI(t *testing.T) {
 		t.Fatalf("agy groups --json: %v", err)
 	}
 	var grouped []protocol.AGYSlotSummary
-	if err := json.Unmarshal(groupsOut.Bytes(), &grouped); err != nil || len(grouped) != 2 {
-		t.Fatalf("expected 2 grouped slots in json, got %+v (err=%v)", grouped, err)
+	if err := json.Unmarshal(groupsOut.Bytes(), &grouped); err != nil || len(grouped) != 10 {
+		t.Fatalf("expected 10 grouped slots in json (2 team-alpha + 8 default), got %d (err=%v): %+v", len(grouped), err, grouped)
+	}
+	groupBySlot := make(map[int]string, len(grouped))
+	for _, s := range grouped {
+		groupBySlot[s.Slot] = s.RotationGroup
+	}
+	for slot := 1; slot <= 10; slot++ {
+		wantGrp := agents.DefaultAGYRotationGroup
+		if slot == 2 || slot == 5 {
+			wantGrp = "team-alpha"
+		}
+		if groupBySlot[slot] != wantGrp {
+			t.Fatalf("slot %d group = %q, want %q", slot, groupBySlot[slot], wantGrp)
+		}
 	}
 
 	// 3. agf agy quota --refresh --slot 2 && agf agy quota
@@ -432,6 +467,26 @@ func TestAgyQuotaGroupsAndAutoCLI(t *testing.T) {
 		t.Fatalf("expected --gemini_dir %q in auto launch args, got %v", wantGDir5, launched.Args)
 	}
 
+	// 4b. agf agy auto WITHOUT --group defaults to "default" and launches untouched logged-in slot 3.
+	autoOut.Reset()
+	root = newRootCmd(BuildInfo{Version: "test"})
+	root.SetOut(&autoOut)
+	root.SetErr(&autoOut)
+	root.SetArgs([]string{"agy", "auto", "--model", "gemini-2.5-pro", "-p", "hello-default"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("agy auto (without --group) execute: %v", err)
+	}
+	var launchedDefault struct {
+		Args []string `json:"args"`
+		Home string   `json:"home"`
+	}
+	if err := json.Unmarshal(autoOut.Bytes(), &launchedDefault); err != nil {
+		t.Fatalf("unmarshal agy auto default output %q: %v", autoOut.String(), err)
+	}
+	if !strings.Contains(launchedDefault.Home, filepath.Join("slot-3", "native-home")) {
+		t.Fatalf("expected agy auto without --group to pick untouched slot 3 in default group, got home=%q", launchedDefault.Home)
+	}
+
 	// 5. agf agy group clear 5
 	var clearOut bytes.Buffer
 	root = newRootCmd(BuildInfo{Version: "test"})
@@ -443,8 +498,21 @@ func TestAgyQuotaGroupsAndAutoCLI(t *testing.T) {
 	if !strings.Contains(clearOut.String(), "Cleared rotation group for slot 5") {
 		t.Fatalf("unexpected group clear output: %q", clearOut.String())
 	}
-	if g := agents.LoadRotationGroups(); g[5] != "" || g[2] != "team-alpha" {
+	g := agents.LoadRotationGroups()
+	if g[5] != "" || g[2] != "team-alpha" || g[1] != agents.DefaultAGYRotationGroup {
 		t.Fatalf("unexpected rotation groups after clear: %+v", g)
+	}
+
+	groupsOut.Reset()
+	root = newRootCmd(BuildInfo{Version: "test"})
+	root.SetOut(&groupsOut)
+	root.SetArgs([]string{"agy", "groups", "--json"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("agy groups --json after clear: %v", err)
+	}
+	grouped = nil
+	if err := json.Unmarshal(groupsOut.Bytes(), &grouped); err != nil || len(grouped) != 9 {
+		t.Fatalf("expected 9 grouped slots after clearing slot 5, got %d (err=%v): %+v", len(grouped), err, grouped)
 	}
 }
 

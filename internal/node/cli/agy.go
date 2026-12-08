@@ -187,7 +187,7 @@ func newAgyGroupCmd() *cobra.Command {
 func newAgyAutoCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:                "auto [--group <name>] [--model <model>] [args...]",
-		Short:              "Select healthiest slot in a rotation group and launch native agy",
+		Short:              "Select healthiest slot in a rotation group (default: \"default\") and launch native agy",
 		DisableFlagParsing: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			group, model, passthrough, showHelp, err := parseAGYAutoArgs(args)
@@ -196,6 +196,9 @@ func newAgyAutoCmd() *cobra.Command {
 			}
 			if showHelp {
 				return cmd.Help()
+			}
+			if strings.TrimSpace(group) == "" {
+				group = agents.DefaultAGYRotationGroup
 			}
 			slot, err := agents.SelectBestAGYSlot(group, model)
 			if err != nil {
