@@ -284,13 +284,16 @@ func BuildInstallSpec(opts InstallOptions) (ServiceSpec, error) {
 		}, nil
 
 	case "windows":
-		psScript, err := buildWindowsInstallTaskScript(exePath, cfgPath)
+		logDir := joinOSPath(targetOS, homeDir, ".local", "share", "agent-fleet", "logs")
+		logPath := joinOSPath(targetOS, logDir, "daemon.log")
+		psScript, err := buildWindowsInstallTaskScript(exePath, cfgPath, logPath)
 		if err != nil {
 			return ServiceSpec{}, err
 		}
 		return ServiceSpec{
 			TargetOS:    targetOS,
 			ServiceName: windowsTaskName,
+			LogDir:      logDir,
 			Commands: []ServiceCommandSpec{
 				{
 					Binary: "powershell",
@@ -531,14 +534,15 @@ func escapePowerShellSingleQuoted(s string) string {
 	return strings.ReplaceAll(s, "'", "''")
 }
 
-func buildWindowsInstallTaskScript(exePath, cfgPath string) (string, error) {
-	if strings.ContainsAny(exePath, "\r\n\x00\"") || strings.ContainsAny(cfgPath, "\r\n\x00\"") {
-		return "", fmt.Errorf("executable and config paths must not contain quotes or control characters")
+func buildWindowsInstallTaskScript(exePath, cfgPath, logPath string) (string, error) {
+	if strings.ContainsAny(exePath, "\r\n\x00\"") || strings.ContainsAny(cfgPath, "\r\n\x00\"") || strings.ContainsAny(logPath, "\r\n\x00\"") {
+		return "", fmt.Errorf("executable, config, and log paths must not contain quotes or control characters")
 	}
 	return fmt.Sprintf(
-		`$action = New-ScheduledTaskAction -Execute '%s' -Argument 'daemon --config "%s"'; $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited; Register-ScheduledTask -TaskName '%s' -Action $action -Trigger $trigger -Principal $principal -Force | Out-Null`,
+		`$action = New-ScheduledTaskAction -Execute '%s' -Argument 'daemon --config "%s" --log-file "%s"'; $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited; $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew; Register-ScheduledTask -TaskName '%s' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null`,
 		escapePowerShellSingleQuoted(exePath),
 		escapePowerShellSingleQuoted(cfgPath),
+		escapePowerShellSingleQuoted(logPath),
 		escapePowerShellSingleQuoted(windowsTaskName),
 	), nil
 }

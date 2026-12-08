@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -466,6 +467,21 @@ func (h *NodeHub) IsOnline(nodeID string) bool {
 	_, ok := h.conns[nodeID]
 	h.mu.RUnlock()
 	return ok
+}
+
+// OnlineNodeIDs returns a sorted slice copy of all currently registered online node IDs.
+func (h *NodeHub) OnlineNodeIDs() []string {
+	if h == nil {
+		return nil
+	}
+	h.mu.RLock()
+	ids := make([]string, 0, len(h.conns))
+	for id := range h.conns {
+		ids = append(ids, id)
+	}
+	h.mu.RUnlock()
+	sort.Strings(ids)
+	return ids
 }
 
 func (h *NodeHub) get(nodeID string) *NodeConn {

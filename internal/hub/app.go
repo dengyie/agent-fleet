@@ -28,8 +28,12 @@ import (
 )
 
 const (
-	maintenanceInterval = 30 * time.Minute
-	shutdownTimeout     = 10 * time.Second
+	maintenanceInterval     = 30 * time.Minute
+	maintenanceStartupDelay = 15 * time.Second
+	staleNodeCutoff         = 3 * time.Minute
+	staleNodeAlertWindow    = 15 * time.Minute
+	staleSessionCutoff      = 30 * time.Minute
+	shutdownTimeout         = 10 * time.Second
 )
 
 // App encapsulates the Hub runtime lifecycle (store, keyring, signing key, realtime broker, HTTP/WS server).
@@ -289,7 +293,14 @@ func (a *App) Close() error {
 }
 
 func (a *App) maintenanceLoop(ctx context.Context) {
-	a.runMaintenanceOnce(ctx)
+	startupTimer := time.NewTimer(maintenanceStartupDelay)
+	select {
+	case <-ctx.Done():
+		startupTimer.Stop()
+		return
+	case <-startupTimer.C:
+		a.runMaintenanceOnce(ctx)
+	}
 
 	ticker := time.NewTicker(maintenanceInterval)
 	defer ticker.Stop()
@@ -319,24 +330,93 @@ func (a *App) runMaintenanceOnce(ctx context.Context) {
 		a.logger.Info("evicted cached transcript events", "deleted", deleted)
 	}
 
-	if expired, err := a.store.DeleteExpiredUserSessions(evictCtx, time.Now().UTC()); err != nil {
+	now := time.Now().UTC()
+	if expired, err := a.store.DeleteExpiredUserSessions(evictCtx, now); err != nil {
 		a.logger.Warn("expired user session cleanup failed", "err", err)
 	} else if expired > 0 {
 		a.logger.Info("cleaned expired user sessions", "deleted", expired)
 	}
 
 	if a.artifactStore != nil {
-		if removed, err := a.artifactStore.RunGC(evictCtx, time.Now().UTC()); err != nil {
+		if removed, err := a.artifactStore.RunGC(evictCtx, now); err != nil {
 			a.logger.Warn("artifact GC failed", "err", err)
 		} else if removed > 0 {
 			a.logger.Info("cleaned expired artifact blobs", "removed", removed)
 		}
 	}
 
-	if pruned, err := a.store.PruneCoreTables(evictCtx, time.Now().UTC()); err != nil {
+	if pruned, err := a.store.PruneCoreTables(evictCtx, now); err != nil {
 		a.logger.Warn("core table pruning failed", "err", err)
 	} else if pruned > 0 {
 		a.logger.Info("pruned expired core table records", "affected", pruned)
+	}
+
+	a.reconcileStaleNodes(evictCtx, now)
+	a.reconcileStaleSessions(evictCtx, now)
+}
+
+func (a *App) reconcileStaleNodes(ctx context.Context, now time.Time) {
+	if a.store == nil {
+		return
+	}
+	var activeIDs []string
+	if a.nodeHub != nil {
+		activeIDs = a.nodeHub.OnlineNodeIDs()
+	}
+	staleNodes, err := a.store.MarkStaleNodesOffline(ctx, activeIDs, now.Add(-staleNodeCutoff))
+	if err != nil {
+		a.logger.Warn("stale node reconciliation failed", "err", err)
+		return
+	}
+	if len(staleNodes) == 0 {
+		return
+	}
+	a.logger.Info("marked stale nodes offline", "count", len(staleNodes))
+	alertAfter := now.Add(-staleNodeAlertWindow)
+	for _, node := range staleNodes {
+		if a.broker != nil {
+			a.broker.Publish("node.updated", map[string]any{
+				"id":     node.ID,
+				"name":   node.Name,
+				"status": "offline",
+			})
+		}
+		if a.notifier != nil && node.LastSeenAt != nil && node.LastSeenAt.After(alertAfter) {
+			nodeName := node.Name
+			if nodeName == "" {
+				nodeName = node.ID
+			}
+			if err := a.notifier.Notify(ctx, monitor.AlertEvent{
+				Kind:       "node.offline",
+				Severity:   "warning",
+				Title:      fmt.Sprintf("Node %s offline", nodeName),
+				Summary:    fmt.Sprintf("Node %s (%s) heartbeat timed out.", nodeName, node.ID),
+				NodeID:     node.ID,
+				Status:     "offline",
+				OccurredAt: now,
+			}); err != nil {
+				a.logger.Warn("failed to dispatch node offline alert", "node_id", node.ID, "err", err)
+			}
+		}
+	}
+}
+
+func (a *App) reconcileStaleSessions(ctx context.Context, now time.Time) {
+	if a.store == nil {
+		return
+	}
+	affected, err := a.store.ReconcileStaleRunningSessions(ctx, now.Add(-staleSessionCutoff))
+	if err != nil {
+		a.logger.Warn("stale running session reconciliation failed", "err", err)
+		return
+	}
+	if affected > 0 {
+		a.logger.Info("reconciled stale running sessions", "count", affected)
+		if a.broker != nil {
+			a.broker.Publish("session.updated", map[string]any{
+				"reconciled": affected,
+			})
+		}
 	}
 }
 

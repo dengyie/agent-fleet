@@ -306,3 +306,54 @@ func TestBrokerConcurrentPublishSubscribeAndUnsubscribe(t *testing.T) {
 	pubWG.Wait()
 	subWG.Wait()
 }
+
+func TestNodeHubOnlineNodeIDs(t *testing.T) {
+	var nilHub *NodeHub
+	if got := nilHub.OnlineNodeIDs(); len(got) != 0 {
+		t.Fatalf("nil NodeHub.OnlineNodeIDs() = %v, want empty", got)
+	}
+
+	hub := NewNodeHub()
+	if got := hub.OnlineNodeIDs(); len(got) != 0 {
+		t.Fatalf("empty NodeHub.OnlineNodeIDs() = %v, want empty", got)
+	}
+
+	hub.Register("node-c", nil, nil)
+	hub.Register("node-a", nil, nil)
+	connB := hub.Register("node-b", nil, nil)
+
+	got := hub.OnlineNodeIDs()
+	want := []string{"node-a", "node-b", "node-c"}
+	if len(got) != len(want) {
+		t.Fatalf("OnlineNodeIDs() len = %d, want %d (%v)", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("OnlineNodeIDs()[%d] = %q, want %q (full=%v)", i, got[i], want[i], got)
+		}
+	}
+
+	// Mutating returned slice must not affect NodeHub state.
+	got[0] = "mutated"
+	gotAgain := hub.OnlineNodeIDs()
+	if gotAgain[0] != "node-a" {
+		t.Fatalf("OnlineNodeIDs() mutated internal state: %v", gotAgain)
+	}
+
+	hub.Unregister("node-b", connB)
+	gotAfterUnreg := hub.OnlineNodeIDs()
+	if len(gotAfterUnreg) != 2 || gotAfterUnreg[0] != "node-a" || gotAfterUnreg[1] != "node-c" {
+		t.Fatalf("after Unregister(node-b): got %v, want [node-a node-c]", gotAfterUnreg)
+	}
+
+	hub.Disconnect("node-a", "test")
+	gotAfterDisc := hub.OnlineNodeIDs()
+	if len(gotAfterDisc) != 1 || gotAfterDisc[0] != "node-c" {
+		t.Fatalf("after Disconnect(node-a): got %v, want [node-c]", gotAfterDisc)
+	}
+
+	hub.CloseAll()
+	if gotAfterClose := hub.OnlineNodeIDs(); len(gotAfterClose) != 0 {
+		t.Fatalf("after CloseAll(): got %v, want empty", gotAfterClose)
+	}
+}

@@ -2,6 +2,7 @@ package agents
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/dengyie/agent-fleet/internal/node/config"
 	"github.com/dengyie/agent-fleet/internal/protocol"
+	"github.com/google/uuid"
 )
 
 func runAGYControlHelper(mode string, args []string) {
@@ -613,6 +615,83 @@ func TestAGYAdapterFailoverAndPinnedNoRotate(t *testing.T) {
 	t2Bytes, _ := os.ReadFile(trace2)
 	if strings.Contains(string(t2Bytes), "slot=3") || strings.Contains(string(t2Bytes), "slot=1") {
 		t.Fatalf("pinned slot rotated unexpectedly:\n%s", string(t2Bytes))
+	}
+}
+
+func TestProjectAGYSQLiteSummaryStaleRunningDemoted(t *testing.T) {
+	writeActiveAGYDB := func(t *testing.T, eventTime time.Time) string {
+		t.Helper()
+		convID := uuid.NewString()
+		dbPath := filepath.Join(t.TempDir(), convID+".db")
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		_, err = db.Exec(`
+			CREATE TABLE trajectory_meta (cascade_id TEXT PRIMARY KEY);
+			CREATE TABLE steps (
+				idx INTEGER PRIMARY KEY,
+				step_type INTEGER NOT NULL,
+				status INTEGER NOT NULL,
+				step_payload BLOB NOT NULL,
+				metadata BLOB NOT NULL,
+				step_format INTEGER NOT NULL
+			);
+		`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO trajectory_meta (cascade_id) VALUES (?)`, convID); err != nil {
+			t.Fatal(err)
+		}
+		tsMeta := pbBytesField(1, pbJoin(pbVarintField(1, uint64(eventTime.Unix())), pbVarintField(2, 0)))
+		payload := pbJoin(
+			pbVarintField(1, 14),
+			pbVarintField(4, 2), // active/non-terminal step status
+			pbBytesField(19, pbBytesField(2, []byte("still running?"))),
+		)
+		if _, err := db.Exec(
+			`INSERT INTO steps (idx, step_type, status, step_payload, metadata, step_format) VALUES (0, 14, 2, ?, ?, 0)`,
+			payload, tsMeta,
+		); err != nil {
+			t.Fatal(err)
+		}
+		return dbPath
+	}
+
+	// 1. Fresh (<10m) active .db stays StatusRunning.
+	freshPath := writeActiveAGYDB(t, time.Now().UTC().Add(-1*time.Minute))
+	freshEntry, ok := projectAGYSQLiteSummary(freshPath, 0, nil)
+	if !ok {
+		t.Fatal("expected fresh projectAGYSQLiteSummary to succeed")
+	}
+	if freshEntry.Status != protocol.StatusRunning {
+		t.Fatalf("fresh active .db status = %q, want %q", freshEntry.Status, protocol.StatusRunning)
+	}
+
+	// 2. Active .db with file mtime >10m old is demoted to StatusIdle even if step event timestamp is recent.
+	staleMtimePath := writeActiveAGYDB(t, time.Now().UTC().Add(-1*time.Minute))
+	oldMtime := time.Now().Add(-15 * time.Minute)
+	if err := os.Chtimes(staleMtimePath, oldMtime, oldMtime); err != nil {
+		t.Fatalf("Chtimes staleMtimePath: %v", err)
+	}
+	staleMtimeEntry, ok := projectAGYSQLiteSummary(staleMtimePath, 0, nil)
+	if !ok {
+		t.Fatal("expected stale mtime projectAGYSQLiteSummary to succeed")
+	}
+	if staleMtimeEntry.Status != protocol.StatusIdle {
+		t.Fatalf("stale mtime active .db status = %q, want %q", staleMtimeEntry.Status, protocol.StatusIdle)
+	}
+
+	// 3. Active .db with event updatedAt >10m old is demoted to StatusIdle even if file mtime is fresh.
+	staleEventPath := writeActiveAGYDB(t, time.Now().UTC().Add(-15*time.Minute))
+	staleEventEntry, ok := projectAGYSQLiteSummary(staleEventPath, 0, nil)
+	if !ok {
+		t.Fatal("expected stale event projectAGYSQLiteSummary to succeed")
+	}
+	if staleEventEntry.Status != protocol.StatusIdle {
+		t.Fatalf("stale event active .db status = %q, want %q", staleEventEntry.Status, protocol.StatusIdle)
 	}
 }
 

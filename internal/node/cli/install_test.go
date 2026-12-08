@@ -128,13 +128,34 @@ func TestBuildInstallAndUninstallSpecsAllOS(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BuildInstallSpec(windows): %v", err)
 		}
+		wantLogDir := `C:\Users\alice\.local\share\agent-fleet\logs`
+		if spec.LogDir != wantLogDir {
+			t.Fatalf("windows spec.LogDir = %q, want %q", spec.LogDir, wantLogDir)
+		}
 		if len(spec.Commands) != 1 {
 			t.Fatalf("expected 1 windows install command, got %d", len(spec.Commands))
 		}
 		gotCmd := spec.Commands[0].String()
-		wantCmd := `powershell -NoProfile -NonInteractive -Command "$action = New-ScheduledTaskAction -Execute 'C:\Program Files\AgentFleet\agf.exe' -Argument 'daemon --config \"C:\Users\alice\.config\agent-fleet\node.yaml\"'; $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited; Register-ScheduledTask -TaskName 'AgentFleetDaemon' -Action $action -Trigger $trigger -Principal $principal -Force | Out-Null"`
+		wantCmd := `powershell -NoProfile -NonInteractive -Command "$action = New-ScheduledTaskAction -Execute 'C:\Program Files\AgentFleet\agf.exe' -Argument 'daemon --config \"C:\Users\alice\.config\agent-fleet\node.yaml\" --log-file \"C:\Users\alice\.local\share\agent-fleet\logs\daemon.log\"'; $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited; $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew; Register-ScheduledTask -TaskName 'AgentFleetDaemon' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null"`
 		if gotCmd != wantCmd {
 			t.Fatalf("windows scheduled task command =\n  %s\nwant:\n  %s", gotCmd, wantCmd)
+		}
+		rawScript := spec.Commands[0].Args[3]
+		for _, want := range []string{
+			"--log-file",
+			`daemon.log`,
+			"-ExecutionTimeLimit ([TimeSpan]::Zero)",
+			"-RestartCount 999",
+			"-RestartInterval (New-TimeSpan -Minutes 1)",
+			"-AllowStartIfOnBatteries",
+			"-DontStopIfGoingOnBatteries",
+			"-StartWhenAvailable",
+			"-MultipleInstances IgnoreNew",
+			"-Settings $settings",
+		} {
+			if !strings.Contains(rawScript, want) {
+				t.Fatalf("windows scheduled task script missing %q:\n%s", want, rawScript)
+			}
 		}
 
 		unSpec, err := BuildUninstallSpec(InstallOptions{
@@ -196,7 +217,7 @@ func TestInstallEscapingAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("windows single-quote escaping spec: %v", err)
 	}
-	if len(winSpec.Commands) != 1 || !strings.Contains(winSpec.Commands[0].Args[3], `'C:\Apps\O''Brien\agf.exe'`) || !strings.Contains(winSpec.Commands[0].Args[3], `"C:\Users\O''Brien\.config\node.yaml"`) {
+	if len(winSpec.Commands) != 1 || !strings.Contains(winSpec.Commands[0].Args[3], `'C:\Apps\O''Brien\agf.exe'`) || !strings.Contains(winSpec.Commands[0].Args[3], `"C:\Users\O''Brien\.config\node.yaml"`) || !strings.Contains(winSpec.Commands[0].Args[3], `"C:\Users\O''Brien\.local\share\agent-fleet\logs\daemon.log"`) {
 		t.Fatalf("expected PowerShell single-quote doubling in Windows command: %+v", winSpec.Commands)
 	}
 	if _, err := BuildInstallSpec(InstallOptions{
@@ -206,6 +227,14 @@ func TestInstallEscapingAndValidation(t *testing.T) {
 		ConfigPath: `C:\Users\alice\node.yaml`,
 	}); err == nil {
 		t.Fatal("expected error for embedded double quote in Windows exePath")
+	}
+	if _, err := BuildInstallSpec(InstallOptions{
+		TargetOS:   "windows",
+		HomeDir:    `C:\Users\bad"home`,
+		ExePath:    `C:\Apps\agf.exe`,
+		ConfigPath: `C:\Users\alice\node.yaml`,
+	}); err == nil {
+		t.Fatal("expected error for embedded double quote in Windows logPath")
 	}
 
 	// Unsupported OS rejected.
@@ -299,7 +328,11 @@ func TestNodeInstallAndUninstallDryRunCLI(t *testing.T) {
 			osName: "windows",
 			wants: []string{
 				"Dry-run (install, os=windows, service=AgentFleetDaemon):",
+				"LogDir:",
 				"powershell -NoProfile -NonInteractive -Command",
+				"--log-file",
+				"-RestartCount 999",
+				"-Settings $settings",
 				"Register-ScheduledTask -TaskName 'AgentFleetDaemon'",
 				"-LogonType Interactive -RunLevel Limited",
 				cfgPath,

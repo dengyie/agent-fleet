@@ -447,3 +447,72 @@ func TestAgyQuotaGroupsAndAutoCLI(t *testing.T) {
 		t.Fatalf("unexpected rotation groups after clear: %+v", g)
 	}
 }
+
+func TestOpenDaemonLogFileCreateAppendAndRotate(t *testing.T) {
+	if _, err := openDaemonLogFile(""); err == nil {
+		t.Fatal("expected error for empty log path")
+	}
+
+	logPath := filepath.Join(t.TempDir(), "nested", "logs", "daemon.log")
+
+	// 1. Creates parent dir and writes initial line.
+	f1, err := openDaemonLogFile(logPath)
+	if err != nil {
+		t.Fatalf("openDaemonLogFile first open: %v", err)
+	}
+	if _, err := f1.WriteString("line-1\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = f1.Close()
+
+	// 2. Re-opening under size limit appends rather than truncating.
+	f2, err := openDaemonLogFile(logPath)
+	if err != nil {
+		t.Fatalf("openDaemonLogFile second open: %v", err)
+	}
+	if _, err := f2.WriteString("line-2\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = f2.Close()
+
+	content, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "line-1\nline-2\n" {
+		t.Fatalf("expected appended log lines, got %q", string(content))
+	}
+
+	// 3. Growing past 10 MiB rotates daemon.log -> daemon.log.1 (replacing any older .1).
+	backupPath := logPath + ".1"
+	if err := os.WriteFile(backupPath, []byte("stale-backup\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(logPath, daemonLogMaxBytes+1); err != nil {
+		t.Fatal(err)
+	}
+
+	f3, err := openDaemonLogFile(logPath)
+	if err != nil {
+		t.Fatalf("openDaemonLogFile after overshoot: %v", err)
+	}
+	if _, err := f3.WriteString("fresh-after-rotate\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = f3.Close()
+
+	rotatedInfo, err := os.Stat(backupPath)
+	if err != nil {
+		t.Fatalf("expected rotated backup %s: %v", backupPath, err)
+	}
+	if rotatedInfo.Size() != daemonLogMaxBytes+1 {
+		t.Fatalf("rotated backup size = %d, want %d", rotatedInfo.Size(), daemonLogMaxBytes+1)
+	}
+	freshContent, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(freshContent) != "fresh-after-rotate\n" {
+		t.Fatalf("expected fresh log file after rotation, got %q", string(freshContent))
+	}
+}

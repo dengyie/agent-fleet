@@ -2,8 +2,12 @@ package cli
 
 import (
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -68,11 +72,24 @@ func newRootCmd(info BuildInfo) *cobra.Command {
 	return rootCmd
 }
 
+const daemonLogMaxBytes int64 = 10 << 20
+
 func newDaemonCmd(cfgPath, proxyMode *string, version string) *cobra.Command {
-	return &cobra.Command{
+	var logFile string
+	cmd := &cobra.Command{
 		Use:   "daemon",
 		Short: "Run the persistent outbound node daemon",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if strings.TrimSpace(logFile) != "" {
+				f, err := openDaemonLogFile(logFile)
+				if err != nil {
+					return err
+				}
+				defer f.Close()
+				prevLogger := slog.Default()
+				defer slog.SetDefault(prevLogger)
+				slog.SetDefault(slog.New(slog.NewTextHandler(io.MultiWriter(os.Stderr, f), nil)))
+			}
 			cfg, err := loadConfigWithProxy(*cfgPath, *proxyMode)
 			if err != nil {
 				return err
@@ -87,6 +104,30 @@ func newDaemonCmd(cfgPath, proxyMode *string, version string) *cobra.Command {
 			return d.Run(ctx)
 		},
 	}
+	cmd.Flags().StringVar(&logFile, "log-file", "", "path to daemon log file (rotates at 10 MiB)")
+	return cmd
+}
+
+func openDaemonLogFile(rawPath string) (*os.File, error) {
+	logPath := filepath.Clean(strings.TrimSpace(rawPath))
+	if logPath == "" || logPath == "." {
+		return nil, fmt.Errorf("log file path must not be empty")
+	}
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		return nil, fmt.Errorf("create daemon log directory %s: %w", filepath.Dir(logPath), err)
+	}
+	if info, err := os.Stat(logPath); err == nil && info.Size() > daemonLogMaxBytes {
+		backupPath := logPath + ".1"
+		_ = os.Remove(backupPath)
+		if err := os.Rename(logPath, backupPath); err != nil {
+			return nil, fmt.Errorf("rotate daemon log %s: %w", logPath, err)
+		}
+	}
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("open daemon log file %s: %w", logPath, err)
+	}
+	return f, nil
 }
 
 func newHeartbeatCmd(cfgPath, proxyMode *string, version string) *cobra.Command {

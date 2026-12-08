@@ -894,14 +894,16 @@ func projectAGYSQLiteSummary(path string, slot int, projects []config.ProjectCon
 		title = "AGY session " + stem
 	}
 
+	fileInfo, serr := os.Stat(path)
 	var updatedAt time.Time
 	if len(events) > 0 {
 		updatedAt = events[len(events)-1].EmittedAt
 	}
-	if updatedAt.IsZero() {
-		if info, serr := os.Stat(path); serr == nil {
-			updatedAt = info.ModTime().UTC()
-		}
+	if updatedAt.IsZero() && serr == nil {
+		updatedAt = fileInfo.ModTime().UTC()
+	}
+	if status == protocol.StatusRunning && ((serr == nil && time.Since(fileInfo.ModTime()) > 10*time.Minute) || (!updatedAt.IsZero() && time.Since(updatedAt) > 10*time.Minute)) {
+		status = protocol.StatusIdle
 	}
 
 	proj := matchProjectForWorkDir(workDir, projects)

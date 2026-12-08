@@ -280,3 +280,80 @@ func (s *Store) SetNodeStatus(ctx context.Context, id, status string) error {
 	}
 	return nil
 }
+
+// MarkStaleNodesOffline transitions online nodes that are neither in activeNodeIDs nor seen
+// since cutoff to offline, returning each transitioned record with its pre-update LastSeenAt.
+func (s *Store) MarkStaleNodesOffline(ctx context.Context, activeNodeIDs []string, cutoff time.Time) ([]NodeRecord, error) {
+	cutoff = cutoff.UTC()
+	activeSet := make(map[string]bool, len(activeNodeIDs))
+	for _, id := range activeNodeIDs {
+		if id != "" {
+			activeSet[id] = true
+		}
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin mark stale nodes offline: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id, name, public_key, status, telemetry_json, last_seen_at, created_at, updated_at
+		 FROM nodes WHERE status = 'online'`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query online nodes: %w", err)
+	}
+
+	var candidates []NodeRecord
+	for rows.Next() {
+		n, err := scanNode(rows)
+		if err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("scan online node: %w", err)
+		}
+		if activeSet[n.ID] {
+			continue
+		}
+		if n.LastSeenAt == nil || n.LastSeenAt.Before(cutoff) {
+			candidates = append(candidates, n)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, fmt.Errorf("iterate online nodes: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("close online nodes rows: %w", err)
+	}
+
+	now := time.Now().UTC()
+	nowStr := formatTime(now)
+	transitioned := make([]NodeRecord, 0, len(candidates))
+	for _, n := range candidates {
+		res, err := tx.ExecContext(ctx,
+			`UPDATE nodes SET status = 'offline', updated_at = ? WHERE id = ? AND status = 'online'`,
+			nowStr, n.ID,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("mark node %s offline: %w", n.ID, err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return nil, fmt.Errorf("mark node %s offline rows: %w", n.ID, err)
+		}
+		if affected > 0 {
+			n.Status = "offline"
+			n.UpdatedAt = now
+			transitioned = append(transitioned, n)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit mark stale nodes offline: %w", err)
+	}
+	return transitioned, nil
+}

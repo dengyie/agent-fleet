@@ -224,6 +224,8 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 			if status != "" {
 				nextStatus = status
 			}
+		} else if existing.Status == protocol.StatusRunning && status == protocol.StatusIdle && existing.UpdatedAt.Before(updatedAt.Add(-10*time.Minute)) {
+			nextStatus = protocol.StatusIdle
 		}
 		nextTitle := firstNonEmpty(existing.Title, entry.Title)
 		nextWorkDir := firstNonEmpty(existing.WorkDir, entry.WorkDir)
@@ -663,6 +665,31 @@ func (s *Store) UpdateSessionStatus(ctx context.Context, id string, status proto
 		return ErrNotFound
 	}
 	return nil
+}
+
+// ReconcileStaleRunningSessions transitions stale running sessions without active commands back to idle.
+func (s *Store) ReconcileStaleRunningSessions(ctx context.Context, cutoff time.Time) (int64, error) {
+	now := time.Now().UTC()
+	res, err := s.writer.ExecContext(ctx,
+		`UPDATE sessions
+		 SET status = ?, updated_at = ?
+		 WHERE status = ?
+		   AND updated_at < ?
+		   AND NOT EXISTS (
+		     SELECT 1 FROM commands c
+		     WHERE c.session_id = sessions.id
+		       AND c.status IN ('pending', 'dispatched', 'running')
+		   )`,
+		string(protocol.StatusIdle), formatTime(now), string(protocol.StatusRunning), formatTime(cutoff.UTC()),
+	)
+	if err != nil {
+		return 0, fmt.Errorf("reconcile stale running sessions: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("reconcile stale running sessions rows: %w", err)
+	}
+	return n, nil
 }
 
 // UpdateSessionNativeRef updates non-empty native_id and work_dir fields on an existing session.

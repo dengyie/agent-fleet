@@ -438,7 +438,7 @@ func TestProjectAGYSQLiteSummaryBoundedTailAndOversizedBlob(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	tsMeta := pbBytesField(1, pbJoin(pbVarintField(1, 1796630400), pbVarintField(2, 0)))
+	tsMeta := pbBytesField(1, pbJoin(pbVarintField(1, uint64(time.Now().Unix())), pbVarintField(2, 0)))
 	oversizedMeta := pbJoin(tsMeta, pbBytesField(99, []byte(strings.Repeat("m", 70*1024))))
 
 	for idx := 0; idx < 50; idx++ {

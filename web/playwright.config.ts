@@ -10,8 +10,17 @@ function resolveChromiumExecutablePath(): string | undefined {
   if (process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH) {
     return process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
   }
-  const defaultExec = chromium.executablePath();
-  if (defaultExec && fs.existsSync(defaultExec)) {
+  try {
+    const defaultExec = chromium.executablePath();
+    if (defaultExec && fs.existsSync(defaultExec)) {
+      return undefined;
+    }
+  } catch {
+    // Fall through to Windows/custom cache discovery if default lookup fails.
+  }
+
+  // On Linux/CI (!process.env.LOCALAPPDATA), rely on Playwright's own downloaded Chromium.
+  if (!process.env.LOCALAPPDATA && !process.env.PLAYWRIGHT_BROWSERS_PATH) {
     return undefined;
   }
 
