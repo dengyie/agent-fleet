@@ -237,4 +237,244 @@ test.describe.serial("Agent Fleet v6 E2E Suite", () => {
 
     assertNoErrors();
   });
+
+  test("7. Restored shell, settings overlay & preserved workspace", async ({ page }) => {
+    const assertNoErrors = attachErrorGuards(page);
+    let streamConnections = 0;
+    page.on("request", (req) => {
+      if (new URL(req.url()).pathname === "/api/v1/stream") streamConnections++;
+    });
+    await page.goto("/workspace");
+    await page.getByRole("tab", { name: "主助手", exact: true }).click();
+    await page.getByRole("button", { name: "设置", exact: true }).click();
+    const settings = page.getByRole("dialog", { name: "设置", exact: true });
+    await expect(settings).toBeVisible();
+    await settings.getByRole("tab", { name: /告警通知/ }).click();
+    await expect(page).toHaveURL(/settings\?tab=notifications/);
+    await settings.getByRole("button", { name: "关闭设置" }).click();
+    await expect(settings).toBeHidden();
+    await expect(page).toHaveURL(/workspace/);
+    await expect(page.getByRole("tab", { name: "主助手", exact: true })).toHaveAttribute("aria-selected", "true");
+    // Opening and changing tabs must not remount the shared event stream.
+    expect(streamConnections).toBe(1);
+    assertNoErrors();
+  });
+
+  test("8. Settings backdrop, escape, history & direct link", async ({ page }) => {
+    const assertNoErrors = attachErrorGuards(page);
+    await page.goto("/fleet?tab=services");
+    await page.getByRole("button", { name: "设置", exact: true }).click();
+    const settings = page.getByRole("dialog", { name: "设置", exact: true });
+    await expect(settings).toBeVisible();
+    await settings.getByRole("tab", { name: /AGY 1–10/ }).click();
+    // Dragging from the content to the backdrop must not close the modal.
+    const heading = settings.getByRole("heading", { name: "控制平面设置" });
+    const rect = await heading.boundingBox();
+    if (!rect) throw new Error("Settings heading has no bounds");
+    await page.mouse.move(rect.x + 10, rect.y + 10);
+    await page.mouse.down();
+    await page.mouse.move(4, 4);
+    await page.mouse.up();
+    await expect(settings).toBeVisible();
+    await page.mouse.click(4, 4);
+    await expect(settings).toBeHidden();
+    await expect(page).toHaveURL(/fleet\?tab=services/);
+    await page.goForward();
+    await expect(settings).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(settings).toBeHidden();
+    await expect(page).toHaveURL(/fleet\?tab=services/);
+    await page.goto("/settings?tab=notifications");
+    await expect(settings).toBeVisible();
+    await expect(settings.getByLabel(/工具审批提醒/)).toBeVisible();
+    await settings.getByRole("button", { name: "关闭设置" }).click();
+    await expect(page).toHaveURL(/workspace/);
+    assertNoErrors();
+  });
+
+  test("9. Theme menu, navigation & mobile shell", async ({ page }) => {
+    const assertNoErrors = attachErrorGuards(page);
+    await page.goto("/workspace");
+    const themeButton = page.getByRole("button", { name: /^外观主题：/ });
+    await themeButton.click();
+    await page.getByRole("menuitemradio", { name: "深色", exact: true }).click();
+    await expect(page.locator("html")).toHaveClass(/dark/);
+    await expect.poll(() => page.locator("html").evaluate((el) => getComputedStyle(el).getPropertyValue("--fleet-canvas").trim())).toBe("#171a16");
+    await themeButton.click();
+    await page.getByRole("menuitemradio", { name: /自动/ }).click();
+    await page.emulateMedia({ colorScheme: "light" });
+    await expect(page.locator("html")).not.toHaveClass(/dark/);
+    await expect.poll(() => page.locator("html").evaluate((el) => getComputedStyle(el).getPropertyValue("--fleet-canvas").trim())).toBe("#f5f5ef");
+    await page.emulateMedia({ colorScheme: "dark" });
+    await expect(page.locator("html")).toHaveClass(/dark/);
+    await page.reload();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "auto");
+    const collapse = page.getByRole("button", { name: "收起侧边栏" });
+    const initial = await collapse.boundingBox();
+    await collapse.click();
+    const expand = page.getByRole("button", { name: "展开侧边栏" });
+    const final = await expand.boundingBox();
+    expect(initial?.x).toBe(final?.x);
+    await expand.click();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(themeButton).toBeVisible();
+    await page.getByRole("button", { name: "打开菜单", exact: true }).click();
+    await expect(page.getByRole("link", { name: "工作台" })).toBeVisible();
+    await page.getByRole("button", { name: "设置", exact: true }).click();
+    await expect(page.getByRole("dialog", { name: "设置", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "关闭设置" }).click();
+    await expect(page.getByRole("button", { name: "打开菜单", exact: true })).toBeVisible();
+    assertNoErrors();
+  });
+
+  test("10. Hub assistant shows the sent prompt before the request completes", async ({ page }) => {
+    const assertNoErrors = attachErrorGuards(page);
+    await page.goto("/workspace");
+    await page.getByRole("tab", { name: "主助手", exact: true }).click();
+    await page.getByRole("button", { name: "新建主助手对话" }).click();
+
+    let releaseSend: (() => void) | undefined;
+    let completedSends = 0;
+    let postCount = 0;
+    const prompt = "检查一下在线节点的状态";
+    let sendGate = new Promise<void>((resolve) => { releaseSend = resolve; });
+    await page.route("**/api/v1/assistant/sessions/*/messages*", async (route) => {
+      if (route.request().method() === "GET" && completedSends > 0) {
+        const messages = Array.from({ length: completedSends }, (_, index) => [
+          { id: `e2e-user-message-${index + 1}`, session_id: "e2e-assistant", role: "user", content: prompt, created_at: new Date().toISOString() },
+          { id: `e2e-assistant-response-${index + 1}`, session_id: "e2e-assistant", role: "assistant", content: "收到", created_at: new Date().toISOString() },
+        ]).flat();
+        return route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ messages }),
+        });
+      }
+      if (route.request().method() !== "POST") return route.continue();
+      postCount++;
+      await sendGate;
+      completedSends = postCount;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          user_message: {
+            id: `e2e-user-message-${postCount}`,
+            session_id: "e2e-assistant",
+            role: "user",
+            content: prompt,
+            created_at: new Date().toISOString(),
+          },
+          assistant_message: {
+            id: `e2e-assistant-response-${postCount}`,
+            session_id: "e2e-assistant",
+            role: "assistant",
+            content: "收到",
+            created_at: new Date().toISOString(),
+          },
+          usage: { tokens_in: 1, tokens_out: 1, tool_calls: 0 },
+        }),
+      });
+    });
+
+    const composer = page.getByPlaceholder("向 Hub 主助手提问，或下达跨节点调度指令...");
+    await composer.fill(prompt);
+    await page.getByTitle("Send message").click();
+    await expect(page.locator("p").filter({ hasText: prompt })).toBeVisible();
+    await expect(page.getByText("已发送 · 助手处理中")).toBeVisible();
+    releaseSend?.();
+    await expect(page.getByText("已发送 · 助手处理中")).toBeHidden();
+
+    // Reusing the same text must not let the older persisted message confirm this send.
+    sendGate = new Promise<void>((resolve) => { releaseSend = resolve; });
+    await composer.fill(prompt);
+    await page.getByTitle("Send message").click();
+    await expect(page.getByText("已发送 · 助手处理中")).toBeVisible();
+    releaseSend?.();
+    await expect(page.getByText("已发送 · 助手处理中")).toBeHidden();
+    await expect(page.getByText(prompt, { exact: true })).toHaveCount(2);
+    assertNoErrors();
+  });
+
+  test("11. Creating a node session enters the returned session with AGY binding", async ({ page }) => {
+    const assertNoErrors = attachErrorGuards(page);
+    const createPayloads: Record<string, unknown>[] = [];
+    await page.route("**/api/v1/nodes", (route) => route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ nodes: [{
+        id: "e2e-node",
+        name: "E2E Mac",
+        status: "online",
+        telemetry: {
+          os: "darwin",
+          engines: { agy: true },
+          projects: ["agent-fleet"],
+          agy_slots: [{ slot: 2, logged_in: true, account_hint: "work@example.test", rotation_group: "default", last_checked_at: new Date().toISOString() }],
+        },
+      }] }),
+    }));
+    await page.route("**/api/v1/sessions", async (route) => {
+      if (route.request().method() === "GET") {
+        return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ sessions: [] }) });
+      }
+      createPayloads.push(route.request().postDataJSON() as Record<string, unknown>);
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          session: {
+            id: "e2e-created-session",
+            node_id: "e2e-node",
+            source: "native_agent",
+            engine: "agy",
+            project: "agent-fleet",
+            account_slot: 2,
+            title: "AGY E2E session",
+            status: "idle",
+            capabilities: { send: true, queue: true, steer: true, stop: true, approve: true, diff_review: true, read_only: false },
+            updated_at: new Date().toISOString(),
+          },
+          command_id: "e2e-command",
+        }),
+      });
+    });
+    await page.route("**/api/v1/sessions/e2e-created-session/events**", (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ events: [], has_more: false }) }));
+    await page.route("**/api/v1/sessions/e2e-created-session/approvals", (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ approvals: [] }) }));
+    await page.route("**/api/v1/sessions/e2e-created-session/queue", (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [] }) }));
+
+    await page.goto("/workspace");
+    await page.getByRole("button", { name: "新建对话" }).first().click();
+    const dialog = page.getByRole("dialog", { name: "新建对话" });
+    await dialog.getByRole("button", { name: "AGY" }).click();
+    await expect(dialog.getByText("Native AGY 账号调度")).toBeVisible();
+    await dialog.getByRole("button", { name: /#2/ }).click();
+    await dialog.getByRole("button", { name: "启动对话" }).click();
+
+    await expect(page).toHaveURL(/session=e2e-created-session/);
+    await expect(page.getByRole("heading", { name: "AGY E2E session" })).toBeVisible();
+    expect(createPayloads[0]).toMatchObject({
+      node_id: "e2e-node",
+      engine: "agy",
+      project: "agent-fleet",
+      account_slot: 2,
+    });
+
+    await page.getByRole("button", { name: "新建对话" }).first().click();
+    const rotationDialog = page.getByRole("dialog", { name: "新建对话" });
+    await rotationDialog.getByRole("button", { name: "AGY" }).click();
+    await rotationDialog.getByRole("button", { name: /自动轮换分组/ }).click();
+    await rotationDialog.locator("select").nth(2).selectOption("default");
+    await rotationDialog.getByRole("button", { name: "启动对话" }).click();
+    await expect(createPayloads).toHaveLength(2);
+    expect(createPayloads[1]).toMatchObject({
+      node_id: "e2e-node",
+      engine: "agy",
+      project: "agent-fleet",
+      account_slot: 0,
+      rotation_group: "default",
+    });
+    assertNoErrors();
+  });
+
 });

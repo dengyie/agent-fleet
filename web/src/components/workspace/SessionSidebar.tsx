@@ -292,7 +292,7 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
   }, [assistantSessions]);
 
   return (
-    <div className="flex h-full flex-col gap-2 p-3 bg-zinc-50/70 dark:bg-zinc-950/60 border-r border-zinc-200 dark:border-zinc-800">
+    <div className="flex h-full flex-col gap-2 p-3 bg-[var(--fleet-sidebar)] border-r border-[var(--fleet-border)]">
       {onModeChange && (
         <div
           role="tablist"

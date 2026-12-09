@@ -66,9 +66,9 @@ export const ChatSessionList: React.FC<ChatSessionListProps> = ({
   const initials = user ? (user.name || "?").trim().split(/\s+/).map((w) => w[0]).slice(0, 2).join("").toUpperCase() : "";
 
   return (
-    <div className={`flex flex-col w-64 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-hidden ${className}`}>
-      <div className="flex items-center gap-2 px-4 py-3 border-b border-zinc-100 dark:border-zinc-800 text-sm font-semibold text-zinc-800 dark:text-zinc-200">
-        <UiIcon name="sparkles" size={15} className="text-indigo-500" />
+    <div className={`flex flex-col w-64 rounded-2xl border border-[var(--fleet-border)] bg-[var(--fleet-panel)] overflow-hidden ${className}`}>
+      <div className="flex items-center gap-2 px-4 py-3 border-b border-[var(--fleet-border)] text-sm font-semibold text-[var(--fleet-text)]">
+        <UiIcon name="sparkles" size={15} className="text-[var(--fleet-accent)]" />
         {title}
         <span className="ml-auto text-[11px] font-mono font-normal text-zinc-400">{sessions.length}</span>
       </div>
@@ -115,8 +115,8 @@ export const ChatSessionList: React.FC<ChatSessionListProps> = ({
                             }}
                             className={`group w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-left text-sm cursor-pointer transition-colors ${
                               isActive
-                                ? "bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300"
-                                : "text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800/70"
+                                ? "bg-[var(--fleet-hover)] text-[var(--fleet-text)] shadow-[inset_2px_0_0_var(--fleet-accent)]"
+                                : "text-zinc-700 dark:text-zinc-300 hover:bg-[var(--fleet-hover)]"
                             }`}
                           >
                             <span className="flex-1 min-w-0">
@@ -160,7 +160,7 @@ export const ChatSessionList: React.FC<ChatSessionListProps> = ({
           {user.avatarUrl ? (
             <img src={user.avatarUrl} alt="" className="h-7 w-7 rounded-full object-cover shrink-0" />
           ) : (
-            <span className="flex h-7 w-7 items-center justify-center rounded-full bg-indigo-100 dark:bg-indigo-950/60 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 shrink-0">
+            <span className="flex h-7 w-7 items-center justify-center rounded-full bg-[var(--fleet-hover)] text-[11px] font-semibold text-[var(--fleet-link)] shrink-0">
               {initials}
             </span>
           )}

@@ -17,6 +17,8 @@ AgentFleet v6 standardizes on two zero-CGO single-binary Go executables and a mo
 | **Cryptography** | `crypto/ed25519`, `crypto/sha256`, `Noise_XX_25519_AESGCM_SHA256` | Node identity, signed commands/releases, content-addressed artifacts, encrypted settings (`KeyRing`), and Muse Noise XX transport |
 | **Frontend** | React 19 + TypeScript + `awesome-ui` | Single-page application under `web/`, built to `web/dist` and served by `fleet-hub` |
 
+The current frontend adaptation and interaction plan is documented in [`docs/superpowers/plans/2026-12-10-v6-frontend-adaptation.md`](superpowers/plans/2026-12-10-v6-frontend-adaptation.md). It is the implementation checklist for restoring the verified workbench theme/settings overlay and completing session creation, AGY selection and live feedback against the v6 API.
+
 ---
 
 ## 2. Engine Matrix & Node Lifecycle

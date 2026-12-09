@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
 import type {
@@ -145,6 +145,7 @@ function parseHeadersText(raw: string): Record<string, string> | undefined {
 
 export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
   const navigate = useNavigate();
+  const location = useLocation();
   const queryClient = useQueryClient();
   const isAdmin = user.role === "admin";
   const [searchParams, setSearchParams] = useSearchParams();
@@ -168,7 +169,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
   const handleTabChange = (id: string) => {
     const next = id as SettingsTabId;
     setActiveTab(next);
-    setSearchParams({ tab: next }, { replace: true });
+    setSearchParams({ tab: next }, { replace: true, state: location.state });
   };
 
   // --- Tab 1: Models state ---
@@ -1242,7 +1243,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
             </p>
           </div>
           {systemQuery.isFetching && (
-            <span className="inline-flex items-center gap-1.5 text-xs text-zinc-400">
+            <span className="mr-12 inline-flex items-center gap-1.5 text-xs text-zinc-400">
               <UiIcon name="loader" size={14} className="animate-spin" />
               同步中
             </span>
