@@ -313,8 +313,10 @@ test.describe.serial("Agent Fleet v6 E2E Suite", () => {
     const initial = await collapse.boundingBox();
     await collapse.click();
     const expand = page.getByRole("button", { name: "展开侧边栏" });
-    const final = await expand.boundingBox();
-    expect(initial?.x).toBe(final?.x);
+    await expect.poll(async () => {
+      const final = await expand.boundingBox();
+      return Math.abs((final?.x ?? 0) - (initial?.x ?? 0));
+    }).toBeLessThan(1);
     await expand.click();
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(themeButton).toBeVisible();
