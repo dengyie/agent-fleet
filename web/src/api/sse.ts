@@ -197,16 +197,18 @@ export function useFleetSSE(enabled: boolean): StatusType {
           emitted_at: inner.emitted_at ?? new Date().toISOString(),
         };
 
-        queryClient.setQueryData<SessionEventsResponse>(
-          ["session-events", sessionId],
-          (old) => {
-            if (!old) return old;
-            return {
-              ...old,
-              events: mergeTranscriptEvent(old.events ?? [], transcriptEv),
-            };
-          }
-        );
+        const eventsKey = ["session-events", sessionId] as const;
+        const currentEvents = queryClient.getQueryData<SessionEventsResponse>(eventsKey);
+        if (currentEvents) {
+          queryClient.setQueryData<SessionEventsResponse>(eventsKey, {
+            ...currentEvents,
+            events: mergeTranscriptEvent(currentEvents.events ?? [], transcriptEv),
+          });
+        } else {
+          // A transcript event may beat the initial history request. With no cache to
+          // merge into, force an active query to fetch a snapshot that includes it.
+          void queryClient.invalidateQueries({ queryKey: eventsKey });
+        }
 
         if (kind === "status") {
           scheduleSessionsInvalidate();
