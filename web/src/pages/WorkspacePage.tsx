@@ -93,12 +93,16 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
       const listed = (sessionsQuery.data?.sessions ?? []).filter(
         (s) => s.source !== "assistant"
       );
-      if (!justCreatedSession || listed.some((session) => session.id === justCreatedSession.id)) {
+      if (
+        !justCreatedSession ||
+        listed.some((session) => session.id === justCreatedSession.id) ||
+        Boolean(justCreatedSession.archived) !== showArchived
+      ) {
         return listed;
       }
       return [justCreatedSession, ...listed];
     },
-    [sessionsQuery.data?.sessions, justCreatedSession]
+    [sessionsQuery.data?.sessions, justCreatedSession, showArchived]
   );
   const archivedCount = sessionsQuery.data?.archived_count ?? 0;
   const assistantSessions = useMemo(

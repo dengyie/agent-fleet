@@ -464,7 +464,7 @@ test.describe.serial("Agent Fleet v6 E2E Suite", () => {
     }));
     await page.route("**/api/v1/sessions", async (route) => {
       if (route.request().method() === "GET") {
-        return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ sessions: [] }) });
+        return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ sessions: [], archived_count: 1 }) });
       }
       createPayloads.push(route.request().postDataJSON() as Record<string, unknown>);
       return route.fulfill({
@@ -507,6 +507,12 @@ test.describe.serial("Agent Fleet v6 E2E Suite", () => {
       project: "agent-fleet",
       account_slot: 2,
     });
+
+    const archivedToggle = page.getByRole("button", { name: /已归档/ });
+    await archivedToggle.click();
+    await expect(archivedToggle).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByRole("button", { name: /AGY E2E session/ })).toHaveCount(0);
+    await archivedToggle.click();
 
     await page.getByRole("button", { name: "新建对话" }).first().click();
     const rotationDialog = page.getByRole("dialog", { name: "新建对话" });
