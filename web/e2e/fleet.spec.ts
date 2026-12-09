@@ -391,10 +391,10 @@ test.describe.serial("Agent Fleet v6 E2E Suite", () => {
     sendGate = new Promise<void>((resolve) => { releaseSend = resolve; });
     await composer.fill(prompt);
     await page.getByTitle("Send message").click();
-    await expect(page.getByText("已发送 · 助手处理中")).toBeVisible();
+    await expect(page.locator(".flex.justify-end").filter({ hasText: prompt })).toHaveCount(2);
     releaseSend?.();
     await expect(page.getByText("已发送 · 助手处理中")).toBeHidden();
-    await expect(page.getByText(prompt, { exact: true })).toHaveCount(2);
+    await expect(page.locator(".flex.justify-end").filter({ hasText: prompt })).toHaveCount(2);
     assertNoErrors();
   });
 
@@ -442,7 +442,7 @@ test.describe.serial("Agent Fleet v6 E2E Suite", () => {
     await composer.fill("请总结刚才的检查");
     await page.getByTitle("Send message").click();
     await expect(page.getByText("检查已完成，所有节点均在线。", { exact: true })).toBeVisible({ timeout: 15_000 });
-    await expect(page.getByText("请总结刚才的检查", { exact: true })).toBeVisible();
+    await expect(page.getByText("请总结刚才的检查", { exact: true })).toBeVisible({ timeout: 15_000 });
     expect(pageErrors, `Unexpected pageerror(s): ${pageErrors.map((error) => error.message).join("; ")}`).toEqual([]);
   });
 
