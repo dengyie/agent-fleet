@@ -2,6 +2,8 @@
 
 This document is the canonical architectural reference for **AgentFleet v6** (`github.com/dengyie/agent-fleet`). It covers the technology stack, engine matrix, zero-trust node security, storage layout, Hub subsystems, and Shadow Instance v5-to-v6 cutover SOP.
 
+For the pre-v6 Python AGF/AGY review and the migration-oriented T3 capability comparison against Go v6, see [`AGF / AGY CLI: Python ACP Review and v6 T3 Capability Handoff`](reviews/2026-12-10-agf-agy-t3code-cli-review.md). Python findings are pinned to their source commit and are not Go v6 findings.
+
 ---
 
 ## 1. Technology Stack
