@@ -1,13 +1,21 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../api/client";
-import type { DiffFileStat, ReviewComment, TurnResult } from "../../api/types";
+import type {
+  DiffFileStat,
+  ReviewComment,
+  TurnPlanItem,
+  TurnResult,
+  TurnSubagentItem,
+  TurnTestSummary,
+} from "../../api/types";
 import { parseUnifiedDiff } from "../../utils/diffParser";
 import { formatRelativeTime } from "../../utils/format";
+import { AgentTaskChecklist } from "../ui/AgentTaskChecklist";
 import { CommentThread, type CommentItem } from "../ui/CommentThread";
 import { DiffViewer } from "../ui/DiffViewer";
 import { EmptyState } from "../ui/EmptyState";
-import { Tag } from "../ui/Tag";
+import { Tag, type TagTone } from "../ui/Tag";
 import { UiIcon } from "../ui/UiIcon";
 
 export interface DiffReviewDrawerProps {
@@ -15,6 +23,87 @@ export interface DiffReviewDrawerProps {
   currentUsername: string;
   isOpen: boolean;
   onClose: () => void;
+}
+
+function parseJsonField<T>(primary: unknown, fallback: unknown): T | null {
+  const raw = primary ?? fallback;
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      return JSON.parse(trimmed) as T;
+    } catch {
+      return null;
+    }
+  }
+  return raw as T;
+}
+
+function parseTurnPlan(turn?: TurnResult | null): TurnPlanItem[] {
+  if (!turn) return [];
+  const parsed = parseJsonField<unknown[]>(turn.plan, turn.plan_json);
+  if (!Array.isArray(parsed)) return [];
+  return parsed
+    .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
+    .map((item, idx) => ({
+      id: typeof item.id === "string" && item.id ? item.id : `plan-${idx + 1}`,
+      label: typeof item.label === "string" ? item.label : "",
+      status: typeof item.status === "string" && item.status ? item.status : "pending",
+    }))
+    .filter((item) => item.label.length > 0);
+}
+
+function parseTurnTestSummary(turn?: TurnResult | null): TurnTestSummary | null {
+  if (!turn) return null;
+  const parsed = parseJsonField<Record<string, unknown>>(
+    turn.test_summary,
+    turn.test_summary_json
+  );
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const status = typeof parsed.status === "string" ? parsed.status : "";
+  const passed = typeof parsed.passed === "number" ? parsed.passed : 0;
+  const failed = typeof parsed.failed === "number" ? parsed.failed : 0;
+  const skipped = typeof parsed.skipped === "number" ? parsed.skipped : 0;
+  const command = typeof parsed.command === "string" ? parsed.command : undefined;
+  if (!status && !command && passed === 0 && failed === 0 && skipped === 0) return null;
+  return { command, passed, failed, skipped, status: status || "unknown" };
+}
+
+function parseTurnSubagents(turn?: TurnResult | null): TurnSubagentItem[] {
+  if (!turn) return [];
+  const parsed = parseJsonField<unknown[]>(turn.subagents, turn.subagents_json);
+  if (!Array.isArray(parsed)) return [];
+  return parsed
+    .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
+    .map((item, idx) => ({
+      id: typeof item.id === "string" && item.id ? item.id : `sub-${idx + 1}`,
+      name: typeof item.name === "string" ? item.name : "",
+      role: typeof item.role === "string" ? item.role : undefined,
+      status: typeof item.status === "string" && item.status ? item.status : "unknown",
+      summary: typeof item.summary === "string" ? item.summary : undefined,
+    }))
+    .filter((item) => item.name.length > 0);
+}
+
+function formatCaptureState(state?: string): { label: string; tone: TagTone } {
+  switch ((state || "unknown").toLowerCase()) {
+    case "complete":
+      return { label: "完整采集", tone: "emerald" };
+    case "partial":
+      return { label: "部分采集", tone: "amber" };
+    case "truncated":
+      return { label: "已截断", tone: "amber" };
+    case "no_git_repo":
+      return { label: "非 Git 目录", tone: "neutral" };
+    case "unknown":
+    default:
+      return { label: "未知", tone: "neutral" };
+  }
+}
+
+function formatTurnKind(turnIndex: number): string {
+  return turnIndex <= 1 ? "初始轮次" : "续聊轮次";
 }
 
 function parseDiffStats(turn?: TurnResult | null): DiffFileStat[] {
@@ -88,6 +177,9 @@ export const DiffReviewDrawer: React.FC<DiffReviewDrawerProps> = ({
   );
 
   const diffStats = useMemo(() => parseDiffStats(activeTurn), [activeTurn]);
+  const turnPlan = useMemo(() => parseTurnPlan(activeTurn), [activeTurn]);
+  const turnTestSummary = useMemo(() => parseTurnTestSummary(activeTurn), [activeTurn]);
+  const turnSubagents = useMemo(() => parseTurnSubagents(activeTurn), [activeTurn]);
 
   const candidateFiles = useMemo(() => {
     const names = new Set<string>();
@@ -226,7 +318,7 @@ export const DiffReviewDrawer: React.FC<DiffReviewDrawerProps> = ({
             ) : (
               turns.map((t) => (
                 <option key={t.id} value={t.id}>
-                  Turn #{t.turn_index} · {t.status}
+                  Turn #{t.turn_index} · {formatTurnKind(t.turn_index)} · {t.status}
                   {t.cost_usd > 0 ? ` · $${t.cost_usd.toFixed(4)}` : ""}
                 </option>
               ))
@@ -234,18 +326,42 @@ export const DiffReviewDrawer: React.FC<DiffReviewDrawerProps> = ({
           </select>
         </div>
 
-        {activeTurn && (
-          <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
-            <span className="font-mono">
-              tokens: {activeTurn.tokens_in} in / {activeTurn.tokens_out} out
-            </span>
-            {activeTurn.summary && (
-              <span className="truncate max-w-full text-zinc-600 dark:text-zinc-300">
-                · {activeTurn.summary}
-              </span>
-            )}
-          </div>
-        )}
+        {activeTurn && (() => {
+          const captureInfo = formatCaptureState(activeTurn.capture_state);
+          return (
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+                <Tag
+                  size="sm"
+                  tone={activeTurn.turn_index <= 1 ? "indigo" : "sky"}
+                  label={`Turn #${activeTurn.turn_index} · ${formatTurnKind(activeTurn.turn_index)}`}
+                />
+                <Tag size="sm" tone={captureInfo.tone} label={`采集: ${captureInfo.label}`} />
+                {activeTurn.model && (
+                  <Tag size="sm" tone="sky" icon="cpu" label={activeTurn.model} />
+                )}
+                {typeof activeTurn.account_slot === "number" && activeTurn.account_slot > 0 && (
+                  <Tag size="sm" tone="indigo" label={`#${activeTurn.account_slot}`} />
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
+                <span className="font-mono">
+                  tokens: {activeTurn.tokens_in} in / {activeTurn.tokens_out} out
+                </span>
+                {activeTurn.cost_usd > 0 && (
+                  <span className="font-mono text-emerald-600 dark:text-emerald-400">
+                    ${activeTurn.cost_usd.toFixed(4)}
+                  </span>
+                )}
+                {activeTurn.summary && (
+                  <span className="truncate max-w-full text-zinc-600 dark:text-zinc-300">
+                    · {activeTurn.summary}
+                  </span>
+                )}
+              </div>
+            </div>
+          );
+        })()}
       </div>
 
       {/* Scrollable Body: Diff + Comments */}
@@ -281,6 +397,81 @@ export const DiffReviewDrawer: React.FC<DiffReviewDrawerProps> = ({
         ) : (
           <div className="rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800 p-4 text-center text-xs text-zinc-400">
             Turn #{activeTurn.turn_index} 无代码 Diff 变更
+          </div>
+        )}
+
+        {/* Turn Plan Checklist (only when present) */}
+        {turnPlan.length > 0 && (
+          <AgentTaskChecklist title="本轮执行计划" items={turnPlan} />
+        )}
+
+        {/* Turn Test Summary (only when present) */}
+        {turnTestSummary && (() => {
+          const st = turnTestSummary.status.toLowerCase();
+          const testTone: TagTone =
+            st === "passed" || st === "pass" || st === "succeeded"
+              ? "emerald"
+              : st === "failed" || st === "fail" || st === "error"
+                ? "rose"
+                : "amber";
+          return (
+            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/40 p-3 space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                  <UiIcon name="terminal" size={13} className="text-indigo-500" />
+                  <span>测试验证摘要</span>
+                </span>
+                <Tag size="sm" tone={testTone} label={turnTestSummary.status} />
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Tag size="sm" tone="emerald" label={`通过 ${turnTestSummary.passed}`} />
+                <Tag
+                  size="sm"
+                  tone={turnTestSummary.failed > 0 ? "rose" : "neutral"}
+                  label={`失败 ${turnTestSummary.failed}`}
+                />
+                {turnTestSummary.skipped > 0 && (
+                  <Tag size="sm" tone="amber" label={`跳过 ${turnTestSummary.skipped}`} />
+                )}
+              </div>
+              {turnTestSummary.command && (
+                <div className="font-mono text-[10.5px] text-zinc-500 dark:text-zinc-400 truncate" title={turnTestSummary.command}>
+                  $ {turnTestSummary.command}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        {/* Turn Subagents (only when present) */}
+        {turnSubagents.length > 0 && (
+          <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/40 p-3 space-y-2">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+              <UiIcon name="users" size={13} className="text-indigo-500" />
+              <span>子任务 / Subagents ({turnSubagents.length})</span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {turnSubagents.map((sub) => {
+                const st = sub.status.toLowerCase();
+                const tone: TagTone =
+                  st === "completed" || st === "done" || st === "succeeded"
+                    ? "emerald"
+                    : st === "failed" || st === "error"
+                      ? "rose"
+                      : st === "running" || st === "active"
+                        ? "indigo"
+                        : "neutral";
+                return (
+                  <Tag
+                    key={sub.id}
+                    size="sm"
+                    tone={tone}
+                    icon="users"
+                    label={`${sub.name}${sub.role ? ` (${sub.role})` : ""} · ${sub.status}`}
+                  />
+                );
+              })}
+            </div>
           </div>
         )}
 

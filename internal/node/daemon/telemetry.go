@@ -36,9 +36,10 @@ type telemetryProbeCache struct {
 	ghStatus   *protocol.GHAuthStatus
 	ghCachedAt time.Time
 
-	engKey      string
-	engines     map[protocol.Engine]bool
-	engCachedAt time.Time
+	engKey             string
+	engines            map[protocol.Engine]bool
+	engineCapabilities map[protocol.Engine]protocol.EngineCapabilityEntry
+	engCachedAt        time.Time
 }
 
 var defaultTelemetryCache = &telemetryProbeCache{}
@@ -62,6 +63,7 @@ func enginesCacheKey() string {
 		os.Getenv("AGF_HERMES_BIN"),
 		os.Getenv("AGF_PI_BIN"),
 		os.Getenv("AGF_ZCODE_BRIDGE_FILE"),
+		os.Getenv("AGF_TEST_VERSION_PROBE"),
 	}, "\x00")
 }
 
@@ -93,18 +95,19 @@ func (c *telemetryProbeCache) getGHStatus(ctx context.Context) *protocol.GHAuthS
 	return &copyStatus
 }
 
-func (c *telemetryProbeCache) getEngines(ctx context.Context, cfg *config.NodeConfig) map[protocol.Engine]bool {
+func (c *telemetryProbeCache) getEnginesAndCapabilities(
+	ctx context.Context,
+	cfg *config.NodeConfig,
+) (map[protocol.Engine]bool, map[protocol.Engine]protocol.EngineCapabilityEntry) {
 	key := enginesCacheKey()
 	now := time.Now()
 
 	c.mu.Lock()
-	if c.engines != nil && c.engKey == key && now.Sub(c.engCachedAt) < enginesCacheTTL {
-		out := make(map[protocol.Engine]bool, len(c.engines))
-		for k, v := range c.engines {
-			out[k] = v
-		}
+	if c.engines != nil && c.engineCapabilities != nil && c.engKey == key && now.Sub(c.engCachedAt) < enginesCacheTTL {
+		engOut := cloneEngineBoolMap(c.engines)
+		capOut := cloneEngineCapabilitiesMap(c.engineCapabilities)
 		c.mu.Unlock()
-		return out
+		return engOut, capOut
 	}
 	c.mu.Unlock()
 
@@ -115,17 +118,61 @@ func (c *telemetryProbeCache) getEngines(ctx context.Context, cfg *config.NodeCo
 		}
 	}
 
-	c.mu.Lock()
-	stored := make(map[protocol.Engine]bool, len(engines))
-	for k, v := range engines {
-		stored[k] = v
+	baseCtx := ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
 	}
+	probeCtx, cancel := context.WithTimeout(baseCtx, 4*time.Second)
+	defer cancel()
+
+	caps := make(map[protocol.Engine]protocol.EngineCapabilityEntry, len(engineBinaries))
+	var capMu sync.Mutex
+	var wg sync.WaitGroup
+	for eng := range engineBinaries {
+		wg.Add(1)
+		go func(e protocol.Engine) {
+			defer wg.Done()
+			installed, version := agents.ProbeEngineVersion(probeCtx, e)
+			entry := agents.BuildEngineCapabilityEntry(e, installed, version)
+			capMu.Lock()
+			caps[e] = entry
+			if installed {
+				engines[e] = true
+			}
+			capMu.Unlock()
+		}(eng)
+	}
+	wg.Wait()
+
+	c.mu.Lock()
 	c.engKey = key
-	c.engines = stored
+	c.engines = cloneEngineBoolMap(engines)
+	c.engineCapabilities = cloneEngineCapabilitiesMap(caps)
 	c.engCachedAt = time.Now()
 	c.mu.Unlock()
 
-	return engines
+	return engines, caps
+}
+
+func cloneEngineBoolMap(src map[protocol.Engine]bool) map[protocol.Engine]bool {
+	out := make(map[protocol.Engine]bool, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func cloneEngineCapabilitiesMap(src map[protocol.Engine]protocol.EngineCapabilityEntry) map[protocol.Engine]protocol.EngineCapabilityEntry {
+	out := make(map[protocol.Engine]protocol.EngineCapabilityEntry, len(src))
+	for k, v := range src {
+		capsCopy := make(map[string]protocol.CapabilityEvidence, len(v.Capabilities))
+		for ck, cv := range v.Capabilities {
+			capsCopy[ck] = cv
+		}
+		v.Capabilities = capsCopy
+		out[k] = v
+	}
+	return out
 }
 
 // CollectProjectRoots returns the resolved allowlisted project name/path pairs in order.
@@ -181,7 +228,7 @@ func CollectTelemetry(ctx context.Context, cfg *config.NodeConfig, agentVersion 
 	memTotal, memUsed := readMemoryStats()
 	diskTotal, diskUsed := readDiskStats(pickDiskProbePath(cfg))
 
-	engines := defaultTelemetryCache.getEngines(ctx, cfg)
+	engines, engineCaps := defaultTelemetryCache.getEnginesAndCapabilities(ctx, cfg)
 
 	probeBase := ctx
 	if probeBase == nil {
@@ -192,22 +239,23 @@ func CollectTelemetry(ctx context.Context, cfg *config.NodeConfig, agentVersion 
 	ghStatus := defaultTelemetryCache.getGHStatus(probeCtx)
 
 	return protocol.NodeTelemetry{
-		OS:             runtime.GOOS,
-		Arch:           runtime.GOARCH,
-		Hostname:       hostname,
-		CPUCores:       runtime.NumCPU(),
-		MemTotalBytes:  memTotal,
-		MemUsedBytes:   memUsed,
-		DiskTotalBytes: diskTotal,
-		DiskUsedBytes:  diskUsed,
-		Engines:        engines,
-		Projects:       projects,
-		ProjectRoots:   projectRoots,
-		AGYSlots:       agents.ListAGYSlots(),
-		GHStatus:       ghStatus,
-		AgentVersion:   agentVersion,
-		UptimeSeconds:  uptime,
-		CollectedAt:    time.Now().UTC(),
+		OS:                 runtime.GOOS,
+		Arch:               runtime.GOARCH,
+		Hostname:           hostname,
+		CPUCores:           runtime.NumCPU(),
+		MemTotalBytes:      memTotal,
+		MemUsedBytes:       memUsed,
+		DiskTotalBytes:     diskTotal,
+		DiskUsedBytes:      diskUsed,
+		Engines:            engines,
+		EngineCapabilities: engineCaps,
+		Projects:           projects,
+		ProjectRoots:       projectRoots,
+		AGYSlots:           agents.ListAGYSlots(),
+		GHStatus:           ghStatus,
+		AgentVersion:       agentVersion,
+		UptimeSeconds:      uptime,
+		CollectedAt:        time.Now().UTC(),
 	}
 }
 

@@ -155,6 +155,127 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, toNodeDTO(node, s.nodeHub.IsOnline(node.ID)))
 }
 
+var knownCapabilityEngines = []protocol.Engine{
+	protocol.EngineClaudeCode,
+	protocol.EngineCodex,
+	protocol.EngineZCode,
+	protocol.EngineHermes,
+	protocol.EngineAGY,
+	protocol.EnginePi,
+}
+
+var knownCapabilityDimensions = []string{
+	"native_terminal",
+	"slot_isolation",
+	"exact_resume",
+	"streaming_text",
+	"tool_timeline",
+	"permission_approval",
+	"generic_question",
+	"active_steer",
+	"cancel_interrupt",
+	"model_mode_control",
+	"usage_cost",
+	"plan_checkpoint",
+	"subagent_background",
+	"per_turn_diff",
+	"file_broker",
+	"terminal_broker",
+	"capture_quality",
+}
+
+func fallbackWireProtocol(engine protocol.Engine) string {
+	switch engine {
+	case protocol.EngineAGY, protocol.EngineClaudeCode:
+		return "stream_json"
+	case protocol.EngineCodex:
+		return "jsonl"
+	default:
+		return "cli"
+	}
+}
+
+func buildFallbackEngineCapabilities(node store.NodeRecord) map[protocol.Engine]protocol.EngineCapabilityEntry {
+	enginesSet := make(map[protocol.Engine]bool, len(knownCapabilityEngines)+len(node.Telemetry.Engines))
+	for _, eng := range knownCapabilityEngines {
+		enginesSet[eng] = node.Telemetry.Engines[eng]
+	}
+	for eng, installed := range node.Telemetry.Engines {
+		enginesSet[eng] = installed
+	}
+
+	checkedAt := node.Telemetry.CollectedAt
+	if checkedAt.IsZero() {
+		checkedAt = node.UpdatedAt
+	}
+	if checkedAt.IsZero() {
+		checkedAt = time.Now().UTC()
+	}
+
+	out := make(map[protocol.Engine]protocol.EngineCapabilityEntry, len(enginesSet))
+	for eng, installed := range enginesSet {
+		caps := make(map[string]protocol.CapabilityEvidence, len(knownCapabilityDimensions))
+		for _, dim := range knownCapabilityDimensions {
+			caps[dim] = protocol.CapabilityEvidence{
+				Status: protocol.CapUnknown,
+				Source: "hub_fallback",
+				Reason: "node telemetry has not reported detailed engine_capabilities yet",
+			}
+		}
+		out[eng] = protocol.EngineCapabilityEntry{
+			Engine:       eng,
+			Installed:    installed,
+			Protocol:     fallbackWireProtocol(eng),
+			Capabilities: caps,
+			CheckedAt:    checkedAt,
+		}
+	}
+	return out
+}
+
+func (s *Server) handleGetNodeCapabilities(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "node id is required")
+		return
+	}
+	node, err := s.store.GetNode(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "node not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load node")
+		return
+	}
+
+	status := node.Status
+	if s.nodeHub.IsOnline(node.ID) {
+		status = "online"
+	} else if status == "" {
+		status = "offline"
+	}
+
+	engines := node.Telemetry.Engines
+	if engines == nil {
+		engines = map[protocol.Engine]bool{}
+	}
+	engineCaps := node.Telemetry.EngineCapabilities
+	if len(engineCaps) == 0 {
+		engineCaps = buildFallbackEngineCapabilities(node)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"node_id":             node.ID,
+		"status":              status,
+		"os":                  node.Telemetry.OS,
+		"arch":                node.Telemetry.Arch,
+		"agent_version":       node.Telemetry.AgentVersion,
+		"engines":             engines,
+		"engine_capabilities": engineCaps,
+	})
+}
+
 func (s *Server) handleCreateEnrollToken(w http.ResponseWriter, r *http.Request) {
 	p, ok := auth.PrincipalFromContext(r.Context())
 	if !ok {

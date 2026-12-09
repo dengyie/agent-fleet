@@ -4,7 +4,9 @@ import type { StatusType } from "../components/ui/StatusIndicator";
 import type {
   AGYLoginEvent,
   CommandUpdateEvent,
+  QuestionRequest,
   SessionEventsResponse,
+  SessionSummary,
   TranscriptEvent,
   WorkflowStepLog,
 } from "./types";
@@ -162,6 +164,94 @@ export function useFleetSSE(enabled: boolean): StatusType {
         void queryClient.invalidateQueries({ queryKey: ["session-approvals", sessionId] });
       } else {
         void queryClient.invalidateQueries({ queryKey: ["session-approvals"] });
+      }
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+    };
+
+    const onQuestionRequested = (ev: MessageEvent<string>) => {
+      let parsed: Partial<QuestionRequest> | null = null;
+      try {
+        parsed = JSON.parse(ev.data) as Partial<QuestionRequest>;
+      } catch {
+        parsed = null;
+      }
+      const sessionId =
+        (parsed && typeof parsed.session_id === "string" && parsed.session_id) ||
+        extractSessionId(ev.data);
+      if (sessionId) {
+        if (parsed && typeof parsed.request_id === "string" && typeof parsed.prompt === "string") {
+          const reqItem: QuestionRequest = {
+            request_id: parsed.request_id,
+            session_id: sessionId,
+            node_id: typeof parsed.node_id === "string" ? parsed.node_id : undefined,
+            turn_id: typeof parsed.turn_id === "string" ? parsed.turn_id : undefined,
+            command_id: typeof parsed.command_id === "string" ? parsed.command_id : undefined,
+            header: typeof parsed.header === "string" ? parsed.header : undefined,
+            prompt: parsed.prompt,
+            options: Array.isArray(parsed.options) ? parsed.options : undefined,
+            multi_select: Boolean(parsed.multi_select),
+            allow_freeform: parsed.allow_freeform,
+            timeout_sec: typeof parsed.timeout_sec === "number" ? parsed.timeout_sec : undefined,
+            created_at:
+              typeof parsed.created_at === "string" && parsed.created_at
+                ? parsed.created_at
+                : new Date().toISOString(),
+          };
+          queryClient.setQueryData<{ questions: QuestionRequest[] }>(
+            ["session-questions", sessionId],
+            (old) => {
+              const list = old?.questions ?? [];
+              const filtered = list.filter((q) => q.request_id !== reqItem.request_id);
+              return { questions: [...filtered, reqItem] };
+            }
+          );
+        }
+        void queryClient.invalidateQueries({ queryKey: ["session-questions", sessionId] });
+        queryClient.setQueriesData<{ sessions: SessionSummary[]; archived_count?: number }>(
+          { queryKey: ["sessions"] },
+          (old) => {
+            if (!old?.sessions) return old;
+            return {
+              ...old,
+              sessions: old.sessions.map((s) =>
+                s.id === sessionId ? { ...s, status: "waiting_input" } : s
+              ),
+            };
+          }
+        );
+      } else {
+        void queryClient.invalidateQueries({ queryKey: ["session-questions"] });
+      }
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+    };
+
+    const onQuestionAnswered = (ev: MessageEvent<string>) => {
+      let parsed: { session_id?: string; request_id?: string } | null = null;
+      try {
+        parsed = JSON.parse(ev.data) as { session_id?: string; request_id?: string };
+      } catch {
+        parsed = null;
+      }
+      const sessionId =
+        (parsed && typeof parsed.session_id === "string" && parsed.session_id) ||
+        extractSessionId(ev.data);
+      const requestId =
+        parsed && typeof parsed.request_id === "string" ? parsed.request_id : undefined;
+      if (sessionId) {
+        if (requestId) {
+          queryClient.setQueryData<{ questions: QuestionRequest[] }>(
+            ["session-questions", sessionId],
+            (old) => {
+              if (!old) return old;
+              return {
+                questions: (old.questions ?? []).filter((q) => q.request_id !== requestId),
+              };
+            }
+          );
+        }
+        void queryClient.invalidateQueries({ queryKey: ["session-questions", sessionId] });
+      } else {
+        void queryClient.invalidateQueries({ queryKey: ["session-questions"] });
       }
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
     };
@@ -445,6 +535,8 @@ export function useFleetSSE(enabled: boolean): StatusType {
     source.addEventListener("comment.updated", onCommentUpdated as EventListener);
     source.addEventListener("approval.requested", onApprovalEvent as EventListener);
     source.addEventListener("approval.decided", onApprovalEvent as EventListener);
+    source.addEventListener("question.requested", onQuestionRequested as EventListener);
+    source.addEventListener("question.answered", onQuestionAnswered as EventListener);
     source.addEventListener("session.event", onSessionEvent as EventListener);
     source.addEventListener("command.updated", onCommandUpdated as EventListener);
     source.addEventListener("assistant.event", onAssistantEvent as EventListener);
@@ -469,6 +561,8 @@ export function useFleetSSE(enabled: boolean): StatusType {
       source.removeEventListener("comment.updated", onCommentUpdated as EventListener);
       source.removeEventListener("approval.requested", onApprovalEvent as EventListener);
       source.removeEventListener("approval.decided", onApprovalEvent as EventListener);
+      source.removeEventListener("question.requested", onQuestionRequested as EventListener);
+      source.removeEventListener("question.answered", onQuestionAnswered as EventListener);
       source.removeEventListener("session.event", onSessionEvent as EventListener);
       source.removeEventListener("command.updated", onCommandUpdated as EventListener);
       source.removeEventListener("assistant.event", onAssistantEvent as EventListener);

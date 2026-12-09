@@ -526,6 +526,207 @@ func (s *Server) handleApproveSession(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) addPendingQuestion(req protocol.QuestionRequestPayload) {
+	if req.SessionID == "" || req.RequestID == "" {
+		return
+	}
+	s.questionsMu.Lock()
+	defer s.questionsMu.Unlock()
+	if s.pendingQuestions == nil {
+		s.pendingQuestions = make(map[string]map[string]protocol.QuestionRequestPayload)
+	}
+	byReq, ok := s.pendingQuestions[req.SessionID]
+	if !ok {
+		byReq = make(map[string]protocol.QuestionRequestPayload)
+		s.pendingQuestions[req.SessionID] = byReq
+	}
+	byReq[req.RequestID] = req
+}
+
+func (s *Server) removePendingQuestion(sessionID, requestID string) int {
+	if sessionID == "" || requestID == "" {
+		return 0
+	}
+	s.questionsMu.Lock()
+	defer s.questionsMu.Unlock()
+	byReq := s.pendingQuestions[sessionID]
+	if byReq == nil {
+		return 0
+	}
+	delete(byReq, requestID)
+	if len(byReq) == 0 {
+		delete(s.pendingQuestions, sessionID)
+		return 0
+	}
+	return len(byReq)
+}
+
+func (s *Server) clearPendingQuestions(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	s.questionsMu.Lock()
+	delete(s.pendingQuestions, sessionID)
+	s.questionsMu.Unlock()
+}
+
+func (s *Server) listPendingQuestions(sessionID string) []protocol.QuestionRequestPayload {
+	s.questionsMu.RLock()
+	byReq := s.pendingQuestions[sessionID]
+	if len(byReq) == 0 {
+		s.questionsMu.RUnlock()
+		return []protocol.QuestionRequestPayload{}
+	}
+	out := make([]protocol.QuestionRequestPayload, 0, len(byReq))
+	for _, req := range byReq {
+		out = append(out, req)
+	}
+	s.questionsMu.RUnlock()
+
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].RequestID < out[j].RequestID
+	})
+	return out
+}
+
+func (s *Server) handleListSessionQuestions(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if _, err := s.store.GetSession(r.Context(), id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "session not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load session")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"questions": s.listPendingQuestions(id),
+	})
+}
+
+func (s *Server) handleAnswerSessionQuestion(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+
+	id := strings.TrimSpace(r.PathValue("id"))
+	sess, err := s.store.GetSession(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "session not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load session")
+		return
+	}
+	if sess.NodeID == "" {
+		writeError(w, http.StatusBadRequest, "missing_node", "session has no target node")
+		return
+	}
+
+	var req struct {
+		RequestID         string   `json:"request_id"`
+		ClientToken       string   `json:"client_token"`
+		Answer            string   `json:"answer"`
+		SelectedOptionIDs []string `json:"selected_option_ids"`
+		Dismissed         bool     `json:"dismissed"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
+		return
+	}
+	req.RequestID = strings.TrimSpace(req.RequestID)
+	req.ClientToken = strings.TrimSpace(req.ClientToken)
+	req.Answer = strings.TrimSpace(req.Answer)
+	selectedIDs := make([]string, 0, len(req.SelectedOptionIDs))
+	for _, optID := range req.SelectedOptionIDs {
+		if trimmed := strings.TrimSpace(optID); trimmed != "" {
+			selectedIDs = append(selectedIDs, trimmed)
+		}
+	}
+	if req.RequestID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "request_id is required")
+		return
+	}
+	if !req.Dismissed && req.Answer == "" && len(selectedIDs) == 0 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "answer, selected_option_ids, or dismissed=true is required")
+		return
+	}
+
+	clientToken := req.ClientToken
+	if clientToken == "" {
+		clientToken = uuid.NewString()
+	}
+
+	argsBytes, err := json.Marshal(protocol.QuestionAnswerArgs{
+		SessionID:         sess.ID,
+		RequestID:         req.RequestID,
+		Answer:            req.Answer,
+		SelectedOptionIDs: selectedIDs,
+		Dismissed:         req.Dismissed,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to encode question answer args")
+		return
+	}
+
+	cmdRec, created, err := s.store.CreateOrGetCommand(r.Context(), store.CommandRecord{
+		ClientToken: clientToken,
+		NodeID:      sess.NodeID,
+		SessionID:   sess.ID,
+		Action:      "session.answer",
+		Args:        argsBytes,
+		Status:      "pending",
+		CreatedBy:   p.User.ID,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to create question answer command")
+		return
+	}
+	if !created {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":         true,
+			"command_id": cmdRec.ID,
+			"status":     commandHTTPStatus(cmdRec.Status),
+		})
+		return
+	}
+
+	s.removePendingQuestion(sess.ID, req.RequestID)
+	s.broker.Publish("question.answered", map[string]any{
+		"session_id": sess.ID,
+		"request_id": req.RequestID,
+		"dismissed":  req.Dismissed,
+	})
+	if sess.Status == protocol.StatusWaitingInput &&
+		len(s.listPendingQuestions(sess.ID)) == 0 &&
+		len(s.listPendingApprovals(sess.ID)) == 0 {
+		if err := s.store.UpdateSessionStatus(r.Context(), sess.ID, protocol.StatusRunning, sess.LastSeq); err == nil {
+			if updated, getErr := s.store.GetSession(r.Context(), sess.ID); getErr == nil {
+				s.broker.Publish("session.updated", updated)
+			}
+		}
+	}
+
+	s.tryDispatchCommand(r, cmdRec)
+	s.recordAudit(r.Context(), r, &p.User, "session.answer", "session", sess.ID, map[string]any{
+		"command_id":          cmdRec.ID,
+		"request_id":          req.RequestID,
+		"dismissed":           req.Dismissed,
+		"selected_option_ids": selectedIDs,
+	})
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"command_id": cmdRec.ID,
+	})
+}
+
 func (s *Server) handleListProviderAccounts(w http.ResponseWriter, r *http.Request) {
 	provider := strings.TrimSpace(r.URL.Query().Get("provider"))
 	accounts, err := s.store.ListProviderAccounts(r.Context(), provider)

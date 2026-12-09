@@ -608,6 +608,9 @@ func markAGYSlotExhausted(slot int, model string) {
 }
 
 func writePrivateAtomicFile(targetPath string, data []byte) error {
+	if err := verifyNotReparseOrSymlink(targetPath); err != nil {
+		return err
+	}
 	dir := filepath.Dir(targetPath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create dir %q: %w", dir, err)

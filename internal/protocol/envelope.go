@@ -22,6 +22,7 @@ const (
 	FrameSessionSync     FrameType = "session_sync"
 	FrameTurnResult      FrameType = "turn_result"
 	FrameApprovalRequest FrameType = "approval_request"
+	FrameQuestionRequest FrameType = "question_request"
 	FrameAGYLoginEvent   FrameType = "agy.login.event"
 	FrameWorkflowStepLog FrameType = "workflow.step_log"
 )

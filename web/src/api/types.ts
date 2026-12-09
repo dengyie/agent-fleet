@@ -13,6 +13,7 @@ export type SessionStatus =
   | "idle"
   | "running"
   | "waiting_approval"
+  | "waiting_input"
   | "error"
   | "archived";
 
@@ -84,6 +85,33 @@ export interface ProjectRoot {
   path: string;
 }
 
+export type CapabilityStatus = "supported" | "partial" | "unsupported" | "unknown";
+
+export interface CapabilityEvidence {
+  status: CapabilityStatus;
+  source: string;
+  reason?: string;
+}
+
+export interface EngineCapabilityEntry {
+  engine: Engine | string;
+  installed: boolean;
+  version?: string;
+  protocol: string;
+  capabilities: Record<string, CapabilityEvidence>;
+  checked_at: string;
+}
+
+export interface NodeCapabilitiesResponse {
+  node_id: string;
+  status: "online" | "offline" | string;
+  os?: string;
+  arch?: string;
+  agent_version?: string;
+  engines: Record<string, boolean>;
+  engine_capabilities: Record<string, EngineCapabilityEntry>;
+}
+
 export interface NodeTelemetry {
   os: string;
   arch: string;
@@ -94,6 +122,7 @@ export interface NodeTelemetry {
   disk_total_bytes: number;
   disk_used_bytes: number;
   engines: Record<string, boolean>;
+  engine_capabilities?: Record<string, EngineCapabilityEntry>;
   projects: string[];
   project_roots?: ProjectRoot[];
   agy_slots?: AGYSlotSummary[];
@@ -125,6 +154,9 @@ export interface SessionCapabilities {
   approve: boolean;
   diff_review: boolean;
   read_only: boolean;
+  question?: boolean;
+  plan?: boolean;
+  background_tasks?: boolean;
 }
 
 export interface SessionSummary {
@@ -182,6 +214,49 @@ export interface DiffFileStat {
   status?: string;
 }
 
+export interface QuestionOption {
+  id: string;
+  label: string;
+  description?: string;
+}
+
+export interface QuestionRequest {
+  request_id: string;
+  session_id: string;
+  node_id?: string;
+  turn_id?: string;
+  command_id?: string;
+  header?: string;
+  prompt: string;
+  options?: QuestionOption[];
+  multi_select?: boolean;
+  allow_freeform?: boolean;
+  timeout_sec?: number;
+  created_at: string;
+}
+
+export interface TurnPlanItem {
+  id: string;
+  label: string;
+  status: string;
+}
+
+export interface TurnTestSummary {
+  command?: string;
+  passed: number;
+  failed: number;
+  skipped: number;
+  status: string;
+}
+
+export interface TurnSubagentItem {
+  id: string;
+  name: string;
+  role?: string;
+  status: string;
+  summary?: string;
+}
+
 export interface TurnResult {
   id: string;
   session_id: string;
@@ -195,6 +270,16 @@ export interface TurnResult {
   tokens_in: number;
   tokens_out: number;
   cost_usd: number;
+  native_turn_id?: string;
+  model?: string;
+  account_slot?: number;
+  capture_state?: string;
+  plan?: TurnPlanItem[];
+  plan_json?: unknown;
+  test_summary?: TurnTestSummary;
+  test_summary_json?: unknown;
+  subagents?: TurnSubagentItem[];
+  subagents_json?: unknown;
   created_at: string;
 }
 

@@ -595,4 +595,326 @@ test.describe.serial("Agent Fleet v6 E2E Suite", () => {
     expect(pageErrors, `Unexpected pageerror(s): ${pageErrors.map((error) => error.message).join("; ")}`).toEqual([]);
   });
 
+  test("14. Fleet T3 Capability Matrix toggle renders truthfully without errors", async ({ page }) => {
+    const assertNoErrors = attachErrorGuards(page);
+    const failedSameOrigin: string[] = [];
+    page.on("response", (res) => {
+      const u = new URL(res.url());
+      if (u.origin === new URL(page.url()).origin && res.status() >= 400) {
+        failedSameOrigin.push(`${res.status()} ${u.pathname}`);
+      }
+    });
+
+    await page.route("**/api/v1/nodes", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          nodes: [
+            {
+              id: "cap-node-1",
+              name: "Cap Node Alpha",
+              status: "online",
+              last_seen_at: new Date().toISOString(),
+              telemetry: {
+                os: "linux",
+                arch: "amd64",
+                hostname: "alpha-01",
+                cpu_cores: 8,
+                mem_total_bytes: 16e9,
+                mem_used_bytes: 4e9,
+                disk_total_bytes: 100e9,
+                disk_used_bytes: 20e9,
+                engines: { agy: true },
+                projects: ["agent-fleet"],
+                agent_version: "v6.5.0",
+                engine_capabilities: {
+                  agy: {
+                    engine: "agy",
+                    installed: true,
+                    version: "agy 1.5.27",
+                    protocol: "stream_json",
+                    checked_at: new Date().toISOString(),
+                    capabilities: {
+                      generic_question: { status: "supported", source: "probe", reason: "supports question frame" },
+                      active_steer: { status: "partial", source: "probe", reason: "queue fallback on oneshot" },
+                      file_broker: { status: "unsupported", source: "probe", reason: "disabled in v6.5" },
+                    },
+                  },
+                },
+              },
+            },
+            {
+              id: "cap-node-2",
+              name: "Cap Node Legacy",
+              status: "online",
+              last_seen_at: new Date().toISOString(),
+              telemetry: {
+                os: "darwin",
+                arch: "arm64",
+                hostname: "legacy-mac",
+                cpu_cores: 10,
+                mem_total_bytes: 32e9,
+                mem_used_bytes: 8e9,
+                disk_total_bytes: 256e9,
+                disk_used_bytes: 60e9,
+                engines: { codex: true },
+                projects: ["agent-fleet"],
+                agent_version: "v6.4.0",
+              },
+            },
+          ],
+        }),
+      })
+    );
+
+    await page.goto("/fleet");
+    const matrixToggle = page.getByRole("button", { name: /T3 引擎能力账本/ });
+    await expect(matrixToggle).toBeVisible();
+    await expect(matrixToggle).toHaveAttribute("aria-expanded", "false");
+    await matrixToggle.click();
+    await expect(matrixToggle).toHaveAttribute("aria-expanded", "true");
+
+    const matrixSection = page.getByRole("region", { name: "节点 T3 能力账本" });
+    await expect(matrixSection.getByText("Cap Node Alpha")).toBeVisible();
+    await expect(matrixSection.getByText("agy 1.5.27")).toBeVisible();
+    await expect(matrixSection.getByText("stream_json")).toBeVisible();
+    await expect(matrixSection.getByText("File Broker: 不支持")).toBeVisible();
+    await expect(matrixSection.getByText("未上报能力账本 (unknown)")).toBeVisible();
+
+    expect(failedSameOrigin).toEqual([]);
+    assertNoErrors();
+  });
+
+  test("15. Workspace T3 question, timeline events, steer & turn diff metadata", async ({ page }) => {
+    const assertNoErrors = attachErrorGuards(page);
+    const answerPayloads: Record<string, unknown>[] = [];
+    const steerPayloads: Record<string, unknown>[] = [];
+    let sessionStatus: "waiting_input" | "running" = "waiting_input";
+    let pendingQuestions = [
+      {
+        request_id: "q-t3-1",
+        session_id: "e2e-t3-session",
+        header: "选择部署环境",
+        prompt: "请选择本次发布的目标环境",
+        options: [
+          { id: "staging", label: "Staging 预发布", description: "先在预发布集群验证" },
+          { id: "prod", label: "Production 生产", description: "直接发布到生产环境" },
+        ],
+        multi_select: false,
+        allow_freeform: true,
+        created_at: new Date().toISOString(),
+      },
+    ];
+
+    await page.route("**/api/v1/sessions", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          sessions: [
+            {
+              id: "e2e-t3-session",
+              node_id: "e2e-t3-node",
+              source: "web",
+              engine: "agy",
+              project: "agent-fleet",
+              account_slot: 2,
+              title: "T3 Interactive Session",
+              status: sessionStatus,
+              capabilities: {
+                send: true,
+                queue: true,
+                steer: true,
+                stop: true,
+                approve: true,
+                diff_review: true,
+                read_only: false,
+                question: true,
+                plan: true,
+                background_tasks: true,
+              },
+              updated_at: new Date().toISOString(),
+            },
+          ],
+          archived_count: 0,
+        }),
+      })
+    );
+
+    await page.route("**/api/v1/sessions/e2e-t3-session/events**", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          events: [
+            {
+              event_id: "ev-1",
+              session_id: "e2e-t3-session",
+              seq: 1,
+              kind: "plan_update",
+              payload: {
+                title: "发布检查清单",
+                items: [
+                  { id: "p-1", label: "运行单测", status: "completed" },
+                  { id: "p-2", label: "等待人工确认环境", status: "in_progress" },
+                ],
+              },
+              emitted_at: new Date().toISOString(),
+            },
+            {
+              event_id: "ev-2",
+              session_id: "e2e-t3-session",
+              seq: 2,
+              kind: "subagent_event",
+              payload: {
+                name: "security-auditor",
+                role: "reviewer",
+                status: "completed",
+                summary: "未发现高危漏洞",
+              },
+              emitted_at: new Date().toISOString(),
+            },
+            {
+              event_id: "ev-3",
+              session_id: "e2e-t3-session",
+              seq: 3,
+              kind: "user_steer",
+              payload: { text: "优先检查 Windows 兼容性", mode: "live_stdin" },
+              emitted_at: new Date().toISOString(),
+            },
+            {
+              event_id: "ev-4",
+              session_id: "e2e-t3-session",
+              seq: 4,
+              kind: "usage",
+              payload: { tokens_in: 1200, tokens_out: 340, cost_usd: 0.0125 },
+              emitted_at: new Date().toISOString(),
+            },
+          ],
+          has_more: false,
+        }),
+      })
+    );
+
+    await page.route("**/api/v1/sessions/e2e-t3-session/questions", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ questions: pendingQuestions }),
+      })
+    );
+
+    await page.route("**/api/v1/sessions/e2e-t3-session/answer", async (route) => {
+      answerPayloads.push(route.request().postDataJSON() as Record<string, unknown>);
+      pendingQuestions = [];
+      sessionStatus = "running";
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ ok: true, command_id: "cmd-ans-1" }),
+      });
+    });
+
+    await page.route("**/api/v1/sessions/e2e-t3-session/steer", async (route) => {
+      steerPayloads.push(route.request().postDataJSON() as Record<string, unknown>);
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ status: "queued_priority", command_id: "cmd-steer-1" }),
+      });
+    });
+
+    await page.route("**/api/v1/sessions/e2e-t3-session/approvals", (route) =>
+      route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ approvals: [] }) })
+    );
+    await page.route("**/api/v1/sessions/e2e-t3-session/queue", (route) =>
+      route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [] }) })
+    );
+    await page.route("**/api/v1/sessions/e2e-t3-session/comments", (route) =>
+      route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ comments: [] }) })
+    );
+    await page.route("**/api/v1/sessions/e2e-t3-session/turns", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          turns: [
+            {
+              id: "turn-2",
+              session_id: "e2e-t3-session",
+              turn_index: 2,
+              status: "succeeded",
+              summary: "完成测试与加固",
+              model: "claude-sonnet-4-5",
+              account_slot: 2,
+              capture_state: "partial",
+              tokens_in: 800,
+              tokens_out: 220,
+              cost_usd: 0.015,
+              plan_json: [{ id: "tp-1", label: "修复权限检查", status: "completed" }],
+              test_summary_json: { command: "npm run build", passed: 12, failed: 0, skipped: 1, status: "passed" },
+              subagents_json: [{ id: "sa-1", name: "audit-bot", role: "security", status: "completed" }],
+              created_at: new Date().toISOString(),
+            },
+            {
+              id: "turn-1",
+              session_id: "e2e-t3-session",
+              turn_index: 1,
+              status: "succeeded",
+              summary: "初始分析",
+              capture_state: "complete",
+              tokens_in: 400,
+              tokens_out: 100,
+              cost_usd: 0.005,
+              created_at: new Date().toISOString(),
+            },
+          ],
+        }),
+      })
+    );
+
+    await page.goto("/workspace?session=e2e-t3-session");
+    await expect(page.getByText("等待回复").first()).toBeVisible();
+    await expect(page.getByText("发布检查清单")).toBeVisible();
+    await expect(page.getByText("运行单测")).toBeVisible();
+    await expect(page.getByText("security-auditor")).toBeVisible();
+    await expect(page.getByText("优先检查 Windows 兼容性")).toBeVisible();
+    await expect(page.getByText("In 1200")).toBeVisible();
+
+    const clarifyCard = page.locator("[data-clarify-card]");
+    await expect(clarifyCard).toBeVisible();
+    await expect(clarifyCard.getByText("选择部署环境")).toBeVisible();
+    await clarifyCard.getByRole("button", { name: /Staging 预发布/ }).click();
+    await clarifyCard.getByRole("button", { name: "提交回复" }).click();
+
+    await expect(clarifyCard).toBeHidden();
+    expect(answerPayloads[0]).toMatchObject({
+      request_id: "q-t3-1",
+      selected_option_ids: ["staging"],
+    });
+
+    await expect(page.getByText("运行中", { exact: true }).first()).toBeVisible();
+    const steerBtn = page.getByRole("button", { name: /Steer（插话引导）/ });
+    await expect(steerBtn).toBeVisible();
+    await page.getByPlaceholder(/Steer（插话引导）/).fill("请补充边界条件测试");
+    await steerBtn.click();
+
+    expect(steerPayloads[0]).toMatchObject({ text: "请补充边界条件测试", mode: "auto" });
+    await expect(page.getByText("已插入优先队列 (queued_priority)")).toBeVisible();
+
+    await page.getByRole("button", { name: "Diff & 评审" }).first().click();
+    const drawer = page.getByRole("complementary", { name: "Diff 与代码评审" });
+    await expect(drawer).toBeVisible();
+    await expect(drawer.getByText("Turn #2 · 续聊轮次", { exact: true })).toBeVisible();
+    await expect(drawer.getByText("采集: 部分采集")).toBeVisible();
+    await expect(drawer.getByText("claude-sonnet-4-5")).toBeVisible();
+    await expect(drawer.getByText("#2", { exact: true })).toBeVisible();
+    await expect(drawer.getByText("本轮执行计划")).toBeVisible();
+    await expect(drawer.getByText("通过 12")).toBeVisible();
+    await expect(drawer.getByText(/audit-bot/)).toBeVisible();
+
+    assertNoErrors();
+  });
+
 });

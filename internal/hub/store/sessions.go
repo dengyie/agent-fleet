@@ -13,6 +13,8 @@ import (
 	"github.com/google/uuid"
 )
 
+var ErrCommandOwnershipOrState = errors.New("command ownership or terminal state mismatch")
+
 type SessionRecord struct {
 	ID            string                       `json:"id"`
 	NodeID        string                       `json:"node_id,omitempty"`
@@ -235,9 +237,17 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 			nextSlot = entry.AccountSlot
 		}
 		nextRotGroup := firstNonEmpty(existing.RotationGroup, entry.RotationGroup)
-		nextModel := firstNonEmpty(existing.Model, entry.Model)
+		incomingModel := strings.TrimSpace(entry.Model)
+		nextModel := existing.Model
+		if incomingModel != "" {
+			nextModel = incomingModel
+		}
 		nextEffort := firstNonEmpty(existing.Effort, entry.Effort)
-		nextMode := firstNonEmpty(existing.Mode, entry.Mode)
+		incomingMode := strings.TrimSpace(entry.Mode)
+		nextMode := existing.Mode
+		if incomingMode != "" {
+			nextMode = incomingMode
+		}
 		mergedCaps := mergeSessionCapabilities(existing.Capabilities, entry.Capabilities)
 		mergedCapsBytes, err := json.Marshal(mergedCaps)
 		if err != nil {
@@ -252,14 +262,14 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 			     work_dir = ?,
 			     account_slot = ?,
 			     rotation_group = ?,
-			     model = ?,
+			     model = COALESCE(NULLIF(?, ''), model),
 			     effort = ?,
-			     mode = ?,
+			     mode = COALESCE(NULLIF(?, ''), mode),
 			     capabilities_json = ?,
 			     updated_at = ?
 			 WHERE id = ?`,
 			nextTitle, string(nextStatus), nextProject, nextWorkDir, nextSlot,
-			nextRotGroup, nextModel, nextEffort, nextMode,
+			nextRotGroup, incomingModel, nextEffort, incomingMode,
 			string(mergedCapsBytes), formatTime(updatedAt), existing.ID,
 		); err != nil {
 			return SessionRecord{}, false, fmt.Errorf("update discovered session: %w", err)
@@ -294,9 +304,9 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 		WorkDir:       entry.WorkDir,
 		AccountSlot:   entry.AccountSlot,
 		RotationGroup: entry.RotationGroup,
-		Model:         entry.Model,
+		Model:         strings.TrimSpace(entry.Model),
 		Effort:        entry.Effort,
-		Mode:          entry.Mode,
+		Mode:          strings.TrimSpace(entry.Mode),
 		Title:         entry.Title,
 		Status:        status,
 		Capabilities:  entry.Capabilities,
@@ -335,14 +345,17 @@ func mergeSessionCapabilities(existing, incoming protocol.SessionCapabilities) p
 		return incoming
 	}
 	merged := protocol.SessionCapabilities{
-		Send:       existing.Send || incoming.Send,
-		Queue:      existing.Queue || incoming.Queue,
-		Steer:      existing.Steer || incoming.Steer,
-		Stop:       existing.Stop || incoming.Stop,
-		Approve:    existing.Approve || incoming.Approve,
-		DiffReview: existing.DiffReview || incoming.DiffReview,
+		Send:            existing.Send || incoming.Send,
+		Queue:           existing.Queue || incoming.Queue,
+		Steer:           existing.Steer || incoming.Steer,
+		Stop:            existing.Stop || incoming.Stop,
+		Approve:         existing.Approve || incoming.Approve,
+		DiffReview:      existing.DiffReview || incoming.DiffReview,
+		Question:        existing.Question || incoming.Question,
+		Plan:            existing.Plan || incoming.Plan,
+		BackgroundTasks: existing.BackgroundTasks || incoming.BackgroundTasks,
 	}
-	hasWritable := merged.Send || merged.Queue || merged.Steer || merged.Stop || merged.Approve || merged.DiffReview
+	hasWritable := merged.Send || merged.Queue || merged.Steer || merged.Stop || merged.Approve || merged.DiffReview || merged.Question
 	merged.ReadOnly = existing.ReadOnly && !hasWritable
 	return merged
 }
@@ -1120,6 +1133,92 @@ func (s *Store) CreateOrGetCommand(ctx context.Context, cmd CommandRecord) (Comm
 		return CommandRecord{}, false, fmt.Errorf("fetch existing command: %w", err)
 	}
 	return existing, false, nil
+}
+
+func isTerminalCommandStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "succeeded", "failed", "cancelled", "rejected":
+		return true
+	default:
+		return false
+	}
+}
+
+func isNonTerminalCommandStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "accepted", "running", "dispatched", "pending", "queued":
+		return true
+	default:
+		return false
+	}
+}
+
+// UpdateCommandStatusForNode updates command status on behalf of nodeID while enforcing
+// node ownership and rejecting late non-terminal updates once a command has reached a terminal state.
+func (s *Store) UpdateCommandStatusForNode(ctx context.Context, nodeID, id, status, errorCode, message string, output json.RawMessage, finishedAt *time.Time) error {
+	nodeID = strings.TrimSpace(nodeID)
+	id = strings.TrimSpace(id)
+	if nodeID == "" || id == "" {
+		return errors.New("nodeID and id must not be empty")
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin update command status for node: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	var existingNodeID, existingStatus string
+	if err := tx.QueryRowContext(ctx,
+		`SELECT node_id, status FROM commands WHERE id = ?`, id,
+	).Scan(&existingNodeID, &existingStatus); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("lookup command for node update: %w", err)
+	}
+
+	if existingNodeID != nodeID {
+		return fmt.Errorf("%w: command belongs to different node", ErrCommandOwnershipOrState)
+	}
+	nonTerminalTarget := isNonTerminalCommandStatus(status)
+	if nonTerminalTarget && isTerminalCommandStatus(existingStatus) {
+		return fmt.Errorf("%w: cannot transition terminal command back to non-terminal state", ErrCommandOwnershipOrState)
+	}
+
+	now := formatTime(time.Now().UTC())
+	query := `UPDATE commands
+		 SET status = ?,
+		     error_code = ?,
+		     message = ?,
+		     output_json = CASE WHEN ? != '' THEN ? ELSE output_json END,
+		     finished_at = COALESCE(?, finished_at),
+		     updated_at = ?
+		 WHERE id = ? AND node_id = ?`
+	if nonTerminalTarget {
+		query += ` AND status NOT IN ('succeeded', 'failed', 'cancelled', 'rejected')`
+	}
+
+	res, err := tx.ExecContext(ctx, query,
+		status, errorCode, message, string(output), normalizeJSON(output), formatNullTime(finishedAt), now, id, nodeID,
+	)
+	if err != nil {
+		return fmt.Errorf("update command status for node: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("update command status for node rows: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("%w: command ownership or terminal state mismatch", ErrCommandOwnershipOrState)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit update command status for node: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) UpdateCommandStatus(ctx context.Context, id, status, errorCode, message string, output json.RawMessage, finishedAt *time.Time) error {

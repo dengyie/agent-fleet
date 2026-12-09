@@ -21,11 +21,21 @@ const (
 
 // CaptureTurnDiff inspects tracked and untracked git changes in workDir, capping patch size at 256 KiB and redacting secrets.
 func CaptureTurnDiff(ctx context.Context, workDir string) ([]protocol.DiffFileStat, string, string) {
+	files, patch, summary, _ := CaptureTurnDiffWithState(ctx, workDir)
+	return files, patch, summary
+}
+
+// CaptureTurnDiffWithState inspects tracked and untracked git changes in workDir and reports capture_state
+// ("complete", "truncated", "no_git_repo", or "unknown").
+func CaptureTurnDiffWithState(ctx context.Context, workDir string) ([]protocol.DiffFileStat, string, string, string) {
 	if strings.TrimSpace(workDir) == "" {
-		return nil, "", ""
+		return nil, "", "", "unknown"
 	}
 	if _, err := gitOutput(ctx, workDir, "rev-parse", "--is-inside-work-tree"); err != nil {
-		return nil, "", ""
+		if ctx != nil && ctx.Err() != nil {
+			return nil, "", "", "unknown"
+		}
+		return nil, "", "", "no_git_repo"
 	}
 
 	hasHead := false
@@ -47,6 +57,7 @@ func CaptureTurnDiff(ctx context.Context, workDir string) ([]protocol.DiffFileSt
 	statusByPath := parseNameStatus(nameStatusOut)
 	files := parseNumstat(numstatOut, statusByPath)
 
+	truncated := false
 	var patchBuf strings.Builder
 	if patchOut != "" {
 		patchBuf.WriteString(protocol.RedactText(patchOut))
@@ -59,25 +70,40 @@ func CaptureTurnDiff(ctx context.Context, workDir string) ([]protocol.DiffFileSt
 			if relPath == "" {
 				continue
 			}
-			additions, syntheticPatch := inspectUntrackedFile(workDir, relPath)
+			additions, syntheticPatch, untrackedTruncated := inspectUntrackedFileWithTrunc(workDir, relPath)
+			if untrackedTruncated {
+				truncated = true
+			}
 			files = append(files, protocol.DiffFileStat{
 				Path:      filepath.ToSlash(relPath),
 				Additions: additions,
 				Deletions: 0,
 				Status:    "added",
 			})
-			if syntheticPatch != "" && patchBuf.Len() < MaxDiffPatchBytes {
-				if patchBuf.Len() > 0 && !strings.HasSuffix(patchBuf.String(), "\n") {
-					patchBuf.WriteByte('\n')
+			if syntheticPatch != "" {
+				if patchBuf.Len() < MaxDiffPatchBytes {
+					if patchBuf.Len() > 0 && !strings.HasSuffix(patchBuf.String(), "\n") {
+						patchBuf.WriteByte('\n')
+					}
+					patchBuf.WriteString(protocol.RedactText(syntheticPatch))
+				} else {
+					truncated = true
 				}
-				patchBuf.WriteString(protocol.RedactText(syntheticPatch))
 			}
 		}
 	}
 
-	patch := capUTF8(protocol.RedactText(patchBuf.String()), MaxDiffPatchBytes)
+	redactedFull := protocol.RedactText(patchBuf.String())
+	if len(redactedFull) > MaxDiffPatchBytes {
+		truncated = true
+	}
+	patch := capUTF8(redactedFull, MaxDiffPatchBytes)
 	summary := formatDiffSummary(files)
-	return files, patch, summary
+	captureState := "complete"
+	if truncated {
+		captureState = "truncated"
+	}
+	return files, patch, summary, captureState
 }
 
 func parseNameStatus(raw string) map[string]string {
@@ -135,15 +161,18 @@ func parseNumstat(raw string, statusByPath map[string]string) []protocol.DiffFil
 	return files
 }
 
-func inspectUntrackedFile(workDir, relPath string) (int, string) {
+func inspectUntrackedFileWithTrunc(workDir, relPath string) (int, string, bool) {
 	fullPath := filepath.Join(workDir, filepath.FromSlash(relPath))
 	info, err := os.Stat(fullPath)
-	if err != nil || info.IsDir() || info.Size() > maxUntrackedPatchBytes {
-		return 0, ""
+	if err != nil || info.IsDir() {
+		return 0, "", false
+	}
+	if info.Size() > maxUntrackedPatchBytes {
+		return 0, "", true
 	}
 	data, err := os.ReadFile(fullPath)
 	if err != nil || bytes.IndexByte(data, 0) >= 0 {
-		return 0, ""
+		return 0, "", false
 	}
 	text := strings.ReplaceAll(string(data), "\r\n", "\n")
 	lines := strings.Split(text, "\n")
@@ -162,7 +191,7 @@ func inspectUntrackedFile(workDir, relPath string) (int, string) {
 		b.WriteString(l)
 		b.WriteByte('\n')
 	}
-	return len(lines), b.String()
+	return len(lines), b.String(), false
 }
 
 func capUTF8(s string, maxBytes int) string {

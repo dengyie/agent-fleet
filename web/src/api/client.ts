@@ -24,6 +24,7 @@ import type {
   MuseApproval,
   MuseHistoryPage,
   MuseSession,
+  NodeCapabilitiesResponse,
   NodeRecord,
   NodeUpgradeResponse,
   NotificationSettings,
@@ -31,6 +32,7 @@ import type {
   ProjectRoot,
   PromptQueueItem,
   ProviderAccountRecord,
+  QuestionRequest,
   ReviewComment,
   ScheduleRecord,
   SearchSessionsResponse,
@@ -133,6 +135,11 @@ export const api = {
     }),
 
   listNodes: () => apiFetch<{ nodes: NodeRecord[] }>("/api/v1/nodes"),
+
+  getNodeCapabilities: (nodeId: string) =>
+    apiFetch<NodeCapabilitiesResponse>(
+      `/api/v1/nodes/${encodeURIComponent(nodeId)}/capabilities`
+    ),
 
   createEnrollToken: (label?: string) =>
     apiFetch<EnrollTokenResponse>("/api/v1/nodes/enroll-token", {
@@ -343,6 +350,59 @@ export const api = {
       {
         method: "POST",
         body: JSON.stringify({}),
+      }
+    ),
+
+  listSessionQuestions: (sessionId: string) =>
+    apiFetch<{ questions: QuestionRequest[] }>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/questions`
+    ),
+
+  answerSessionQuestion: (
+    sessionId: string,
+    body: {
+      request_id: string;
+      client_token?: string;
+      answer?: string;
+      selected_option_ids?: string[];
+      dismissed?: boolean;
+    }
+  ) =>
+    apiFetch<{ ok: boolean; command_id?: string; status?: string }>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/answer`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
+    ),
+
+  steerSession: (
+    sessionId: string,
+    body: { text: string; client_token?: string; mode?: string }
+  ) =>
+    apiFetch<{ status: string; command_id?: string; queued_item?: PromptQueueItem }>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/steer`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
+    ),
+
+  updateSessionRuntime: (
+    sessionId: string,
+    body: {
+      account_slot?: number;
+      rotation_group?: string;
+      model?: string;
+      effort?: string;
+      mode?: string;
+    }
+  ) =>
+    apiFetch<{ session: SessionSummary }>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/runtime`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(body),
       }
     ),
 

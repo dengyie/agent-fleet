@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dengyie/agent-fleet/internal/node/config"
@@ -97,6 +98,35 @@ func AGYSlotCLIDir(slot int) (string, error) {
 	return filepath.Join(homeDir, ".gemini", "antigravity-cli"), nil
 }
 
+var agySlotEnvLocks [agyMaxSlot + 1]sync.Mutex
+
+func agyIsolationPathSteps(targetPath string) []string {
+	target := filepath.Clean(strings.TrimSpace(targetPath))
+	if target == "" {
+		return nil
+	}
+	root := filepath.Clean(AGYSlotsRoot())
+	if !isSubpathOrEqual(root, target) {
+		return []string{target}
+	}
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return []string{target}
+	}
+	steps := []string{root}
+	if rel != "." && rel != "" {
+		cur := root
+		for _, part := range strings.Split(rel, string(filepath.Separator)) {
+			if part == "" || part == "." {
+				continue
+			}
+			cur = filepath.Join(cur, part)
+			steps = append(steps, cur)
+		}
+	}
+	return steps
+}
+
 // BuildAGYSlotEnv prepares an isolated process environment and native-home directory for AGY slot 1..10.
 func BuildAGYSlotEnv(slot int) ([]string, string, error) {
 	homeDir, err := agySlotHomeDir(slot)
@@ -112,6 +142,10 @@ func BuildAGYSlotEnv(slot int) ([]string, string, error) {
 		return nil, "", err
 	}
 
+	agySlotEnvLocks[slot].Lock()
+	defer agySlotEnvLocks[slot].Unlock()
+
+	slotRoot := filepath.Join(AGYSlotsRoot(), fmt.Sprintf("slot-%d", slot))
 	xdgConfig := filepath.Join(homeDir, ".config")
 	xdgData := filepath.Join(homeDir, ".local", "share")
 	xdgCache := filepath.Join(homeDir, ".cache")
@@ -119,12 +153,22 @@ func BuildAGYSlotEnv(slot int) ([]string, string, error) {
 	cliCache := filepath.Join(cliDir, "cache")
 
 	for _, dir := range []string{homeDir, xdgConfig, xdgData, xdgCache, xdgState, geminiDir, cliDir, cliCache} {
+		if vErr := verifyNotReparseOrSymlink(dir); vErr != nil {
+			return nil, "", vErr
+		}
 		if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
 			return nil, "", fmt.Errorf("create agy slot %d dir %q: %w", slot, dir, mkErr)
 		}
 	}
 
+	if hErr := hardenAGYSlotDirPermissions(slotRoot); hErr != nil {
+		return nil, "", hErr
+	}
+
 	keyringMarker := filepath.Join(cliCache, "antigravity-keyring-unavailable")
+	if vErr := verifyNotReparseOrSymlink(keyringMarker); vErr != nil {
+		return nil, "", vErr
+	}
 	now := time.Now()
 	if info, statErr := os.Stat(keyringMarker); statErr != nil || info.ModTime().Before(now.Add(365*24*time.Hour)) {
 		if wErr := os.WriteFile(keyringMarker, []byte{}, 0o600); wErr != nil {
@@ -550,7 +594,7 @@ func (a *AGYAdapter) runSingleAGYAttempt(
 	}
 	var errDetail strings.Builder
 
-	_, runErr := streamCLIWithStdin(ctx, bin, args, opts.WorkDir, env, opts.shouldEnableStreamStdin(), func(line []byte, stdin io.Writer) {
+	_, runErr := streamCLIWithLiveStdin(ctx, bin, args, opts.WorkDir, env, opts.shouldEnableStreamStdin(), opts.onLiveStdin, func(line []byte, stdin io.Writer) {
 		var obj map[string]any
 		if uerr := json.Unmarshal(line, &obj); uerr != nil {
 			return
@@ -558,26 +602,28 @@ func (a *AGYAdapter) runSingleAGYAttempt(
 		if sid := extractString(obj, "session_id", "sessionId", "cascade_id"); sid != "" {
 			res.NativeID = sid
 		}
+		if ntid := extractString(obj, "native_turn_id", "turn_id"); ntid != "" {
+			res.NativeTurnID = ntid
+		}
 		if model := extractString(obj, "model"); model != "" {
 			res.Model = model
 		}
 		if maybeHandleStreamApproval(ctx, opts, stdin, obj) {
 			return
 		}
-		if usage, ok := obj["usage"].(map[string]any); ok {
-			if in := extractInt64(usage, "input_tokens", "tokens_in"); in > 0 {
-				res.TokensIn = in
-			}
-			if out := extractInt64(usage, "output_tokens", "tokens_out"); out > 0 {
-				res.TokensOut = out
-			}
-		}
-		if cost := extractFloat64(obj, "cost_usd", "total_cost_usd"); cost > 0 {
-			res.CostUSD = cost
+		if maybeHandleStreamQuestion(ctx, opts, stdin, obj) {
+			return
 		}
 
 		evType := extractString(obj, "type", "kind")
 		ts := parseTimestampAny(obj["timestamp"])
+		if evType != "assistant" {
+			extractAndEmitUsage(opts.SessionID, obj, ts, &res, nextSeq, emit, false)
+		}
+		if maybeEmitPlanOrSubagentEvent(opts.SessionID, evType, obj, ts, nextSeq, emit) {
+			return
+		}
+
 		switch evType {
 		case "assistant_delta":
 			if emit != nil {
@@ -637,7 +683,7 @@ func (a *AGYAdapter) runSingleAGYAttempt(
 				}, ts))
 			}
 		case "assistant":
-			(&ClaudeAdapter{}).handleAssistantMessage(opts.SessionID, obj, ts, &res, nextSeq, emit)
+			(&ClaudeAdapter{}).handleAssistantMessageWithControl(ctx, opts, stdin, obj, ts, &res, nextSeq, emit)
 		case "user":
 			(&ClaudeAdapter{}).handleUserMessage(opts.SessionID, obj, ts, nextSeq, emit)
 		}
@@ -815,7 +861,8 @@ func (a *AGYAdapter) ReadHistory(ctx context.Context, req protocol.ReadHistoryRe
 
 func parseAGYJSONLSummary(path string, slot int, projects []config.ProjectConfig) (protocol.SessionSyncEntry, bool) {
 	stem := strings.TrimSuffix(filepath.Base(path), ".jsonl")
-	nativeID, workDir, title, events := parseGenericJSONLEventsBounded(path, stem)
+	meta := parseGenericJSONLEventsMetaBounded(path, stem)
+	nativeID, workDir, title, events := meta.nativeID, meta.workDir, meta.title, meta.events
 	if nativeID == "" {
 		nativeID = stem
 	}
@@ -835,13 +882,16 @@ func parseAGYJSONLSummary(path string, slot int, projects []config.ProjectConfig
 		title = "AGY session " + nativeID
 	}
 	return protocol.SessionSyncEntry{
-		NativeID:    nativeID,
-		Engine:      protocol.EngineAGY,
-		Project:     matchProjectForWorkDir(workDir, projects),
-		Title:       truncateTitle(protocol.RedactText(title), 120),
-		Status:      protocol.StatusIdle,
-		AccountSlot: slot,
-		WorkDir:     workDir,
+		NativeID:       nativeID,
+		Engine:         protocol.EngineAGY,
+		Project:        matchProjectForWorkDir(workDir, projects),
+		Title:          truncateTitle(protocol.RedactText(title), 120),
+		Status:         protocol.StatusIdle,
+		AccountSlot:    slot,
+		Model:          meta.model,
+		Mode:           meta.mode,
+		CaptureQuality: "bounded_summary",
+		WorkDir:        workDir,
 		Capabilities: protocol.SessionCapabilities{
 			Send:       true,
 			Stop:       true,
@@ -911,14 +961,29 @@ func projectAGYSQLiteSummary(path string, slot int, projects []config.ProjectCon
 		proj = "agy-native"
 	}
 
+	var model string
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].Kind == "status" {
+			var m map[string]any
+			if json.Unmarshal(events[i].Payload, &m) == nil {
+				if mv := extractString(m, "model"); mv != "" {
+					model = mv
+					break
+				}
+			}
+		}
+	}
+
 	return protocol.SessionSyncEntry{
-		NativeID:    stem,
-		Engine:      protocol.EngineAGY,
-		Project:     proj,
-		Title:       truncateTitle(protocol.RedactText(title), 120),
-		Status:      status,
-		AccountSlot: slot,
-		WorkDir:     workDir,
+		NativeID:       stem,
+		Engine:         protocol.EngineAGY,
+		Project:        proj,
+		Title:          truncateTitle(protocol.RedactText(title), 120),
+		Status:         status,
+		AccountSlot:    slot,
+		Model:          model,
+		CaptureQuality: "bounded_summary",
+		WorkDir:        workDir,
 		Capabilities: protocol.SessionCapabilities{
 			Send:       true,
 			Stop:       true,

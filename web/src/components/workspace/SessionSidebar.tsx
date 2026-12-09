@@ -213,7 +213,10 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
 
   const runningCount = scopedSessions.filter((s) => s.status === "running").length;
   const pendingCount = scopedSessions.filter(
-    (s) => s.status === "waiting_approval" || s.status === "error"
+    (s) =>
+      s.status === "waiting_approval" ||
+      s.status === "waiting_input" ||
+      s.status === "error"
   ).length;
 
   const filteredSessions = useMemo(() => {
@@ -222,7 +225,10 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
     }
     if (activeTab === "pending") {
       return scopedSessions.filter(
-        (s) => s.status === "waiting_approval" || s.status === "error"
+        (s) =>
+          s.status === "waiting_approval" ||
+          s.status === "waiting_input" ||
+          s.status === "error"
       );
     }
     return scopedSessions;
@@ -239,7 +245,9 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
           ? "运行中"
           : s.status === "waiting_approval"
             ? "待审批"
-            : "最近会话";
+            : s.status === "waiting_input"
+              ? "等待回复"
+              : "最近会话";
 
       return {
         id: s.id,

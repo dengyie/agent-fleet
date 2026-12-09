@@ -92,6 +92,8 @@ type Server struct {
 
 	approvalsMu      sync.RWMutex
 	pendingApprovals map[string]map[string]protocol.ApprovalRequestPayload
+	questionsMu      sync.RWMutex
+	pendingQuestions map[string]map[string]protocol.QuestionRequestPayload
 	notifierMu       sync.RWMutex
 }
 
@@ -191,6 +193,7 @@ func NewServer(deps ServerDependencies) (*Server, error) {
 		drainLocks:       newKeyedLockMap(),
 		seqLocks:         newKeyedLockMap(),
 		pendingApprovals: make(map[string]map[string]protocol.ApprovalRequestPayload),
+		pendingQuestions: make(map[string]map[string]protocol.QuestionRequestPayload),
 	}
 	if s.workflow == nil {
 		s.workflow = workflow.NewEngine(s.store, s, s.broker)
@@ -497,19 +500,22 @@ func (s *Server) DispatchSessionMessage(ctx context.Context, sessionID, text str
 		lastSeq = sess.LastSeq
 	}
 
-	argsBytes, err := json.Marshal(protocol.SessionSendArgs{
-		SessionID:     sess.ID,
-		NativeID:      sess.NativeID,
-		Engine:        sess.Engine,
-		Project:       sess.Project,
-		Text:          text,
-		AccountSlot:   sess.AccountSlot,
-		RotationGroup: sess.RotationGroup,
-		Model:         sess.Model,
-		Effort:        sess.Effort,
-		Mode:          sess.Mode,
-		WorkDir:       sess.WorkDir,
-		StartSeq:      lastSeq,
+	argsBytes, err := json.Marshal(hubSessionSendArgs{
+		SessionSendArgs: protocol.SessionSendArgs{
+			SessionID:     sess.ID,
+			NativeID:      sess.NativeID,
+			Engine:        sess.Engine,
+			Project:       sess.Project,
+			Text:          text,
+			AccountSlot:   sess.AccountSlot,
+			RotationGroup: sess.RotationGroup,
+			Model:         sess.Model,
+			Effort:        sess.Effort,
+			Mode:          sess.Mode,
+			WorkDir:       sess.WorkDir,
+			StartSeq:      lastSeq,
+		},
+		EnableBidirectionalControl: true,
 	})
 	if err != nil {
 		return "", err
@@ -696,6 +702,7 @@ func (s *Server) registerRoutes() {
 	// Operator node endpoints.
 	s.mux.Handle("GET /api/v1/nodes", authWrap(s.handleListNodes))
 	s.mux.Handle("GET /api/v1/nodes/{id}", authWrap(s.handleGetNode))
+	s.mux.Handle("GET /api/v1/nodes/{id}/capabilities", authWrap(s.handleGetNodeCapabilities))
 	s.mux.Handle("GET /api/v1/nodes/{id}/fs", authWrap(s.handleListNodeFS))
 	s.mux.Handle("PUT /api/v1/nodes/{id}/projects", adminWrap(s.handleUpdateNodeProjects))
 	s.mux.Handle("POST /api/v1/nodes/enroll-token", adminWrap(s.handleCreateEnrollToken))
@@ -719,6 +726,8 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/v1/sessions/{id}/events", authWrap(s.handleGetSessionEvents))
 	s.mux.Handle("GET /api/v1/sessions/{id}/files", authWrap(s.handleSearchSessionFiles))
 	s.mux.Handle("POST /api/v1/sessions/{id}/messages", authWrap(s.handleSendSessionMessage))
+	s.mux.Handle("POST /api/v1/sessions/{id}/steer", authWrap(s.handleSteerSession))
+	s.mux.Handle("PATCH /api/v1/sessions/{id}/runtime", authWrap(s.handleUpdateSessionRuntime))
 	s.mux.Handle("GET /api/v1/sessions/{id}/queue", authWrap(s.handleListQueue))
 	s.mux.Handle("POST /api/v1/sessions/{id}/queue", authWrap(s.handleEnqueuePrompt))
 	s.mux.Handle("PATCH /api/v1/sessions/{id}/queue/{itemId}", authWrap(s.handleUpdateQueueItem))
@@ -731,6 +740,8 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/v1/sessions/{id}/comments/send-to-queue", authWrap(s.handleSendCommentsToQueue))
 	s.mux.Handle("GET /api/v1/sessions/{id}/approvals", authWrap(s.handleListSessionApprovals))
 	s.mux.Handle("POST /api/v1/sessions/{id}/approve", authWrap(s.handleApproveSession))
+	s.mux.Handle("GET /api/v1/sessions/{id}/questions", authWrap(s.handleListSessionQuestions))
+	s.mux.Handle("POST /api/v1/sessions/{id}/answer", authWrap(s.handleAnswerSessionQuestion))
 
 	// Provider account management (admin-only).
 	s.mux.Handle("GET /api/v1/provider-accounts", adminWrap(s.handleListProviderAccounts))

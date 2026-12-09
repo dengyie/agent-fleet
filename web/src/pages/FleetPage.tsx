@@ -25,6 +25,7 @@ import {
   isHealthyAGYSlot,
   quotaTextColorClass,
 } from "../components/agy/agyUtils";
+import { NodeCapabilityMatrix } from "../components/fleet/NodeCapabilityMatrix";
 import { NodeProjectsModal } from "../components/fleet/NodeProjectsModal";
 import {
   calcPercent,
@@ -1121,6 +1122,8 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
                 />
               </>
             )}
+
+            <NodeCapabilityMatrix nodes={nodes} />
           </>
         )}
 

@@ -505,8 +505,9 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 	case "session.start":
 		var args struct {
 			protocol.SessionStartArgs
-			NativeID string `json:"native_id,omitempty"`
-			WorkDir  string `json:"work_dir,omitempty"`
+			NativeID                   string `json:"native_id,omitempty"`
+			WorkDir                    string `json:"work_dir,omitempty"`
+			EnableBidirectionalControl bool   `json:"enable_bidirectional_control,omitempty"`
 		}
 		if len(cmd.Args) > 0 {
 			if err := json.Unmarshal(cmd.Args, &args); err != nil {
@@ -517,28 +518,30 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 			args.SessionID = cmd.SessionID
 		}
 		return d.runAgentTurn(ctx, sc, cmd.CommandID, agents.RunOptions{
-			SessionID:     args.SessionID,
-			NativeID:      args.NativeID,
-			Engine:        args.Engine,
-			Project:       args.Project,
-			WorkDir:       args.WorkDir,
-			Prompt:        args.Prompt,
-			UseWorktree:   args.UseWorktree,
-			AccountSlot:   args.AccountSlot,
-			RotationGroup: args.RotationGroup,
-			Model:         args.Model,
-			Effort:        args.Effort,
-			Mode:          args.Mode,
-			StartSeq:      args.StartSeq,
-			CommandID:     cmd.CommandID,
+			SessionID:                  args.SessionID,
+			NativeID:                   args.NativeID,
+			Engine:                     args.Engine,
+			Project:                    args.Project,
+			WorkDir:                    args.WorkDir,
+			Prompt:                     args.Prompt,
+			UseWorktree:                args.UseWorktree,
+			AccountSlot:                args.AccountSlot,
+			RotationGroup:              args.RotationGroup,
+			Model:                      args.Model,
+			Effort:                     args.Effort,
+			Mode:                       args.Mode,
+			StartSeq:                   args.StartSeq,
+			CommandID:                  cmd.CommandID,
+			EnableBidirectionalControl: args.EnableBidirectionalControl,
 		})
 	case "session.send":
 		var args struct {
 			protocol.SessionSendArgs
-			Prompt string `json:"prompt,omitempty"`
-			Model  string `json:"model,omitempty"`
-			Effort string `json:"effort,omitempty"`
-			Mode   string `json:"mode,omitempty"`
+			Prompt                     string `json:"prompt,omitempty"`
+			Model                      string `json:"model,omitempty"`
+			Effort                     string `json:"effort,omitempty"`
+			Mode                       string `json:"mode,omitempty"`
+			EnableBidirectionalControl bool   `json:"enable_bidirectional_control,omitempty"`
 		}
 		if len(cmd.Args) > 0 {
 			if err := json.Unmarshal(cmd.Args, &args); err != nil {
@@ -553,19 +556,20 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 			prompt = args.Prompt
 		}
 		return d.runAgentTurn(ctx, sc, cmd.CommandID, agents.RunOptions{
-			SessionID:     args.SessionID,
-			NativeID:      args.NativeID,
-			Engine:        args.Engine,
-			Project:       args.Project,
-			WorkDir:       args.WorkDir,
-			Prompt:        prompt,
-			AccountSlot:   args.AccountSlot,
-			RotationGroup: args.RotationGroup,
-			Model:         args.Model,
-			Effort:        args.Effort,
-			Mode:          args.Mode,
-			StartSeq:      args.StartSeq,
-			CommandID:     cmd.CommandID,
+			SessionID:                  args.SessionID,
+			NativeID:                   args.NativeID,
+			Engine:                     args.Engine,
+			Project:                    args.Project,
+			WorkDir:                    args.WorkDir,
+			Prompt:                     prompt,
+			AccountSlot:                args.AccountSlot,
+			RotationGroup:              args.RotationGroup,
+			Model:                      args.Model,
+			Effort:                     args.Effort,
+			Mode:                       args.Mode,
+			StartSeq:                   args.StartSeq,
+			CommandID:                  cmd.CommandID,
+			EnableBidirectionalControl: args.EnableBidirectionalControl,
 		})
 	case "session.stop":
 		var args protocol.SessionStopArgs
@@ -601,6 +605,54 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 			}
 		}
 		out, _ := json.Marshal(map[string]any{"ok": true})
+		return protocol.CommandResult{
+			Status: "succeeded",
+			Output: out,
+		}
+	case "session.answer":
+		var args protocol.QuestionAnswerArgs
+		if len(cmd.Args) > 0 {
+			if err := json.Unmarshal(cmd.Args, &args); err != nil {
+				return invalidArgsResult("invalid session.answer args", err)
+			}
+		}
+		if args.SessionID == "" {
+			args.SessionID = cmd.SessionID
+		}
+		if err := d.agentMgr.AnswerQuestion(ctx, args); err != nil {
+			return protocol.CommandResult{
+				Status:    "failed",
+				ErrorCode: "question_answer_failed",
+				Message:   err.Error(),
+			}
+		}
+		out, _ := json.Marshal(map[string]any{"ok": true})
+		return protocol.CommandResult{
+			Status: "succeeded",
+			Output: out,
+		}
+	case "session.steer":
+		var args protocol.SessionSteerArgs
+		if len(cmd.Args) > 0 {
+			if err := json.Unmarshal(cmd.Args, &args); err != nil {
+				return invalidArgsResult("invalid session.steer args", err)
+			}
+		}
+		if args.SessionID == "" {
+			args.SessionID = cmd.SessionID
+		}
+		if args.CommandID == "" {
+			args.CommandID = cmd.CommandID
+		}
+		steerRes, err := d.agentMgr.SteerSession(ctx, args)
+		if err != nil {
+			return protocol.CommandResult{
+				Status:    "failed",
+				ErrorCode: "steer_failed",
+				Message:   err.Error(),
+			}
+		}
+		out, _ := json.Marshal(steerRes)
 		return protocol.CommandResult{
 			Status: "succeeded",
 			Output: out,
@@ -874,6 +926,22 @@ func (d *Daemon) runAgentTurn(ctx context.Context, sc *sessionConn, commandID st
 			}
 		}
 	}
+	if opts.OnQuestionRequest == nil && sc != nil {
+		opts.OnQuestionRequest = func(req protocol.QuestionRequestPayload) {
+			if req.NodeID == "" {
+				req.NodeID = d.cfg.NodeID
+			}
+			if req.SessionID == "" {
+				req.SessionID = opts.SessionID
+			}
+			if req.CommandID == "" {
+				req.CommandID = commandID
+			}
+			if err := sc.sendFrame(ctx, protocol.FrameQuestionRequest, uuid.NewString(), req); err != nil && ctx.Err() == nil {
+				d.logger.Warn("failed to send question_request", "session_id", req.SessionID, "request_id", req.RequestID, "err", err)
+			}
+		}
+	}
 	emit := func(ev protocol.TranscriptEvent) {
 		if sc == nil {
 			return
@@ -925,6 +993,10 @@ func (d *Daemon) runAgentTurn(ctx context.Context, sc *sessionConn, commandID st
 			errCode = "approval_denied"
 		} else if errors.Is(err, agents.ErrApprovalTimedOut) {
 			errCode = "approval_timed_out"
+		} else if errors.Is(err, agents.ErrQuestionDismissed) {
+			errCode = "question_dismissed"
+		} else if errors.Is(err, agents.ErrQuestionTimedOut) {
+			errCode = "question_timed_out"
 		}
 		return protocol.CommandResult{
 			Status:    "failed",
@@ -1062,6 +1134,10 @@ func (d *Daemon) runWorkflowStep(ctx context.Context, sc *sessionConn, cmd proto
 			errCode = "approval_denied"
 		} else if errors.Is(err, agents.ErrApprovalTimedOut) {
 			errCode = "approval_timed_out"
+		} else if errors.Is(err, agents.ErrQuestionDismissed) {
+			errCode = "question_dismissed"
+		} else if errors.Is(err, agents.ErrQuestionTimedOut) {
+			errCode = "question_timed_out"
 		}
 		return protocol.CommandResult{
 			Status:    "failed",

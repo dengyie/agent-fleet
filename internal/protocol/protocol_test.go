@@ -867,3 +867,147 @@ func TestV64ProtocolTypes(t *testing.T) {
 		UpdatedAt:    now,
 	})
 }
+
+func TestV65ProtocolTypesAndFrames(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	if !IsValidSessionStatus(StatusWaitingInput) {
+		t.Fatalf("expected IsValidSessionStatus(%q) == true", StatusWaitingInput)
+	}
+	if got, ok := NormalizeSessionStatus(StatusWaitingInput); !ok || got != StatusWaitingInput {
+		t.Fatalf("NormalizeSessionStatus(%q) = (%q, %v), want (%q, true)", StatusWaitingInput, got, ok, StatusWaitingInput)
+	}
+
+	questionPayload := QuestionRequestPayload{
+		RequestID: "q-1",
+		SessionID: "sess-1",
+		NodeID:    "node-1",
+		TurnID:    "turn-1",
+		CommandID: "cmd-1",
+		Header:    "Choose target",
+		Prompt:    "Which environment should we deploy to?",
+		Options: []QuestionOption{
+			{ID: "staging", Label: "Staging", Description: "Pre-production validation"},
+			{ID: "prod", Label: "Production"},
+		},
+		MultiSelect:   false,
+		AllowFreeform: true,
+		TimeoutSec:    120,
+		CreatedAt:     now,
+	}
+	f, err := NewFrame(FrameQuestionRequest, "q-frame-1", questionPayload)
+	if err != nil {
+		t.Fatalf("NewFrame FrameQuestionRequest: %v", err)
+	}
+	raw, err := EncodeFrame(f)
+	if err != nil {
+		t.Fatalf("EncodeFrame FrameQuestionRequest: %v", err)
+	}
+	decoded, err := DecodeFrame(raw)
+	if err != nil {
+		t.Fatalf("DecodeFrame FrameQuestionRequest: %v", err)
+	}
+	if decoded.Type != FrameQuestionRequest || decoded.ID != "q-frame-1" {
+		t.Fatalf("unexpected decoded frame header: %+v", decoded)
+	}
+	gotQuestion, err := DecodePayload[QuestionRequestPayload](decoded)
+	if err != nil {
+		t.Fatalf("DecodePayload QuestionRequestPayload: %v", err)
+	}
+	if !reflect.DeepEqual(gotQuestion, questionPayload) {
+		t.Fatalf("QuestionRequestPayload mismatch:\n got: %+v\nwant: %+v", gotQuestion, questionPayload)
+	}
+
+	assertJSONRoundtrip(t, "QuestionAnswerArgs", QuestionAnswerArgs{
+		SessionID:         "sess-1",
+		RequestID:         "q-1",
+		Answer:            "Staging",
+		SelectedOptionIDs: []string{"staging"},
+		Dismissed:         false,
+	})
+
+	assertJSONRoundtrip(t, "SessionSteerArgs", SessionSteerArgs{
+		SessionID: "sess-1",
+		CommandID: "cmd-steer-1",
+		Text:      "Focus on unit tests first",
+		Mode:      "inject",
+	})
+
+	assertJSONRoundtrip(t, "NodeTelemetryWithEngineCapabilities", NodeTelemetry{
+		OS:       "linux",
+		Arch:     "amd64",
+		Hostname: "worker-v65",
+		Engines:  map[Engine]bool{EngineCodex: true, EngineClaudeCode: true},
+		EngineCapabilities: map[Engine]EngineCapabilityEntry{
+			EngineCodex: {
+				Engine:    EngineCodex,
+				Installed: true,
+				Version:   "0.98.0",
+				Protocol:  "app-server",
+				Capabilities: map[string]CapabilityEvidence{
+					"steer": {Status: CapSupported, Source: "app-server:steer"},
+					"plan":  {Status: CapPartial, Source: "transcript", Reason: "best-effort plan extraction"},
+					"voice": {Status: CapUnsupported, Source: "probe"},
+					"mcp":   {Status: CapUnknown, Source: "unprobed"},
+				},
+				CheckedAt: now,
+			},
+		},
+		Projects:     []string{"agent-fleet"},
+		AgentVersion: "v6.5.0",
+		CollectedAt:  now,
+	})
+
+	assertJSONRoundtrip(t, "SessionSyncEntryV65", SessionSyncEntry{
+		NativeID:       "nat-v65",
+		Engine:         EngineClaudeCode,
+		Project:        "agent-fleet",
+		Title:          "v6.5 timeline",
+		Status:         StatusWaitingInput,
+		AccountSlot:    1,
+		Model:          "claude-sonnet-4",
+		Mode:           "plan",
+		CaptureQuality: "native",
+		WorkDir:        "/workspace/agent-fleet",
+		Capabilities: SessionCapabilities{
+			Send:            true,
+			Steer:           true,
+			Question:        true,
+			Plan:            true,
+			BackgroundTasks: true,
+		},
+		UpdatedAt: now,
+	})
+
+	assertJSONRoundtrip(t, "TurnDiffPayloadV65", TurnDiffPayload{
+		TurnID:       "turn-v65",
+		NativeTurnID: "nat-turn-1",
+		SessionID:    "sess-1",
+		CommandID:    "cmd-1",
+		TurnIndex:    4,
+		Status:       "succeeded",
+		CaptureState: "complete",
+		Summary:      "Implemented timeline schema",
+		Files:        []DiffFileStat{{Path: "models.go", Additions: 20, Deletions: 2, Status: "modified"}},
+		TokensIn:     900,
+		TokensOut:    300,
+		CostUSD:      0.01,
+		Model:        "claude-sonnet-4",
+		AccountSlot:  1,
+		Plan: []TurnPlanItem{
+			{ID: "p1", Label: "Update schema", Status: "completed"},
+			{ID: "p2", Label: "Run tests", Status: "in_progress"},
+		},
+		TestSummary: &TurnTestSummary{
+			Command: "go test ./...",
+			Passed:  18,
+			Failed:  0,
+			Skipped: 1,
+			Status:  "passed",
+		},
+		Subagents: []TurnSubagentItem{
+			{ID: "sub-1", Name: "schema-engineer", Role: "backend", Status: "completed", Summary: "Added v6 migration"},
+		},
+		CreatedAt: now,
+	})
+}

@@ -53,7 +53,7 @@ func (a *HermesAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit E
 		return seq
 	}
 
-	_, err := streamCLIWithStdin(ctx, bin, args, opts.WorkDir, nil, opts.shouldEnableStreamStdin(), func(line []byte, stdin io.Writer) {
+	_, err := streamCLIWithLiveStdin(ctx, bin, args, opts.WorkDir, nil, opts.shouldEnableStreamStdin(), opts.onLiveStdin, func(line []byte, stdin io.Writer) {
 		var obj map[string]any
 		if uerr := json.Unmarshal(line, &obj); uerr != nil {
 			return
@@ -61,26 +61,25 @@ func (a *HermesAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit E
 		if sid := extractString(obj, "session_id", "sessionId"); sid != "" {
 			res.NativeID = sid
 		}
+		if ntid := extractString(obj, "native_turn_id", "turn_id"); ntid != "" {
+			res.NativeTurnID = ntid
+		}
 		if model := extractString(obj, "model"); model != "" {
 			res.Model = model
 		}
 		if maybeHandleStreamApproval(ctx, opts, stdin, obj) {
 			return
 		}
-		if usage, ok := obj["usage"].(map[string]any); ok {
-			if in := extractInt64(usage, "input_tokens", "tokens_in"); in > 0 {
-				res.TokensIn = in
-			}
-			if out := extractInt64(usage, "output_tokens", "tokens_out"); out > 0 {
-				res.TokensOut = out
-			}
-		}
-		if cost := extractFloat64(obj, "cost_usd", "total_cost_usd"); cost > 0 {
-			res.CostUSD = cost
+		if maybeHandleStreamQuestion(ctx, opts, stdin, obj) {
+			return
 		}
 
 		evType := extractString(obj, "type", "kind")
 		ts := parseTimestampAny(obj["timestamp"])
+		extractAndEmitUsage(opts.SessionID, obj, ts, &res, nextSeq, emit, false)
+		if maybeEmitPlanOrSubagentEvent(opts.SessionID, evType, obj, ts, nextSeq, emit) {
+			return
+		}
 		switch evType {
 		case "assistant_delta":
 			if emit != nil {
@@ -190,7 +189,8 @@ func (a *HermesAdapter) ReadHistory(ctx context.Context, req protocol.ReadHistor
 
 func parseHermesSessionFile(path string, projects []config.ProjectConfig) (protocol.SessionSyncEntry, bool) {
 	stem := strings.TrimSuffix(filepath.Base(path), ".jsonl")
-	nativeID, workDir, title, events := parseGenericJSONLEventsBounded(path, stem)
+	meta := parseGenericJSONLEventsMetaBounded(path, stem)
+	nativeID, workDir, title, events := meta.nativeID, meta.workDir, meta.title, meta.events
 	if nativeID == "" {
 		nativeID = stem
 	}
@@ -212,12 +212,15 @@ func parseHermesSessionFile(path string, projects []config.ProjectConfig) (proto
 	}
 
 	return protocol.SessionSyncEntry{
-		NativeID: nativeID,
-		Engine:   protocol.EngineHermes,
-		Project:  matchProjectForWorkDir(workDir, projects),
-		Title:    truncateTitle(protocol.RedactText(title), 120),
-		Status:   protocol.StatusIdle,
-		WorkDir:  workDir,
+		NativeID:       nativeID,
+		Engine:         protocol.EngineHermes,
+		Project:        matchProjectForWorkDir(workDir, projects),
+		Title:          truncateTitle(protocol.RedactText(title), 120),
+		Status:         protocol.StatusIdle,
+		Model:          meta.model,
+		Mode:           meta.mode,
+		CaptureQuality: "bounded_summary",
+		WorkDir:        workDir,
 		Capabilities: protocol.SessionCapabilities{
 			Send:       true,
 			Stop:       true,
@@ -229,10 +232,16 @@ func parseHermesSessionFile(path string, projects []config.ProjectConfig) (proto
 }
 
 func parseGenericJSONLEvents(path, sessionID string) (nativeID, workDir, title string, events []protocol.TranscriptEvent) {
-	return parseGenericJSONLEventsWithReader(path, sessionID, readJSONLLines)
+	meta := parseGenericJSONLEventsWithReader(path, sessionID, readJSONLLines)
+	return meta.nativeID, meta.workDir, meta.title, meta.events
 }
 
 func parseGenericJSONLEventsBounded(path, sessionID string) (nativeID, workDir, title string, events []protocol.TranscriptEvent) {
+	meta := parseGenericJSONLEventsMetaBounded(path, sessionID)
+	return meta.nativeID, meta.workDir, meta.title, meta.events
+}
+
+func parseGenericJSONLEventsMetaBounded(path, sessionID string) parsedSessionMeta {
 	return parseGenericJSONLEventsWithReader(path, sessionID, func(p string, fn func(int, map[string]any)) error {
 		return readJSONLHeadTail(p, discoveryHeadBytes, discoveryTailBytes, fn)
 	})
@@ -241,7 +250,8 @@ func parseGenericJSONLEventsBounded(path, sessionID string) (nativeID, workDir, 
 func parseGenericJSONLEventsWithReader(
 	path, sessionID string,
 	readFn func(string, func(int, map[string]any)) error,
-) (nativeID, workDir, title string, events []protocol.TranscriptEvent) {
+) parsedSessionMeta {
+	var out parsedSessionMeta
 	var fallbackSeq int64
 	_ = readFn(path, func(lineNum int, obj map[string]any) {
 		var lineOffset int64
@@ -254,14 +264,20 @@ func parseGenericJSONLEventsWithReader(
 			return int64(lineNum)*1000 + lineOffset
 		}
 
-		if nativeID == "" {
-			nativeID = extractString(obj, "session_id", "sessionId", "id")
+		if out.nativeID == "" {
+			out.nativeID = extractString(obj, "session_id", "sessionId", "id")
 		}
-		if workDir == "" {
-			workDir = extractString(obj, "cwd", "work_dir", "workDir", "project_path")
+		if out.workDir == "" {
+			out.workDir = extractString(obj, "cwd", "work_dir", "workDir", "project_path")
 		}
-		if title == "" {
-			title = extractString(obj, "title", "summary")
+		if out.title == "" {
+			out.title = extractString(obj, "title", "summary")
+		}
+		if m := extractString(obj, "model"); m != "" {
+			out.model = m
+		}
+		if mode := extractString(obj, "mode", "permission_mode", "permissionMode"); mode != "" {
+			out.mode = mode
 		}
 
 		ts := parseTimestampAny(obj["timestamp"])
@@ -276,30 +292,36 @@ func parseGenericJSONLEventsWithReader(
 			if txt == "" {
 				txt = extractString(payload, "text", "content", "message")
 			}
-			if workDir == "" {
-				workDir = extractString(payload, "cwd", "work_dir", "workDir")
+			if out.workDir == "" {
+				out.workDir = extractString(payload, "cwd", "work_dir", "workDir")
+			}
+			if m := extractString(payload, "model"); m != "" {
+				out.model = m
+			}
+			if mode := extractString(payload, "mode", "permission_mode"); mode != "" {
+				out.mode = mode
 			}
 		}
 
 		switch {
 		case kind == "user_message" || role == "user":
 			if txt != "" {
-				if title == "" {
-					title = txt
+				if out.title == "" {
+					out.title = txt
 				}
-				events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "user_message", map[string]any{"text": txt}, ts))
+				out.events = append(out.events, newHistoricalEvent(sessionID, nextLineSeq(), "user_message", map[string]any{"text": txt}, ts))
 			}
 		case kind == "assistant_message" || role == "assistant":
 			if txt != "" {
-				events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "assistant_message", map[string]any{"text": txt}, ts))
+				out.events = append(out.events, newHistoricalEvent(sessionID, nextLineSeq(), "assistant_message", map[string]any{"text": txt}, ts))
 			}
 		case kind == "thinking":
 			if txt != "" {
-				events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "thinking", map[string]any{"text": txt}, ts))
+				out.events = append(out.events, newHistoricalEvent(sessionID, nextLineSeq(), "thinking", map[string]any{"text": txt}, ts))
 			}
 		case kind == "tool_call" || kind == "tool_result" || kind == "status" || kind == "error":
-			events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), kind, obj, ts))
+			out.events = append(out.events, newHistoricalEvent(sessionID, nextLineSeq(), kind, obj, ts))
 		}
 	})
-	return nativeID, workDir, title, events
+	return out
 }

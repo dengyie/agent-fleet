@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../api/client";
 import type { AGYSlotSummary, Engine, NodeRecord, SessionSummary } from "../../api/types";
@@ -46,6 +46,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const [initialPrompt, setInitialPrompt] = useState("");
   const [useWorktree, setUseWorktree] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
+  const userPickedEngineRef = useRef(false);
 
   const nodeById = useMemo(() => {
     const map = new Map<string, NodeRecord>();
@@ -54,52 +55,79 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   }, [nodes]);
 
   useEffect(() => {
-    if (!isOpen || nodes.length === 0) return;
+    if (!isOpen) {
+      userPickedEngineRef.current = false;
+      return;
+    }
+    if (nodes.length === 0) return;
     const current = nodeById.get(selectedNodeId);
     const chosen = current || nodes.find((n) => n.status === "online") || nodes[0];
     if (!chosen) return;
     if (chosen.id !== selectedNodeId) {
+      userPickedEngineRef.current = false;
       setSelectedNodeId(chosen.id);
     }
     const projects = chosen.telemetry?.projects ?? [];
-    if (projects.length > 0 && !projects.includes(selectedProject) && selectedProject !== "__custom__") {
+    if (
+      projects.length > 0 &&
+      selectedProject !== "__custom__" &&
+      (!selectedProject || !projects.includes(selectedProject))
+    ) {
       setSelectedProject(projects[0]);
     }
-    const engines = chosen.telemetry?.engines ?? {};
-    if (!engines[selectedEngine]) {
-      const detected = SELECTABLE_ENGINES.find((e) => engines[e]);
-      if (detected) setSelectedEngine(detected);
+    if (!userPickedEngineRef.current) {
+      const engines = chosen.telemetry?.engines ?? {};
+      if (!engines[selectedEngine]) {
+        const detected = SELECTABLE_ENGINES.find((e) => engines[e]);
+        if (detected) setSelectedEngine(detected);
+      }
     }
   }, [isOpen, nodes, nodeById, selectedNodeId, selectedProject, selectedEngine]);
 
   const selectedModalNode = nodeById.get(selectedNodeId);
   const modalProjects = selectedModalNode?.telemetry?.projects ?? [];
 
+  const rawAgySlots = selectedModalNode?.telemetry?.agy_slots;
+  const reportedAgySlots = useMemo(
+    () =>
+      (rawAgySlots ?? [])
+        .filter((s) => s.slot >= 1)
+        .slice()
+        .sort((a, b) => a.slot - b.slot),
+    [rawAgySlots]
+  );
+
   const agySlotMap = useMemo(() => {
     const map = new Map<number, AGYSlotSummary>();
-    for (const s of selectedModalNode?.telemetry?.agy_slots ?? []) {
+    for (const s of reportedAgySlots) {
       map.set(s.slot, s);
     }
     return map;
-  }, [selectedModalNode]);
+  }, [reportedAgySlots]);
 
   const availableRotationGroups = useMemo(
     () => getAvailableRotationGroups(selectedModalNode?.telemetry?.agy_slots),
     [selectedModalNode]
   );
 
-  // Pre-select first logged-in AGY slot or rotation group when switching to agy
+  // Pre-select first logged-in AGY slot or rotation group when switching to agy,
+  // preserving the operator's current selection unless it disappears from telemetry.
   useEffect(() => {
     if (selectedEngine !== "agy") return;
     if (agyMode === "slot") {
-      if (accountSlot !== undefined) return;
-      const slots = selectedModalNode?.telemetry?.agy_slots ?? [];
-      const firstLoggedIn =
-        slots.find((s) => s.slot >= 1 && isHealthyAGYSlot(s)) ??
-        slots.find((s) => s.slot >= 1 && s.logged_in);
-      if (firstLoggedIn) {
-        setAccountSlot(firstLoggedIn.slot);
+      if (reportedAgySlots.length === 0) {
+        if (accountSlot !== undefined) {
+          setAccountSlot(undefined);
+        }
+        return;
       }
+      if (accountSlot !== undefined && agySlotMap.has(accountSlot)) {
+        return;
+      }
+      const firstLoggedIn =
+        reportedAgySlots.find((s) => isHealthyAGYSlot(s)) ??
+        reportedAgySlots.find((s) => s.logged_in);
+      setAccountSlot(firstLoggedIn?.slot);
     } else if (agyMode === "group") {
       if (rotationGroup && availableRotationGroups.some((g) => g.group === rotationGroup)) {
         return;
@@ -111,7 +139,8 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     agyMode,
     accountSlot,
     rotationGroup,
-    selectedModalNode,
+    reportedAgySlots,
+    agySlotMap,
     availableRotationGroups,
   ]);
 
@@ -129,6 +158,15 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
         throw new Error("请选择一个自动轮换分组");
       }
 
+      const agyPayload =
+        selectedEngine === "agy"
+          ? agyMode === "group"
+            ? { account_slot: 0, rotation_group: rotationGroup.trim() }
+            : accountSlot !== undefined
+              ? { account_slot: accountSlot }
+              : {}
+          : {};
+
       return api.createSession({
         node_id: selectedNodeId,
         engine: selectedEngine,
@@ -140,16 +178,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
         model: modelName.trim() || undefined,
         effort: effortLevel || undefined,
         mode: runMode || undefined,
-        account_slot:
-          selectedEngine === "agy"
-            ? agyMode === "group"
-              ? 0
-              : accountSlot
-            : undefined,
-        rotation_group:
-          selectedEngine === "agy" && agyMode === "group"
-            ? rotationGroup.trim()
-            : undefined,
+        ...agyPayload,
       });
     },
     onSuccess: (res) => {
@@ -232,6 +261,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
               value={selectedNodeId}
               onChange={(e) => {
                 const nextId = e.target.value;
+                userPickedEngineRef.current = false;
                 setSelectedNodeId(nextId);
                 const nextNode = nodeById.get(nextId);
                 const nextProjects = nextNode?.telemetry?.projects ?? [];
@@ -359,7 +389,10 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                   <button
                     key={engine}
                     type="button"
-                    onClick={() => setSelectedEngine(engine)}
+                    onClick={() => {
+                      userPickedEngineRef.current = true;
+                      setSelectedEngine(engine);
+                    }}
                     className={`flex flex-col items-center justify-center rounded-xl border px-2 py-2 text-[11px] font-medium transition-all ${
                       active
                         ? "border-indigo-500 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300"
@@ -421,6 +454,16 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
               </div>
 
               {agyMode === "slot" ? (
+                reportedAgySlots.length === 0 ? (
+                  <div className="flex items-start gap-2 rounded-lg border border-dashed border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-3 text-[11px] text-zinc-500 dark:text-zinc-400">
+                    <UiIcon name="info" size={14} className="shrink-0 mt-0.5 text-amber-500" />
+                    <span>
+                      {selectedModalNode?.telemetry
+                        ? "该节点暂未上报 AGY 账号槽位遥测（未知 / 未配置）。请先在「控制平面设置 → AGY 1–10 账号位」中检查登录状态，或稍候等待节点心跳同步。"
+                        : "正在等待节点遥测上报 AGY 账号槽位状态…"}
+                    </span>
+                  </div>
+                ) : (
                 <>
                   <div className="flex items-center justify-between text-[11px] text-zinc-500 dark:text-zinc-400">
                     <span>点击选择指定槽位，查看各账号实时额度与轮换分组</span>
@@ -435,13 +478,13 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                     )}
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-60 overflow-y-auto pr-0.5">
-                    {AGY_SLOT_NUMBERS.map((slotNum) => {
-                      const info = agySlotMap.get(slotNum);
+                    {reportedAgySlots.map((info) => {
+                      const slotNum = info.slot;
                       const status = getSlotStatus(info);
                       const quotaSummary = getSlotQuotaSummary(info);
                       const active = accountSlot === slotNum;
-                      const group = info?.rotation_group?.trim();
-                      const tierName = info?.quota?.tier_name;
+                      const group = info.rotation_group?.trim();
+                      const tierName = info.quota?.tier_name;
 
                       return (
                         <button
@@ -543,6 +586,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                     })}
                   </div>
                 </>
+                )
               ) : (
                 <div className="space-y-2">
                   {availableRotationGroups.length === 0 ? (

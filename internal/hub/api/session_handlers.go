@@ -22,6 +22,57 @@ type sendMessageResponse struct {
 	QueuedItem *store.PromptQueueItem `json:"queued_item,omitempty"`
 }
 
+type hubSessionStartArgs struct {
+	protocol.SessionStartArgs
+	EnableBidirectionalControl bool `json:"enable_bidirectional_control,omitempty"`
+}
+
+type hubSessionSendArgs struct {
+	protocol.SessionSendArgs
+	EnableBidirectionalControl bool `json:"enable_bidirectional_control,omitempty"`
+}
+
+func capStatusEnabled(entry protocol.EngineCapabilityEntry, dim string, fallback bool) bool {
+	ev, exists := entry.Capabilities[dim]
+	if !exists {
+		return fallback
+	}
+	switch ev.Status {
+	case protocol.CapSupported, protocol.CapPartial:
+		return true
+	case protocol.CapUnsupported:
+		return false
+	default:
+		return fallback
+	}
+}
+
+func deriveSessionCapabilities(engine protocol.Engine, node *store.NodeRecord) protocol.SessionCapabilities {
+	caps := protocol.SessionCapabilities{
+		Send:       true,
+		Queue:      true,
+		Steer:      true,
+		Stop:       true,
+		Approve:    true,
+		DiffReview: true,
+	}
+	if node == nil || len(node.Telemetry.EngineCapabilities) == 0 {
+		return caps
+	}
+	entry, ok := node.Telemetry.EngineCapabilities[engine]
+	if !ok {
+		return caps
+	}
+	caps.Question = capStatusEnabled(entry, "generic_question", false)
+	caps.Plan = capStatusEnabled(entry, "plan_checkpoint", false)
+	caps.BackgroundTasks = capStatusEnabled(entry, "subagent_background", false)
+	caps.Steer = capStatusEnabled(entry, "active_steer", caps.Steer)
+	caps.Approve = capStatusEnabled(entry, "permission_approval", caps.Approve)
+	caps.DiffReview = capStatusEnabled(entry, "per_turn_diff", caps.DiffReview)
+	caps.Stop = capStatusEnabled(entry, "cancel_interrupt", caps.Stop)
+	return caps
+}
+
 func toSessionDTO(sess store.SessionRecord) store.SessionRecord {
 	return sess
 }
@@ -207,7 +258,8 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "rotation_group must be at most 24 characters")
 		return
 	}
-	if _, err := s.store.GetNode(r.Context(), req.NodeID); err != nil {
+	nodeRec, err := s.store.GetNode(r.Context(), req.NodeID)
+	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "node_not_found", "target node not found")
 			return
@@ -248,14 +300,8 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		Title:         title,
 		Status:        status,
 		UseWorktree:   req.UseWorktree,
-		Capabilities: protocol.SessionCapabilities{
-			Send:    true,
-			Queue:   true,
-			Steer:   true,
-			Stop:    true,
-			Approve: true,
-		},
-		CreatedAt: now,
+		Capabilities:  deriveSessionCapabilities(req.Engine, &nodeRec),
+		CreatedAt:     now,
 		UpdatedAt: now,
 	})
 	if err != nil {
@@ -296,18 +342,21 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if strings.TrimSpace(req.Prompt) != "" {
-		argsBytes, _ := json.Marshal(protocol.SessionStartArgs{
-			SessionID:     sess.ID,
-			Engine:        sess.Engine,
-			Project:       sess.Project,
-			Prompt:        req.Prompt,
-			UseWorktree:   sess.UseWorktree,
-			AccountSlot:   sess.AccountSlot,
-			RotationGroup: sess.RotationGroup,
-			Model:         sess.Model,
-			Effort:        sess.Effort,
-			Mode:          sess.Mode,
-			StartSeq:      sess.LastSeq,
+		argsBytes, _ := json.Marshal(hubSessionStartArgs{
+			SessionStartArgs: protocol.SessionStartArgs{
+				SessionID:     sess.ID,
+				Engine:        sess.Engine,
+				Project:       sess.Project,
+				Prompt:        req.Prompt,
+				UseWorktree:   sess.UseWorktree,
+				AccountSlot:   sess.AccountSlot,
+				RotationGroup: sess.RotationGroup,
+				Model:         sess.Model,
+				Effort:        sess.Effort,
+				Mode:          sess.Mode,
+				StartSeq:      sess.LastSeq,
+			},
+			EnableBidirectionalControl: true,
 		})
 		cmdRec, _, err := s.store.CreateOrGetCommand(r.Context(), store.CommandRecord{
 			ClientToken: uuid.NewString(),
@@ -643,19 +692,22 @@ func (s *Server) handleSendSessionMessage(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	argsBytes, _ := json.Marshal(protocol.SessionSendArgs{
-		SessionID:     sess.ID,
-		NativeID:      sess.NativeID,
-		Engine:        sess.Engine,
-		Project:       sess.Project,
-		Text:          req.Text,
-		AccountSlot:   sess.AccountSlot,
-		RotationGroup: sess.RotationGroup,
-		Model:         sess.Model,
-		Effort:        sess.Effort,
-		Mode:          sess.Mode,
-		WorkDir:       sess.WorkDir,
-		StartSeq:      sess.LastSeq,
+	argsBytes, _ := json.Marshal(hubSessionSendArgs{
+		SessionSendArgs: protocol.SessionSendArgs{
+			SessionID:     sess.ID,
+			NativeID:      sess.NativeID,
+			Engine:        sess.Engine,
+			Project:       sess.Project,
+			Text:          req.Text,
+			AccountSlot:   sess.AccountSlot,
+			RotationGroup: sess.RotationGroup,
+			Model:         sess.Model,
+			Effort:        sess.Effort,
+			Mode:          sess.Mode,
+			WorkDir:       sess.WorkDir,
+			StartSeq:      sess.LastSeq,
+		},
+		EnableBidirectionalControl: true,
 	})
 	cmdRec, created, err := s.store.CreateOrGetCommand(r.Context(), store.CommandRecord{
 		ClientToken: clientToken,
@@ -848,19 +900,22 @@ func (s *Server) drainPromptQueueOnce(ctx context.Context, sessionID string) (st
 		sess.LastSeq = lastSeq
 	}
 
-	argsBytes, _ := json.Marshal(protocol.SessionSendArgs{
-		SessionID:     sess.ID,
-		NativeID:      sess.NativeID,
-		Engine:        sess.Engine,
-		Project:       sess.Project,
-		Text:          item.Prompt,
-		AccountSlot:   sess.AccountSlot,
-		RotationGroup: sess.RotationGroup,
-		Model:         sess.Model,
-		Effort:        sess.Effort,
-		Mode:          sess.Mode,
-		WorkDir:       sess.WorkDir,
-		StartSeq:      sess.LastSeq,
+	argsBytes, _ := json.Marshal(hubSessionSendArgs{
+		SessionSendArgs: protocol.SessionSendArgs{
+			SessionID:     sess.ID,
+			NativeID:      sess.NativeID,
+			Engine:        sess.Engine,
+			Project:       sess.Project,
+			Text:          item.Prompt,
+			AccountSlot:   sess.AccountSlot,
+			RotationGroup: sess.RotationGroup,
+			Model:         sess.Model,
+			Effort:        sess.Effort,
+			Mode:          sess.Mode,
+			WorkDir:       sess.WorkDir,
+			StartSeq:      sess.LastSeq,
+		},
+		EnableBidirectionalControl: true,
 	})
 	cmdRec, _, err := s.store.CreateOrGetCommand(ctx, store.CommandRecord{
 		ClientToken: "queue-" + item.ID,
@@ -1067,6 +1122,7 @@ func (s *Server) handleStopSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.clearPendingApprovals(sess.ID)
+	s.clearPendingQuestions(sess.ID)
 	if sess.NodeID == "" {
 		_ = s.store.UpdateSessionStatus(r.Context(), sess.ID, protocol.StatusIdle, sess.LastSeq)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -1213,4 +1269,234 @@ func (s *Server) handleSearchSessionFiles(w http.ResponseWriter, r *http.Request
 		Limit:   clampQueryInt(q.Get("limit"), 30, 1, 100),
 	}
 	s.proxyNodeRPC(w, r, sess.NodeID, "fs.search_files", req, 5*time.Second, json.RawMessage(`{"work_dir":"","files":[],"truncated":false}`))
+}
+
+func (s *Server) handleSteerSession(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+
+	id := strings.TrimSpace(r.PathValue("id"))
+	sess, err := s.store.GetSession(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "session not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load session")
+		return
+	}
+	if sess.NodeID == "" {
+		writeError(w, http.StatusBadRequest, "missing_node", "session has no target node")
+		return
+	}
+
+	var req struct {
+		Text        string `json:"text"`
+		ClientToken string `json:"client_token"`
+		Mode        string `json:"mode"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
+		return
+	}
+	req.Text = strings.TrimSpace(req.Text)
+	req.ClientToken = strings.TrimSpace(req.ClientToken)
+	req.Mode = strings.ToLower(strings.TrimSpace(req.Mode))
+	if req.Text == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "text is required")
+		return
+	}
+	if req.Mode == "" {
+		req.Mode = "auto"
+	}
+	switch req.Mode {
+	case "auto", "live_stdin", "queue_fallback":
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_request", "mode must be 'auto', 'live_stdin', or 'queue_fallback'")
+		return
+	}
+
+	if sess.Status != protocol.StatusRunning {
+		writeError(w, http.StatusConflict, "session_not_running", "session is not currently running")
+		return
+	}
+
+	clientToken := req.ClientToken
+	if clientToken == "" {
+		clientToken = uuid.NewString()
+	}
+
+	cmdID := uuid.NewString()
+	argsBytes, err := json.Marshal(protocol.SessionSteerArgs{
+		SessionID: sess.ID,
+		CommandID: cmdID,
+		Text:      req.Text,
+		Mode:      req.Mode,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to encode steer command args")
+		return
+	}
+
+	cmdRec, created, err := s.store.CreateOrGetCommand(r.Context(), store.CommandRecord{
+		ID:          cmdID,
+		ClientToken: clientToken,
+		NodeID:      sess.NodeID,
+		SessionID:   sess.ID,
+		Action:      "session.steer",
+		Args:        argsBytes,
+		Status:      "pending",
+		CreatedBy:   p.User.ID,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to create steer command")
+		return
+	}
+	if !created {
+		if cmdRec.Status == "queued" && len(cmdRec.Output) > 0 {
+			var existingItem store.PromptQueueItem
+			if json.Unmarshal(cmdRec.Output, &existingItem) == nil && existingItem.ID != "" {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"status":      "queued_priority",
+					"command_id":  cmdRec.ID,
+					"queued_item": existingItem,
+				})
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":     "dispatched",
+			"command_id": cmdRec.ID,
+		})
+		return
+	}
+
+	enqueueFallback := func() {
+		item, enqErr := s.store.EnqueuePrompt(r.Context(), store.PromptQueueItem{
+			SessionID: sess.ID,
+			Position:  1,
+			Prompt:    req.Text,
+			Status:    "queued",
+			CreatedBy: p.User.ID,
+		})
+		if enqErr != nil {
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to enqueue priority steer prompt")
+			return
+		}
+		itemBytes, _ := json.Marshal(item)
+		_ = s.store.UpdateCommandStatus(r.Context(), cmdRec.ID, "queued", "", "", itemBytes, nil)
+		s.broker.Publish("queue.updated", map[string]any{
+			"session_id": sess.ID,
+			"item":       item,
+		})
+		s.recordAudit(r.Context(), r, &p.User, "session.steer", "session", sess.ID, map[string]any{
+			"command_id":    cmdRec.ID,
+			"mode":          req.Mode,
+			"status":        "queued_priority",
+			"queue_item_id": item.ID,
+		})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":      "queued_priority",
+			"command_id":  cmdRec.ID,
+			"queued_item": item,
+		})
+	}
+
+	if req.Mode == "queue_fallback" || !s.nodeHub.IsOnline(sess.NodeID) {
+		enqueueFallback()
+		return
+	}
+
+	if !s.tryDispatchCommand(r, cmdRec) {
+		enqueueFallback()
+		return
+	}
+
+	s.recordAudit(r.Context(), r, &p.User, "session.steer", "session", sess.ID, map[string]any{
+		"command_id": cmdRec.ID,
+		"mode":       req.Mode,
+		"status":     "dispatched",
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":     "dispatched",
+		"command_id": cmdRec.ID,
+	})
+}
+
+func (s *Server) handleUpdateSessionRuntime(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+
+	id := strings.TrimSpace(r.PathValue("id"))
+	sess, err := s.store.GetSession(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "session not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load session")
+		return
+	}
+
+	var req struct {
+		AccountSlot   int    `json:"account_slot"`
+		RotationGroup string `json:"rotation_group"`
+		Model         string `json:"model"`
+		Effort        string `json:"effort"`
+		Mode          string `json:"mode"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
+		return
+	}
+	req.RotationGroup = strings.TrimSpace(req.RotationGroup)
+	req.Model = strings.TrimSpace(req.Model)
+	req.Effort = strings.TrimSpace(req.Effort)
+	req.Mode = strings.TrimSpace(req.Mode)
+
+	if req.AccountSlot < 0 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "account_slot must be non-negative")
+		return
+	}
+	if len([]rune(req.RotationGroup)) > 24 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "rotation_group must be at most 24 characters")
+		return
+	}
+	if req.AccountSlot == 0 && req.RotationGroup == "" && req.Model == "" && req.Effort == "" && req.Mode == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "at least one runtime field is required")
+		return
+	}
+
+	if err := s.store.UpdateSessionRuntimeMeta(r.Context(), sess.ID, req.AccountSlot, req.RotationGroup, req.Model, req.Effort, req.Mode); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "session not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to update session runtime metadata")
+		return
+	}
+
+	refreshed, err := s.store.GetSession(r.Context(), sess.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to reload updated session")
+		return
+	}
+	dto := toSessionDTO(refreshed)
+	s.broker.Publish("session.updated", dto)
+	s.recordAudit(r.Context(), r, &p.User, "session.runtime_update", "session", sess.ID, map[string]any{
+		"account_slot":   req.AccountSlot,
+		"rotation_group": req.RotationGroup,
+		"model":          req.Model,
+		"effort":         req.Effort,
+		"mode":           req.Mode,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session": dto,
+	})
 }

@@ -31,6 +31,7 @@ const (
 	StatusIdle            SessionStatus = "idle"
 	StatusRunning         SessionStatus = "running"
 	StatusWaitingApproval SessionStatus = "waiting_approval"
+	StatusWaitingInput    SessionStatus = "waiting_input"
 	StatusError           SessionStatus = "error"
 	StatusStopped         SessionStatus = "stopped"
 	StatusArchived        SessionStatus = "archived"
@@ -39,7 +40,7 @@ const (
 // IsValidSessionStatus reports whether st is one of the canonical active/terminal session statuses.
 func IsValidSessionStatus(st SessionStatus) bool {
 	switch st {
-	case StatusRunning, StatusIdle, StatusWaitingApproval, StatusError, StatusStopped:
+	case StatusRunning, StatusIdle, StatusWaitingApproval, StatusWaitingInput, StatusError, StatusStopped:
 		return true
 	default:
 		return false
@@ -59,13 +60,40 @@ func NormalizeSessionStatus(st SessionStatus) (SessionStatus, bool) {
 }
 
 type SessionCapabilities struct {
-	Send       bool `json:"send"`
-	Queue      bool `json:"queue"`
-	Steer      bool `json:"steer"`
-	Stop       bool `json:"stop"`
-	Approve    bool `json:"approve"`
-	DiffReview bool `json:"diff_review"`
-	ReadOnly   bool `json:"read_only"`
+	Send            bool `json:"send"`
+	Queue           bool `json:"queue"`
+	Steer           bool `json:"steer"`
+	Stop            bool `json:"stop"`
+	Approve         bool `json:"approve"`
+	DiffReview      bool `json:"diff_review"`
+	ReadOnly        bool `json:"read_only"`
+	Question        bool `json:"question,omitempty"`
+	Plan            bool `json:"plan,omitempty"`
+	BackgroundTasks bool `json:"background_tasks,omitempty"`
+}
+
+type CapabilityStatus string
+
+const (
+	CapSupported   CapabilityStatus = "supported"
+	CapPartial     CapabilityStatus = "partial"
+	CapUnsupported CapabilityStatus = "unsupported"
+	CapUnknown     CapabilityStatus = "unknown"
+)
+
+type CapabilityEvidence struct {
+	Status CapabilityStatus `json:"status"`
+	Source string           `json:"source"`
+	Reason string           `json:"reason,omitempty"`
+}
+
+type EngineCapabilityEntry struct {
+	Engine       Engine                        `json:"engine"`
+	Installed    bool                          `json:"installed"`
+	Version      string                        `json:"version,omitempty"`
+	Protocol     string                        `json:"protocol"`
+	Capabilities map[string]CapabilityEvidence `json:"capabilities"`
+	CheckedAt    time.Time                     `json:"checked_at"`
 }
 
 type ProjectRef struct {
@@ -91,8 +119,9 @@ type NodeTelemetry struct {
 	MemUsedBytes   uint64           `json:"mem_used_bytes"`
 	DiskTotalBytes uint64           `json:"disk_total_bytes"`
 	DiskUsedBytes  uint64           `json:"disk_used_bytes"`
-	Engines        map[Engine]bool  `json:"engines"`
-	Projects       []string         `json:"projects"`
+	Engines            map[Engine]bool                  `json:"engines"`
+	EngineCapabilities map[Engine]EngineCapabilityEntry `json:"engine_capabilities,omitempty"`
+	Projects           []string                         `json:"projects"`
 	ProjectRoots   []ProjectRoot    `json:"project_roots,omitempty"`
 	AGYSlots       []AGYSlotSummary `json:"agy_slots,omitempty"`
 	GHStatus       *GHAuthStatus    `json:"gh_status,omitempty"`
@@ -235,17 +264,56 @@ type ApprovalDecisionArgs struct {
 	Reason    string `json:"reason,omitempty"`
 }
 
+type QuestionOption struct {
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+}
+
+type QuestionRequestPayload struct {
+	RequestID     string           `json:"request_id"`
+	SessionID     string           `json:"session_id"`
+	NodeID        string           `json:"node_id,omitempty"`
+	TurnID        string           `json:"turn_id,omitempty"`
+	CommandID     string           `json:"command_id,omitempty"`
+	Header        string           `json:"header,omitempty"`
+	Prompt        string           `json:"prompt"`
+	Options       []QuestionOption `json:"options,omitempty"`
+	MultiSelect   bool             `json:"multi_select,omitempty"`
+	AllowFreeform bool             `json:"allow_freeform,omitempty"`
+	TimeoutSec    int              `json:"timeout_sec,omitempty"`
+	CreatedAt     time.Time        `json:"created_at"`
+}
+
+type QuestionAnswerArgs struct {
+	SessionID         string   `json:"session_id"`
+	RequestID         string   `json:"request_id"`
+	Answer            string   `json:"answer,omitempty"`
+	SelectedOptionIDs []string `json:"selected_option_ids,omitempty"`
+	Dismissed         bool     `json:"dismissed,omitempty"`
+}
+
+type SessionSteerArgs struct {
+	SessionID string `json:"session_id"`
+	CommandID string `json:"command_id,omitempty"`
+	Text      string `json:"text"`
+	Mode      string `json:"mode,omitempty"`
+}
+
 type SessionSyncEntry struct {
-	NativeID     string              `json:"native_id"`
-	Engine       Engine              `json:"engine"`
-	Project      string              `json:"project,omitempty"`
-	Title        string              `json:"title"`
-	Status       SessionStatus       `json:"status"`
-	AccountSlot  int                 `json:"account_slot,omitempty"`
-	WorkDir      string              `json:"work_dir,omitempty"`
-	Capabilities SessionCapabilities `json:"capabilities"`
-	UpdatedAt    time.Time           `json:"updated_at"`
-	RecentEvents []TranscriptEvent   `json:"recent_events,omitempty"`
+	NativeID       string              `json:"native_id"`
+	Engine         Engine              `json:"engine"`
+	Project        string              `json:"project,omitempty"`
+	Title          string              `json:"title"`
+	Status         SessionStatus       `json:"status"`
+	AccountSlot    int                 `json:"account_slot,omitempty"`
+	Model          string              `json:"model,omitempty"`
+	Mode           string              `json:"mode,omitempty"`
+	CaptureQuality string              `json:"capture_quality,omitempty"`
+	WorkDir        string              `json:"work_dir,omitempty"`
+	Capabilities   SessionCapabilities `json:"capabilities"`
+	UpdatedAt      time.Time           `json:"updated_at"`
+	RecentEvents   []TranscriptEvent   `json:"recent_events,omitempty"`
 }
 
 type AGYQuotaBucket struct {
@@ -348,21 +416,48 @@ type DiffFileStat struct {
 	Status    string `json:"status,omitempty"`
 }
 
+type TurnPlanItem struct {
+	ID     string `json:"id"`
+	Label  string `json:"label"`
+	Status string `json:"status"`
+}
+
+type TurnTestSummary struct {
+	Command string `json:"command,omitempty"`
+	Passed  int    `json:"passed"`
+	Failed  int    `json:"failed"`
+	Skipped int    `json:"skipped"`
+	Status  string `json:"status"`
+}
+
+type TurnSubagentItem struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Role    string `json:"role,omitempty"`
+	Status  string `json:"status"`
+	Summary string `json:"summary,omitempty"`
+}
+
 type TurnDiffPayload struct {
-	TurnID      string         `json:"turn_id"`
-	SessionID   string         `json:"session_id"`
-	CommandID   string         `json:"command_id,omitempty"`
-	TurnIndex   int            `json:"turn_index"`
-	Status      string         `json:"status"`
-	Summary     string         `json:"summary,omitempty"`
-	Files       []DiffFileStat `json:"files,omitempty"`
-	DiffPatch   string         `json:"diff_patch,omitempty"`
-	TokensIn    int64          `json:"tokens_in,omitempty"`
-	TokensOut   int64          `json:"tokens_out,omitempty"`
-	CostUSD     float64        `json:"cost_usd,omitempty"`
-	Model       string         `json:"model,omitempty"`
-	AccountSlot int            `json:"account_slot,omitempty"`
-	CreatedAt   time.Time      `json:"created_at"`
+	TurnID       string             `json:"turn_id"`
+	NativeTurnID string             `json:"native_turn_id,omitempty"`
+	SessionID    string             `json:"session_id"`
+	CommandID    string             `json:"command_id,omitempty"`
+	TurnIndex    int                `json:"turn_index"`
+	Status       string             `json:"status"`
+	CaptureState string             `json:"capture_state,omitempty"`
+	Summary      string             `json:"summary,omitempty"`
+	Files        []DiffFileStat     `json:"files,omitempty"`
+	DiffPatch    string             `json:"diff_patch,omitempty"`
+	TokensIn     int64              `json:"tokens_in,omitempty"`
+	TokensOut    int64              `json:"tokens_out,omitempty"`
+	CostUSD      float64            `json:"cost_usd,omitempty"`
+	Model        string             `json:"model,omitempty"`
+	AccountSlot  int                `json:"account_slot,omitempty"`
+	Plan         []TurnPlanItem     `json:"plan,omitempty"`
+	TestSummary  *TurnTestSummary   `json:"test_summary,omitempty"`
+	Subagents    []TurnSubagentItem `json:"subagents,omitempty"`
+	CreatedAt    time.Time          `json:"created_at"`
 }
 
 // TurnResultPayload aliases TurnDiffPayload for FrameTurnResult consumers.

@@ -55,7 +55,7 @@ func (a *CodexAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit Ev
 		return seq
 	}
 
-	_, err := streamCLIWithStdin(ctx, bin, args, opts.WorkDir, nil, opts.shouldEnableStreamStdin(), func(line []byte, stdin io.Writer) {
+	_, err := streamCLIWithLiveStdin(ctx, bin, args, opts.WorkDir, nil, opts.shouldEnableStreamStdin(), opts.onLiveStdin, func(line []byte, stdin io.Writer) {
 		var obj map[string]any
 		if uerr := json.Unmarshal(line, &obj); uerr != nil {
 			return
@@ -63,15 +63,24 @@ func (a *CodexAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit Ev
 		if tid := extractString(obj, "thread_id", "session_id"); tid != "" {
 			res.NativeID = tid
 		}
+		if ntid := extractString(obj, "native_turn_id", "turn_id"); ntid != "" {
+			res.NativeTurnID = ntid
+		}
 		if model := extractString(obj, "model"); model != "" {
 			res.Model = model
 		}
 		if maybeHandleStreamApproval(ctx, opts, stdin, obj) {
 			return
 		}
+		if maybeHandleStreamQuestion(ctx, opts, stdin, obj) {
+			return
+		}
 
 		evType := extractString(obj, "type")
 		ts := parseTimestampAny(obj["timestamp"])
+		if maybeEmitPlanOrSubagentEvent(opts.SessionID, evType, obj, ts, nextSeq, emit) {
+			return
+		}
 
 		switch evType {
 		case "thread.started":
@@ -84,28 +93,30 @@ func (a *CodexAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit Ev
 
 		case "turn.started":
 			if emit != nil {
-				emit(newTranscriptEvent(opts.SessionID, nextSeq(), "status", map[string]any{
+				payload := map[string]any{
 					"status": "running",
-				}, ts))
+				}
+				if res.NativeTurnID != "" {
+					payload["turn_id"] = res.NativeTurnID
+				}
+				emit(newTranscriptEvent(opts.SessionID, nextSeq(), "status", payload, ts))
 			}
 
 		case "item.started", "item.updated", "item.completed":
 			a.handleCodexItem(opts.SessionID, evType, obj, ts, &res, nextSeq, emit)
 
 		case "turn.completed":
-			if usage, ok := obj["usage"].(map[string]any); ok {
-				res.TokensIn += extractInt64(usage, "input_tokens", "tokens_in")
-				res.TokensOut += extractInt64(usage, "output_tokens", "tokens_out")
-			}
-			if cost := extractFloat64(obj, "cost_usd"); cost > 0 {
-				res.CostUSD = cost
-			}
+			extractAndEmitUsage(opts.SessionID, obj, ts, &res, nextSeq, emit, true)
 			if emit != nil {
-				emit(newTranscriptEvent(opts.SessionID, nextSeq(), "status", map[string]any{
+				payload := map[string]any{
 					"status":     string(protocol.StatusIdle),
 					"tokens_in":  res.TokensIn,
 					"tokens_out": res.TokensOut,
-				}, ts))
+				}
+				if res.NativeTurnID != "" {
+					payload["turn_id"] = res.NativeTurnID
+				}
+				emit(newTranscriptEvent(opts.SessionID, nextSeq(), "status", payload, ts))
 			}
 
 		case "turn.failed", "error":
@@ -262,7 +273,8 @@ func (a *CodexAdapter) ReadHistory(ctx context.Context, req protocol.ReadHistory
 
 func parseCodexSessionFile(path string, projects []config.ProjectConfig) (protocol.SessionSyncEntry, bool) {
 	stem := strings.TrimSuffix(filepath.Base(path), ".jsonl")
-	nativeID, workDir, title, events := parseCodexEventsBounded(path, stem)
+	meta := parseCodexEventsMetaBounded(path, stem)
+	nativeID, workDir, title, events := meta.nativeID, meta.workDir, meta.title, meta.events
 	if nativeID == "" {
 		nativeID = stem
 	}
@@ -284,12 +296,15 @@ func parseCodexSessionFile(path string, projects []config.ProjectConfig) (protoc
 	}
 
 	return protocol.SessionSyncEntry{
-		NativeID: nativeID,
-		Engine:   protocol.EngineCodex,
-		Project:  matchProjectForWorkDir(workDir, projects),
-		Title:    truncateTitle(protocol.RedactText(title), 120),
-		Status:   protocol.StatusIdle,
-		WorkDir:  workDir,
+		NativeID:       nativeID,
+		Engine:         protocol.EngineCodex,
+		Project:        matchProjectForWorkDir(workDir, projects),
+		Title:          truncateTitle(protocol.RedactText(title), 120),
+		Status:         protocol.StatusIdle,
+		Model:          meta.model,
+		Mode:           meta.mode,
+		CaptureQuality: "bounded_summary",
+		WorkDir:        workDir,
 		Capabilities: protocol.SessionCapabilities{
 			Send:       true,
 			Stop:       true,
@@ -301,10 +316,16 @@ func parseCodexSessionFile(path string, projects []config.ProjectConfig) (protoc
 }
 
 func parseCodexEvents(path, sessionID string) (nativeID, workDir, title string, events []protocol.TranscriptEvent) {
-	return parseCodexEventsWithReader(path, sessionID, readJSONLLines)
+	meta := parseCodexEventsWithReader(path, sessionID, readJSONLLines)
+	return meta.nativeID, meta.workDir, meta.title, meta.events
 }
 
 func parseCodexEventsBounded(path, sessionID string) (nativeID, workDir, title string, events []protocol.TranscriptEvent) {
+	meta := parseCodexEventsMetaBounded(path, sessionID)
+	return meta.nativeID, meta.workDir, meta.title, meta.events
+}
+
+func parseCodexEventsMetaBounded(path, sessionID string) parsedSessionMeta {
 	return parseCodexEventsWithReader(path, sessionID, func(p string, fn func(int, map[string]any)) error {
 		return readJSONLHeadTail(p, discoveryHeadBytes, discoveryTailBytes, fn)
 	})
@@ -313,7 +334,8 @@ func parseCodexEventsBounded(path, sessionID string) (nativeID, workDir, title s
 func parseCodexEventsWithReader(
 	path, sessionID string,
 	readFn func(string, func(int, map[string]any)) error,
-) (nativeID, workDir, title string, events []protocol.TranscriptEvent) {
+) parsedSessionMeta {
+	var out parsedSessionMeta
 	var fallbackSeq int64
 	_ = readFn(path, func(lineNum int, obj map[string]any) {
 		var lineOffset int64
@@ -326,24 +348,39 @@ func parseCodexEventsWithReader(
 			return int64(lineNum)*1000 + lineOffset
 		}
 
+		if m := extractString(obj, "model"); m != "" {
+			out.model = m
+		}
+		if mode := extractString(obj, "mode"); mode != "" {
+			out.mode = mode
+		}
+
 		ts := parseTimestampAny(obj["timestamp"])
 		typ := extractString(obj, "type")
 		payload, _ := obj["payload"].(map[string]any)
+		if payload != nil {
+			if m := extractString(payload, "model"); m != "" {
+				out.model = m
+			}
+			if mode := extractString(payload, "mode", "approval_policy"); mode != "" {
+				out.mode = mode
+			}
+		}
 
 		switch typ {
 		case "session_meta":
 			if payload != nil {
-				if nativeID == "" {
-					nativeID = extractString(payload, "id", "thread_id", "session_id")
+				if out.nativeID == "" {
+					out.nativeID = extractString(payload, "id", "thread_id", "session_id")
 				}
-				if workDir == "" {
-					workDir = extractString(payload, "cwd", "work_dir")
+				if out.workDir == "" {
+					out.workDir = extractString(payload, "cwd", "work_dir")
 				}
 			}
 
 		case "turn_context":
-			if payload != nil && workDir == "" {
-				workDir = extractString(payload, "cwd")
+			if payload != nil && out.workDir == "" {
+				out.workDir = extractString(payload, "cwd")
 			}
 
 		case "event_msg":
@@ -355,18 +392,18 @@ func parseCodexEventsWithReader(
 			switch pType {
 			case "user_message":
 				if txt != "" {
-					if title == "" {
-						title = txt
+					if out.title == "" {
+						out.title = txt
 					}
-					events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "user_message", map[string]any{"text": txt}, ts))
+					out.events = append(out.events, newHistoricalEvent(sessionID, nextLineSeq(), "user_message", map[string]any{"text": txt}, ts))
 				}
 			case "agent_message":
 				if txt != "" {
-					events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "assistant_message", map[string]any{"text": txt}, ts))
+					out.events = append(out.events, newHistoricalEvent(sessionID, nextLineSeq(), "assistant_message", map[string]any{"text": txt}, ts))
 				}
 			case "agent_reasoning":
 				if txt != "" {
-					events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "thinking", map[string]any{"text": txt}, ts))
+					out.events = append(out.events, newHistoricalEvent(sessionID, nextLineSeq(), "thinking", map[string]any{"text": txt}, ts))
 				}
 			}
 
@@ -384,28 +421,28 @@ func parseCodexEventsWithReader(
 				kind := "assistant_message"
 				if role == "user" {
 					kind = "user_message"
-					if title == "" {
-						title = txt
+					if out.title == "" {
+						out.title = txt
 					}
 				}
-				events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), kind, map[string]any{"text": txt}, ts))
+				out.events = append(out.events, newHistoricalEvent(sessionID, nextLineSeq(), kind, map[string]any{"text": txt}, ts))
 			case "reasoning":
 				if txt := extractCodexItemText(payload); txt != "" {
-					events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "thinking", map[string]any{"text": txt}, ts))
+					out.events = append(out.events, newHistoricalEvent(sessionID, nextLineSeq(), "thinking", map[string]any{"text": txt}, ts))
 				}
 			case "function_call":
-				events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "tool_call", map[string]any{
+				out.events = append(out.events, newHistoricalEvent(sessionID, nextLineSeq(), "tool_call", map[string]any{
 					"call_id":   extractString(payload, "call_id"),
 					"tool_name": extractString(payload, "name"),
 					"arguments": payload["arguments"],
 				}, ts))
 			case "function_call_output":
-				events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "tool_result", map[string]any{
+				out.events = append(out.events, newHistoricalEvent(sessionID, nextLineSeq(), "tool_result", map[string]any{
 					"call_id": extractString(payload, "call_id"),
 					"result":  payload["output"],
 				}, ts))
 			}
 		}
 	})
-	return nativeID, workDir, title, events
+	return out
 }

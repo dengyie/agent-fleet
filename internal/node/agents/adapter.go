@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -39,9 +40,18 @@ const (
 )
 
 var (
-	ErrApprovalDenied   = errors.New("tool execution denied by operator")
-	ErrApprovalTimedOut = errors.New("tool approval timed out")
+	ErrApprovalDenied    = errors.New("tool execution denied by operator")
+	ErrApprovalTimedOut  = errors.New("tool approval timed out")
+	ErrQuestionDismissed = errors.New("user question dismissed by operator")
+	ErrQuestionTimedOut  = errors.New("user question timed out")
 )
+
+// SteerResult reports how a session steer request was handled for an active turn.
+type SteerResult struct {
+	Delivered bool   `json:"delivered"`
+	Mode      string `json:"mode"` // live_stdin | queue_fallback | not_running
+	Reason    string `json:"reason,omitempty"`
+}
 
 // EventEmitter receives redacted transcript events produced during a turn.
 type EventEmitter func(protocol.TranscriptEvent)
@@ -69,10 +79,13 @@ type RunOptions struct {
 	EnableBidirectionalControl bool
 	OnApprovalRequest          func(protocol.ApprovalRequestPayload)
 	RequestApproval            func(ctx context.Context, req protocol.ApprovalRequestPayload) (protocol.ApprovalDecisionArgs, error)
+	OnQuestionRequest          func(protocol.QuestionRequestPayload)
+	RequestQuestion            func(ctx context.Context, req protocol.QuestionRequestPayload) (protocol.QuestionAnswerArgs, error)
+	onLiveStdin                func(io.Writer)
 }
 
 func (o RunOptions) shouldEnableStreamStdin() bool {
-	if o.RequestApproval == nil {
+	if o.RequestApproval == nil && o.RequestQuestion == nil && o.onLiveStdin == nil {
 		return false
 	}
 	if o.EnableBidirectionalControl {
@@ -84,14 +97,15 @@ func (o RunOptions) shouldEnableStreamStdin() bool {
 
 // RunResult holds the summary and accounting metrics returned by an adapter turn.
 type RunResult struct {
-	NativeID    string
-	WorkDir     string
-	Summary     string
-	Model       string
-	AccountSlot int
-	TokensIn    int64
-	TokensOut   int64
-	CostUSD     float64
+	NativeID     string
+	NativeTurnID string
+	WorkDir      string
+	Summary      string
+	Model        string
+	AccountSlot  int
+	TokensIn     int64
+	TokensOut    int64
+	CostUSD      float64
 }
 
 // Adapter abstracts a single local coding agent CLI or native runtime.
@@ -113,6 +127,13 @@ type turnCountEntry struct {
 	lastUsed time.Time
 }
 
+type activeTurnHandle struct {
+	commandID string
+	mu        sync.Mutex
+	stdin     io.Writer
+	emit      func(protocol.TranscriptEvent)
+}
+
 // Manager coordinates concurrency, project allowlists, worktrees, diffs, and adapter dispatch.
 type Manager struct {
 	cfg      *config.NodeConfig
@@ -124,6 +145,8 @@ type Manager struct {
 	cancels      map[string]context.CancelFunc
 	turnCounts   map[string]turnCountEntry
 	approvals    map[string]chan protocol.ApprovalDecisionArgs
+	questions    map[string]chan protocol.QuestionAnswerArgs
+	activeTurns  map[string]*activeTurnHandle
 }
 
 // NewManager creates a Manager registering adapters for claude_code, codex, zcode, hermes, and agy.
@@ -146,6 +169,8 @@ func NewManager(cfg *config.NodeConfig) *Manager {
 		cancels:      make(map[string]context.CancelFunc),
 		turnCounts:   make(map[string]turnCountEntry),
 		approvals:    make(map[string]chan protocol.ApprovalDecisionArgs),
+		questions:    make(map[string]chan protocol.QuestionAnswerArgs),
+		activeTurns:  make(map[string]*activeTurnHandle),
 	}
 
 	for _, a := range []Adapter{
@@ -228,6 +253,126 @@ func approvalKey(sessionID, requestID string) string {
 	return sessionID + "\x00" + requestID
 }
 
+// RegisterPendingQuestion registers a one-shot question answer channel for a running session turn.
+func (m *Manager) RegisterPendingQuestion(sessionID, requestID string) (<-chan protocol.QuestionAnswerArgs, func()) {
+	key := approvalKey(sessionID, requestID)
+	ch := make(chan protocol.QuestionAnswerArgs, 1)
+	m.mu.Lock()
+	m.questions[key] = ch
+	m.mu.Unlock()
+	cleanup := func() {
+		m.mu.Lock()
+		delete(m.questions, key)
+		m.mu.Unlock()
+	}
+	return ch, cleanup
+}
+
+// AnswerQuestion delivers an operator answer or dismissal to an active pending question.
+func (m *Manager) AnswerQuestion(ctx context.Context, req protocol.QuestionAnswerArgs) error {
+	if strings.TrimSpace(req.SessionID) == "" {
+		return errors.New("session_id is required for question answer")
+	}
+	if strings.TrimSpace(req.RequestID) == "" {
+		return errors.New("request_id is required for question answer")
+	}
+	key := approvalKey(req.SessionID, req.RequestID)
+
+	m.mu.Lock()
+	ch, ok := m.questions[key]
+	m.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("no pending question for session %q request %q", req.SessionID, req.RequestID)
+	}
+
+	select {
+	case ch <- req:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+		return fmt.Errorf("question for session %q request %q already answered", req.SessionID, req.RequestID)
+	}
+}
+
+// SteerSession attempts to inject live steering text into an active session turn's stdin pipe,
+// or honestly reports queue_fallback / not_running without faking live delivery.
+func (m *Manager) SteerSession(_ context.Context, req protocol.SessionSteerArgs) (SteerResult, error) {
+	sessionID := strings.TrimSpace(req.SessionID)
+	if sessionID == "" {
+		return SteerResult{}, errors.New("session_id is required for steer")
+	}
+	text := strings.TrimSpace(req.Text)
+	if text == "" {
+		return SteerResult{}, errors.New("steer text is required")
+	}
+
+	m.mu.Lock()
+	handle := m.activeTurns[sessionID]
+	m.mu.Unlock()
+	if handle == nil {
+		return SteerResult{
+			Delivered: false,
+			Mode:      "not_running",
+			Reason:    "no active turn running for session",
+		}, nil
+	}
+
+	redactedText := protocol.RedactText(text)
+	requestedMode := strings.ToLower(strings.TrimSpace(req.Mode))
+
+	handle.mu.Lock()
+	stdin := handle.stdin
+	emit := handle.emit
+	if stdin == nil {
+		handle.mu.Unlock()
+		return SteerResult{
+			Delivered: false,
+			Mode:      "queue_fallback",
+			Reason:    "active turn does not expose a live stdin pipe",
+		}, nil
+	}
+	if requestedMode == "queue_fallback" {
+		handle.mu.Unlock()
+		return SteerResult{
+			Delivered: false,
+			Mode:      "queue_fallback",
+			Reason:    "steer mode requested queue_fallback",
+		}, nil
+	}
+	payloadBytes, err := json.Marshal(map[string]any{
+		"type":       "user_steer",
+		"session_id": sessionID,
+		"text":       redactedText,
+	})
+	if err != nil {
+		handle.mu.Unlock()
+		return SteerResult{}, fmt.Errorf("marshal steer payload: %w", err)
+	}
+	_, writeErr := stdin.Write(append(payloadBytes, '\n'))
+	handle.mu.Unlock()
+
+	if writeErr != nil {
+		return SteerResult{
+			Delivered: false,
+			Mode:      "queue_fallback",
+			Reason:    fmt.Sprintf("live stdin write failed: %v", writeErr),
+		}, nil
+	}
+
+	if emit != nil {
+		emit(newTranscriptEvent(sessionID, 0, "user_steer", map[string]any{
+			"text":       redactedText,
+			"mode":       "live_stdin",
+			"command_id": req.CommandID,
+		}, time.Now().UTC()))
+	}
+	return SteerResult{
+		Delivered: true,
+		Mode:      "live_stdin",
+	}, nil
+}
+
 // RunTurn resolves workdirs, enforces concurrency limits, executes the adapter turn, and emits redacted turn diff.
 func (m *Manager) RunTurn(ctx context.Context, opts RunOptions, emit EventEmitter, onTurn TurnCallback) (RunResult, error) {
 	adapter, ok := m.adapters[opts.Engine]
@@ -278,7 +423,10 @@ func (m *Manager) RunTurn(ctx context.Context, opts RunOptions, emit EventEmitte
 
 	var seqMu sync.Mutex
 	seqCounter := resolvedOpts.StartSeq
+	collector := newTurnTimelineCollector()
 	safeEmit := func(ev protocol.TranscriptEvent) {
+		ev.Payload = protocol.RedactJSON(ev.Payload)
+		collector.observe(ev)
 		if emit == nil {
 			return
 		}
@@ -300,7 +448,6 @@ func (m *Manager) RunTurn(ctx context.Context, opts RunOptions, emit EventEmitte
 		if ev.EmittedAt.IsZero() {
 			ev.EmittedAt = time.Now().UTC()
 		}
-		ev.Payload = protocol.RedactJSON(ev.Payload)
 		emit(ev)
 	}
 
@@ -355,6 +502,71 @@ func (m *Manager) RunTurn(ctx context.Context, opts RunOptions, emit EventEmitte
 		}
 	}
 
+	if resolvedOpts.RequestQuestion == nil && opts.OnQuestionRequest != nil {
+		onQuestion := opts.OnQuestionRequest
+		resolvedOpts.RequestQuestion = func(reqCtx context.Context, req protocol.QuestionRequestPayload) (protocol.QuestionAnswerArgs, error) {
+			if strings.TrimSpace(req.RequestID) == "" {
+				req.RequestID = uuid.NewString()
+			}
+			req.SessionID = resolvedOpts.SessionID
+			if strings.TrimSpace(req.CommandID) == "" {
+				req.CommandID = resolvedOpts.CommandID
+			}
+			req.Header = protocol.RedactText(req.Header)
+			req.Prompt = protocol.RedactText(req.Prompt)
+			if len(req.Options) > 0 {
+				cleanOpts := make([]protocol.QuestionOption, len(req.Options))
+				for i, opt := range req.Options {
+					opt.Label = protocol.RedactText(opt.Label)
+					opt.Description = protocol.RedactText(opt.Description)
+					cleanOpts[i] = opt
+				}
+				req.Options = cleanOpts
+			}
+			if req.TimeoutSec <= 0 {
+				req.TimeoutSec = int(defaultApprovalTimeout.Seconds())
+			}
+			if req.CreatedAt.IsZero() {
+				req.CreatedAt = time.Now().UTC()
+			}
+
+			ch, cleanup := m.RegisterPendingQuestion(resolvedOpts.SessionID, req.RequestID)
+			defer cleanup()
+
+			onQuestion(req)
+
+			timeout := defaultApprovalTimeout
+			if req.TimeoutSec > 0 {
+				timeout = time.Duration(req.TimeoutSec) * time.Second
+			}
+			timer := time.NewTimer(timeout)
+			defer timer.Stop()
+
+			var reqDone <-chan struct{}
+			if reqCtx != nil {
+				reqDone = reqCtx.Done()
+			}
+
+			select {
+			case ans := <-ch:
+				if ans.Dismissed {
+					return ans, ErrQuestionDismissed
+				}
+				return ans, nil
+			case <-reqDone:
+				return protocol.QuestionAnswerArgs{}, reqCtx.Err()
+			case <-runCtx.Done():
+				return protocol.QuestionAnswerArgs{}, runCtx.Err()
+			case <-timer.C:
+				return protocol.QuestionAnswerArgs{
+					SessionID: req.SessionID,
+					RequestID: req.RequestID,
+					Dismissed: true,
+				}, ErrQuestionTimedOut
+			}
+		}
+	}
+
 	if (strings.EqualFold(strings.TrimSpace(resolvedOpts.Mode), "confirm") ||
 		strings.EqualFold(strings.TrimSpace(resolvedOpts.Mode), "ask")) &&
 		resolvedOpts.RequestApproval != nil {
@@ -386,6 +598,31 @@ func (m *Manager) RunTurn(ctx context.Context, opts RunOptions, emit EventEmitte
 		}
 	}
 
+	handle := &activeTurnHandle{
+		commandID: resolvedOpts.CommandID,
+		emit:      safeEmit,
+	}
+	m.mu.Lock()
+	m.activeTurns[resolvedOpts.SessionID] = handle
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		if m.activeTurns[resolvedOpts.SessionID] == handle {
+			delete(m.activeTurns, resolvedOpts.SessionID)
+		}
+		m.mu.Unlock()
+	}()
+
+	prevOnLiveStdin := resolvedOpts.onLiveStdin
+	resolvedOpts.onLiveStdin = func(w io.Writer) {
+		handle.mu.Lock()
+		handle.stdin = w
+		handle.mu.Unlock()
+		if prevOnLiveStdin != nil {
+			prevOnLiveStdin(w)
+		}
+	}
+
 	res, runErr := adapter.StartOrSend(runCtx, resolvedOpts, safeEmit)
 	if res.WorkDir == "" {
 		res.WorkDir = resolvedOpts.WorkDir
@@ -394,7 +631,7 @@ func (m *Manager) RunTurn(ctx context.Context, opts RunOptions, emit EventEmitte
 
 	if onTurn != nil {
 		diffCtx, diffCancel := context.WithTimeout(context.Background(), 15*time.Second)
-		files, patch, diffSummary := CaptureTurnDiff(diffCtx, res.WorkDir)
+		files, patch, diffSummary, captureState := CaptureTurnDiffWithState(diffCtx, res.WorkDir)
 		diffCancel()
 
 		summary := res.Summary
@@ -411,21 +648,27 @@ func (m *Manager) RunTurn(ctx context.Context, opts RunOptions, emit EventEmitte
 			}
 		}
 
+		snap := collector.snapshot(res.NativeTurnID)
 		onTurn(protocol.TurnDiffPayload{
-			TurnID:      uuid.NewString(),
-			SessionID:   resolvedOpts.SessionID,
-			CommandID:   resolvedOpts.CommandID,
-			TurnIndex:   turnIdx,
-			Status:      status,
-			Summary:     protocol.RedactText(summary),
-			Files:       files,
-			DiffPatch:   protocol.RedactText(patch),
-			TokensIn:    res.TokensIn,
-			TokensOut:   res.TokensOut,
-			CostUSD:     res.CostUSD,
-			Model:       res.Model,
-			AccountSlot: res.AccountSlot,
-			CreatedAt:   time.Now().UTC(),
+			TurnID:       uuid.NewString(),
+			NativeTurnID: snap.nativeTurnID,
+			SessionID:    resolvedOpts.SessionID,
+			CommandID:    resolvedOpts.CommandID,
+			TurnIndex:    turnIdx,
+			Status:       status,
+			CaptureState: captureState,
+			Summary:      protocol.RedactText(summary),
+			Files:        files,
+			DiffPatch:    protocol.RedactText(patch),
+			TokensIn:     res.TokensIn,
+			TokensOut:    res.TokensOut,
+			CostUSD:      res.CostUSD,
+			Model:        res.Model,
+			AccountSlot:  res.AccountSlot,
+			Plan:         snap.plan,
+			TestSummary:  snap.testSummary,
+			Subagents:    snap.subagents,
+			CreatedAt:    time.Now().UTC(),
 		})
 	}
 
@@ -862,6 +1105,216 @@ func maybeHandleStreamApproval(ctx context.Context, opts RunOptions, stdin io.Wr
 	return true
 }
 
+func maybeHandleStreamQuestion(ctx context.Context, opts RunOptions, stdin io.Writer, rawObj map[string]any) bool {
+	if len(rawObj) == 0 || opts.RequestQuestion == nil {
+		return false
+	}
+
+	evType := strings.ToLower(strings.TrimSpace(extractString(rawObj, "type", "event", "kind")))
+	isToolQuestion := false
+	switch evType {
+	case "question_request", "user_question", "ask_user_question", "input_request":
+	case "tool_call", "tool_use":
+		toolName := extractString(rawObj, "tool_name", "tool", "name")
+		if !strings.EqualFold(toolName, "AskUserQuestion") && !strings.EqualFold(toolName, "ask_user_question") {
+			return false
+		}
+		isToolQuestion = true
+	default:
+		return false
+	}
+
+	reqObj := rawObj
+	for _, key := range []string{"request", "payload", "question", "input", "arguments"} {
+		if m := coerceObjectMap(rawObj[key]); m != nil {
+			reqObj = m
+			break
+		}
+	}
+
+	qItem := reqObj
+	if questions, ok := reqObj["questions"].([]any); ok && len(questions) > 0 {
+		if first, ok := questions[0].(map[string]any); ok && first != nil {
+			qItem = first
+		}
+	}
+
+	requestID := extractString(rawObj, "request_id", "requestId", "id", "call_id")
+	if requestID == "" {
+		requestID = extractString(reqObj, "request_id", "requestId", "id", "call_id")
+	}
+	if requestID == "" {
+		requestID = extractString(qItem, "request_id", "requestId", "id", "call_id")
+	}
+	if requestID == "" {
+		requestID = uuid.NewString()
+	}
+
+	prompt := extractString(qItem, "prompt", "question", "text", "message")
+	if prompt == "" {
+		prompt = extractString(reqObj, "prompt", "question", "text", "message")
+	}
+	if prompt == "" {
+		prompt = extractString(rawObj, "prompt", "question", "text", "message")
+	}
+	if isToolQuestion && prompt == "" {
+		return false
+	}
+
+	header := extractString(qItem, "header", "title", "label")
+	if header == "" {
+		header = extractString(reqObj, "header", "title", "label")
+	}
+	if header == "" {
+		header = extractString(rawObj, "header", "title", "label")
+	}
+	if prompt == "" {
+		prompt = header
+		if prompt == "" {
+			prompt = "Input requested"
+		}
+	}
+
+	options := extractQuestionOptions(qItem, reqObj, rawObj)
+	multiSelect := extractBoolDefault(false, qItem, reqObj, rawObj, "multi_select", "multiSelect")
+	allowFreeform, hasAllowFreeform := extractOptionalBool(qItem, reqObj, rawObj, "allow_freeform", "allowFreeform")
+	if !hasAllowFreeform && len(options) == 0 {
+		allowFreeform = true
+	}
+
+	req := protocol.QuestionRequestPayload{
+		RequestID:     requestID,
+		SessionID:     opts.SessionID,
+		CommandID:     opts.CommandID,
+		Header:        protocol.RedactText(header),
+		Prompt:        protocol.RedactText(prompt),
+		Options:       options,
+		MultiSelect:   multiSelect,
+		AllowFreeform: allowFreeform,
+		CreatedAt:     time.Now().UTC(),
+	}
+
+	ans, err := opts.RequestQuestion(ctx, req)
+	dismissed := ans.Dismissed || errors.Is(err, ErrQuestionDismissed) || errors.Is(err, ErrQuestionTimedOut)
+	if err != nil && !errors.Is(err, ErrQuestionDismissed) && !errors.Is(err, ErrQuestionTimedOut) {
+		return true
+	}
+
+	if stdin != nil {
+		selected := ans.SelectedOptionIDs
+		if selected == nil {
+			selected = []string{}
+		}
+		respBytes, merr := json.Marshal(map[string]any{
+			"type":                "question_answer",
+			"request_id":          req.RequestID,
+			"answer":              protocol.RedactText(ans.Answer),
+			"selected_option_ids": selected,
+			"dismissed":           dismissed,
+		})
+		if merr == nil {
+			_, _ = stdin.Write(append(respBytes, '\n'))
+		}
+	}
+	return true
+}
+
+func coerceObjectMap(v any) map[string]any {
+	switch x := v.(type) {
+	case map[string]any:
+		return x
+	case string:
+		trimmed := strings.TrimSpace(x)
+		if strings.HasPrefix(trimmed, "{") {
+			var out map[string]any
+			if json.Unmarshal([]byte(trimmed), &out) == nil {
+				return out
+			}
+		}
+	}
+	return nil
+}
+
+func extractQuestionOptions(sources ...map[string]any) []protocol.QuestionOption {
+	var rawList []any
+	for _, src := range sources {
+		if src == nil {
+			continue
+		}
+		for _, key := range []string{"options", "choices"} {
+			if list, ok := src[key].([]any); ok && len(list) > 0 {
+				rawList = list
+				break
+			}
+		}
+		if len(rawList) > 0 {
+			break
+		}
+	}
+	if len(rawList) == 0 {
+		return nil
+	}
+	out := make([]protocol.QuestionOption, 0, len(rawList))
+	for i, item := range rawList {
+		switch x := item.(type) {
+		case string:
+			label := protocol.RedactText(strings.TrimSpace(x))
+			if label == "" {
+				continue
+			}
+			out = append(out, protocol.QuestionOption{
+				ID:    label,
+				Label: label,
+			})
+		case map[string]any:
+			label := extractString(x, "label", "title", "name", "text", "value")
+			id := extractString(x, "id", "value", "key")
+			desc := extractString(x, "description", "detail", "hint")
+			if label == "" && id == "" {
+				continue
+			}
+			if label == "" {
+				label = id
+			}
+			if id == "" {
+				id = label
+				if id == "" {
+					id = fmt.Sprintf("opt-%d", i+1)
+				}
+			}
+			out = append(out, protocol.QuestionOption{
+				ID:          id,
+				Label:       protocol.RedactText(label),
+				Description: protocol.RedactText(desc),
+			})
+		}
+	}
+	return out
+}
+
+func extractOptionalBool(m1, m2, m3 map[string]any, keys ...string) (bool, bool) {
+	for _, m := range []map[string]any{m1, m2, m3} {
+		if m == nil {
+			continue
+		}
+		for _, k := range keys {
+			if v, ok := m[k]; ok {
+				if b, isBool := v.(bool); isBool {
+					return b, true
+				}
+			}
+		}
+	}
+	return false, false
+}
+
+func extractBoolDefault(def bool, m1, m2, m3 map[string]any, keys ...string) bool {
+	if b, ok := extractOptionalBool(m1, m2, m3, keys...); ok {
+		return b
+	}
+	return def
+}
+
 type lockedWriter struct {
 	mu sync.Mutex
 	w  io.Writer
@@ -884,6 +1337,19 @@ func streamCLI(ctx context.Context, bin string, args []string, workDir string, e
 }
 
 func streamCLIWithStdin(ctx context.Context, bin string, args []string, workDir string, env []string, enableStdin bool, onLine func(line []byte, stdin io.Writer)) (string, error) {
+	return streamCLIWithLiveStdin(ctx, bin, args, workDir, env, enableStdin, nil, onLine)
+}
+
+func streamCLIWithLiveStdin(
+	ctx context.Context,
+	bin string,
+	args []string,
+	workDir string,
+	env []string,
+	enableStdin bool,
+	onLiveStdin func(io.Writer),
+	onLine func(line []byte, stdin io.Writer),
+) (string, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
 	if workDir != "" {
 		cmd.Dir = workDir
@@ -919,6 +1385,11 @@ func streamCLIWithStdin(ctx context.Context, bin string, args []string, workDir 
 			_ = stdinPipe.Close()
 		}
 		return "", fmt.Errorf("start %s: %w", bin, err)
+	}
+
+	if stdinWriter != nil && onLiveStdin != nil {
+		onLiveStdin(stdinWriter)
+		defer onLiveStdin(nil)
 	}
 
 	reader := bufio.NewReaderSize(stdout, 64*1024)
@@ -1439,4 +1910,529 @@ func tailEvents(events []protocol.TranscriptEvent, n int) []protocol.TranscriptE
 		return events
 	}
 	return events[len(events)-n:]
+}
+
+func extractAndEmitUsage(
+	sessionID string,
+	obj map[string]any,
+	ts time.Time,
+	res *RunResult,
+	nextSeq func() int64,
+	emit EventEmitter,
+	accumulate bool,
+) {
+	if len(obj) == 0 {
+		return
+	}
+	usageMap, _ := obj["usage"].(map[string]any)
+	var in, out int64
+	if usageMap != nil {
+		in = extractInt64(usageMap, "input_tokens", "tokens_in", "prompt_tokens") +
+			extractInt64(usageMap, "cache_read_input_tokens") +
+			extractInt64(usageMap, "cache_creation_input_tokens")
+		out = extractInt64(usageMap, "output_tokens", "tokens_out", "completion_tokens")
+	}
+	if in == 0 {
+		in = extractInt64(obj, "input_tokens", "tokens_in", "prompt_tokens")
+	}
+	if out == 0 {
+		out = extractInt64(obj, "output_tokens", "tokens_out", "completion_tokens")
+	}
+	cost := extractFloat64(obj, "cost_usd", "total_cost_usd")
+	if cost == 0 && usageMap != nil {
+		cost = extractFloat64(usageMap, "cost_usd", "total_cost_usd")
+	}
+
+	if res != nil {
+		if accumulate {
+			if in > 0 {
+				res.TokensIn += in
+			}
+			if out > 0 {
+				res.TokensOut += out
+			}
+		} else {
+			if in > 0 {
+				res.TokensIn = in
+			}
+			if out > 0 {
+				res.TokensOut = out
+			}
+		}
+		if cost > 0 {
+			res.CostUSD = cost
+		}
+	}
+
+	if (in > 0 || out > 0 || cost > 0) && emit != nil {
+		payload := map[string]any{
+			"tokens_in":  in,
+			"tokens_out": out,
+		}
+		if cost > 0 {
+			payload["cost_usd"] = cost
+		}
+		emit(newTranscriptEvent(sessionID, nextSeq(), "usage", payload, ts))
+	}
+}
+
+func maybeEmitPlanOrSubagentEvent(
+	sessionID string,
+	evType string,
+	obj map[string]any,
+	ts time.Time,
+	nextSeq func() int64,
+	emit EventEmitter,
+) bool {
+	norm := strings.ToLower(strings.TrimSpace(evType))
+	switch norm {
+	case "plan", "plan_update", "todo", "checkpoint":
+		if emit != nil {
+			cloned := cloneAnyMap(obj)
+			if _, exists := cloned["source_event"]; !exists {
+				cloned["source_event"] = norm
+			}
+			emit(newTranscriptEvent(sessionID, nextSeq(), "plan_update", cloned, ts))
+		}
+		return true
+	case "subagent_start", "subagent_update", "subagent_result", "background_task", "subagent_event":
+		if emit != nil {
+			cloned := cloneAnyMap(obj)
+			if extractString(cloned, "event") == "" {
+				cloned["event"] = norm
+			}
+			if extractString(cloned, "status", "state") == "" {
+				switch norm {
+				case "subagent_start":
+					cloned["status"] = "running"
+				case "subagent_result":
+					cloned["status"] = "completed"
+				}
+			}
+			emit(newTranscriptEvent(sessionID, nextSeq(), "subagent_event", cloned, ts))
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func cloneAnyMap(src map[string]any) map[string]any {
+	if src == nil {
+		return map[string]any{}
+	}
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+type turnTimelineSnapshot struct {
+	nativeTurnID string
+	plan         []protocol.TurnPlanItem
+	testSummary  *protocol.TurnTestSummary
+	subagents    []protocol.TurnSubagentItem
+}
+
+type turnTimelineCollector struct {
+	mu           sync.Mutex
+	nativeTurnID string
+	plan         []protocol.TurnPlanItem
+	planIdx      map[string]int
+	subagents    []protocol.TurnSubagentItem
+	subagentIdx  map[string]int
+	toolCalls    map[string]string
+	testSummary  *protocol.TurnTestSummary
+}
+
+func newTurnTimelineCollector() *turnTimelineCollector {
+	return &turnTimelineCollector{
+		planIdx:     make(map[string]int),
+		subagentIdx: make(map[string]int),
+		toolCalls:   make(map[string]string),
+	}
+}
+
+func (c *turnTimelineCollector) observe(ev protocol.TranscriptEvent) {
+	if len(ev.Payload) == 0 {
+		return
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(ev.Payload, &obj); err != nil || obj == nil {
+		return
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	switch ev.Kind {
+	case "turn", "turn.started", "turn.completed", "turn_result", "status", "result":
+		if ntid := extractString(obj, "native_turn_id", "turn_id"); ntid != "" {
+			c.nativeTurnID = ntid
+		}
+	}
+
+	switch ev.Kind {
+	case "plan_update":
+		c.observePlan(obj)
+	case "subagent_event":
+		c.observeSubagent(obj)
+	case "tool_call":
+		c.observeToolCall(obj)
+	case "tool_result", "status":
+		c.observeTestSummary(obj)
+	}
+}
+
+func (c *turnTimelineCollector) observePlan(obj map[string]any) {
+	var rawItems []any
+	for _, key := range []string{"items", "plan", "steps", "todos"} {
+		if list, ok := obj[key].([]any); ok && len(list) > 0 {
+			rawItems = list
+			break
+		}
+	}
+	if len(rawItems) == 0 {
+		if label := extractString(obj, "label", "title", "content", "text", "step", "description"); label != "" || extractString(obj, "id") != "" {
+			rawItems = []any{obj}
+		}
+	}
+	for _, raw := range rawItems {
+		m, ok := raw.(map[string]any)
+		if !ok || m == nil {
+			continue
+		}
+		label := extractString(m, "label", "title", "content", "text", "step", "description")
+		id := extractString(m, "id", "step_id")
+		status := strings.ToLower(strings.TrimSpace(extractString(m, "status", "state")))
+		if status == "" {
+			status = "pending"
+		}
+		if id == "" && label == "" {
+			continue
+		}
+		key := id
+		if key == "" {
+			key = "label:" + strings.ToLower(label)
+		}
+		if id == "" {
+			id = fmt.Sprintf("plan-%d", len(c.plan)+1)
+		}
+		if idx, exists := c.planIdx[key]; exists {
+			if label != "" {
+				c.plan[idx].Label = label
+			}
+			if status != "" {
+				c.plan[idx].Status = status
+			}
+		} else {
+			c.planIdx[key] = len(c.plan)
+			c.plan = append(c.plan, protocol.TurnPlanItem{
+				ID:     id,
+				Label:  label,
+				Status: status,
+			})
+		}
+	}
+}
+
+func (c *turnTimelineCollector) observeSubagent(obj map[string]any) {
+	id := extractString(obj, "subagent_id", "task_id", "id", "call_id")
+	name := extractString(obj, "name", "agent", "subagent", "title")
+	role := extractString(obj, "role", "subagent_type", "agent_type")
+	status := strings.ToLower(strings.TrimSpace(extractString(obj, "status", "state")))
+	if status == "" {
+		switch strings.ToLower(extractString(obj, "event")) {
+		case "subagent_start":
+			status = "running"
+		case "subagent_result":
+			status = "completed"
+		default:
+			status = "running"
+		}
+	}
+	summary := extractString(obj, "summary", "result", "text", "message")
+	if id == "" && name == "" {
+		return
+	}
+	key := id
+	if key == "" {
+		key = "name:" + strings.ToLower(name)
+	}
+	if id == "" {
+		id = fmt.Sprintf("subagent-%d", len(c.subagents)+1)
+	}
+	if name == "" {
+		name = id
+	}
+	if idx, exists := c.subagentIdx[key]; exists {
+		if name != "" {
+			c.subagents[idx].Name = name
+		}
+		if role != "" {
+			c.subagents[idx].Role = role
+		}
+		if status != "" {
+			c.subagents[idx].Status = status
+		}
+		if summary != "" {
+			c.subagents[idx].Summary = truncateTitle(summary, 240)
+		}
+		return
+	}
+	c.subagentIdx[key] = len(c.subagents)
+	c.subagents = append(c.subagents, protocol.TurnSubagentItem{
+		ID:      id,
+		Name:    name,
+		Role:    role,
+		Status:  status,
+		Summary: truncateTitle(summary, 240),
+	})
+}
+
+func (c *turnTimelineCollector) observeToolCall(obj map[string]any) {
+	callID := extractString(obj, "call_id", "id")
+	if callID == "" {
+		return
+	}
+	cmd := extractString(obj, "command", "cmd")
+	if cmd == "" {
+		for _, argKey := range []string{"arguments", "input", "args"} {
+			if m := coerceObjectMap(obj[argKey]); m != nil {
+				if cstr := extractString(m, "command", "cmd"); cstr != "" {
+					cmd = cstr
+					break
+				}
+			} else if s, ok := obj[argKey].(string); ok && strings.TrimSpace(s) != "" {
+				cmd = strings.TrimSpace(s)
+				break
+			}
+		}
+	}
+	if cmd == "" {
+		cmd = extractString(obj, "tool_name", "name", "tool")
+	}
+	if cmd != "" {
+		c.toolCalls[callID] = cmd
+	}
+}
+
+func (c *turnTimelineCollector) observeTestSummary(obj map[string]any) {
+	if tsObj, ok := obj["test_summary"].(map[string]any); ok && tsObj != nil {
+		status := strings.ToLower(strings.TrimSpace(extractString(tsObj, "status")))
+		passed := int(extractInt64(tsObj, "passed"))
+		failed := int(extractInt64(tsObj, "failed"))
+		skipped := int(extractInt64(tsObj, "skipped"))
+		cmd := extractString(tsObj, "command")
+		if status != "" || passed > 0 || failed > 0 || skipped > 0 {
+			if status == "" {
+				if failed > 0 {
+					status = "failed"
+				} else {
+					status = "passed"
+				}
+			}
+			c.testSummary = &protocol.TurnTestSummary{
+				Command: truncateTitle(cmd, 160),
+				Passed:  passed,
+				Failed:  failed,
+				Skipped: skipped,
+				Status:  status,
+			}
+			return
+		}
+	}
+
+	command := extractString(obj, "command", "cmd")
+	if command == "" {
+		if callID := extractString(obj, "call_id", "id"); callID != "" {
+			command = c.toolCalls[callID]
+		}
+	}
+	if command == "" {
+		command = extractString(obj, "tool_name", "tool")
+	}
+	if !isTestRunnerCommand(command) {
+		return
+	}
+
+	outText := extractAnyText(obj["result"])
+	if outText == "" {
+		outText = extractAnyText(obj["output"])
+	}
+	if outText == "" {
+		outText = extractAnyText(obj["aggregated_output"])
+	}
+	if outText == "" {
+		outText = extractString(obj, "summary", "text", "message")
+	}
+
+	hasExitCode := false
+	exitCode := int64(0)
+	if _, ok := obj["exit_code"]; ok {
+		hasExitCode = true
+		exitCode = extractInt64(obj, "exit_code")
+	}
+	isErr, _ := obj["is_error"].(bool)
+	statusVal := strings.ToLower(strings.TrimSpace(extractString(obj, "status")))
+
+	summary := parseTestRunnerSummary(command, outText, hasExitCode, exitCode, isErr, statusVal)
+	if summary != nil {
+		c.testSummary = summary
+	}
+}
+
+func (c *turnTimelineCollector) snapshot(fallbackNativeTurnID string) turnTimelineSnapshot {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	ntid := strings.TrimSpace(c.nativeTurnID)
+	if ntid == "" {
+		ntid = strings.TrimSpace(fallbackNativeTurnID)
+	}
+
+	var planCopy []protocol.TurnPlanItem
+	if len(c.plan) > 0 {
+		planCopy = make([]protocol.TurnPlanItem, len(c.plan))
+		copy(planCopy, c.plan)
+	}
+
+	var subagentsCopy []protocol.TurnSubagentItem
+	if len(c.subagents) > 0 {
+		subagentsCopy = make([]protocol.TurnSubagentItem, len(c.subagents))
+		copy(subagentsCopy, c.subagents)
+	}
+
+	var testCopy *protocol.TurnTestSummary
+	if c.testSummary != nil {
+		cp := *c.testSummary
+		testCopy = &cp
+	}
+
+	return turnTimelineSnapshot{
+		nativeTurnID: ntid,
+		plan:         planCopy,
+		testSummary:  testCopy,
+		subagents:    subagentsCopy,
+	}
+}
+
+var (
+	rePassedCount  = regexp.MustCompile(`(?i)\b(\d+)\s+passed\b`)
+	reFailedCount  = regexp.MustCompile(`(?i)\b(\d+)\s+failed\b`)
+	reSkippedCount = regexp.MustCompile(`(?i)\b(\d+)\s+skipped\b`)
+	reGoPassLine   = regexp.MustCompile(`(?m)^---\s+PASS:\s`)
+	reGoFailLine   = regexp.MustCompile(`(?m)^---\s+FAIL:\s`)
+	reGoSkipLine   = regexp.MustCompile(`(?m)^---\s+SKIP:\s`)
+	reGoOkPkg      = regexp.MustCompile(`(?m)^ok\s+\S+`)
+	reGoFailPkg    = regexp.MustCompile(`(?m)^FAIL\s+\S+`)
+)
+
+func isTestRunnerCommand(cmd string) bool {
+	lower := strings.ToLower(strings.TrimSpace(cmd))
+	if lower == "" {
+		return false
+	}
+	for _, needle := range []string{
+		"go test",
+		"pytest",
+		"py.test",
+		"vitest",
+		"playwright",
+		"npm test",
+		"npm run test",
+		"pnpm test",
+		"yarn test",
+		"jest",
+		"cargo test",
+		"bun test",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractAnyText(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case []any:
+		var parts []string
+		for _, item := range x {
+			if s := extractAnyText(item); s != "" {
+				parts = append(parts, s)
+			}
+		}
+		return strings.Join(parts, "\n")
+	case map[string]any:
+		return extractString(x, "text", "content", "output", "stdout", "stderr", "message")
+	default:
+		return ""
+	}
+}
+
+func parseTestRunnerSummary(
+	command, output string,
+	hasExitCode bool,
+	exitCode int64,
+	isErr bool,
+	statusVal string,
+) *protocol.TurnTestSummary {
+	passed := 0
+	failed := 0
+	skipped := 0
+
+	if m := rePassedCount.FindStringSubmatch(output); len(m) == 2 {
+		passed, _ = strconv.Atoi(m[1])
+	}
+	if m := reFailedCount.FindStringSubmatch(output); len(m) == 2 {
+		failed, _ = strconv.Atoi(m[1])
+	}
+	if m := reSkippedCount.FindStringSubmatch(output); len(m) == 2 {
+		skipped, _ = strconv.Atoi(m[1])
+	}
+
+	if passed == 0 && failed == 0 && skipped == 0 {
+		goPass := len(reGoPassLine.FindAllStringIndex(output, -1))
+		goFail := len(reGoFailLine.FindAllStringIndex(output, -1))
+		goSkip := len(reGoSkipLine.FindAllStringIndex(output, -1))
+		if goPass > 0 || goFail > 0 || goSkip > 0 {
+			passed, failed, skipped = goPass, goFail, goSkip
+		} else {
+			pkgOk := len(reGoOkPkg.FindAllStringIndex(output, -1))
+			pkgFail := len(reGoFailPkg.FindAllStringIndex(output, -1))
+			if pkgOk > 0 || pkgFail > 0 {
+				passed, failed = pkgOk, pkgFail
+			}
+		}
+	}
+
+	failedExec := isErr || (hasExitCode && exitCode != 0) || statusVal == "error" || statusVal == "failed"
+	trimmedOut := strings.TrimSpace(output)
+	if passed == 0 && failed == 0 && skipped == 0 {
+		if strings.EqualFold(trimmedOut, "PASS") || strings.Contains(trimmedOut, "\nPASS") {
+			passed = 1
+		} else if strings.EqualFold(trimmedOut, "FAIL") || strings.Contains(trimmedOut, "\nFAIL") || failedExec {
+			failed = 1
+		} else if hasExitCode && exitCode == 0 && trimmedOut != "" {
+			passed = 1
+		} else {
+			return nil
+		}
+	}
+
+	status := "passed"
+	if failed > 0 || failedExec {
+		status = "failed"
+	}
+	return &protocol.TurnTestSummary{
+		Command: truncateTitle(command, 160),
+		Passed:  passed,
+		Failed:  failed,
+		Skipped: skipped,
+		Status:  status,
+	}
 }

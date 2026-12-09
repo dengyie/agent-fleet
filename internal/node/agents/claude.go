@@ -54,7 +54,7 @@ func (a *ClaudeAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit E
 		return seq
 	}
 
-	_, err := streamCLIWithStdin(ctx, bin, args, opts.WorkDir, nil, opts.shouldEnableStreamStdin(), func(line []byte, stdin io.Writer) {
+	_, err := streamCLIWithLiveStdin(ctx, bin, args, opts.WorkDir, nil, opts.shouldEnableStreamStdin(), opts.onLiveStdin, func(line []byte, stdin io.Writer) {
 		var obj map[string]any
 		if uerr := json.Unmarshal(line, &obj); uerr != nil {
 			return
@@ -62,15 +62,25 @@ func (a *ClaudeAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit E
 		if sid := extractString(obj, "session_id", "sessionId"); sid != "" {
 			res.NativeID = sid
 		}
+		if ntid := extractString(obj, "native_turn_id", "turn_id"); ntid != "" {
+			res.NativeTurnID = ntid
+		}
 		if model := extractString(obj, "model"); model != "" {
 			res.Model = model
 		}
 		if maybeHandleStreamApproval(ctx, opts, stdin, obj) {
 			return
 		}
+		if maybeHandleStreamQuestion(ctx, opts, stdin, obj) {
+			return
+		}
 
 		evType := extractString(obj, "type")
 		ts := parseTimestampAny(obj["timestamp"])
+		if maybeEmitPlanOrSubagentEvent(opts.SessionID, evType, obj, ts, nextSeq, emit) {
+			return
+		}
+
 		switch evType {
 		case "system":
 			if emit != nil {
@@ -86,7 +96,7 @@ func (a *ClaudeAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit E
 			a.handleStreamEvent(opts.SessionID, obj, ts, nextSeq, emit)
 
 		case "assistant":
-			a.handleAssistantMessage(opts.SessionID, obj, ts, &res, nextSeq, emit)
+			a.handleAssistantMessageWithControl(ctx, opts, stdin, obj, ts, &res, nextSeq, emit)
 
 		case "user":
 			a.handleUserMessage(opts.SessionID, obj, ts, nextSeq, emit)
@@ -95,17 +105,7 @@ func (a *ClaudeAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit E
 			if summary := extractString(obj, "result", "summary"); summary != "" {
 				res.Summary = summary
 			}
-			if cost := extractFloat64(obj, "total_cost_usd", "cost_usd"); cost > 0 {
-				res.CostUSD = cost
-			}
-			if usage, ok := obj["usage"].(map[string]any); ok {
-				if in := extractInt64(usage, "input_tokens", "tokens_in"); in > 0 {
-					res.TokensIn = in + extractInt64(usage, "cache_read_input_tokens") + extractInt64(usage, "cache_creation_input_tokens")
-				}
-				if out := extractInt64(usage, "output_tokens", "tokens_out"); out > 0 {
-					res.TokensOut = out
-				}
-			}
+			extractAndEmitUsage(opts.SessionID, obj, ts, &res, nextSeq, emit, false)
 			if emit != nil {
 				emit(newTranscriptEvent(opts.SessionID, nextSeq(), "status", map[string]any{
 					"status":   string(protocol.StatusIdle),
@@ -120,6 +120,7 @@ func (a *ClaudeAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit E
 					res.Summary = txt
 				}
 			}
+			extractAndEmitUsage(opts.SessionID, obj, ts, &res, nextSeq, emit, false)
 			if emit != nil {
 				kind := evType
 				payloadObj := obj
@@ -162,6 +163,20 @@ func (a *ClaudeAdapter) handleStreamEvent(sessionID string, obj map[string]any, 
 }
 
 func (a *ClaudeAdapter) handleAssistantMessage(sessionID string, obj map[string]any, ts time.Time, res *RunResult, nextSeq func() int64, emit EventEmitter) {
+	a.handleAssistantMessageWithControl(context.Background(), RunOptions{SessionID: sessionID}, nil, obj, ts, res, nextSeq, emit)
+}
+
+func (a *ClaudeAdapter) handleAssistantMessageWithControl(
+	ctx context.Context,
+	opts RunOptions,
+	stdin io.Writer,
+	obj map[string]any,
+	ts time.Time,
+	res *RunResult,
+	nextSeq func() int64,
+	emit EventEmitter,
+) {
+	sessionID := opts.SessionID
 	msg, ok := obj["message"].(map[string]any)
 	if !ok {
 		return
@@ -169,14 +184,7 @@ func (a *ClaudeAdapter) handleAssistantMessage(sessionID string, obj map[string]
 	if model := extractString(msg, "model"); model != "" {
 		res.Model = model
 	}
-	if usage, ok := msg["usage"].(map[string]any); ok {
-		if in := extractInt64(usage, "input_tokens"); in > 0 {
-			res.TokensIn += in
-		}
-		if out := extractInt64(usage, "output_tokens"); out > 0 {
-			res.TokensOut += out
-		}
-	}
+	extractAndEmitUsage(sessionID, msg, ts, res, nextSeq, emit, true)
 
 	contents, ok := msg["content"].([]any)
 	if !ok {
@@ -214,6 +222,7 @@ func (a *ClaudeAdapter) handleAssistantMessage(sessionID string, obj map[string]
 					"arguments": item["input"],
 				}, ts))
 			}
+			_ = maybeHandleStreamQuestion(ctx, opts, stdin, item)
 		}
 	}
 }
@@ -297,9 +306,19 @@ func (a *ClaudeAdapter) ReadHistory(ctx context.Context, req protocol.ReadHistor
 	return paginateEvents(sessionID, events, req.BeforeSeq, req.Limit), nil
 }
 
+type parsedSessionMeta struct {
+	nativeID string
+	workDir  string
+	title    string
+	model    string
+	mode     string
+	events   []protocol.TranscriptEvent
+}
+
 func parseClaudeSessionFile(path string, projects []config.ProjectConfig) (protocol.SessionSyncEntry, bool) {
 	stem := strings.TrimSuffix(filepath.Base(path), ".jsonl")
-	nativeID, workDir, title, events := parseClaudeEventsBounded(path, stem)
+	meta := parseClaudeEventsMetaBounded(path, stem)
+	nativeID, workDir, title, events := meta.nativeID, meta.workDir, meta.title, meta.events
 	if nativeID == "" {
 		nativeID = stem
 	}
@@ -321,12 +340,15 @@ func parseClaudeSessionFile(path string, projects []config.ProjectConfig) (proto
 	}
 
 	return protocol.SessionSyncEntry{
-		NativeID: nativeID,
-		Engine:   protocol.EngineClaudeCode,
-		Project:  matchProjectForWorkDir(workDir, projects),
-		Title:    truncateTitle(protocol.RedactText(title), 120),
-		Status:   protocol.StatusIdle,
-		WorkDir:  workDir,
+		NativeID:       nativeID,
+		Engine:         protocol.EngineClaudeCode,
+		Project:        matchProjectForWorkDir(workDir, projects),
+		Title:          truncateTitle(protocol.RedactText(title), 120),
+		Status:         protocol.StatusIdle,
+		Model:          meta.model,
+		Mode:           meta.mode,
+		CaptureQuality: "bounded_summary",
+		WorkDir:        workDir,
 		Capabilities: protocol.SessionCapabilities{
 			Send:       true,
 			Stop:       true,
@@ -338,10 +360,16 @@ func parseClaudeSessionFile(path string, projects []config.ProjectConfig) (proto
 }
 
 func parseClaudeEvents(path, sessionID string) (nativeID, workDir, title string, events []protocol.TranscriptEvent) {
-	return parseClaudeEventsWithReader(path, sessionID, readJSONLLines)
+	meta := parseClaudeEventsWithReader(path, sessionID, readJSONLLines)
+	return meta.nativeID, meta.workDir, meta.title, meta.events
 }
 
 func parseClaudeEventsBounded(path, sessionID string) (nativeID, workDir, title string, events []protocol.TranscriptEvent) {
+	meta := parseClaudeEventsMetaBounded(path, sessionID)
+	return meta.nativeID, meta.workDir, meta.title, meta.events
+}
+
+func parseClaudeEventsMetaBounded(path, sessionID string) parsedSessionMeta {
 	return parseClaudeEventsWithReader(path, sessionID, func(p string, fn func(int, map[string]any)) error {
 		return readJSONLHeadTail(p, discoveryHeadBytes, discoveryTailBytes, fn)
 	})
@@ -350,7 +378,8 @@ func parseClaudeEventsBounded(path, sessionID string) (nativeID, workDir, title 
 func parseClaudeEventsWithReader(
 	path, sessionID string,
 	readFn func(string, func(int, map[string]any)) error,
-) (nativeID, workDir, title string, events []protocol.TranscriptEvent) {
+) parsedSessionMeta {
+	var out parsedSessionMeta
 	var fallbackSeq int64
 	_ = readFn(path, func(lineNum int, obj map[string]any) {
 		var lineOffset int64
@@ -363,16 +392,22 @@ func parseClaudeEventsWithReader(
 			return int64(lineNum)*1000 + lineOffset
 		}
 
-		if nativeID == "" {
-			nativeID = extractString(obj, "sessionId", "session_id")
+		if out.nativeID == "" {
+			out.nativeID = extractString(obj, "sessionId", "session_id")
 		}
-		if workDir == "" {
-			workDir = extractString(obj, "cwd", "work_dir")
+		if out.workDir == "" {
+			out.workDir = extractString(obj, "cwd", "work_dir")
 		}
-		if title == "" {
+		if out.title == "" {
 			if s := extractString(obj, "summary"); s != "" {
-				title = s
+				out.title = s
 			}
+		}
+		if m := extractString(obj, "model"); m != "" {
+			out.model = m
+		}
+		if mode := extractString(obj, "permissionMode", "permission_mode", "mode"); mode != "" {
+			out.mode = mode
 		}
 		ts := parseTimestampAny(obj["timestamp"])
 		typ := extractString(obj, "type")
@@ -384,10 +419,10 @@ func parseClaudeEventsWithReader(
 				return
 			}
 			if txt := extractString(msg, "content"); txt != "" {
-				if title == "" {
-					title = txt
+				if out.title == "" {
+					out.title = txt
 				}
-				events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "user_message", map[string]any{"text": txt}, ts))
+				out.events = append(out.events, newHistoricalEvent(sessionID, nextLineSeq(), "user_message", map[string]any{"text": txt}, ts))
 				return
 			}
 			if contents, ok := msg["content"].([]any); ok {
@@ -399,13 +434,13 @@ func parseClaudeEventsWithReader(
 					switch extractString(item, "type") {
 					case "text":
 						if txt := extractString(item, "text"); txt != "" {
-							if title == "" {
-								title = txt
+							if out.title == "" {
+								out.title = txt
 							}
-							events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "user_message", map[string]any{"text": txt}, ts))
+							out.events = append(out.events, newHistoricalEvent(sessionID, nextLineSeq(), "user_message", map[string]any{"text": txt}, ts))
 						}
 					case "tool_result":
-						events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "tool_result", map[string]any{
+						out.events = append(out.events, newHistoricalEvent(sessionID, nextLineSeq(), "tool_result", map[string]any{
 							"call_id":  extractString(item, "tool_use_id"),
 							"result":   item["content"],
 							"is_error": item["is_error"],
@@ -419,8 +454,11 @@ func parseClaudeEventsWithReader(
 			if msg == nil {
 				return
 			}
+			if m := extractString(msg, "model"); m != "" {
+				out.model = m
+			}
 			if txt := extractString(msg, "content"); txt != "" {
-				events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "assistant_message", map[string]any{"text": txt}, ts))
+				out.events = append(out.events, newHistoricalEvent(sessionID, nextLineSeq(), "assistant_message", map[string]any{"text": txt}, ts))
 				return
 			}
 			if contents, ok := msg["content"].([]any); ok {
@@ -432,14 +470,14 @@ func parseClaudeEventsWithReader(
 					switch extractString(item, "type") {
 					case "text":
 						if txt := extractString(item, "text"); txt != "" {
-							events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "assistant_message", map[string]any{"text": txt}, ts))
+							out.events = append(out.events, newHistoricalEvent(sessionID, nextLineSeq(), "assistant_message", map[string]any{"text": txt}, ts))
 						}
 					case "thinking":
 						if txt := extractString(item, "thinking", "text"); txt != "" {
-							events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "thinking", map[string]any{"text": txt}, ts))
+							out.events = append(out.events, newHistoricalEvent(sessionID, nextLineSeq(), "thinking", map[string]any{"text": txt}, ts))
 						}
 					case "tool_use":
-						events = append(events, newHistoricalEvent(sessionID, nextLineSeq(), "tool_call", map[string]any{
+						out.events = append(out.events, newHistoricalEvent(sessionID, nextLineSeq(), "tool_call", map[string]any{
 							"call_id":   extractString(item, "id"),
 							"tool_name": extractString(item, "name"),
 							"arguments": item["input"],
@@ -449,7 +487,7 @@ func parseClaudeEventsWithReader(
 			}
 		}
 	})
-	return nativeID, workDir, title, events
+	return out
 }
 
 func findJSONLByNativeID(ctx context.Context, root, nativeID string, idKeys ...string) string {

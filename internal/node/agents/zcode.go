@@ -103,7 +103,7 @@ func (a *ZCodeAdapter) runViaCLI(ctx context.Context, opts RunOptions, emit Even
 		return seq
 	}
 
-	_, err := streamCLIWithStdin(ctx, bin, args, opts.WorkDir, nil, opts.shouldEnableStreamStdin(), func(line []byte, stdin io.Writer) {
+	_, err := streamCLIWithLiveStdin(ctx, bin, args, opts.WorkDir, nil, opts.shouldEnableStreamStdin(), opts.onLiveStdin, func(line []byte, stdin io.Writer) {
 		var obj map[string]any
 		if uerr := json.Unmarshal(line, &obj); uerr != nil {
 			return
@@ -111,26 +111,25 @@ func (a *ZCodeAdapter) runViaCLI(ctx context.Context, opts RunOptions, emit Even
 		if sid := extractString(obj, "session_id", "sessionId"); sid != "" {
 			res.NativeID = sid
 		}
+		if ntid := extractString(obj, "native_turn_id", "turn_id"); ntid != "" {
+			res.NativeTurnID = ntid
+		}
 		if model := extractString(obj, "model"); model != "" {
 			res.Model = model
 		}
 		if maybeHandleStreamApproval(ctx, opts, stdin, obj) {
 			return
 		}
-		if usage, ok := obj["usage"].(map[string]any); ok {
-			if in := extractInt64(usage, "input_tokens", "tokens_in"); in > 0 {
-				res.TokensIn = in
-			}
-			if out := extractInt64(usage, "output_tokens", "tokens_out"); out > 0 {
-				res.TokensOut = out
-			}
-		}
-		if cost := extractFloat64(obj, "cost_usd", "total_cost_usd"); cost > 0 {
-			res.CostUSD = cost
+		if maybeHandleStreamQuestion(ctx, opts, stdin, obj) {
+			return
 		}
 
 		evType := extractString(obj, "type", "kind")
 		ts := parseTimestampAny(obj["timestamp"])
+		extractAndEmitUsage(opts.SessionID, obj, ts, &res, nextSeq, emit, false)
+		if maybeEmitPlanOrSubagentEvent(opts.SessionID, evType, obj, ts, nextSeq, emit) {
+			return
+		}
 		switch evType {
 		case "assistant_delta":
 			if emit != nil {
@@ -578,12 +577,15 @@ func parseBridgeSessions(resp map[string]any, projects []config.ProjectConfig) [
 			updatedAt = time.Now().UTC()
 		}
 		out = append(out, protocol.SessionSyncEntry{
-			NativeID: sid,
-			Engine:   protocol.EngineZCode,
-			Project:  matchProjectForWorkDir(workDir, projects),
-			Title:    truncateTitle(protocol.RedactText(title), 120),
-			Status:   status,
-			WorkDir:  workDir,
+			NativeID:       sid,
+			Engine:         protocol.EngineZCode,
+			Project:        matchProjectForWorkDir(workDir, projects),
+			Title:          truncateTitle(protocol.RedactText(title), 120),
+			Status:         status,
+			Model:          extractString(m, "model"),
+			Mode:           extractString(m, "mode", "permissionMode", "permission_mode"),
+			CaptureQuality: "bounded_summary",
+			WorkDir:        workDir,
 			Capabilities: protocol.SessionCapabilities{
 				Send:       true,
 				Queue:      true,
@@ -597,7 +599,8 @@ func parseBridgeSessions(resp map[string]any, projects []config.ProjectConfig) [
 
 func parseZCodeRolloutFile(path string, projects []config.ProjectConfig) (protocol.SessionSyncEntry, bool) {
 	stem := strings.TrimSuffix(filepath.Base(path), ".jsonl")
-	nativeID, workDir, title, events := parseGenericJSONLEventsBounded(path, stem)
+	meta := parseGenericJSONLEventsMetaBounded(path, stem)
+	nativeID, workDir, title, events := meta.nativeID, meta.workDir, meta.title, meta.events
 	if nativeID == "" {
 		nativeID = stem
 	}
@@ -617,12 +620,15 @@ func parseZCodeRolloutFile(path string, projects []config.ProjectConfig) (protoc
 		title = "ZCode session " + nativeID
 	}
 	return protocol.SessionSyncEntry{
-		NativeID: nativeID,
-		Engine:   protocol.EngineZCode,
-		Project:  matchProjectForWorkDir(workDir, projects),
-		Title:    truncateTitle(protocol.RedactText(title), 120),
-		Status:   protocol.StatusIdle,
-		WorkDir:  workDir,
+		NativeID:       nativeID,
+		Engine:         protocol.EngineZCode,
+		Project:        matchProjectForWorkDir(workDir, projects),
+		Title:          truncateTitle(protocol.RedactText(title), 120),
+		Status:         protocol.StatusIdle,
+		Model:          meta.model,
+		Mode:           meta.mode,
+		CaptureQuality: "bounded_summary",
+		WorkDir:        workDir,
 		Capabilities: protocol.SessionCapabilities{
 			Send:       true,
 			Stop:       true,

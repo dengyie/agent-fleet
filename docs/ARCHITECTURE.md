@@ -2,7 +2,7 @@
 
 This document is the canonical architectural reference for **AgentFleet v6** (`github.com/dengyie/agent-fleet`). It covers the technology stack, engine matrix, zero-trust node security, storage layout, Hub subsystems, and Shadow Instance v5-to-v6 cutover SOP.
 
-For the pre-v6 Python AGF/AGY review and the migration-oriented T3 capability comparison against Go v6, see [`AGF / AGY CLI: Python ACP Review and v6 T3 Capability Handoff`](reviews/2026-12-10-agf-agy-t3code-cli-review.md). Python findings are pinned to their source commit and are not Go v6 findings.
+For the pre-v6 Python AGF/AGY review and migration handoff, see [`AGF / AGY CLI: Python ACP Review and v6 T3 Capability Handoff`](reviews/2026-12-10-agf-agy-t3code-cli-review.md) (Python findings are pinned to their source commit and are not Go v6 findings). For the current Go v6.5 mainline T3 capability ledger, real host binary baseline, and evidence boundary, see [`Go v6.5 T3 Capability Matrix & Evidence Ledger`](reviews/2026-12-10-go-v6-t3-capability-matrix.md).
 
 ---
 
@@ -37,6 +37,15 @@ Web users can inspect transcripts, send prompts, queue/steer messages, interrupt
 | `hermes` | Native adapter | Bidirectional session supervision and transcript streaming |
 | `agy` | Native adapter (slots `1`–`10`) | Isolated account homes (`slot-1`..`slot-10`), `agf agy -1..-10` / `login` / `accounts`; runs natively without ACP |
 
+### Truthful T3 Capability Ledger, Bidirectional Control & Slot Hardening (v6.5)
+
+- **17-Dimension Truthful Capability Ledger**: `internal/node/agents/capabilities.go` probes real CLI binaries (`ProbeEngineVersion` with a `2s` timeout and path/secret sanitization) and populates `NodeTelemetry.EngineCapabilities` via `BuildEngineCapabilityEntry`. The Hub exposes the per-node ledger at `GET /api/v1/nodes/{id}/capabilities` with explicit `supported` / `partial` / `unsupported` / `unknown` evidence per dimension; `file_broker` and `terminal_broker` remain explicitly `unsupported`.
+- **Generic User Questions & Active Steer**:
+  - Nodes emit `FrameQuestionRequest` frames (`internal/protocol/envelope.go`), transitioning sessions to `StatusWaitingInput` (`waiting_input`), surfaced via `GET /api/v1/sessions/{id}/questions` and answered via `POST /api/v1/sessions/{id}/answer` with `client_token` idempotency and secret redaction.
+  - `POST /api/v1/sessions/{id}/steer` truthfully distinguishes `live_stdin` (`dispatched` mid-turn injection on bidirectional `stream_json` sessions) from `queue_fallback` (`queued_priority` priority queue insertion when offline, non-interactive, or explicitly requested).
+  - `PATCH /api/v1/sessions/{id}/runtime` updates session `account_slot`, `rotation_group`, `model`, `effort`, and `mode`.
+- **Windows Native AGY Slot Hardening**: `agy_isolation_windows.go` and `agy_isolation_unix.go` walk every path component to reject symlinks and Windows reparse points (`FILE_ATTRIBUTE_REPARSE_POINT`), and enforce owner-only NTFS ACLs (`icacls /inheritance:r /grant:r *<SID>:(OI)(CI)F` with `.acl-owner-v1` owner verification) on Windows or `0700` permissions on Unix.
+
 ### Working Directory Policy & Lean Process Sandbox
 
 - **Default Working Directory**: Sessions execute directly in the **original project directory** (`ProjectRef.Path`) so existing toolchains, caches, and dirty trees work naturally, with optional `git worktree` isolation (`use_worktree: true`).
@@ -63,7 +72,8 @@ Legacy v5 components removed in v6: `browser-worker`, `dag_fixed_test`, `Delegat
 1. **Outbound WSS Only**: `agf daemon` initiates a single outbound connection to `/api/v1/node/ws`; nodes require zero inbound ports.
 2. **Ed25519 Signed Commands (`SignedCommand`)**: Every Hub-to-Node command carries `command_id`, `node_id`, `session_id`, `action`, `args`, `nonce`, `issued_at`, `expires_at`, and an Ed25519 signature verified against the pinned `hub_public_key` with clock-skew (`60s`) and bounded nonce replay protection (`10m` / `10,000` nonces).
 3. **Two-phase Ack & Result**: Nodes emit `CommandAck` (`accepted` / `rejected`) and `CommandResult` (`succeeded` / `failed` / `cancelled` / `rejected`).
-4. **Pre-flight Secret Redaction**: `RedactText` / `RedactJSON` in `internal/protocol` masks PEM keys, `sk-*`, `ghp_`/`github_pat_`, `AKIA`/`ASIA`, `Bearer` tokens, and `API_KEY`/`SECRET`/`TOKEN`/`PASSWORD` assignments before leaving the node.
+4. **P0 Zero-Trust Node Ownership & Monotonic State Guards**: WSS ingestion (`internal/hub/api/node_ws.go`) rejects cross-node `FrameCommandAck`, `FrameCommandResult`, `FrameTurnResult`, `FrameApprovalRequest`, `FrameQuestionRequest`, and `FrameStreamEvent` frames when the authenticated `node_id` does not own the target command or session. `Store.UpdateCommandStatusForNode` atomically verifies `node_id` ownership and rejects late non-terminal updates once a command reaches a terminal status (`succeeded`, `failed`, `cancelled`, `rejected`).
+5. **Pre-flight Secret Redaction**: `RedactText` / `RedactJSON` in `internal/protocol` masks PEM keys, `sk-*`, `ghp_`/`github_pat_`, `AKIA`/`ASIA`, `Bearer` tokens, and `API_KEY`/`SECRET`/`TOKEN`/`PASSWORD` assignments before leaving the node.
 
 ---
 
@@ -80,6 +90,7 @@ Hub storage inside `data_dir` separates authoritative state, bounded hot cache, 
 ```
 
 - **Bounded `transcript_cache.db`**: Defaults to `cache_retention_days: 3`, `cache_max_events_per_session: 100`, `cache_max_bytes: 268435456` (256 MiB), with SQLite `FTS5` search.
+- **Schema v6 Immutable Per-Turn Timeline (`006_v65_t3_turn_timeline.sql`)**: `turn_results` enforces `(session_id, command_id)` uniqueness (`idx_turn_results_session_command`, returning the existing immutable row on duplicate uploads) and stores `native_turn_id`, `model`, `account_slot`, `capture_state`, `plan_json`, `test_summary_json`, and `subagents_json`.
 - **Cold History RPC**: Full transcripts remain on the originating node; scrolling past cached events triggers `ReadHistoryRequest` / `ReadHistoryResponse` over WSS.
 - **Content-Addressed Artifacts (`internal/hub/artifacts`)**: Immutable deduplicated blobs stored by SHA-256 under `artifacts_dir/<sha256>` and served via `/api/v1/artifacts/{id}/{preview,download}`.
 

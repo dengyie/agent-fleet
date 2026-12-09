@@ -1,15 +1,19 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../api/client";
+import { subscribeCommandUpdates } from "../../api/sse";
 import type {
   NodeRecord,
   PendingApproval,
+  QuestionRequest,
   SessionSummary,
   TranscriptEvent,
 } from "../../api/types";
 import { createClientToken, formatEngine } from "../../utils/format";
+import { AgentTaskChecklist, type AgentTaskItem } from "../ui/AgentTaskChecklist";
 import { AutoScrollAnchor } from "../ui/AutoScrollAnchor";
 import { ChatPromptInput, type Attachment } from "../ui/ChatPromptInput";
+import { ClarifyQuestionCard } from "../ui/ClarifyQuestionCard";
 import { DiffViewer, type DiffFile, type DiffLine } from "../ui/DiffViewer";
 import { EmptyState } from "../ui/EmptyState";
 import { StatusIndicator, type StatusType } from "../ui/StatusIndicator";
@@ -68,10 +72,65 @@ function mergeEvents(older: TranscriptEvent[], latest: TranscriptEvent[]): Trans
   return Array.from(byKey.values()).sort((a, b) => a.seq - b.seq);
 }
 
+function extractPlanPayload(payload: unknown): { title?: string; items: AgentTaskItem[] } {
+  const obj = asRecord(payload);
+  let rawList: unknown[] = [];
+  for (const key of ["items", "plan", "steps", "todos"]) {
+    if (Array.isArray(obj[key]) && (obj[key] as unknown[]).length > 0) {
+      rawList = obj[key] as unknown[];
+      break;
+    }
+  }
+  const hasList = rawList.length > 0;
+  if (!hasList) {
+    const singleLabel =
+      (typeof obj.label === "string" && obj.label) ||
+      (typeof obj.title === "string" && obj.title) ||
+      (typeof obj.content === "string" && obj.content) ||
+      (typeof obj.text === "string" && obj.text) ||
+      (typeof obj.step === "string" && obj.step) ||
+      (typeof obj.description === "string" && obj.description);
+    if (singleLabel) rawList = [obj];
+  }
+  const items: AgentTaskItem[] = [];
+  rawList.forEach((raw, idx) => {
+    const m = asRecord(raw);
+    const label =
+      (typeof m.label === "string" && m.label) ||
+      (typeof m.title === "string" && m.title) ||
+      (typeof m.content === "string" && m.content) ||
+      (typeof m.text === "string" && m.text) ||
+      (typeof m.step === "string" && m.step) ||
+      (typeof m.description === "string" && m.description) ||
+      "";
+    if (!label) return;
+    const id =
+      (typeof m.id === "string" && m.id) ||
+      (typeof m.step_id === "string" && m.step_id) ||
+      `plan-${idx + 1}`;
+    const status =
+      (typeof m.status === "string" && m.status) ||
+      (typeof m.state === "string" && m.state) ||
+      "pending";
+    items.push({ id, label, status });
+  });
+  const title =
+    hasList && typeof obj.title === "string" && obj.title
+      ? obj.title
+      : typeof obj.header === "string" && obj.header
+        ? obj.header
+        : undefined;
+  return { title, items };
+}
+
 type DisplayBlock =
   | { kind: "user"; key: string; text: string; emittedAt: string; delivery?: "sending" | "queued" | "failed"; retryToken?: string }
+  | { kind: "steer"; key: string; text: string; mode?: string; emittedAt: string }
   | { kind: "assistant"; key: string; text: string; isDeltaStream: boolean; emittedAt: string }
   | { kind: "thinking"; key: string; text: string; durationSeconds?: number }
+  | { kind: "plan"; key: string; title?: string; items: AgentTaskItem[] }
+  | { kind: "subagent"; key: string; name: string; role?: string; status: string; summary?: string }
+  | { kind: "usage"; key: string; tokensIn?: number; tokensOut?: number; costUsd?: number }
   | {
       kind: "tool";
       key: string;
@@ -110,6 +169,84 @@ function buildDisplayBlocks(events: TranscriptEvent[]): DisplayBlock[] {
         emittedAt: ev.emitted_at,
       });
       continue;
+    }
+
+    if (ev.kind === "user_steer") {
+      blocks.push({
+        kind: "steer",
+        key,
+        text: extractText(ev.payload),
+        mode: typeof obj.mode === "string" ? obj.mode : undefined,
+        emittedAt: ev.emitted_at,
+      });
+      continue;
+    }
+
+    if (ev.kind === "plan_update") {
+      const parsedPlan = extractPlanPayload(ev.payload);
+      if (parsedPlan.items.length > 0) {
+        blocks.push({
+          kind: "plan",
+          key,
+          title: parsedPlan.title,
+          items: parsedPlan.items,
+        });
+        continue;
+      }
+    }
+
+    if (ev.kind === "subagent_event") {
+      const name =
+        (typeof obj.name === "string" && obj.name) ||
+        (typeof obj.agent === "string" && obj.agent) ||
+        (typeof obj.subagent === "string" && obj.subagent) ||
+        (typeof obj.title === "string" && obj.title) ||
+        (typeof obj.id === "string" && obj.id) ||
+        "Subagent";
+      const role =
+        (typeof obj.role === "string" && obj.role) ||
+        (typeof obj.subagent_type === "string" && obj.subagent_type) ||
+        (typeof obj.agent_type === "string" && obj.agent_type) ||
+        undefined;
+      let status =
+        (typeof obj.status === "string" && obj.status) ||
+        (typeof obj.state === "string" && obj.state) ||
+        "";
+      if (!status) {
+        const evName = typeof obj.event === "string" ? obj.event.toLowerCase() : "";
+        status = evName === "subagent_result" ? "completed" : "running";
+      }
+      const summary =
+        (typeof obj.summary === "string" && obj.summary) ||
+        (typeof obj.result === "string" && obj.result) ||
+        (typeof obj.text === "string" && obj.text) ||
+        (typeof obj.message === "string" && obj.message) ||
+        undefined;
+      blocks.push({
+        kind: "subagent",
+        key,
+        name,
+        role,
+        status,
+        summary,
+      });
+      continue;
+    }
+
+    if (ev.kind === "usage") {
+      const tokensIn = typeof obj.tokens_in === "number" ? obj.tokens_in : undefined;
+      const tokensOut = typeof obj.tokens_out === "number" ? obj.tokens_out : undefined;
+      const costUsd = typeof obj.cost_usd === "number" ? obj.cost_usd : undefined;
+      if (tokensIn !== undefined || tokensOut !== undefined || costUsd !== undefined) {
+        blocks.push({
+          kind: "usage",
+          key,
+          tokensIn,
+          tokensOut,
+          costUsd,
+        });
+        continue;
+      }
     }
 
     if (ev.kind === "assistant_delta") {
@@ -291,6 +428,8 @@ function mapSessionStatus(status: SessionSummary["status"]): {
       return { indicator: "busy", label: "运行中" };
     case "waiting_approval":
       return { indicator: "connecting", label: "待审批" };
+    case "waiting_input":
+      return { indicator: "connecting", label: "等待回复" };
     case "error":
       return { indicator: "error", label: "异常" };
     case "archived":
@@ -437,6 +576,13 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   const [approvalError, setApprovalError] = useState<string | null>(null);
   const [pendingApprovalReqId, setPendingApprovalReqId] = useState<string | null>(null);
   const [approvalOverrides, setApprovalOverrides] = useState<Record<string, ToolApprovalStatus>>({});
+  const [questionIndex, setQuestionIndex] = useState(0);
+  const [questionError, setQuestionError] = useState<string | null>(null);
+  const [steerFeedback, setSteerFeedback] = useState<{
+    text: string;
+    tone: "emerald" | "amber" | "indigo" | "rose";
+  } | null>(null);
+  const [pendingSteerCmdId, setPendingSteerCmdId] = useState<string | null>(null);
   const [queueFocusSignal, setQueueFocusSignal] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [slashActiveIndex, setSlashActiveIndex] = useState(0);
@@ -459,6 +605,10 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     setApprovalError(null);
     setPendingApprovalReqId(null);
     setApprovalOverrides({});
+    setQuestionIndex(0);
+    setQuestionError(null);
+    setSteerFeedback(null);
+    setPendingSteerCmdId(null);
     setAttachments([]);
     setRuntimePanelOpen(false);
     setSlashDismissed(false);
@@ -483,10 +633,66 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     enabled: Boolean(sessionId),
   });
 
+  const questionsQuery = useQuery({
+    queryKey: ["session-questions", sessionId],
+    queryFn: () => api.listSessionQuestions(sessionId!),
+    enabled: Boolean(
+      sessionId &&
+        (session?.status === "waiting_input" || session?.capabilities?.question === true)
+    ),
+  });
+
   const pendingApprovals = useMemo(
     () => approvalsQuery.data?.approvals ?? [],
     [approvalsQuery.data?.approvals]
   );
+
+  const pendingQuestions = useMemo<QuestionRequest[]>(
+    () => questionsQuery.data?.questions ?? [],
+    [questionsQuery.data?.questions]
+  );
+
+  const safeQuestionIndex =
+    pendingQuestions.length > 0
+      ? Math.min(questionIndex, pendingQuestions.length - 1)
+      : 0;
+  const activeQuestion = pendingQuestions[safeQuestionIndex] ?? null;
+
+  useEffect(() => {
+    if (!pendingSteerCmdId || !sessionId) return;
+    return subscribeCommandUpdates((ev) => {
+      if (ev.command_id !== pendingSteerCmdId) return;
+      if (ev.status === "succeeded") {
+        const out = asRecord(ev.output);
+        const mode = typeof out.mode === "string" ? out.mode : "";
+        const delivered = out.delivered === true;
+        if (mode === "live_stdin" || delivered) {
+          setSteerFeedback({
+            text: "已实时注入运行中 Turn (live_stdin)",
+            tone: "emerald",
+          });
+        } else {
+          setSteerFeedback({
+            text: "已插入优先队列 (queued_priority)",
+            tone: "amber",
+          });
+        }
+        setPendingSteerCmdId(null);
+        void queryClient.invalidateQueries({ queryKey: ["session-events", sessionId] });
+        void queryClient.invalidateQueries({ queryKey: ["session-queue", sessionId] });
+      } else if (
+        ev.status === "failed" ||
+        ev.status === "rejected" ||
+        ev.status === "cancelled"
+      ) {
+        setSteerFeedback({
+          text: ev.message || `Steer 执行状态: ${ev.status}`,
+          tone: "rose",
+        });
+        setPendingSteerCmdId(null);
+      }
+    });
+  }, [pendingSteerCmdId, sessionId, queryClient]);
 
   // /slash command matching
   const slashMatches = useMemo(() => {
@@ -686,6 +892,90 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     },
     onError: (err) => {
       setComposerError(err instanceof Error ? err.message : "停止会话失败");
+    },
+  });
+
+  const answerQuestionMutation = useMutation({
+    mutationFn: ({
+      id,
+      requestId,
+      answer,
+      selectedOptionIds,
+      dismissed,
+    }: {
+      id: string;
+      requestId: string;
+      answer?: string;
+      selectedOptionIds?: string[];
+      dismissed?: boolean;
+    }) =>
+      api.answerSessionQuestion(id, {
+        request_id: requestId,
+        client_token: createClientToken(),
+        answer,
+        selected_option_ids: selectedOptionIds,
+        dismissed,
+      }),
+    onSuccess: () => {
+      setQuestionError(null);
+      if (sessionId) {
+        void queryClient.invalidateQueries({ queryKey: ["session-questions", sessionId] });
+        void queryClient.invalidateQueries({ queryKey: ["session-events", sessionId] });
+      }
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+    },
+    onError: (err) => {
+      setQuestionError(err instanceof Error ? err.message : "提交问题回复失败");
+    },
+  });
+
+  const steerMutation = useMutation({
+    mutationFn: ({ id, text }: { id: string; text: string }) =>
+      api.steerSession(id, {
+        text,
+        client_token: createClientToken(),
+        mode: "auto",
+      }),
+    onSuccess: (res) => {
+      setPromptText("");
+      setComposerError(null);
+      if (res.status === "live_stdin") {
+        setPendingSteerCmdId(null);
+        setSteerFeedback({
+          text: "已实时注入运行中 Turn (live_stdin)",
+          tone: "emerald",
+        });
+      } else if (res.status === "queued_priority" || res.status === "queued") {
+        setPendingSteerCmdId(null);
+        setSteerFeedback({
+          text: "已插入优先队列 (queued_priority)",
+          tone: "amber",
+        });
+      } else if (res.status === "dispatched") {
+        setPendingSteerCmdId(res.command_id ?? null);
+        setSteerFeedback({
+          text: "Steer 指令已下发节点，等待确认 (dispatched)…",
+          tone: "indigo",
+        });
+      } else {
+        setPendingSteerCmdId(null);
+        setSteerFeedback({
+          text: `Steer 状态: ${res.status}`,
+          tone: "indigo",
+        });
+      }
+      if (sessionId) {
+        void queryClient.invalidateQueries({ queryKey: ["session-events", sessionId] });
+        void queryClient.invalidateQueries({ queryKey: ["session-queue", sessionId] });
+      }
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+    },
+    onError: (err) => {
+      setPendingSteerCmdId(null);
+      setSteerFeedback({
+        text: err instanceof Error ? err.message : "Steer 插话失败",
+        tone: "rose",
+      });
     },
   });
 
@@ -1261,6 +1551,92 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                 );
               }
 
+              if (block.kind === "steer") {
+                return (
+                  <div key={block.key} className="flex justify-end">
+                    <div className="max-w-[82%] rounded-2xl rounded-tr-sm border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/80 dark:bg-indigo-950/40 px-4 py-2.5 text-sm text-indigo-950 dark:text-indigo-100 shadow-sm space-y-1">
+                      <div className="flex items-center gap-1.5">
+                        <UiIcon name="zap" size={12} className="text-indigo-600 dark:text-indigo-400" />
+                        <Tag
+                          size="sm"
+                          tone="indigo"
+                          label={
+                            block.mode === "live_stdin"
+                              ? "Steer · live_stdin"
+                              : block.mode
+                                ? `Steer · ${block.mode}`
+                                : "Steer 插话引导"
+                          }
+                        />
+                      </div>
+                      <div className="whitespace-pre-wrap break-words">{block.text}</div>
+                    </div>
+                  </div>
+                );
+              }
+
+              if (block.kind === "plan") {
+                return (
+                  <AgentTaskChecklist
+                    key={block.key}
+                    title={block.title || "执行计划"}
+                    items={block.items}
+                  />
+                );
+              }
+
+              if (block.kind === "subagent") {
+                const subTone =
+                  block.status === "completed" || block.status === "done" || block.status === "succeeded"
+                    ? "emerald"
+                    : block.status === "failed" || block.status === "error"
+                      ? "rose"
+                      : block.status === "running" || block.status === "active"
+                        ? "indigo"
+                        : "neutral";
+                return (
+                  <div
+                    key={block.key}
+                    className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/70 px-3.5 py-2.5 text-xs space-y-1"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <UiIcon name="users" size={13} className="text-indigo-500 shrink-0" />
+                      <span className="font-semibold text-zinc-800 dark:text-zinc-200">
+                        {block.name}
+                      </span>
+                      {block.role && <Tag size="sm" tone="sky" label={block.role} />}
+                      <Tag size="sm" tone={subTone} label={block.status} />
+                    </div>
+                    {block.summary && (
+                      <p className="text-[11.5px] text-zinc-600 dark:text-zinc-300 whitespace-pre-wrap break-words">
+                        {block.summary}
+                      </p>
+                    )}
+                  </div>
+                );
+              }
+
+              if (block.kind === "usage") {
+                return (
+                  <div
+                    key={block.key}
+                    className="flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-500 dark:text-zinc-400"
+                  >
+                    <UiIcon name="trending-up" size={12} className="text-emerald-500 shrink-0" />
+                    <span>本轮用量</span>
+                    {typeof block.tokensIn === "number" && (
+                      <Tag size="sm" tone="neutral" label={`In ${block.tokensIn}`} />
+                    )}
+                    {typeof block.tokensOut === "number" && (
+                      <Tag size="sm" tone="neutral" label={`Out ${block.tokensOut}`} />
+                    )}
+                    {typeof block.costUsd === "number" && block.costUsd > 0 && (
+                      <Tag size="sm" tone="emerald" label={`$${block.costUsd.toFixed(4)}`} />
+                    )}
+                  </div>
+                );
+              }
+
               if (block.kind === "assistant") {
                 return (
                   <div
@@ -1371,6 +1747,68 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
 
       {/* Composer & Prompt Queue Bar */}
       <div className="border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-4 py-3 shrink-0">
+        {/* Real-Time Pending Clarify Questions (Distinct from Tool Approval & Prompt Composer) */}
+        {(activeQuestion || questionError) && (
+          <div className="mx-auto mb-2.5 max-w-4xl space-y-2">
+            {questionError && (
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <UiIcon name="alert-triangle" size={13} className="shrink-0" />
+                  <span className="truncate">{questionError}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setQuestionError(null)}
+                  className="rounded p-0.5 hover:bg-rose-100 dark:hover:bg-rose-900/40"
+                >
+                  <UiIcon name="x" size={12} />
+                </button>
+              </div>
+            )}
+
+            {activeQuestion && (
+              <ClarifyQuestionCard
+                header={activeQuestion.header || "Agent 请求澄清 / 确认"}
+                question={activeQuestion.prompt}
+                options={activeQuestion.options}
+                multiSelect={activeQuestion.multi_select}
+                allowFreeform={activeQuestion.allow_freeform !== false}
+                index={safeQuestionIndex + 1}
+                total={pendingQuestions.length}
+                busy={answerQuestionMutation.isPending}
+                stepLabel="回答后将立即注入当前 Agent 会话"
+                onPrev={() =>
+                  setQuestionIndex((idx) =>
+                    idx > 0 ? idx - 1 : Math.max(0, pendingQuestions.length - 1)
+                  )
+                }
+                onNext={() =>
+                  setQuestionIndex((idx) =>
+                    pendingQuestions.length > 0 ? (idx + 1) % pendingQuestions.length : 0
+                  )
+                }
+                onAnswer={(answerText, selectedOptionIds) => {
+                  setQuestionError(null);
+                  answerQuestionMutation.mutate({
+                    id: session.id,
+                    requestId: activeQuestion.request_id,
+                    answer: answerText || undefined,
+                    selectedOptionIds,
+                  });
+                }}
+                onDismiss={() => {
+                  setQuestionError(null);
+                  answerQuestionMutation.mutate({
+                    id: session.id,
+                    requestId: activeQuestion.request_id,
+                    dismissed: true,
+                  });
+                }}
+              />
+            )}
+          </div>
+        )}
+
         {/* Real-Time Pending Tool Approvals */}
         {(pendingApprovals.length > 0 || approvalError) && (
           <div className="mx-auto mb-2.5 max-w-4xl space-y-2">
@@ -1432,6 +1870,34 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                 })}
               </div>
             )}
+          </div>
+        )}
+
+        {steerFeedback && (
+          <div
+            role="status"
+            className={`mx-auto mb-2 max-w-4xl flex items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-xs ${
+              steerFeedback.tone === "emerald"
+                ? "border-emerald-200 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300"
+                : steerFeedback.tone === "amber"
+                  ? "border-amber-200 dark:border-amber-800/60 bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300"
+                  : steerFeedback.tone === "rose"
+                    ? "border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300"
+                    : "border-indigo-200 dark:border-indigo-800/60 bg-indigo-50 dark:bg-indigo-950/30 text-indigo-700 dark:text-indigo-300"
+            }`}
+          >
+            <div className="flex items-center gap-1.5 min-w-0">
+              <UiIcon name="zap" size={13} className="shrink-0" />
+              <span className="truncate">{steerFeedback.text}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSteerFeedback(null)}
+              aria-label="关闭 Steer 提示"
+              className="rounded p-0.5 hover:bg-black/5 dark:hover:bg-white/10"
+            >
+              <UiIcon name="x" size={12} />
+            </button>
           </div>
         )}
 
@@ -1628,10 +2094,59 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
               : session.capabilities?.read_only
                 ? "当前会话为只读模式"
                 : session.status === "running"
-                  ? "任务运行中，输入指令将自动加入 Prompt Queue..."
+                  ? "任务运行中，可点击 Steer（插话引导）或加入排队..."
                   : "输入指令（支持 / 命令、@ 引用文件，Enter 发送）"
           }
         />
+
+        {session.status === "running" && !session.capabilities?.read_only && (
+          <div className="mx-auto mt-2 max-w-4xl flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+              当前 Turn 运行中：可实时插话引导，或将消息送入普通排队
+            </span>
+            <div className="flex items-center gap-2">
+              {session.capabilities?.steer !== false && (
+                <button
+                  type="button"
+                  disabled={
+                    !promptText.trim() ||
+                    steerMutation.isPending ||
+                    sendMutation.isPending ||
+                    Boolean(pendingUser)
+                  }
+                  onClick={() => {
+                    const text = promptText.trim();
+                    if (!text || !sessionId) return;
+                    setSteerFeedback(null);
+                    steerMutation.mutate({ id: sessionId, text });
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-3 py-1.5 text-[11px] font-semibold text-white shadow-sm transition-colors disabled:opacity-40"
+                >
+                  {steerMutation.isPending ? (
+                    <UiIcon name="loader" size={12} className="animate-spin" />
+                  ) : (
+                    <UiIcon name="zap" size={12} />
+                  )}
+                  <span>Steer（插话引导）</span>
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={
+                  (!promptText.trim() && attachments.length === 0) ||
+                  sendMutation.isPending ||
+                  steerMutation.isPending ||
+                  Boolean(pendingUser)
+                }
+                onClick={handleSubmitComposer}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-1.5 text-[11px] font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800 transition-colors disabled:opacity-40"
+              >
+                <UiIcon name="send" size={12} />
+                <span>加入排队</span>
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
