@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../api/client";
 import { subscribeAssistantEvents } from "../../api/sse";
@@ -49,12 +49,24 @@ function asRecord(val: unknown): Record<string, unknown> {
   return {};
 }
 
+function mergeAssistantMessages(
+  existing: AssistantMessage[],
+  incoming: AssistantMessage[],
+): AssistantMessage[] {
+  const byId = new Map(existing.map((message) => [message.id, message]));
+  for (const message of incoming) byId.set(message.id, message);
+  return Array.from(byId.values()).sort((a, b) =>
+    a.created_at.localeCompare(b.created_at),
+  );
+}
+
 export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
   session,
   onSessionCreated,
   onOpenMobileList,
 }) => {
   const navigate = useNavigate();
+  const location = useLocation();
   const queryClient = useQueryClient();
   const sessionId = session?.id ?? null;
 
@@ -66,6 +78,12 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
   const [memoryKeyDraft, setMemoryKeyDraft] = useState("");
   const [composerError, setComposerError] = useState<string | null>(null);
   const [liveStream, setLiveStream] = useState<LiveStreamState | null>(null);
+  const [pendingPrompt, setPendingPrompt] = useState<{
+    sessionId: string | null;
+    text: string;
+    delivery: "sending" | "sent" | "failed";
+    confirmedMessageId?: string;
+  } | null>(null);
 
   const modelsQuery = useQuery({
     queryKey: ["settings-models"],
@@ -113,6 +131,7 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
     setLiveStream(null);
     setComposerError(null);
     setAttachments([]);
+    setPendingPrompt((pending) => pending && pending.sessionId && pending.sessionId !== sessionId ? null : pending);
   }, [sessionId]);
 
   useEffect(() => {
@@ -244,6 +263,7 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
           title: prompt.slice(0, 36),
         });
         targetSession = created.session;
+        setPendingPrompt((pending) => pending ? { ...pending, sessionId: targetSession!.id } : pending);
         onSessionCreated(targetSession);
         void queryClient.invalidateQueries({ queryKey: ["assistant-sessions"] });
       }
@@ -255,20 +275,37 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
         }),
       };
     },
-    onMutate: () => {
+    onMutate: (prompt) => {
       setComposerError(null);
+      setPendingPrompt({ sessionId, text: prompt, delivery: "sending" });
     },
-    onSuccess: ({ targetId }) => {
+    onSuccess: async ({ targetId, result }) => {
       setPromptText("");
       setAttachments([]);
       setLiveStream(null);
-      void queryClient.invalidateQueries({
-        queryKey: ["assistant-messages", targetId],
-      });
-      void queryClient.invalidateQueries({ queryKey: ["assistant-sessions"] });
+      queryClient.setQueryData<{ messages: AssistantMessage[] }>(
+        ["assistant-messages", targetId],
+        (current) => ({
+          messages: mergeAssistantMessages(current?.messages ?? [], [
+            result.user_message,
+            result.assistant_message,
+          ]),
+        }),
+      );
+      setPendingPrompt((pending) => pending ? {
+        ...pending,
+        sessionId: targetId,
+        delivery: "sent",
+        confirmedMessageId: result.user_message.id,
+      } : pending);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["assistant-messages", targetId] }),
+        queryClient.invalidateQueries({ queryKey: ["assistant-sessions"] }),
+      ]);
     },
     onError: (err) => {
       setLiveStream(null);
+      setPendingPrompt((pending) => pending ? { ...pending, delivery: "failed" } : pending);
       setComposerError(err instanceof Error ? err.message : "主助手请求失败");
     },
   });
@@ -300,6 +337,16 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
     () => messagesQuery.data?.messages ?? [],
     [messagesQuery.data?.messages]
   );
+  const visiblePendingPrompt = pendingPrompt?.sessionId === sessionId ? pendingPrompt : null;
+
+  useEffect(() => {
+    if (
+      visiblePendingPrompt?.confirmedMessageId &&
+      messages.some((msg) => msg.id === visiblePendingPrompt.confirmedMessageId)
+    ) {
+      setPendingPrompt(null);
+    }
+  }, [messages, visiblePendingPrompt]);
 
   const globalMemories = useMemo<MemoryRecord[]>(
     () => memoriesQuery.data?.memories ?? [],
@@ -370,7 +417,7 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
             ) : (
               <button
                 type="button"
-                onClick={() => navigate("/settings?tab=models")}
+                onClick={() => navigate("/settings?tab=models", { state: { backgroundLocation: location } })}
                 className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-2.5 py-1.5 text-xs font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-100"
               >
                 <UiIcon name="sliders" size={13} />
@@ -401,14 +448,15 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
                 <UiIcon name="loader" size={16} className="animate-spin" />
                 <span>加载主助手对话记录...</span>
               </div>
-            ) : messages.length === 0 && !isStreaming ? (
+            ) : messages.length === 0 && !isStreaming && !visiblePendingPrompt ? (
               <EmptyState
                 icon="sparkles"
                 title="Hub 主助手已就绪"
                 description="你可以询问节点健康状况、检索历史会话记录、保存全局记忆，或直接发起工作流任务。"
               />
             ) : (
-              messages.map((msg) => {
+              <>
+              {messages.map((msg) => {
                 if (msg.role === "user") {
                   return (
                     <div key={msg.id} className="flex justify-end">
@@ -466,7 +514,22 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
                     </div>
                   </div>
                 );
-              })
+              })}
+              {visiblePendingPrompt && !messages.some((msg) => msg.id === visiblePendingPrompt.confirmedMessageId) && (
+                <div key="optimistic-user-message" className="flex justify-end" aria-live="polite">
+                  <div className="max-w-[82%] rounded-2xl rounded-tr-sm border border-[var(--fleet-border)] bg-[var(--fleet-hover)] px-4 py-2.5 text-sm text-[var(--fleet-text)] shadow-sm whitespace-pre-wrap break-words">
+                    <p>{visiblePendingPrompt.text}</p>
+                    <p className="mt-1.5 text-right text-[10px] text-[var(--fleet-muted)]">
+                      {visiblePendingPrompt.delivery === "sending"
+                        ? "已发送 · 助手处理中"
+                        : visiblePendingPrompt.delivery === "sent"
+                          ? "已完成 · 正在同步会话记录"
+                          : "发送失败 · 输入仍保留在下方"}
+                    </p>
+                  </div>
+                </div>
+              )}
+              </>
             )}
 
             {/* Live Streaming Turn via SSE assistant.event */}

@@ -269,10 +269,13 @@ export interface AssistantMessage {
 }
 
 export interface AssistantChatResult {
-  message: AssistantMessage;
-  tokens_in: number;
-  tokens_out: number;
-  tool_calls: number;
+  user_message: AssistantMessage;
+  assistant_message: AssistantMessage;
+  usage: {
+    tokens_in: number;
+    tokens_out: number;
+    tool_calls: number;
+  };
 }
 
 export interface MemoryRecord {

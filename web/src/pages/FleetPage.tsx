@@ -594,6 +594,36 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
           </div>
         </div>
 
+        <section aria-label="系统运行概览" className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div className="rounded-2xl border border-[var(--fleet-border)] bg-[var(--fleet-panel)] px-4 py-3 shadow-sm">
+            <div className="flex items-center gap-2 text-[11px] text-[var(--fleet-muted)]">
+              <UiIcon name="cpu" size={14} />计算节点
+            </div>
+            <p className="mt-2 text-xl font-semibold tracking-tight text-[var(--fleet-text)]">
+              {nodesQuery.isLoading || nodesQuery.isError ? "—" : `${onlineCount} / ${nodes.length}`}
+            </p>
+            <p className="mt-0.5 text-[10px] text-[var(--fleet-muted)]">{nodesQuery.isError ? "节点状态暂不可用" : "在线 / 已接入"}</p>
+          </div>
+          <div className="rounded-2xl border border-[var(--fleet-border)] bg-[var(--fleet-panel)] px-4 py-3 shadow-sm">
+            <div className="flex items-center gap-2 text-[11px] text-[var(--fleet-muted)]">
+              <UiIcon name="check-circle" size={14} />受监控服务
+            </div>
+            <p className="mt-2 text-xl font-semibold tracking-tight text-[var(--fleet-text)]">
+              {servicesQuery.isLoading || servicesQuery.isError ? "—" : `${healthyServiceCount} / ${servicesList.length}`}
+            </p>
+            <p className="mt-0.5 text-[10px] text-[var(--fleet-muted)]">{servicesQuery.isError ? "服务状态暂不可用" : "健康 / 已登记"}</p>
+          </div>
+          <div className="rounded-2xl border border-[var(--fleet-border)] bg-[var(--fleet-panel)] px-4 py-3 shadow-sm">
+            <div className="flex items-center gap-2 text-[11px] text-[var(--fleet-muted)]">
+              <UiIcon name="alert-triangle" size={14} />未关闭告警
+            </div>
+            <p className="mt-2 text-xl font-semibold tracking-tight text-[var(--fleet-text)]">
+              {incidentsQuery.isLoading || incidentsQuery.isError ? "—" : openIncidentCount}
+            </p>
+            <p className="mt-0.5 text-[10px] text-[var(--fleet-muted)]">{incidentsQuery.isError ? "告警状态暂不可用" : "当前待处理事件"}</p>
+          </div>
+        </section>
+
         <Tabs
           activeId={activeTab}
           onChange={handleTabChange}

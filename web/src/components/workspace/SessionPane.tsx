@@ -69,7 +69,7 @@ function mergeEvents(older: TranscriptEvent[], latest: TranscriptEvent[]): Trans
 }
 
 type DisplayBlock =
-  | { kind: "user"; key: string; text: string; emittedAt: string }
+  | { kind: "user"; key: string; text: string; emittedAt: string; delivery?: "sending" | "queued" | "failed"; retryToken?: string }
   | { kind: "assistant"; key: string; text: string; isDeltaStream: boolean; emittedAt: string }
   | { kind: "thinking"; key: string; text: string; durationSeconds?: number }
   | {
@@ -428,6 +428,12 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   const [modeOverride, setModeOverride] = useState("");
   const [runtimePanelOpen, setRuntimePanelOpen] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
+  const [pendingUser, setPendingUser] = useState<{
+    text: string;
+    token: string;
+    baseSeq: number;
+    delivery: "sending" | "queued" | "failed";
+  } | null>(null);
   const [approvalError, setApprovalError] = useState<string | null>(null);
   const [pendingApprovalReqId, setPendingApprovalReqId] = useState<string | null>(null);
   const [approvalOverrides, setApprovalOverrides] = useState<Record<string, ToolApprovalStatus>>({});
@@ -449,6 +455,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     setNoMoreColdHistory(false);
     setColdSourceNote(undefined);
     setComposerError(null);
+    setPendingUser(null);
     setApprovalError(null);
     setPendingApprovalReqId(null);
     setApprovalOverrides({});
@@ -543,7 +550,32 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     [olderEvents, eventsQuery.data?.events]
   );
 
-  const displayBlocks = useMemo(() => buildDisplayBlocks(mergedEvents), [mergedEvents]);
+  useEffect(() => {
+    if (!pendingUser) return;
+    const confirmed = mergedEvents.some((event) =>
+      event.kind === "user_message" && event.seq > pendingUser.baseSeq &&
+      extractText(event.payload) === pendingUser.text
+    );
+    if (confirmed) setPendingUser(null);
+  }, [mergedEvents, pendingUser]);
+
+  const displayBlocks = useMemo(() => {
+    const blocks = buildDisplayBlocks(mergedEvents);
+    if (!pendingUser) return blocks;
+    const alreadyInHistory = mergedEvents.some((event) =>
+      event.kind === "user_message" && event.seq > pendingUser.baseSeq &&
+      extractText(event.payload) === pendingUser.text
+    );
+    if (!alreadyInHistory) blocks.push({
+      kind: "user",
+      key: `pending:${pendingUser.token}`,
+      text: pendingUser.text,
+      emittedAt: new Date().toISOString(),
+      delivery: pendingUser.delivery,
+      retryToken: pendingUser.delivery === "failed" ? pendingUser.token : undefined,
+    });
+    return blocks;
+  }, [mergedEvents, pendingUser]);
 
   const hasMoreHistory =
     olderHasMore !== null ? olderHasMore : (eventsQuery.data?.has_more ?? false);
@@ -608,7 +640,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   };
 
   const sendMutation = useMutation({
-    mutationFn: ({ id, text }: { id: string; text: string }) => {
+    mutationFn: ({ id, text, token }: { id: string; text: string; token: string }) => {
       const trimmedModel = modelOverride.trim();
       const trimmedEffort = effortOverride.trim();
       const trimmedMode = modeOverride.trim();
@@ -617,7 +649,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
       return api.sendSessionMessage(
         id,
         text,
-        createClientToken(),
+        token,
         hasRuntimeOpts
           ? {
               model: trimmedModel || undefined,
@@ -627,7 +659,8 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
           : undefined
       );
     },
-    onSuccess: () => {
+    onSuccess: (_result, variables) => {
+      setPendingUser((current) => current?.token === variables.token ? { ...current, delivery: "queued" } : current);
       setPromptText("");
       setAttachments([]);
       setComposerError(null);
@@ -637,7 +670,8 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
       }
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
     },
-    onError: (err) => {
+    onError: (err, variables) => {
+      setPendingUser((current) => current?.token === variables.token ? { ...current, delivery: "failed" } : current);
       setComposerError(err instanceof Error ? err.message : "发送消息失败");
     },
   });
@@ -855,6 +889,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
       return;
     }
 
+    if (pendingUser) return;
     const attachmentSuffix =
       attachments.length > 0
         ? `\n\n[Attached Artifacts]\n${attachments
@@ -866,9 +901,18 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
             )
             .join("\n")}`
         : "";
+    const text = `${trimmed}${attachmentSuffix}`.trim();
+    const token = createClientToken();
+    setPendingUser({
+      text,
+      token,
+      baseSeq: mergedEvents.reduce((max, event) => Math.max(max, event.seq), 0),
+      delivery: "sending",
+    });
     sendMutation.mutate({
       id: sessionId,
-      text: `${trimmed}${attachmentSuffix}`.trim(),
+      text,
+      token,
     });
   };
 
@@ -1178,8 +1222,18 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
               if (block.kind === "user") {
                 return (
                   <div key={block.key} className="flex justify-end">
-                    <div className="max-w-[82%] rounded-2xl rounded-tr-sm bg-indigo-600 px-4 py-2.5 text-sm text-white shadow-sm whitespace-pre-wrap break-words">
+                    <div className={`max-w-[82%] rounded-2xl rounded-tr-sm px-4 py-2.5 text-sm shadow-sm whitespace-pre-wrap break-words ${block.delivery === "failed" ? "border border-rose-300 bg-rose-50 text-rose-900 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-100" : "bg-[var(--fleet-accent)] text-white"}`}>
                       {block.text}
+                      {block.delivery && (
+                        <div className="mt-1.5 flex items-center justify-between gap-4 text-[10px] opacity-80" aria-live="polite">
+                          <span>{block.delivery === "sending" ? "正在发送到节点…" : block.delivery === "queued" ? "已接收 · 等待节点反馈" : "发送失败 · 原消息已保留"}</span>
+                          {block.retryToken && (
+                            <button type="button" onClick={() => sendMutation.mutate({ id: sessionId!, text: block.text, token: block.retryToken! })} className="underline underline-offset-2">
+                              使用相同请求重试
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
                 );
@@ -1438,6 +1492,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
           disabled={
             session.capabilities?.read_only ||
             sendMutation.isPending ||
+            Boolean(pendingUser) ||
             uploadingAttachment
           }
           allowAttachments={!session.capabilities?.read_only}

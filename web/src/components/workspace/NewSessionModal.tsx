@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../api/client";
-import type { AGYSlotSummary, Engine, NodeRecord } from "../../api/types";
+import type { AGYSlotSummary, Engine, NodeRecord, SessionSummary } from "../../api/types";
 import { formatEngine, SELECTABLE_ENGINES } from "../../utils/format";
 import {
   AGY_SLOT_NUMBERS,
@@ -19,7 +19,7 @@ export interface NewSessionModalProps {
   isOpen: boolean;
   nodes: NodeRecord[];
   onClose: () => void;
-  onCreated: (sessionId: string) => void;
+  onCreated: (session: SessionSummary) => void;
 }
 
 export const NewSessionModal: React.FC<NewSessionModalProps> = ({
@@ -162,14 +162,13 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setEffortLevel("");
       setRunMode("");
       setUseWorktree(false);
-      onClose();
-      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
       if (res.session?.id) {
-        onCreated(res.session.id);
+        onCreated(res.session);
         void queryClient.invalidateQueries({
           queryKey: ["session-events", res.session.id],
         });
       }
+      onClose();
     },
     onError: (err) => {
       setCreateError(err instanceof Error ? err.message : "创建对话失败");

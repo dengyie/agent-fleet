@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
@@ -21,7 +21,6 @@ const NAV_ITEMS: NavItem[] = [
   { to: "/workflows", label: "协作流", icon: "git-branch" },
   { to: "/fleet", label: "节点与服务", icon: "monitor" },
   { to: "/muse", label: "Muse", icon: "sparkles" },
-  { to: "/settings", label: "设置", icon: "settings" },
 ];
 
 export interface AppShellProps {
@@ -33,6 +32,8 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const accountMenuRef = useRef<HTMLDivElement>(null);
 
   const navigate = useNavigate();
   const location = useLocation();
@@ -59,7 +60,35 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
 
   useEffect(() => {
     setMobileOpen(false);
+    setAccountMenuOpen(false);
   }, [location.pathname, location.search]);
+
+  useEffect(() => {
+    if (!accountMenuOpen) return;
+    const closeOutside = (event: PointerEvent) => {
+      if (accountMenuRef.current && !accountMenuRef.current.contains(event.target as Node)) {
+        setAccountMenuOpen(false);
+      }
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setAccountMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", closeOutside);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOutside);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [accountMenuOpen]);
+
+  useEffect(() => {
+    if (!mobileOpen) return;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMobileOpen(false);
+    };
+    document.addEventListener("keydown", closeOnEscape);
+    return () => document.removeEventListener("keydown", closeOnEscape);
+  }, [mobileOpen]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -131,6 +160,10 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
     }
   };
 
+  const openSettings = () => {
+    navigate("/settings", { state: { backgroundLocation: location } });
+  };
+
   const sseLabel =
     sseStatus === "online"
       ? "实时连接"
@@ -139,7 +172,7 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
         : "已断开";
 
   const sidebarContent = (isMobile: boolean) => (
-    <div className="flex h-full flex-col bg-white dark:bg-zinc-900 border-r border-zinc-200 dark:border-zinc-800">
+    <div className="flex h-full flex-col border-r border-[var(--fleet-border)] bg-[var(--fleet-sidebar)] text-[var(--fleet-text)]">
       <div className="flex h-14 items-center justify-between px-3 border-b border-zinc-100 dark:border-zinc-800 shrink-0">
         <button
           type="button"
@@ -193,8 +226,8 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
             className={({ isActive }) =>
               `flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors ${
                 isActive
-                  ? "bg-indigo-50 text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300"
-                  : "text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800/70 dark:hover:text-zinc-100"
+                  ? "bg-[var(--fleet-hover)] text-[var(--fleet-text)] shadow-[inset_3px_0_0_var(--fleet-accent)]"
+                  : "text-[var(--fleet-muted)] hover:bg-[var(--fleet-hover)] hover:text-[var(--fleet-text)]"
               } ${collapsed && !isMobile ? "justify-center px-2" : ""}`
             }
           >
@@ -204,7 +237,7 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
         ))}
       </nav>
 
-      <div className="border-t border-zinc-100 dark:border-zinc-800 p-3 text-[11px] text-zinc-400 dark:text-zinc-500">
+      <div className="border-t border-[var(--fleet-border)] p-3 text-[11px] text-[var(--fleet-muted)]">
         {(!collapsed || isMobile) ? (
           <div className="flex items-center justify-between">
             <span>节点在线</span>
@@ -219,11 +252,30 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
           </div>
         )}
       </div>
+      <div ref={accountMenuRef} className={`relative flex items-center gap-1 border-t border-[var(--fleet-border)] p-2 ${collapsed && !isMobile ? "flex-col" : ""}`}>
+        <button type="button" aria-label="设置" title="设置" onClick={openSettings} className="grid h-9 w-9 shrink-0 place-items-center rounded-xl text-[var(--fleet-muted)] transition-colors hover:bg-[var(--fleet-hover)] hover:text-[var(--fleet-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--fleet-accent)]">
+          <UiIcon name="settings" size={17} />
+        </button>
+        <button type="button" aria-label="账号菜单" aria-expanded={accountMenuOpen} title={user.display_name || user.username} onClick={() => setAccountMenuOpen((open) => !open)} className="grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-[var(--fleet-border)] bg-[var(--fleet-panel)] text-[var(--fleet-link)] transition-colors hover:bg-[var(--fleet-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--fleet-accent)]">
+          <UiIcon name="user" size={16} />
+        </button>
+        {accountMenuOpen && (
+          <div role="menu" className={`absolute bottom-12 z-40 w-56 rounded-2xl border border-[var(--fleet-border)] bg-[var(--fleet-panel)] p-2 shadow-xl ${collapsed && !isMobile ? "left-12" : "left-2"}`}>
+            <div className="border-b border-[var(--fleet-border)] px-2 py-2">
+              <p className="truncate text-xs font-semibold text-[var(--fleet-text)]">{user.display_name || user.username}</p>
+              <p className="mt-0.5 text-[10px] uppercase text-[var(--fleet-muted)]">{user.role}</p>
+            </div>
+            <button type="button" role="menuitem" onClick={() => logoutMutation.mutate()} disabled={logoutMutation.isPending} className="mt-1 flex min-h-9 w-full items-center gap-2 rounded-xl px-2 text-left text-xs text-[var(--fleet-muted)] hover:bg-[var(--fleet-hover)] hover:text-[var(--fleet-text)] disabled:opacity-50">
+              <UiIcon name="arrow-right" size={14} />退出登录
+            </button>
+          </div>
+        )}
+      </div>
     </div>
   );
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-zinc-50 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100">
+    <div className="flex h-screen w-screen overflow-hidden bg-[var(--fleet-canvas)] text-[var(--fleet-text)]">
       {/* Desktop Sidebar */}
       <aside
         className={`hidden md:block shrink-0 transition-all duration-200 ${
@@ -248,7 +300,7 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
 
       {/* Main Content Column */}
       <div className="flex flex-1 flex-col min-w-0 overflow-hidden">
-        <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-zinc-200 dark:border-zinc-800 bg-white/90 dark:bg-zinc-900/90 backdrop-blur px-4">
+        <header className="relative z-30 flex h-14 shrink-0 items-center justify-between gap-3 border-b border-[var(--fleet-border)] bg-[var(--fleet-panel)]/85 backdrop-blur-xl px-4">
           <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"
@@ -275,9 +327,9 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
           <div className="flex items-center gap-2.5 shrink-0">
             <StatusIndicator status={sseStatus} label={sseLabel} className="hidden sm:inline-flex" />
 
-            <ThemeToggle storageKey="agent-fleet-theme" className="hidden sm:inline-flex" />
+            <ThemeToggle storageKey="agent-fleet-theme" variant="menu" />
 
-            <div className="flex items-center gap-2 pl-2 border-l border-zinc-200 dark:border-zinc-800">
+            <div className="hidden sm:flex items-center gap-2 pl-2 border-l border-[var(--fleet-border)]">
               <div className="hidden sm:flex items-center gap-2 rounded-xl bg-zinc-100 dark:bg-zinc-800/80 px-2.5 py-1">
                 <UiIcon name="user" size={13} className="text-indigo-500" />
                 <span className="text-xs font-medium text-zinc-800 dark:text-zinc-200 max-w-[110px] truncate">
@@ -288,16 +340,6 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
                 </span>
               </div>
 
-              <button
-                type="button"
-                onClick={() => logoutMutation.mutate()}
-                disabled={logoutMutation.isPending}
-                title="退出登录"
-                className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 px-2.5 py-1.5 text-xs font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors disabled:opacity-50"
-              >
-                <UiIcon name="arrow-right" size={13} />
-                <span className="hidden sm:inline">退出</span>
-              </button>
             </div>
           </div>
         </header>

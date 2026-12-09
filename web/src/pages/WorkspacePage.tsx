@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
 import type { NodeRecord, SessionSummary, UserInfo } from "../api/types";
@@ -16,6 +16,7 @@ export interface WorkspacePageProps {
 
 export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
   const navigate = useNavigate();
+  const location = useLocation();
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -32,6 +33,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
   const [secondarySessionId, setSecondarySessionId] = useState<string | null>(null);
   const [diffDrawerOpen, setDiffDrawerOpen] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
+  const [justCreatedSession, setJustCreatedSession] = useState<SessionSummary | null>(null);
 
   const sessionsQuery = useQuery({
     queryKey: ["sessions", { includeArchived: showArchived }],
@@ -87,11 +89,20 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
   });
 
   const sessions = useMemo(
-    () =>
-      (sessionsQuery.data?.sessions ?? []).filter(
+    () => {
+      const listed = (sessionsQuery.data?.sessions ?? []).filter(
         (s) => s.source !== "assistant"
-      ),
-    [sessionsQuery.data?.sessions]
+      );
+      if (
+        !justCreatedSession ||
+        listed.some((session) => session.id === justCreatedSession.id) ||
+        Boolean(justCreatedSession.archived) !== showArchived
+      ) {
+        return listed;
+      }
+      return [justCreatedSession, ...listed];
+    },
+    [sessionsQuery.data?.sessions, justCreatedSession, showArchived]
   );
   const archivedCount = sessionsQuery.data?.archived_count ?? 0;
   const assistantSessions = useMemo(
@@ -127,12 +138,15 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
 
   const paramSessionId = searchParams.get("session");
   const primarySession = useMemo(() => {
-    if (sessions.length === 0) return null;
     if (paramSessionId && sessionById.has(paramSessionId)) {
       return sessionById.get(paramSessionId)!;
     }
+    if (justCreatedSession && (!paramSessionId || justCreatedSession.id === paramSessionId)) {
+      return justCreatedSession;
+    }
+    if (sessions.length === 0) return null;
     return sessions[0];
-  }, [sessions, paramSessionId, sessionById]);
+  }, [sessions, paramSessionId, sessionById, justCreatedSession]);
 
   const secondarySession = useMemo(() => {
     if (!splitMode || sessions.length === 0) return null;
@@ -197,7 +211,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
         setSidebarMode("sessions");
         setNewModalOpen(true);
       }}
-      onOpenSettings={() => navigate("/settings")}
+      onOpenSettings={() => navigate("/settings", { state: { backgroundLocation: location } })}
       showArchived={showArchived}
       archivedCount={archivedCount}
       onToggleShowArchived={() => setShowArchived((prev) => !prev)}
@@ -378,7 +392,22 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
         isOpen={newModalOpen}
         nodes={nodes}
         onClose={() => setNewModalOpen(false)}
-        onCreated={(id) => handleSelectSession(id)}
+        onCreated={(created) => {
+          setJustCreatedSession(created);
+          const upsert = (current: { sessions: SessionSummary[]; archived_count?: number } | undefined) => {
+            if (!current) return { sessions: [created], archived_count: 0 };
+            const existing = current.sessions.some((item) => item.id === created.id);
+            return {
+              ...current,
+              sessions: existing
+                ? current.sessions.map((item) => (item.id === created.id ? created : item))
+                : [created, ...current.sessions],
+            };
+          };
+          queryClient.setQueryData(["sessions", { includeArchived: false }], upsert);
+          queryClient.setQueryData(["sessions"], upsert);
+          handleSelectSession(created.id);
+        }}
       />
     </div>
   );
