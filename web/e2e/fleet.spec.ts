@@ -396,7 +396,55 @@ test.describe.serial("Agent Fleet v6 E2E Suite", () => {
     assertNoErrors();
   });
 
-  test("11. Creating a node session enters the returned session with AGY binding", async ({ page }) => {
+  test("11. Hub assistant keeps the returned reply when history sync fails", async ({ page }) => {
+    const pageErrors: Error[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error));
+    await page.goto("/workspace");
+    await page.getByRole("tab", { name: "主助手", exact: true }).click();
+    await page.getByRole("button", { name: "新建主助手对话" }).click();
+
+    let sendCompleted = false;
+    await page.route("**/api/v1/assistant/sessions/*/messages*", async (route) => {
+      if (route.request().method() === "GET") {
+        if (sendCompleted) {
+          return route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ error: "temporary history failure" }) });
+        }
+        return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ messages: [] }) });
+      }
+
+      sendCompleted = true;
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          user_message: {
+            id: "e2e-fallback-user",
+            session_id: "e2e-fallback-session",
+            role: "user",
+            content: "请总结刚才的检查",
+            created_at: "2026-12-10T08:00:00.000Z",
+          },
+          assistant_message: {
+            id: "e2e-fallback-assistant",
+            session_id: "e2e-fallback-session",
+            role: "assistant",
+            content: "检查已完成，所有节点均在线。",
+            created_at: "2026-12-10T08:00:01.000Z",
+          },
+          usage: { tokens_in: 4, tokens_out: 8, tool_calls: 0 },
+        }),
+      });
+    });
+
+    const composer = page.getByPlaceholder("向 Hub 主助手提问，或下达跨节点调度指令...");
+    await composer.fill("请总结刚才的检查");
+    await page.getByTitle("Send message").click();
+    await expect(page.getByText("检查已完成，所有节点均在线。", { exact: true })).toBeVisible();
+    await expect(page.getByText("请总结刚才的检查", { exact: true })).toBeVisible();
+    expect(pageErrors, `Unexpected pageerror(s): ${pageErrors.map((error) => error.message).join("; ")}`).toEqual([]);
+  });
+
+  test("12. Creating a node session enters the returned session with AGY binding", async ({ page }) => {
     const assertNoErrors = attachErrorGuards(page);
     const createPayloads: Record<string, unknown>[] = [];
     await page.route("**/api/v1/nodes", (route) => route.fulfill({

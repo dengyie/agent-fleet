@@ -49,6 +49,17 @@ function asRecord(val: unknown): Record<string, unknown> {
   return {};
 }
 
+function mergeAssistantMessages(
+  existing: AssistantMessage[],
+  incoming: AssistantMessage[],
+): AssistantMessage[] {
+  const byId = new Map(existing.map((message) => [message.id, message]));
+  for (const message of incoming) byId.set(message.id, message);
+  return Array.from(byId.values()).sort((a, b) =>
+    a.created_at.localeCompare(b.created_at),
+  );
+}
+
 export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
   session,
   onSessionCreated,
@@ -272,6 +283,15 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
       setPromptText("");
       setAttachments([]);
       setLiveStream(null);
+      queryClient.setQueryData<{ messages: AssistantMessage[] }>(
+        ["assistant-messages", targetId],
+        (current) => ({
+          messages: mergeAssistantMessages(current?.messages ?? [], [
+            result.user_message,
+            result.assistant_message,
+          ]),
+        }),
+      );
       setPendingPrompt((pending) => pending ? {
         ...pending,
         sessionId: targetId,
