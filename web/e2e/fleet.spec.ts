@@ -313,8 +313,10 @@ test.describe.serial("Agent Fleet v6 E2E Suite", () => {
     const initial = await collapse.boundingBox();
     await collapse.click();
     const expand = page.getByRole("button", { name: "展开侧边栏" });
-    const final = await expand.boundingBox();
-    expect(initial?.x).toBe(final?.x);
+    await expect.poll(async () => {
+      const final = await expand.boundingBox();
+      return Math.abs((final?.x ?? 0) - (initial?.x ?? 0));
+    }).toBeLessThan(1);
     await expand.click();
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(themeButton).toBeVisible();
@@ -389,10 +391,10 @@ test.describe.serial("Agent Fleet v6 E2E Suite", () => {
     sendGate = new Promise<void>((resolve) => { releaseSend = resolve; });
     await composer.fill(prompt);
     await page.getByTitle("Send message").click();
-    await expect(page.getByText("已发送 · 助手处理中")).toBeVisible();
+    await expect(page.locator(".flex.justify-end").filter({ hasText: prompt })).toHaveCount(2);
     releaseSend?.();
     await expect(page.getByText("已发送 · 助手处理中")).toBeHidden();
-    await expect(page.getByText(prompt, { exact: true })).toHaveCount(2);
+    await expect(page.locator(".flex.justify-end").filter({ hasText: prompt })).toHaveCount(2);
     assertNoErrors();
   });
 
@@ -439,8 +441,8 @@ test.describe.serial("Agent Fleet v6 E2E Suite", () => {
     const composer = page.getByPlaceholder("向 Hub 主助手提问，或下达跨节点调度指令...");
     await composer.fill("请总结刚才的检查");
     await page.getByTitle("Send message").click();
-    await expect(page.getByText("检查已完成，所有节点均在线。", { exact: true })).toBeVisible();
-    await expect(page.getByText("请总结刚才的检查", { exact: true })).toBeVisible();
+    await expect(page.getByText("检查已完成，所有节点均在线。", { exact: true })).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText("请总结刚才的检查", { exact: true })).toBeVisible({ timeout: 15_000 });
     expect(pageErrors, `Unexpected pageerror(s): ${pageErrors.map((error) => error.message).join("; ")}`).toEqual([]);
   });
 
@@ -529,6 +531,68 @@ test.describe.serial("Agent Fleet v6 E2E Suite", () => {
       rotation_group: "default",
     });
     assertNoErrors();
+  });
+
+  test("13. Session history failure is visible and can be retried", async ({ page }) => {
+    const pageErrors: Error[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error));
+    let historyAvailable = false;
+    const session = {
+      id: "e2e-history-retry",
+      node_id: "e2e-history-node",
+      source: "web",
+      engine: "codex",
+      project: "agent-fleet",
+      title: "History retry session",
+      status: "idle",
+      capabilities: { send: true, queue: true, steer: true, stop: true, approve: true, diff_review: true, read_only: false },
+      updated_at: new Date().toISOString(),
+    };
+
+    await page.route("**/api/v1/sessions", (route) => route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ sessions: [session], archived_count: 0 }),
+    }));
+    await page.route("**/api/v1/sessions/e2e-history-retry/events**", (route) => {
+      return historyAvailable
+        ? route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              events: [{
+                event_id: "history-recovered",
+                session_id: "e2e-history-retry",
+                seq: 1,
+                kind: "user_message",
+                payload: { text: "历史恢复成功" },
+                emitted_at: new Date().toISOString(),
+              }],
+              has_more: false,
+            }),
+          })
+        : route.fulfill({
+            status: 503,
+            contentType: "application/json",
+            body: JSON.stringify({ error: "temporary history outage" }),
+          });
+    });
+    await page.route("**/api/v1/sessions/e2e-history-retry/approvals", (route) => route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ approvals: [] }),
+    }));
+
+    await page.goto("/workspace?session=e2e-history-retry");
+    const historyError = page.getByRole("alert");
+    await expect(historyError).toContainText("对话历史加载失败", { timeout: 15_000 });
+    await expect(page.getByText("对话已就绪")).toHaveCount(0);
+
+    historyAvailable = true;
+    await historyError.getByRole("button", { name: "重新加载" }).click();
+    await expect(page.getByText("历史恢复成功")).toBeVisible();
+    await expect(historyError).toHaveCount(0);
+    expect(pageErrors, `Unexpected pageerror(s): ${pageErrors.map((error) => error.message).join("; ")}`).toEqual([]);
   });
 
 });

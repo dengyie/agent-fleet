@@ -1185,6 +1185,28 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
       {/* Transcript Stream */}
       <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-6">
         <div className="mx-auto max-w-4xl space-y-4">
+          {eventsQuery.isError && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-200 dark:border-rose-900/70 bg-rose-50 dark:bg-rose-950/30 px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200"
+            >
+              <span>
+                {eventsQuery.data
+                  ? "刷新对话历史失败，当前已加载的内容仍然保留。"
+                  : "对话历史加载失败，暂时无法判断该会话是否已有消息。"}
+                {eventsQuery.error instanceof Error ? ` ${eventsQuery.error.message}` : ""}
+              </span>
+              <button
+                type="button"
+                disabled={eventsQuery.isFetching}
+                onClick={() => void eventsQuery.refetch()}
+                className="shrink-0 rounded-lg border border-rose-300 dark:border-rose-800 px-2.5 py-1 font-medium hover:bg-rose-100 dark:hover:bg-rose-900/50 disabled:opacity-50"
+              >
+                {eventsQuery.isFetching ? "重试中…" : "重新加载"}
+              </button>
+            </div>
+          )}
+
           {canLoadOlder && (
             <div className="flex justify-center pb-2">
               <button
@@ -1208,7 +1230,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
               <UiIcon name="loader" size={16} className="animate-spin" />
               <span>正在加载对话事件流...</span>
             </div>
-          ) : displayBlocks.length === 0 ? (
+          ) : eventsQuery.isError && !eventsQuery.data ? null : displayBlocks.length === 0 ? (
             <EmptyState
               icon="sparkles"
               title="对话已就绪"
