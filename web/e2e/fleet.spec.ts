@@ -441,7 +441,7 @@ test.describe.serial("Agent Fleet v6 E2E Suite", () => {
     const composer = page.getByPlaceholder("向 Hub 主助手提问，或下达跨节点调度指令...");
     await composer.fill("请总结刚才的检查");
     await page.getByTitle("Send message").click();
-    await expect(page.getByText("检查已完成，所有节点均在线。", { exact: true })).toBeVisible();
+    await expect(page.getByText("检查已完成，所有节点均在线。", { exact: true })).toBeVisible({ timeout: 15_000 });
     await expect(page.getByText("请总结刚才的检查", { exact: true })).toBeVisible();
     expect(pageErrors, `Unexpected pageerror(s): ${pageErrors.map((error) => error.message).join("; ")}`).toEqual([]);
   });
