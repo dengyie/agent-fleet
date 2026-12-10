@@ -507,7 +507,7 @@ func (s *Server) handleApproveSession(w http.ResponseWriter, r *http.Request) {
 	if approved && remaining == 0 {
 		if err := s.store.UpdateSessionStatus(r.Context(), sess.ID, protocol.StatusRunning, sess.LastSeq); err == nil {
 			if updated, getErr := s.store.GetSession(r.Context(), sess.ID); getErr == nil {
-				s.broker.Publish("session.updated", updated)
+				s.broker.Publish("session.updated", toSessionDTO(updated))
 			}
 		}
 	}
@@ -663,7 +663,15 @@ func (s *Server) handleAnswerSessionQuestion(w http.ResponseWriter, r *http.Requ
 		clientToken = uuid.NewString()
 	}
 
+	originatingCommand := ""
+	for _, pending := range s.listPendingQuestions(sess.ID) {
+		if pending.RequestID == req.RequestID && pending.Delivery == "native_permission" {
+			originatingCommand = pending.CommandID
+			break
+		}
+	}
 	argsBytes, err := json.Marshal(protocol.QuestionAnswerArgs{
+		CommandID:         originatingCommand,
 		SessionID:         sess.ID,
 		RequestID:         req.RequestID,
 		Answer:            req.Answer,
@@ -708,7 +716,7 @@ func (s *Server) handleAnswerSessionQuestion(w http.ResponseWriter, r *http.Requ
 		len(s.listPendingApprovals(sess.ID)) == 0 {
 		if err := s.store.UpdateSessionStatus(r.Context(), sess.ID, protocol.StatusRunning, sess.LastSeq); err == nil {
 			if updated, getErr := s.store.GetSession(r.Context(), sess.ID); getErr == nil {
-				s.broker.Publish("session.updated", updated)
+				s.broker.Publish("session.updated", toSessionDTO(updated))
 			}
 		}
 	}

@@ -538,6 +538,10 @@ func TestMain(m *testing.M) {
 }
 
 func runDaemonHelperProcess() {
+	if os.Getenv("AGF_DAEMON_ACP_HELPER") == "1" {
+		runDaemonACPFixture()
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "--sandbox-stream-test" {
 		_, _ = os.Stdout.WriteString("step stdout line 1 sk-proj-abcdefghijklmnopqrstuvwxyz123456\n")
 		_, _ = os.Stderr.WriteString("step stderr line 1 ghp_abcdefghijklmnopqrstuvwxyz123456\n")

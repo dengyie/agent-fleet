@@ -63,6 +63,7 @@ func TestPragmasAndSchema(t *testing.T) {
 	expectedTables := []string{
 		"users", "user_sessions", "cli_auth_grants", "enroll_tokens", "nodes",
 		"provider_accounts", "sessions", "prompt_queue", "commands", "turn_results",
+		"session_message_operations",
 		"review_comments", "jobs", "job_steps", "artifacts", "assistant_messages",
 		"memories", "schedules", "services", "incidents", "muse_accounts",
 		"usage_ledger", "settings", "audit_log", "api_keys",
@@ -84,8 +85,8 @@ func TestPragmasAndSchema(t *testing.T) {
 	if err := s.cacheDB.QueryRowContext(ctx, "PRAGMA user_version").Scan(&cacheVer); err != nil {
 		t.Fatalf("cache user_version: %v", err)
 	}
-	if coreVer != 6 || cacheVer != 1 {
-		t.Fatalf("expected user_version 6/1, got %d/%d", coreVer, cacheVer)
+	if coreVer != 9 || cacheVer != 2 {
+		t.Fatalf("expected user_version 9/2, got %d/%d", coreVer, cacheVer)
 	}
 
 	// Reopening existing DB directory must be idempotent.
@@ -325,13 +326,13 @@ func TestSessionsPromptsCommandsAuditAndSnapshot(t *testing.T) {
 	}
 
 	sess, err := s.UpsertSession(ctx, SessionRecord{
-		ID:       "sess-1",
-		NodeID:   node.ID,
-		Source:   protocol.SourceNativeAgent,
-		Engine:   protocol.EngineClaudeCode,
-		Project:  "agent-fleet",
-		Title:    "Refactor store",
-		Status:   protocol.StatusRunning,
+		ID:      "sess-1",
+		NodeID:  node.ID,
+		Source:  protocol.SourceNativeAgent,
+		Engine:  protocol.EngineClaudeCode,
+		Project: "agent-fleet",
+		Title:   "Refactor store",
+		Status:  protocol.StatusRunning,
 		Capabilities: protocol.SessionCapabilities{
 			Send: true, Queue: true, Stop: true,
 		},
@@ -471,7 +472,7 @@ func TestCacheFTS5PaginationRedactionAndEviction(t *testing.T) {
 	if err := s.AppendCachedEvents(ctx, events); err != nil {
 		t.Fatalf("AppendCachedEvents: %v", err)
 	}
-	// Idempotent re-insert
+	// Source event IDs and vendor sequence values are not deduplication keys.
 	if err := s.AppendCachedEvents(ctx, events); err != nil {
 		t.Fatalf("AppendCachedEvents idempotent: %v", err)
 	}
@@ -481,12 +482,12 @@ func TestCacheFTS5PaginationRedactionAndEviction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListCachedEvents latest: %v", err)
 	}
-	if !hasMore || len(listed) != 2 || listed[0].Seq != 2 || listed[1].Seq != 3 {
+	if !hasMore || len(listed) != 2 || listed[0].Seq != 3 || listed[1].Seq != 3 {
 		t.Fatalf("unexpected pagination result: hasMore=%v len=%d %+v", hasMore, len(listed), listed)
 	}
 
 	older, hasMoreOlder, err := s.ListCachedEvents(ctx, "s-alpha", 2, 0, 10)
-	if err != nil || hasMoreOlder || len(older) != 1 || older[0].Seq != 1 {
+	if err != nil || hasMoreOlder || len(older) != 2 || older[0].Seq != 1 || older[1].Seq != 1 {
 		t.Fatalf("unexpected beforeSeq result: hasMore=%v %+v (%v)", hasMoreOlder, older, err)
 	}
 	if strings.Contains(string(older[0].Payload), "secretvalue1234567890") {
@@ -494,18 +495,18 @@ func TestCacheFTS5PaginationRedactionAndEviction(t *testing.T) {
 	}
 
 	after, _, err := s.ListCachedEvents(ctx, "s-alpha", 0, 1, 10)
-	if err != nil || len(after) != 2 || after[0].Seq != 2 || after[1].Seq != 3 {
+	if err != nil || len(after) != 4 {
 		t.Fatalf("unexpected afterSeq result: %+v (%v)", after, err)
 	}
 
 	// FTS5 search
 	hits, err := s.SearchCachedEvents(ctx, "kubernetes rollout", 10)
-	if err != nil || len(hits) != 1 || hits[0].EventID != "ev-2" {
+	if err != nil || len(hits) != 2 || hits[0].EventID != "ev-2" {
 		t.Fatalf("SearchCachedEvents expected ev-2, got %+v (%v)", hits, err)
 	}
 	// Special characters in query should not trigger FTS5 syntax error
 	hits2, err := s.SearchCachedEvents(ctx, "panic: nil-pointer", 10)
-	if err != nil || len(hits2) != 1 || hits2[0].EventID != "ev-3" {
+	if err != nil || len(hits2) != 2 || hits2[0].EventID != "ev-3" {
 		t.Fatalf("SearchCachedEvents special chars expected ev-3, got %+v (%v)", hits2, err)
 	}
 
@@ -547,8 +548,8 @@ func TestCacheFTS5PaginationRedactionAndEviction(t *testing.T) {
 		t.Fatalf("backdate ev-2: %v", err)
 	}
 	deletedTTL, err := s.EvictCache(ctx, 72*time.Hour, 100, 256*1024*1024)
-	if err != nil || deletedTTL != 1 {
-		t.Fatalf("expected 1 TTL-evicted event, got %d (%v)", deletedTTL, err)
+	if err != nil || deletedTTL != 2 {
+		t.Fatalf("expected both repeated source events to be TTL-evicted, got %d (%v)", deletedTTL, err)
 	}
 	hitsAfterDelete, err := s.SearchCachedEvents(ctx, "kubernetes rollout", 10)
 	if err != nil || len(hitsAfterDelete) != 0 {
@@ -560,7 +561,7 @@ func TestCacheFTS5PaginationRedactionAndEviction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CacheStats before byte cap: %v", err)
 	}
-	if statsBefore.EventCount != 102 || statsBefore.SessionCount != 2 || statsBefore.DBBytes <= 0 {
+	if statsBefore.EventCount != 104 || statsBefore.SessionCount != 2 || statsBefore.DBBytes <= 0 {
 		t.Fatalf("unexpected CacheStats: %+v", statsBefore)
 	}
 
@@ -569,8 +570,8 @@ func TestCacheFTS5PaginationRedactionAndEviction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EvictCache byte cap: %v", err)
 	}
-	if deletedBytes != 102 {
-		t.Fatalf("expected all 102 remaining events evicted under tiny byte cap, got %d", deletedBytes)
+	if deletedBytes != 104 {
+		t.Fatalf("expected all 104 remaining events evicted under tiny byte cap, got %d", deletedBytes)
 	}
 	statsAfter, err := s.CacheStats(ctx)
 	if err != nil {

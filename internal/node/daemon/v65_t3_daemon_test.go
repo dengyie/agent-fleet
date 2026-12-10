@@ -128,6 +128,13 @@ func main() {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build v65 daemon mock cli: %v\n%s", err, string(out))
 	}
+	// Separate first-launch OS validation of a newly linked unsigned fixture
+	// from the production two-second --version budget used by telemetry.
+	warmCtx, warmCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer warmCancel()
+	if out, err := exec.CommandContext(warmCtx, binPath, "--version").Output(); err != nil || len(out) == 0 {
+		t.Fatalf("warm daemon fixture: %v", err)
+	}
 	return binPath
 }
 
@@ -239,10 +246,10 @@ func TestV65DaemonCapabilitiesQuestionSteerAndTurnTimelineWS(t *testing.T) {
 
 		// 2. Bidirectional session.start -> FrameQuestionRequest -> session.answer -> session.steer (live_stdin) -> FrameTurnResult.
 		sendCmd("cmd-bidir", "sess-v65-1", "session.start", map[string]any{
-			"session_id":                 "sess-v65-1",
-			"engine":                     protocol.EngineClaudeCode,
-			"project":                    "repo",
-			"prompt":                     "deploy with checks",
+			"session_id":                   "sess-v65-1",
+			"engine":                       protocol.EngineClaudeCode,
+			"project":                      "repo",
+			"prompt":                       "deploy with checks",
 			"enable_bidirectional_control": true,
 		}, "n-1")
 

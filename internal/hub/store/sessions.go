@@ -16,6 +16,12 @@ import (
 var ErrCommandOwnershipOrState = errors.New("command ownership or terminal state mismatch")
 
 type SessionRecord struct {
+	ClientVersion  string                           `json:"client_version,omitempty"`
+	StartedAt      *time.Time                       `json:"started_at,omitempty"`
+	EndedAt        *time.Time                       `json:"ended_at,omitempty"`
+	Evidence       protocol.SessionMetadataEvidence `json:"evidence"`
+	CaptureQuality string                           `json:"capture_quality"`
+
 	ID            string                       `json:"id"`
 	NodeID        string                       `json:"node_id,omitempty"`
 	Source        protocol.SessionSource       `json:"source"`
@@ -40,6 +46,12 @@ type SessionRecord struct {
 }
 
 type DiscoveredSessionInput struct {
+	ClientVersion  string                           `json:"client_version,omitempty"`
+	StartedAt      *time.Time                       `json:"started_at,omitempty"`
+	EndedAt        *time.Time                       `json:"ended_at,omitempty"`
+	Evidence       protocol.SessionMetadataEvidence `json:"evidence"`
+	CaptureQuality string                           `json:"capture_quality"`
+
 	NativeID      string                       `json:"native_id"`
 	Engine        protocol.Engine              `json:"engine"`
 	Project       string                       `json:"project,omitempty"`
@@ -64,19 +76,115 @@ type SessionFilter struct {
 	Limit           int
 }
 
+type SessionDirectoryPage struct {
+	Sessions    []SessionRecord
+	Generation  string
+	SnapshotSeq int64
+	LastSeq     int64
+	HasMore     bool
+}
+
+// ListSessionDirectoryPage reads a bounded immutable-membership page. Session
+// fields remain current, while directory sequence and snapshot ceiling do not
+// move when a row is updated or a new session is inserted.
+func (s *Store) ListSessionDirectoryPage(ctx context.Context, generation string, snapshotSeq, lastSeq int64, limit int) (SessionDirectoryPage, error) {
+	if limit < 1 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	tx, err := s.reader.BeginTx(ctx, nil)
+	if err != nil {
+		return SessionDirectoryPage{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	page := SessionDirectoryPage{}
+	if err := tx.QueryRowContext(ctx, `SELECT cursor_generation FROM directory_metadata WHERE id=1`).Scan(&page.Generation); err != nil {
+		return page, err
+	}
+	var highWater int64
+	// sqlite_sequence retains the allocation high-water mark even if the newest
+	// session is later deleted, so a valid snapshot cursor never looks future.
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='session_directory'),0)`).Scan(&highWater); err != nil {
+		return page, err
+	}
+	if generation != "" && generation != page.Generation {
+		return page, ErrCursorExpired
+	}
+	if generation == "" {
+		snapshotSeq = highWater
+	}
+	if snapshotSeq < 0 || snapshotSeq > highWater || lastSeq < 0 || lastSeq > snapshotSeq {
+		return page, ErrNotFound
+	}
+	page.SnapshotSeq = snapshotSeq
+	query := `SELECT seq,session_id FROM session_directory WHERE seq<=?`
+	args := []any{snapshotSeq}
+	if lastSeq > 0 {
+		query += ` AND seq<?`
+		args = append(args, lastSeq)
+	}
+	query += ` ORDER BY seq DESC LIMIT ?`
+	args = append(args, limit+1)
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return page, err
+	}
+	type directoryRow struct {
+		seq int64
+		id  string
+	}
+	var selected []directoryRow
+	for rows.Next() {
+		var item directoryRow
+		if err := rows.Scan(&item.seq, &item.id); err != nil {
+			_ = rows.Close()
+			return page, err
+		}
+		selected = append(selected, item)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return page, err
+	}
+	_ = rows.Close()
+	if len(selected) > limit {
+		page.HasMore = true
+		selected = selected[:limit]
+	}
+	for _, item := range selected {
+		sess, err := scanSession(tx.QueryRowContext(ctx, `SELECT `+sessionSelectColumns+` FROM sessions WHERE id=?`, item.id))
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return page, err
+		}
+		page.Sessions = append(page.Sessions, sess)
+		page.LastSeq = item.seq
+	}
+	if err := tx.Commit(); err != nil {
+		return SessionDirectoryPage{}, err
+	}
+	return page, nil
+}
+
 const sessionSelectColumns = `id, node_id, source, engine, project, native_id, work_dir, account_slot,
 	rotation_group, model, effort, mode, title,
-	status, capabilities_json, use_worktree, last_seq, archived, archived_at, created_at, updated_at`
+	status, capabilities_json, use_worktree, last_seq, archived, archived_at, created_at, updated_at, client_version, native_started_at, native_ended_at, evidence_json, capture_quality`
 
 type PromptQueueItem struct {
-	ID        string    `json:"id"`
-	SessionID string    `json:"session_id"`
-	Position  int       `json:"position"`
-	Prompt    string    `json:"prompt"`
-	Status    string    `json:"status"`
-	CreatedBy string    `json:"created_by,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	ID          string         `json:"id"`
+	SessionID   string         `json:"session_id"`
+	OperationID string         `json:"-"`
+	Command     *CommandRecord `json:"-"`
+	Position    int            `json:"position"`
+	Prompt      string         `json:"prompt"`
+	Status      string         `json:"status"`
+	CreatedBy   string         `json:"created_by,omitempty"`
+	CreatedAt   time.Time      `json:"created_at"`
+	UpdatedAt   time.Time      `json:"updated_at"`
 }
 
 type CommandRecord struct {
@@ -274,6 +382,13 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 		); err != nil {
 			return SessionRecord{}, false, fmt.Errorf("update discovered session: %w", err)
 		}
+		if err := persistSessionObservation(ctx, tx, existing.ID, entry); err != nil {
+			return SessionRecord{}, false, err
+		}
+		observed, err := scanSession(tx.QueryRowContext(ctx, `SELECT `+sessionSelectColumns+` FROM sessions WHERE id=?`, existing.ID))
+		if err != nil {
+			return SessionRecord{}, false, err
+		}
 		if err := tx.Commit(); err != nil {
 			return SessionRecord{}, false, fmt.Errorf("commit discovered session update: %w", err)
 		}
@@ -288,7 +403,7 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 		existing.Mode = nextMode
 		existing.Capabilities = mergedCaps
 		existing.UpdatedAt = updatedAt
-		return existing, false, nil
+		return observed, false, nil
 	}
 	if !errors.Is(scanErr, sql.ErrNoRows) {
 		return SessionRecord{}, false, fmt.Errorf("lookup discovered session: %w", scanErr)
@@ -326,10 +441,17 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 	); err != nil {
 		return SessionRecord{}, false, fmt.Errorf("insert discovered session: %w", err)
 	}
+	if err := persistSessionObservation(ctx, tx, rec.ID, entry); err != nil {
+		return SessionRecord{}, false, err
+	}
+	observed, err := scanSession(tx.QueryRowContext(ctx, `SELECT `+sessionSelectColumns+` FROM sessions WHERE id=?`, rec.ID))
+	if err != nil {
+		return SessionRecord{}, false, err
+	}
 	if err := tx.Commit(); err != nil {
 		return SessionRecord{}, false, fmt.Errorf("commit discovered session insert: %w", err)
 	}
-	return rec, true, nil
+	return observed, true, nil
 }
 
 func firstNonEmpty(existing, incoming string) string {
@@ -362,24 +484,38 @@ func mergeSessionCapabilities(existing, incoming protocol.SessionCapabilities) p
 
 func scanSession(row interface{ Scan(...any) error }) (SessionRecord, error) {
 	var (
-		s           SessionRecord
-		nodeID      sql.NullString
-		source      string
-		engine      string
-		status      string
-		capsJSON    string
-		useWorktree int
-		archived    int
-		archivedAt  sql.NullString
-		createdAt   string
-		updatedAt   string
+		s                                 SessionRecord
+		nodeID                            sql.NullString
+		source                            string
+		engine                            string
+		status                            string
+		capsJSON                          string
+		useWorktree                       int
+		archived                          int
+		archivedAt                        sql.NullString
+		createdAt                         string
+		updatedAt                         string
+		clientVersion, startedAt, endedAt sql.NullString
+		evidenceJSON                      string
 	)
 	if err := row.Scan(
 		&s.ID, &nodeID, &source, &engine, &s.Project, &s.NativeID, &s.WorkDir, &s.AccountSlot,
 		&s.RotationGroup, &s.Model, &s.Effort, &s.Mode, &s.Title,
-		&status, &capsJSON, &useWorktree, &s.LastSeq, &archived, &archivedAt, &createdAt, &updatedAt,
+		&status, &capsJSON, &useWorktree, &s.LastSeq, &archived, &archivedAt, &createdAt, &updatedAt, &clientVersion, &startedAt, &endedAt, &evidenceJSON, &s.CaptureQuality,
 	); err != nil {
 		return SessionRecord{}, err
+	}
+	s.ClientVersion = clientVersion.String
+	if err := json.Unmarshal([]byte(evidenceJSON), &s.Evidence); err != nil {
+		return SessionRecord{}, fmt.Errorf("invalid session evidence")
+	}
+	s.Evidence = protocol.NormalizeSessionMetadataEvidence(s.Evidence)
+	var observationErr error
+	if s.StartedAt, observationErr = parseNullTime(startedAt); observationErr != nil {
+		return SessionRecord{}, observationErr
+	}
+	if s.EndedAt, observationErr = parseNullTime(endedAt); observationErr != nil {
+		return SessionRecord{}, observationErr
 	}
 	s.NodeID = nodeID.String
 	s.Source = protocol.SessionSource(source)
@@ -416,6 +552,21 @@ func (s *Store) GetSession(ctx context.Context, id string) (SessionRecord, error
 			return SessionRecord{}, ErrNotFound
 		}
 		return SessionRecord{}, fmt.Errorf("get session: %w", err)
+	}
+	return sess, nil
+}
+
+// GetSessionForNode returns a session only to the authenticated node that owns it.
+func (s *Store) GetSessionForNode(ctx context.Context, id, nodeID string) (SessionRecord, error) {
+	row := s.reader.QueryRowContext(ctx,
+		`SELECT `+sessionSelectColumns+` FROM sessions WHERE id = ? AND node_id = ?`, id, nodeID,
+	)
+	sess, err := scanSession(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return SessionRecord{}, ErrNotFound
+		}
+		return SessionRecord{}, fmt.Errorf("get node-owned session: %w", err)
 	}
 	return sess, nil
 }
@@ -680,6 +831,36 @@ func (s *Store) UpdateSessionStatus(ctx context.Context, id string, status proto
 	return nil
 }
 
+// AdvanceSessionSequence never overwrites a concurrently received lifecycle status.
+func (s *Store) AdvanceSessionSequence(ctx context.Context, id string, seq int64) error {
+	_, err := s.writer.ExecContext(ctx, `UPDATE sessions SET last_seq = MAX(last_seq, ?) WHERE id = ?`, seq, id)
+	return err
+}
+
+// UpdateSessionStatusForNode applies a node status only while nodeID still owns the session.
+func (s *Store) UpdateSessionStatusForNode(ctx context.Context, id, nodeID string, status protocol.SessionStatus, lastSeq int64) error {
+	now := formatTime(time.Now().UTC())
+	res, err := s.writer.ExecContext(ctx,
+		`UPDATE sessions
+		 SET status = ?,
+		     last_seq = CASE WHEN ? > last_seq THEN ? ELSE last_seq END,
+		     updated_at = ?
+		 WHERE id = ? AND node_id = ?`,
+		string(status), lastSeq, lastSeq, now, id, nodeID,
+	)
+	if err != nil {
+		return fmt.Errorf("update node-owned session status: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("update node-owned session status rows: %w", err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // ReconcileStaleRunningSessions transitions stale running sessions without active commands back to idle.
 func (s *Store) ReconcileStaleRunningSessions(ctx context.Context, cutoff time.Time) (int64, error) {
 	now := time.Now().UTC()
@@ -739,8 +920,55 @@ func (s *Store) UpdateSessionNativeRef(ctx context.Context, id, nativeID, workDi
 	return nil
 }
 
+// UpdateSessionNativeRefForNode changes native references only for their owning node.
+func (s *Store) UpdateSessionNativeRefForNode(ctx context.Context, id, nodeID, nativeID, workDir string) error {
+	var sets []string
+	var args []any
+	if nativeID != "" {
+		sets = append(sets, "native_id = ?")
+		args = append(args, nativeID)
+	}
+	if workDir != "" {
+		sets = append(sets, "work_dir = ?")
+		args = append(args, workDir)
+	}
+	sets = append(sets, "updated_at = ?")
+	args = append(args, formatTime(time.Now().UTC()), id, nodeID)
+	res, err := s.writer.ExecContext(ctx, "UPDATE sessions SET "+strings.Join(sets, ", ")+" WHERE id = ? AND node_id = ?", args...)
+	if err != nil {
+		if isUniqueConstraintErr(err) {
+			return fmt.Errorf("%w: duplicate native_id", ErrConflict)
+		}
+		return fmt.Errorf("update node-owned session native ref: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("update node-owned session native ref rows: %w", err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // UpdateSessionRuntimeMeta updates non-empty runtime metadata fields on an existing session.
 func (s *Store) UpdateSessionRuntimeMeta(ctx context.Context, sessionID string, accountSlot int, rotationGroup, model, effort, mode string) error {
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	sess, err := scanSession(tx.QueryRowContext(ctx, `SELECT `+sessionSelectColumns+` FROM sessions WHERE id=?`, sessionID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if err := validateNativeAccountBinding(sess, accountSlot, rotationGroup); err != nil {
+		return err
+	}
+
 	var sets []string
 	var args []any
 
@@ -768,7 +996,7 @@ func (s *Store) UpdateSessionRuntimeMeta(ctx context.Context, sessionID string, 
 	args = append(args, formatTime(time.Now().UTC()), sessionID)
 
 	query := "UPDATE sessions SET " + strings.Join(sets, ", ") + " WHERE id = ?"
-	res, err := s.writer.ExecContext(ctx, query, args...)
+	res, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {
 		return fmt.Errorf("update session runtime meta: %w", err)
 	}
@@ -779,7 +1007,7 @@ func (s *Store) UpdateSessionRuntimeMeta(ctx context.Context, sessionID string, 
 	if n == 0 {
 		return ErrNotFound
 	}
-	return nil
+	return tx.Commit()
 }
 
 // UpdateSessionSlot updates the account_slot on an existing session.
@@ -794,6 +1022,25 @@ func (s *Store) UpdateSessionSlot(ctx context.Context, sessionID string, slot in
 	n, err := res.RowsAffected()
 	if err != nil {
 		return fmt.Errorf("update session slot rows: %w", err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateSessionSlotForNode updates the selected slot only while nodeID still owns the session.
+func (s *Store) UpdateSessionSlotForNode(ctx context.Context, sessionID, nodeID string, slot int) error {
+	res, err := s.writer.ExecContext(ctx,
+		`UPDATE sessions SET account_slot = ?, updated_at = ? WHERE id = ? AND node_id = ?`,
+		slot, formatTime(time.Now().UTC()), sessionID, nodeID,
+	)
+	if err != nil {
+		return fmt.Errorf("update node-owned session slot: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("update node-owned session slot rows: %w", err)
 	}
 	if n == 0 {
 		return ErrNotFound
@@ -900,14 +1147,20 @@ func (s *Store) UpdatePromptQueueItem(ctx context.Context, sessionID, id, status
 	}()
 
 	var oldPos int
+	var oldPrompt, operationID, oldStatus, operationCommandID string
 	if err := tx.QueryRowContext(ctx,
-		`SELECT position FROM prompt_queue WHERE id = ? AND session_id = ?`,
+		`SELECT q.position, q.prompt, COALESCE(q.operation_id, ''), q.status, COALESCE(op.command_id, '') FROM prompt_queue q LEFT JOIN session_message_operations op ON op.operation_id = q.operation_id WHERE q.id = ? AND q.session_id = ?`,
 		id, sessionID,
-	).Scan(&oldPos); err != nil {
+	).Scan(&oldPos, &oldPrompt, &operationID, &oldStatus, &operationCommandID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
 		}
 		return fmt.Errorf("lookup prompt queue item: %w", err)
+	}
+	if operationID != "" {
+		if operationCommandID != "" || (prompt != "" && prompt != oldPrompt) || (status != "" && status != oldStatus && status != "cancelled" && status != "canceled") {
+			return ErrConflict
+		}
 	}
 
 	if position > 0 && position != oldPos {
@@ -962,6 +1215,14 @@ func (s *Store) UpdatePromptQueueItem(ctx context.Context, sessionID, id, status
 	if n == 0 {
 		return ErrNotFound
 	}
+	if operationID != "" && (status == "cancelled" || status == "canceled") {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE session_message_operations SET receipt_state = 'cancelled', updated_at = ? WHERE operation_id = ? AND command_id IS NULL AND receipt_state = 'queued'`,
+			now, operationID,
+		); err != nil {
+			return fmt.Errorf("cancel linked session message operation: %w", err)
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit update prompt queue item: %w", err)
 	}
@@ -969,7 +1230,40 @@ func (s *Store) UpdatePromptQueueItem(ctx context.Context, sessionID, id, status
 }
 
 func (s *Store) DeletePromptQueueItem(ctx context.Context, sessionID, id string) error {
-	res, err := s.writer.ExecContext(ctx, `DELETE FROM prompt_queue WHERE id = ? AND session_id = ?`, id, sessionID)
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin delete prompt queue item: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var operationID, commandID string
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(q.operation_id, ''), COALESCE(op.command_id, '') FROM prompt_queue q LEFT JOIN session_message_operations op ON op.operation_id = q.operation_id WHERE q.id = ? AND q.session_id = ?`, id, sessionID).Scan(&operationID, &commandID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("lookup prompt queue item for deletion: %w", err)
+	}
+	if operationID != "" {
+		if commandID != "" {
+			return ErrConflict
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE session_message_operations SET receipt_state = 'cancelled', updated_at = ? WHERE operation_id = ? AND command_id IS NULL AND receipt_state = 'queued'`, formatTime(time.Now().UTC()), operationID); err != nil {
+			return fmt.Errorf("cancel linked session message receipt: %w", err)
+		}
+	}
+
+	if operationID != "" {
+		var pending int
+		if err := tx.QueryRowContext(ctx, `SELECT projection_pending FROM session_message_operations WHERE operation_id = ?`, operationID).Scan(&pending); err != nil {
+			return err
+		}
+		if pending != 0 {
+			if _, err := tx.ExecContext(ctx, `UPDATE prompt_queue SET status = 'cancelled', updated_at = ? WHERE id = ? AND session_id = ?`, formatTime(time.Now().UTC()), id, sessionID); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM prompt_queue WHERE id = ? AND session_id = ?`, id, sessionID)
 	if err != nil {
 		return fmt.Errorf("delete prompt queue item: %w", err)
 	}
@@ -979,6 +1273,9 @@ func (s *Store) DeletePromptQueueItem(ctx context.Context, sessionID, id string)
 	}
 	if n == 0 {
 		return ErrNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit delete prompt queue item: %w", err)
 	}
 	return nil
 }
@@ -1001,7 +1298,7 @@ func (s *Store) PopNextQueuedPrompt(ctx context.Context, sessionID string) (Prom
 		updatedAt string
 	)
 	err = tx.QueryRowContext(ctx,
-		`SELECT id, session_id, position, prompt, status, created_by, created_at, updated_at
+		`SELECT id, session_id, position, prompt, status, created_by, created_at, updated_at, COALESCE(operation_id, '')
 		 FROM prompt_queue
 		 WHERE session_id = ? AND status = 'queued'
 		 ORDER BY position ASC, created_at ASC
@@ -1009,7 +1306,7 @@ func (s *Store) PopNextQueuedPrompt(ctx context.Context, sessionID string) (Prom
 		sessionID,
 	).Scan(
 		&item.ID, &item.SessionID, &item.Position, &item.Prompt, &item.Status,
-		&createdBy, &createdAt, &updatedAt,
+		&createdBy, &createdAt, &updatedAt, &item.OperationID,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1020,6 +1317,30 @@ func (s *Store) PopNextQueuedPrompt(ctx context.Context, sessionID string) (Prom
 	item.CreatedBy = createdBy.String
 	if item.CreatedAt, err = parseTime(createdAt); err != nil {
 		return PromptQueueItem{}, false, err
+	}
+
+	if item.OperationID != "" {
+		var commandID, receiptState string
+		lookupErr := tx.QueryRowContext(ctx, `SELECT COALESCE(command_id,''),receipt_state FROM session_message_operations WHERE operation_id=?`, item.OperationID).Scan(&commandID, &receiptState)
+		if lookupErr != nil {
+			return PromptQueueItem{}, false, lookupErr
+		}
+		if commandID != "" {
+			if receiptState != "queued" {
+				return PromptQueueItem{}, false, ErrConflict
+			}
+			command, err := scanCommand(tx.QueryRowContext(ctx, `SELECT id,client_token,node_id,session_id,action,args_json,status,error_code,message,output_json,created_by,created_at,updated_at,finished_at FROM commands WHERE id=? AND status='pending'`, commandID))
+			if err != nil {
+				return PromptQueueItem{}, false, ErrConflict
+			}
+			item.Command = &command
+		} else {
+			command, err := createQueuedSessionMessageCommandTx(ctx, tx, item)
+			if err != nil {
+				return PromptQueueItem{}, false, fmt.Errorf("create durable queued command: %w", err)
+			}
+			item.Command = &command
+		}
 	}
 
 	now := time.Now().UTC()
@@ -1135,15 +1456,6 @@ func (s *Store) CreateOrGetCommand(ctx context.Context, cmd CommandRecord) (Comm
 	return existing, false, nil
 }
 
-func isTerminalCommandStatus(status string) bool {
-	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "succeeded", "failed", "cancelled", "rejected":
-		return true
-	default:
-		return false
-	}
-}
-
 func isNonTerminalCommandStatus(status string) bool {
 	switch strings.ToLower(strings.TrimSpace(status)) {
 	case "accepted", "running", "dispatched", "pending", "queued":
@@ -1222,6 +1534,9 @@ func (s *Store) UpdateCommandStatusForNode(ctx context.Context, nodeID, id, stat
 }
 
 func (s *Store) UpdateCommandStatus(ctx context.Context, id, status, errorCode, message string, output json.RawMessage, finishedAt *time.Time) error {
+	if status == "dispatched" {
+		return s.markCommandDispatched(ctx, id)
+	}
 	now := formatTime(time.Now().UTC())
 	res, err := s.writer.ExecContext(ctx,
 		`UPDATE commands
@@ -1247,6 +1562,131 @@ func (s *Store) UpdateCommandStatus(ctx context.Context, id, status, errorCode, 
 	return nil
 }
 
+// ApplyNodeCommandStatus applies a receipt only when the authenticated node owns the
+// command and the supplied session matches the command's bound session. Node receipts
+// are monotonic: terminal commands cannot be reopened by a delayed acknowledgement.
+func (s *Store) ApplyNodeCommandStatus(ctx context.Context, nodeID, commandID, sessionID, status, errorCode, message string, output json.RawMessage, finishedAt *time.Time) (CommandRecord, bool, error) {
+	if strings.TrimSpace(nodeID) == "" || strings.TrimSpace(commandID) == "" {
+		return CommandRecord{}, false, ErrNotFound
+	}
+	if !validNodeCommandReceiptStatus(status) {
+		return CommandRecord{}, false, fmt.Errorf("invalid node command receipt status")
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return CommandRecord{}, false, fmt.Errorf("begin node command receipt: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	cmd, err := scanCommand(tx.QueryRowContext(ctx,
+		`SELECT id, client_token, node_id, session_id, action, args_json, status,
+		        error_code, message, output_json, created_by, created_at, updated_at, finished_at
+		 FROM commands WHERE id = ? AND node_id = ?`, commandID, nodeID,
+	))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return CommandRecord{}, false, ErrNotFound
+		}
+		return CommandRecord{}, false, fmt.Errorf("load node-owned command: %w", err)
+	}
+	if sessionID != "" && sessionID != cmd.SessionID {
+		return CommandRecord{}, false, ErrNotFound
+	}
+	if cmd.SessionID != "" {
+		var owner sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT node_id FROM sessions WHERE id = ?`, cmd.SessionID).Scan(&owner); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return CommandRecord{}, false, ErrNotFound
+			}
+			return CommandRecord{}, false, fmt.Errorf("load command session owner: %w", err)
+		}
+		if owner.String != nodeID {
+			return CommandRecord{}, false, ErrNotFound
+		}
+	}
+	if isTerminalCommandStatus(cmd.Status) {
+		return cmd, false, nil
+	}
+	if cmd.Status == status {
+		return cmd, false, nil
+	}
+	if !legalNodeCommandTransition(cmd.Status, status) {
+		return CommandRecord{}, false, fmt.Errorf("illegal node command status transition")
+	}
+
+	now := formatTime(time.Now().UTC())
+	res, err := tx.ExecContext(ctx,
+		`UPDATE commands
+		 SET status = ?, error_code = ?, message = ?,
+		     output_json = CASE WHEN ? != '' THEN ? ELSE output_json END,
+		     finished_at = COALESCE(?, finished_at), updated_at = ?
+		 WHERE id = ? AND node_id = ? AND status = ?`,
+		status, errorCode, message, string(output), normalizeJSON(output), formatNullTime(finishedAt), now,
+		commandID, nodeID, cmd.Status,
+	)
+	if err != nil {
+		return CommandRecord{}, false, fmt.Errorf("apply node command receipt: %w", err)
+	}
+	changed, err := res.RowsAffected()
+	if err != nil {
+		return CommandRecord{}, false, fmt.Errorf("node command receipt rows: %w", err)
+	}
+	if changed == 0 {
+		return CommandRecord{}, false, nil
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE session_message_operations
+		 SET receipt_state = ?, updated_at = ?
+		 WHERE command_id = ? AND receipt_state IN ('queued', 'dispatched', 'dispatch_unknown', 'running')`,
+		status, now, commandID,
+	); err != nil {
+		return CommandRecord{}, false, fmt.Errorf("update linked session message receipt: %w", err)
+	}
+	cmd, err = scanCommand(tx.QueryRowContext(ctx,
+		`SELECT id, client_token, node_id, session_id, action, args_json, status,
+		        error_code, message, output_json, created_by, created_at, updated_at, finished_at
+		 FROM commands WHERE id = ? AND node_id = ?`, commandID, nodeID,
+	))
+	if err != nil {
+		return CommandRecord{}, false, fmt.Errorf("reload node command receipt: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return CommandRecord{}, false, fmt.Errorf("commit node command receipt: %w", err)
+	}
+	return cmd, true, nil
+}
+
+func validNodeCommandReceiptStatus(status string) bool {
+	switch status {
+	case "running", "succeeded", "failed", "cancelled", "rejected", "timed_out":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsNodeCommandReceiptStatus reports whether status is accepted from a node receipt.
+func IsNodeCommandReceiptStatus(status string) bool {
+	return validNodeCommandReceiptStatus(status)
+}
+
+func isTerminalCommandStatus(status string) bool {
+	switch status {
+	case "succeeded", "failed", "cancelled", "rejected", "timed_out":
+		return true
+	default:
+		return false
+	}
+}
+
+func legalNodeCommandTransition(current, next string) bool {
+	if next == "running" {
+		return current == "pending" || current == "queued" || current == "dispatched" || current == "running" || current == "dispatch_unknown"
+	}
+	return current == "pending" || current == "queued" || current == "dispatched" || current == "running" || current == "dispatch_unknown"
+}
+
 func (s *Store) GetCommand(ctx context.Context, id string) (CommandRecord, error) {
 	row := s.reader.QueryRowContext(ctx,
 		`SELECT id, client_token, node_id, session_id, action, args_json, status,
@@ -1263,6 +1703,23 @@ func (s *Store) GetCommand(ctx context.Context, id string) (CommandRecord, error
 	return cmd, nil
 }
 
+// GetCommandForNode returns a command only when it belongs to nodeID.
+func (s *Store) GetCommandForNode(ctx context.Context, id, nodeID string) (CommandRecord, error) {
+	row := s.reader.QueryRowContext(ctx,
+		`SELECT id, client_token, node_id, session_id, action, args_json, status,
+		        error_code, message, output_json, created_by, created_at, updated_at, finished_at
+		 FROM commands WHERE id = ? AND node_id = ?`, id, nodeID,
+	)
+	cmd, err := scanCommand(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return CommandRecord{}, ErrNotFound
+		}
+		return CommandRecord{}, fmt.Errorf("get node-owned command: %w", err)
+	}
+	return cmd, nil
+}
+
 func (s *Store) AppendAudit(ctx context.Context, entry AuditEntry) error {
 	if entry.CreatedAt.IsZero() {
 		entry.CreatedAt = time.Now().UTC()
@@ -1275,6 +1732,15 @@ func (s *Store) AppendAudit(ctx context.Context, entry AuditEntry) error {
 	)
 	if err != nil {
 		return fmt.Errorf("append audit log: %w", err)
+	}
+	return nil
+}
+
+var ErrNativeAccountPinned = errors.New("native session account is pinned")
+
+func validateNativeAccountBinding(sess SessionRecord, slot int, group string) error {
+	if sess.Engine == protocol.EngineAGY && sess.NativeID != "" && ((slot > 0 && slot != sess.AccountSlot) || (group != "" && group != sess.RotationGroup)) {
+		return ErrNativeAccountPinned
 	}
 	return nil
 }

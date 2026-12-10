@@ -302,11 +302,16 @@ func (a *ClaudeAdapter) ReadHistory(ctx context.Context, req protocol.ReadHistor
 	if sessionID == "" {
 		sessionID = req.NativeID
 	}
-	_, _, _, events := parseClaudeEvents(path, sessionID)
-	return paginateEvents(sessionID, events, req.BeforeSeq, req.Limit), nil
+	return readJSONLHistoryPage(path, sessionID, req, func(p, s string, readFn func(string, func(int, map[string]any)) error) parsedSessionMeta {
+		return parseClaudeEventsWithReader(p, s, readFn)
+	})
 }
 
 type parsedSessionMeta struct {
+	clientVersion         string
+	startedAt, endedAt    *time.Time
+	effort, rotationGroup string
+
 	nativeID string
 	workDir  string
 	title    string
@@ -347,8 +352,9 @@ func parseClaudeSessionFile(path string, projects []config.ProjectConfig) (proto
 		Status:         protocol.StatusIdle,
 		Model:          meta.model,
 		Mode:           meta.mode,
-		CaptureQuality: "bounded_summary",
-		WorkDir:        workDir,
+		CaptureQuality: "bounded_recent",
+		ClientVersion:  meta.clientVersion, StartedAt: meta.startedAt, EndedAt: meta.endedAt, Effort: meta.effort, RotationGroup: meta.rotationGroup, Evidence: meta.observationEvidence(),
+		WorkDir: workDir,
 		Capabilities: protocol.SessionCapabilities{
 			Send:       true,
 			Stop:       true,
@@ -382,6 +388,7 @@ func parseClaudeEventsWithReader(
 	var out parsedSessionMeta
 	var fallbackSeq int64
 	_ = readFn(path, func(lineNum int, obj map[string]any) {
+		observeNativeMetadata(&out, obj)
 		var lineOffset int64
 		nextLineSeq := func() int64 {
 			if lineNum <= 0 {
@@ -494,21 +501,48 @@ func findJSONLByNativeID(ctx context.Context, root, nativeID string, idKeys ...s
 	if _, err := os.Stat(root); err != nil {
 		return ""
 	}
-	var match string
+	var exactMatch string
+	var candidatePaths []string
+	visited := 0
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || ctx.Err() != nil || match != "" {
+		if err != nil || ctx.Err() != nil || exactMatch != "" {
 			return nil
 		}
-		if d.IsDir() || filepath.Ext(d.Name()) != ".jsonl" {
+		visited++
+		if visited > maxHistoryLookupEntries {
+			return fs.SkipAll
+		}
+		if d.IsDir() {
+			base := strings.ToLower(d.Name())
+			if base == ".git" || base == "node_modules" || base == "cache" || base == "tmp" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if filepath.Ext(d.Name()) != ".jsonl" || len(candidatePaths) >= maxHistoryLookupFiles {
 			return nil
 		}
 		stem := strings.TrimSuffix(d.Name(), ".jsonl")
-		if stem == nativeID || strings.Contains(stem, nativeID) {
-			match = path
+		if stem == nativeID {
+			exactMatch = path
 			return fs.SkipAll
 		}
+		candidatePaths = append(candidatePaths, path)
+		return nil
+	})
+	if exactMatch != "" {
+		return exactMatch
+	}
+	for _, path := range candidatePaths {
+		if ctx.Err() != nil {
+			return ""
+		}
+		stem := strings.TrimSuffix(filepath.Base(path), ".jsonl")
+		if strings.HasSuffix(stem, "-"+nativeID) {
+			return path
+		}
 		var found bool
-		_ = readJSONLLines(path, func(lineNum int, obj map[string]any) {
+		_ = readJSONLPrefix(path, discoveryHeadBytes, func(lineNum int, obj map[string]any) {
 			if found || lineNum > 10 {
 				return
 			}
@@ -522,10 +556,8 @@ func findJSONLByNativeID(ctx context.Context, root, nativeID string, idKeys ...s
 			}
 		})
 		if found {
-			match = path
-			return fs.SkipAll
+			return path
 		}
-		return nil
-	})
-	return match
+	}
+	return ""
 }

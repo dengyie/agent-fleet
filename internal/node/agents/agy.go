@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -462,6 +463,9 @@ func (a *AGYAdapter) Available() bool {
 }
 
 func (a *AGYAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit EventEmitter) (RunResult, error) {
+	if agyACPPreviewEnabled() {
+		return runAGYACP(ctx, opts, emit)
+	}
 	const maxFailoverAttempts = 2
 	canRotate := opts.AccountSlot == 0 && strings.TrimSpace(opts.RotationGroup) != ""
 	resumingSlot0 := opts.AccountSlot == 0 && strings.TrimSpace(opts.RotationGroup) == "" && strings.TrimSpace(opts.NativeID) != ""
@@ -814,10 +818,16 @@ func (a *AGYAdapter) ReadHistory(ctx context.Context, req protocol.ReadHistoryRe
 			return protocol.ReadHistoryResponse{}, ctx.Err()
 		}
 		var dbMatch, jsonlMatch string
+		visited := 0
+		candidateFiles := 0
 		cleanRoot := filepath.Clean(root.dir)
 		_ = filepath.WalkDir(cleanRoot, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return nil
+			}
+			visited++
+			if visited > maxHistoryLookupEntries || candidateFiles >= maxHistoryLookupFiles {
+				return fs.SkipAll
 			}
 			if ctx.Err() != nil {
 				return fs.SkipAll
@@ -832,6 +842,10 @@ func (a *AGYAdapter) ReadHistory(ctx context.Context, req protocol.ReadHistoryRe
 				return nil
 			}
 			ext := filepath.Ext(d.Name())
+			if ext != ".db" && ext != ".jsonl" {
+				return nil
+			}
+			candidateFiles++
 			stem := strings.TrimSuffix(d.Name(), ext)
 			if ext == ".db" && stem == req.NativeID && agyUUIDPattern.MatchString(stem) {
 				dbMatch = path
@@ -844,15 +858,15 @@ func (a *AGYAdapter) ReadHistory(ctx context.Context, req protocol.ReadHistoryRe
 		})
 
 		if dbMatch != "" {
-			_, _, events, err := readAGYSQLiteEvents(dbMatch, sessionID)
-			if err != nil {
-				return protocol.ReadHistoryResponse{}, err
+			if req.SourceBeforeCursor == "" && (req.BeforeSeq > 0 || req.BeforeEventID != "") {
+				return protocol.ReadHistoryResponse{SessionID: sessionID, Events: []protocol.TranscriptEvent{}, HistoryQuality: protocol.HistoryQualityPartial}, nil
 			}
-			return paginateEvents(sessionID, events, req.BeforeSeq, req.Limit), nil
+			return readAGYSQLiteHistoryPage(dbMatch, sessionID, req)
 		}
 		if jsonlMatch != "" {
-			_, _, _, events := parseGenericJSONLEvents(jsonlMatch, sessionID)
-			return paginateEvents(sessionID, events, req.BeforeSeq, req.Limit), nil
+			return readJSONLHistoryPage(jsonlMatch, sessionID, req, func(p, s string, readFn func(string, func(int, map[string]any)) error) parsedSessionMeta {
+				return parseGenericJSONLEventsWithReader(p, s, readFn)
+			})
 		}
 	}
 
@@ -890,8 +904,9 @@ func parseAGYJSONLSummary(path string, slot int, projects []config.ProjectConfig
 		AccountSlot:    slot,
 		Model:          meta.model,
 		Mode:           meta.mode,
-		CaptureQuality: "bounded_summary",
-		WorkDir:        workDir,
+		CaptureQuality: "bounded_recent",
+		ClientVersion:  meta.clientVersion, StartedAt: meta.startedAt, EndedAt: meta.endedAt, Effort: meta.effort, RotationGroup: meta.rotationGroup, Evidence: meta.observationEvidence(),
+		WorkDir: workDir,
 		Capabilities: protocol.SessionCapabilities{
 			Send:       true,
 			Stop:       true,
@@ -982,7 +997,8 @@ func projectAGYSQLiteSummary(path string, slot int, projects []config.ProjectCon
 		Status:         status,
 		AccountSlot:    slot,
 		Model:          model,
-		CaptureQuality: "bounded_summary",
+		CaptureQuality: "bounded_recent",
+		Evidence:       protocol.SessionMetadataEvidence{Title: "native_metadata", Model: observedModelEvidence(model), AccountSlot: "hub_observed", UpdatedAt: "hub_observed"},
 		WorkDir:        workDir,
 		Capabilities: protocol.SessionCapabilities{
 			Send:       true,
@@ -1205,6 +1221,172 @@ func readAGYSQLiteEvents(path, sessionID string) (string, protocol.SessionStatus
 
 	title := readAGYSummaryTitle(path, stem)
 	return title, sessionStatus, events, nil
+}
+
+type agyHistoryPosition struct {
+	idx     int64
+	ordinal int64
+}
+
+func readAGYSQLiteHistoryPage(path, sessionID string, req protocol.ReadHistoryRequest) (protocol.ReadHistoryResponse, error) {
+	db, stem, err := openValidatedAGYSQLite(path)
+	if err != nil {
+		return protocol.ReadHistoryResponse{}, err
+	}
+	defer db.Close()
+
+	limit := req.Limit
+	if limit < 1 {
+		limit = defaultHistoryLimit
+	}
+	if limit > maxHistoryLimit {
+		limit = maxHistoryLimit
+	}
+	var boundary *agyHistoryPosition
+	if req.SourceBeforeCursor != "" {
+		parsed, parseErr := decodeAGYHistoryCursor(req.SourceBeforeCursor)
+		if parseErr != nil {
+			return protocol.ReadHistoryResponse{}, parseErr
+		}
+		var exists int
+		if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM steps WHERE idx = ?)", parsed.idx).Scan(&exists); err != nil {
+			return protocol.ReadHistoryResponse{}, err
+		}
+		if exists == 0 {
+			return protocol.ReadHistoryResponse{}, errors.New("agy_history_cursor_expired")
+		}
+		boundary = &parsed
+	}
+	query := "SELECT idx FROM steps ORDER BY idx DESC LIMIT ?"
+	args := []any{100}
+	if boundary != nil {
+		query = "SELECT idx FROM steps WHERE idx <= ? ORDER BY idx DESC LIMIT ?"
+		args = []any{boundary.idx, 100}
+	}
+	rows, err := db.Query(query, args...)
+	if err != nil {
+		return protocol.ReadHistoryResponse{}, err
+	}
+	var indexes []int64
+	for rows.Next() {
+		var idx int64
+		if err := rows.Scan(&idx); err != nil {
+			rows.Close()
+			return protocol.ReadHistoryResponse{}, err
+		}
+		if idx < 0 {
+			rows.Close()
+			return protocol.ReadHistoryResponse{}, errors.New("agy_step_invalid")
+		}
+		indexes = append(indexes, idx)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return protocol.ReadHistoryResponse{}, err
+	}
+	rows.Close()
+
+	type indexedEvents struct {
+		idx    int64
+		events []protocol.TranscriptEvent
+	}
+	byStep := make([]indexedEvents, 0, len(indexes))
+	bytesRead := int64(0)
+	for _, idx := range indexes {
+		var row agySQLiteStepRow
+		var stepType, status uint64
+		var stepFormat int64
+		if err := db.QueryRow(
+			"SELECT idx, step_type, status, substr(step_payload, 1, ?), substr(metadata, 1, ?), step_format FROM steps WHERE idx = ?",
+			agyMaxBlobBytes+1, agyMaxBlobBytes+1, idx,
+		).Scan(&row.idx, &stepType, &status, &row.payload, &row.metadata, &stepFormat); err != nil {
+			return protocol.ReadHistoryResponse{}, err
+		}
+		if row.idx != idx || stepFormat != 0 || len(row.payload) > agyMaxBlobBytes || len(row.metadata) > agyMaxBlobBytes {
+			return protocol.ReadHistoryResponse{}, errors.New("agy_step_invalid")
+		}
+		row.stepType, row.status = stepType, status
+		rowBytes := int64(len(row.payload) + len(row.metadata))
+		if rowBytes+bytesRead > maxHistoryPageBytes {
+			break
+		}
+		bytesRead += rowBytes
+		projected, projectErr := projectAGYStep(sessionID, stem, row.idx, row.stepType, row.status, row.payload, row.metadata)
+		if projectErr != nil {
+			return protocol.ReadHistoryResponse{}, projectErr
+		}
+		stepEvents := make([]protocol.TranscriptEvent, 0, len(projected))
+		for ordinal, event := range projected {
+			event.Seq = idx*1000 + int64(ordinal) + 1
+			if boundary != nil && idx == boundary.idx && int64(ordinal+1) >= boundary.ordinal {
+				continue
+			}
+			stepEvents = append(stepEvents, event)
+		}
+		byStep = append(byStep, indexedEvents{idx: idx, events: stepEvents})
+	}
+
+	var all []protocol.TranscriptEvent
+	for i := len(byStep) - 1; i >= 0; i-- {
+		all = append(all, byStep[i].events...)
+	}
+	if all == nil {
+		all = []protocol.TranscriptEvent{}
+	}
+	truncated := len(all) > limit
+	if truncated {
+		all = all[len(all)-limit:]
+	}
+	more := truncated
+	var next string
+	if len(all) > 0 {
+		oldest := all[0].Seq
+		oldestIdx, oldestOrdinal := oldest/1000, oldest%1000
+		if !more {
+			var exists int
+			if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM steps WHERE idx < ?)", oldestIdx).Scan(&exists); err != nil {
+				return protocol.ReadHistoryResponse{}, err
+			}
+			more = exists != 0
+		}
+		if more {
+			next = encodeAGYHistoryCursor(agyHistoryPosition{idx: oldestIdx, ordinal: oldestOrdinal})
+		}
+	} else if len(byStep) > 0 {
+		oldestIdx := byStep[len(byStep)-1].idx
+		var exists int
+		if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM steps WHERE idx < ?)", oldestIdx).Scan(&exists); err != nil {
+			return protocol.ReadHistoryResponse{}, err
+		}
+		more = exists != 0
+		if more {
+			next = encodeAGYHistoryCursor(agyHistoryPosition{idx: oldestIdx, ordinal: 1 << 30})
+		}
+	} else if len(indexes) > 0 {
+		return protocol.ReadHistoryResponse{SessionID: sessionID, Events: []protocol.TranscriptEvent{}, HasMore: true, HistoryQuality: protocol.HistoryQualityPartial}, nil
+	}
+	quality := protocol.HistoryQualityComplete
+	if more {
+		quality = protocol.HistoryQualityExact
+	}
+	return protocol.ReadHistoryResponse{SessionID: sessionID, Events: all, HasMore: more, NextSourceCursor: next, HistoryQuality: quality}, nil
+}
+
+func encodeAGYHistoryCursor(position agyHistoryPosition) string {
+	return "a1." + strconv.FormatInt(position.idx, 36) + "." + strconv.FormatInt(position.ordinal, 36)
+}
+
+func decodeAGYHistoryCursor(cursor string) (agyHistoryPosition, error) {
+	parts := strings.Split(cursor, ".")
+	if len(parts) != 3 || parts[0] != "a1" || len(cursor) > 64 {
+		return agyHistoryPosition{}, errors.New("agy_history_cursor_invalid")
+	}
+	idx, idxErr := strconv.ParseInt(parts[1], 36, 64)
+	ordinal, ordErr := strconv.ParseInt(parts[2], 36, 64)
+	if idxErr != nil || ordErr != nil || idx < 0 || ordinal < 0 || ordinal > 1<<30 {
+		return agyHistoryPosition{}, errors.New("agy_history_cursor_invalid")
+	}
+	return agyHistoryPosition{idx: idx, ordinal: ordinal}, nil
 }
 
 func extractAGYWorkDirFromRows(rows []agySQLiteStepRow, projects []config.ProjectConfig) string {

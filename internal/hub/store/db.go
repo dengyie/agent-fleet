@@ -25,10 +25,12 @@ const (
 )
 
 var (
-	ErrNotFound           = errors.New("not found")
-	ErrConflict           = errors.New("conflict")
-	ErrEnrollTokenInvalid = errors.New("enroll token invalid, expired, or already consumed")
-	ErrGrantUnavailable   = errors.New("cli auth grant is not pending or has expired")
+	ErrNotFound             = errors.New("not found")
+	ErrConflict             = errors.New("conflict")
+	ErrOperatorUnauthorized = errors.New("operator unauthorized")
+	ErrCursorExpired        = errors.New("cursor expired")
+	ErrEnrollTokenInvalid   = errors.New("enroll token invalid, expired, or already consumed")
+	ErrGrantUnavailable     = errors.New("cli auth grant is not pending or has expired")
 )
 
 type migration struct {
@@ -43,10 +45,14 @@ var coreMigrations = []migration{
 	{version: 4, file: "migrations/004_v62_enhancements.sql"},
 	{version: 5, file: "migrations/005_v64_session_archive.sql"},
 	{version: 6, file: "migrations/006_v65_t3_turn_timeline.sql"},
+	{version: 7, file: "migrations/007_session_message_operations.sql"},
+	{version: 8, file: "migrations/008_session_directory_cursor.sql"},
+	{version: 9, file: "migrations/009_session_observation_evidence.sql"},
 }
 
 var cacheMigrations = []migration{
 	{version: 1, file: "migrations/001_cache.sql"},
+	{version: 2, file: "migrations/002_cache_ingestion_cursor.sql"},
 }
 
 // Store manages the persistent fleet.db (writer + reader pools) and disposable transcript_cache.db.
@@ -143,11 +149,152 @@ func (s *Store) initAndMigrate() error {
 		}
 	}
 
+	coreVersion, err := schemaVersion(ctx, s.writer)
+	if err != nil {
+		return fmt.Errorf("read core schema version: %w", err)
+	}
+	cacheVersion, err := schemaVersion(ctx, s.cacheDB)
+	if err != nil {
+		return fmt.Errorf("read cache schema version: %w", err)
+	}
 	if err := applyMigrations(ctx, s.writer, coreMigrations, false); err != nil {
 		return fmt.Errorf("migrate core db: %w", err)
 	}
 	if err := applyMigrations(ctx, s.cacheDB, cacheMigrations, true); err != nil {
 		return fmt.Errorf("migrate cache db: %w", err)
+	}
+	if err := validateCoreSchema(ctx, s.writer); err != nil {
+		return fmt.Errorf("validate core db schema: %w", err)
+	}
+	if err := validateCacheSchema(ctx, s.cacheDB); err != nil {
+		return fmt.Errorf("validate cache db schema: %w", err)
+	}
+	if err := s.rotateCursorGenerations(ctx, coreVersion < maxMigrationVersion(coreMigrations), cacheVersion < maxMigrationVersion(cacheMigrations)); err != nil {
+		return fmt.Errorf("rotate cursor generations: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) rotateCursorGenerations(ctx context.Context, directory, cache bool) error {
+	if cache {
+		cacheTx, err := s.cacheDB.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		if _, err := cacheTx.ExecContext(ctx, `UPDATE cache_metadata SET cursor_generation=? WHERE id=1`, uuid.NewString()); err != nil {
+			_ = cacheTx.Rollback()
+			return err
+		}
+		if err := cacheTx.Commit(); err != nil {
+			return err
+		}
+	}
+	if directory {
+		coreTx, err := s.writer.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		if _, err := coreTx.ExecContext(ctx, `UPDATE directory_metadata SET cursor_generation=? WHERE id=1`, uuid.NewString()); err != nil {
+			_ = coreTx.Rollback()
+			return err
+		}
+		return coreTx.Commit()
+	}
+	return nil
+}
+
+// InvalidateCursorsAfterRestore must be called before serving requests after a
+// database restore that can rewind cache or directory sequence positions.
+func (s *Store) InvalidateCursorsAfterRestore(ctx context.Context) error {
+	return s.rotateCursorGenerations(ctx, true, true)
+}
+
+func schemaVersion(ctx context.Context, db *sql.DB) (int, error) {
+	var version int
+	err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version)
+	return version, err
+}
+
+func maxMigrationVersion(migrations []migration) int {
+	maxVersion := 0
+	for _, item := range migrations {
+		if item.version > maxVersion {
+			maxVersion = item.version
+		}
+	}
+	return maxVersion
+}
+
+func validateCoreSchema(ctx context.Context, db *sql.DB) error {
+	if err := requireSQLiteObjects(ctx, db, []string{
+		"table:sessions", "table:commands", "table:prompt_queue", "table:session_message_operations",
+		"table:session_directory", "table:directory_metadata",
+	}); err != nil {
+		return err
+	}
+	if err := requireSQLiteColumns(ctx, db, "sessions", []string{"id", "node_id", "native_id", "work_dir", "updated_at", "client_version", "native_started_at", "native_ended_at", "evidence_json", "capture_quality"}); err != nil {
+		return err
+	}
+	if err := requireSQLiteColumns(ctx, db, "session_message_operations", []string{"operation_id", "token_hash", "operator_id", "session_id", "request_digest", "receipt_state", "projection_pending"}); err != nil {
+		return err
+	}
+	return requireSQLiteColumns(ctx, db, "session_directory", []string{"seq", "session_id"})
+}
+
+func validateCacheSchema(ctx context.Context, db *sql.DB) error {
+	if err := requireSQLiteObjects(ctx, db, []string{
+		"table:cached_events", "table:cache_metadata", "table:cached_events_fts",
+		"trigger:cached_events_ai", "trigger:cached_events_ad", "trigger:cached_events_au",
+	}); err != nil {
+		return err
+	}
+	return requireSQLiteColumns(ctx, db, "cached_events", []string{"hub_cursor", "session_id", "capture_class", "ingestion_key", "payload_json"})
+}
+
+func requireSQLiteObjects(ctx context.Context, db *sql.DB, objects []string) error {
+	for _, object := range objects {
+		kind, name, ok := strings.Cut(object, ":")
+		if !ok {
+			return errors.New("invalid required sqlite object")
+		}
+		var exists int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type=? AND name=?`, kind, name).Scan(&exists); err != nil {
+			return fmt.Errorf("inspect sqlite object %s: %w", name, err)
+		}
+		if exists != 1 {
+			return fmt.Errorf("required sqlite %s %s is missing", kind, name)
+		}
+	}
+	return nil
+}
+
+func requireSQLiteColumns(ctx context.Context, db *sql.DB, table string, required []string) error {
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return fmt.Errorf("inspect sqlite table %s: %w", table, err)
+	}
+	columns := make(map[string]struct{}, len(required))
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, typ string
+		var defaultValue sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &defaultValue, &pk); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan sqlite table %s columns: %w", table, err)
+		}
+		columns[name] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("read sqlite table %s columns: %w", table, err)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, name := range required {
+		if _, ok := columns[name]; !ok {
+			return fmt.Errorf("required sqlite column %s.%s is missing", table, name)
+		}
 	}
 	return nil
 }
@@ -156,6 +303,24 @@ func applyMigrations(ctx context.Context, db *sql.DB, migrations []migration, en
 	var currentVersion int
 	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&currentVersion); err != nil {
 		return fmt.Errorf("read user_version: %w", err)
+	}
+	maxVersion := 0
+	for _, migration := range migrations {
+		if migration.version > maxVersion {
+			maxVersion = migration.version
+		}
+	}
+	if currentVersion > maxVersion {
+		return fmt.Errorf("unsupported sqlite schema version %d (maximum supported %d)", currentVersion, maxVersion)
+	}
+	if currentVersion == 0 {
+		var userObjects int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table', 'view', 'trigger', 'index') AND name NOT LIKE 'sqlite_%'`).Scan(&userObjects); err != nil {
+			return fmt.Errorf("validate unversioned sqlite schema: %w", err)
+		}
+		if userObjects != 0 {
+			return fmt.Errorf("unversioned sqlite database contains %d schema objects", userObjects)
+		}
 	}
 
 	if ensureIncrementalVacuum && currentVersion == 0 {
@@ -178,24 +343,29 @@ func applyMigrations(ctx context.Context, db *sql.DB, migrations []migration, en
 		if err != nil {
 			return fmt.Errorf("read migration %s: %w", m.file, err)
 		}
-		tx, err := db.BeginTx(ctx, nil)
-		if err != nil {
-			return fmt.Errorf("begin migration %d: %w", m.version, err)
-		}
-		if _, err := tx.ExecContext(ctx, string(rawSQL)); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("exec migration %s: %w", m.file, err)
-		}
-		if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", m.version)); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("set user_version %d: %w", m.version, err)
-		}
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("commit migration %d: %w", m.version, err)
+		if err := executeMigrationSQL(ctx, db, m.version, string(rawSQL)); err != nil {
+			return fmt.Errorf("migration %s: %w", m.file, err)
 		}
 		currentVersion = m.version
 	}
 	return nil
+}
+
+// executeMigrationSQL keeps the SQL and schema-version commit indivisible. Its
+// narrow seam also lets recovery tests inject failures at actual SQL boundaries.
+func executeMigrationSQL(ctx context.Context, db *sql.DB, version int, rawSQL string) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, rawSQL); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", version)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Close closes all database connection pools held by Store.
@@ -311,7 +481,7 @@ func (s *Store) PruneCoreTables(ctx context.Context, now time.Time) (int64, erro
 	}{
 		{
 			name:  "commands",
-			query: `DELETE FROM commands WHERE status IN ('succeeded', 'failed', 'cancelled', 'timed_out') AND COALESCE(finished_at, updated_at, created_at) < ?`,
+			query: `DELETE FROM commands WHERE status IN ('succeeded', 'failed', 'cancelled', 'timed_out') AND COALESCE(finished_at, updated_at, created_at) < ? AND NOT EXISTS (SELECT 1 FROM session_message_operations op WHERE op.command_id = commands.id AND op.projection_pending = 1)`,
 			args:  []any{cutoff30d},
 		},
 		{

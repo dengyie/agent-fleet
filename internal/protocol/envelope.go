@@ -9,12 +9,12 @@ import (
 type FrameType string
 
 const (
-	FrameHello         FrameType = "hello"
-	FrameHeartbeat     FrameType = "heartbeat"
-	FrameCommand       FrameType = "command"
-	FrameCommandAck    FrameType = "command_ack"
-	FrameCommandResult FrameType = "command_result"
-	FrameStreamEvent   FrameType = "stream_event"
+	FrameHello           FrameType = "hello"
+	FrameHeartbeat       FrameType = "heartbeat"
+	FrameCommand         FrameType = "command"
+	FrameCommandAck      FrameType = "command_ack"
+	FrameCommandResult   FrameType = "command_result"
+	FrameStreamEvent     FrameType = "stream_event"
 	FrameRPCRequest      FrameType = "rpc_request"
 	FrameRPCResponse     FrameType = "rpc_response"
 	FramePing            FrameType = "ping"

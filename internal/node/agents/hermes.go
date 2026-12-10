@@ -183,8 +183,9 @@ func (a *HermesAdapter) ReadHistory(ctx context.Context, req protocol.ReadHistor
 	if sessionID == "" {
 		sessionID = req.NativeID
 	}
-	_, _, _, events := parseGenericJSONLEvents(path, sessionID)
-	return paginateEvents(sessionID, events, req.BeforeSeq, req.Limit), nil
+	return readJSONLHistoryPage(path, sessionID, req, func(p, s string, readFn func(string, func(int, map[string]any)) error) parsedSessionMeta {
+		return parseGenericJSONLEventsWithReader(p, s, readFn)
+	})
 }
 
 func parseHermesSessionFile(path string, projects []config.ProjectConfig) (protocol.SessionSyncEntry, bool) {
@@ -219,8 +220,9 @@ func parseHermesSessionFile(path string, projects []config.ProjectConfig) (proto
 		Status:         protocol.StatusIdle,
 		Model:          meta.model,
 		Mode:           meta.mode,
-		CaptureQuality: "bounded_summary",
-		WorkDir:        workDir,
+		CaptureQuality: "bounded_recent",
+		ClientVersion:  meta.clientVersion, StartedAt: meta.startedAt, EndedAt: meta.endedAt, Effort: meta.effort, RotationGroup: meta.rotationGroup, Evidence: meta.observationEvidence(),
+		WorkDir: workDir,
 		Capabilities: protocol.SessionCapabilities{
 			Send:       true,
 			Stop:       true,
@@ -254,6 +256,7 @@ func parseGenericJSONLEventsWithReader(
 	var out parsedSessionMeta
 	var fallbackSeq int64
 	_ = readFn(path, func(lineNum int, obj map[string]any) {
+		observeNativeMetadata(&out, obj)
 		var lineOffset int64
 		nextLineSeq := func() int64 {
 			if lineNum <= 0 {

@@ -4,22 +4,28 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dengyie/agent-fleet/internal/hub/auth"
+	"github.com/dengyie/agent-fleet/internal/hub/realtime"
+	hubsession "github.com/dengyie/agent-fleet/internal/hub/session"
 	"github.com/dengyie/agent-fleet/internal/hub/store"
 	"github.com/dengyie/agent-fleet/internal/protocol"
 	"github.com/google/uuid"
 )
 
 type sendMessageResponse struct {
-	Status     string                 `json:"status"`
-	CommandID  string                 `json:"command_id,omitempty"`
-	QueuedItem *store.PromptQueueItem `json:"queued_item,omitempty"`
+	Status       string                 `json:"status"`
+	OperationID  string                 `json:"operation_id,omitempty"`
+	ReceiptState string                 `json:"receipt_state,omitempty"`
+	CommandID    string                 `json:"command_id,omitempty"`
+	QueueItemID  string                 `json:"queue_item_id,omitempty"`
+	QueuedItem   *store.PromptQueueItem `json:"queued_item,omitempty"`
 }
 
 type hubSessionStartArgs struct {
@@ -73,12 +79,66 @@ func deriveSessionCapabilities(engine protocol.Engine, node *store.NodeRecord) p
 	return caps
 }
 
-func toSessionDTO(sess store.SessionRecord) store.SessionRecord {
-	return sess
-}
-
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	principal, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
 	q := r.URL.Query()
+	paginationValues, hasPagination := q["pagination"]
+	if hasPagination && len(paginationValues) != 1 {
+		writeError(w, http.StatusBadRequest, "invalid_pagination", "pagination must be supplied once")
+		return
+	}
+	if strings.TrimSpace(q.Get("pagination")) == "cursor" {
+		for _, key := range []string{"node_id", "source", "engine", "status", "include_archived"} {
+			if _, ok := q[key]; ok {
+				writeError(w, http.StatusBadRequest, "unsupported_cursor_filter", "cursor pagination does not accept server-side filters")
+				return
+			}
+		}
+		limit := 50
+		if raw, ok := q["limit"]; ok {
+			if len(raw) != 1 {
+				writeError(w, http.StatusBadRequest, "invalid_limit", "limit must be supplied once")
+				return
+			}
+			n, err := strconv.Atoi(strings.TrimSpace(q.Get("limit")))
+			if err != nil || n < 1 || n > 200 {
+				writeError(w, http.StatusBadRequest, "invalid_limit", "limit must be between 1 and 200")
+				return
+			}
+			limit = n
+		}
+		if len(q["cursor"]) > 1 || (len(q["cursor"]) == 1 && strings.TrimSpace(q.Get("cursor")) == "") {
+			writeError(w, http.StatusBadRequest, "invalid_cursor", "invalid session directory cursor")
+			return
+		}
+		result, err := s.sessions.ListDirectoryCursor(r.Context(), principal, strings.TrimSpace(q.Get("cursor")), limit)
+		if err != nil {
+			writeSessionCursorError(w, err, "failed to list sessions")
+			return
+		}
+		dtos := make([]SessionDTO, 0, len(result.Sessions))
+		var archived int64
+		for _, sess := range result.Sessions {
+			dtos = append(dtos, toSessionDTO(sess))
+			if sess.Archived {
+				archived++
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"sessions": dtos, "archived_count": archived, "has_more": result.HasMore, "next_cursor": result.NextCursor})
+		return
+	}
+	if hasPagination && strings.TrimSpace(q.Get("pagination")) != "" {
+		writeError(w, http.StatusBadRequest, "invalid_pagination", "unsupported pagination mode")
+		return
+	}
+	if _, ok := q["cursor"]; ok {
+		writeError(w, http.StatusBadRequest, "invalid_cursor", "pagination=cursor is required")
+		return
+	}
 	filter := store.SessionFilter{
 		NodeID: strings.TrimSpace(q.Get("node_id")),
 		Source: protocol.SessionSource(strings.TrimSpace(q.Get("source"))),
@@ -93,18 +153,18 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	rawInc := strings.TrimSpace(q.Get("include_archived"))
 	includeArchived := rawInc == "1" || strings.EqualFold(rawInc, "true")
 
-	sessions, archivedCount, err := s.store.ListSessionsWithOptions(r.Context(), filter, includeArchived)
+	page, err := s.sessions.List(r.Context(), principal, hubsession.ListQuery{Filter: filter, IncludeArchived: includeArchived})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to list sessions")
 		return
 	}
-	dtos := make([]store.SessionRecord, 0, len(sessions))
-	for _, sess := range sessions {
+	dtos := make([]SessionDTO, 0, len(page.Sessions))
+	for _, sess := range page.Sessions {
 		dtos = append(dtos, toSessionDTO(sess))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"sessions":       dtos,
-		"archived_count": archivedCount,
+		"archived_count": page.ArchivedCount,
 	})
 }
 
@@ -302,7 +362,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		UseWorktree:   req.UseWorktree,
 		Capabilities:  deriveSessionCapabilities(req.Engine, &nodeRec),
 		CreatedAt:     now,
-		UpdatedAt: now,
+		UpdatedAt:     now,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to create session")
@@ -317,7 +377,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	s.broker.Publish("session.updated", sess)
+	s.broker.Publish("session.updated", toSessionDTO(sess))
 	auditDetail := map[string]any{
 		"node_id": sess.NodeID,
 		"engine":  sess.Engine,
@@ -338,7 +398,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	s.recordAudit(r.Context(), r, &p.User, "session.create", "session", sess.ID, auditDetail)
 
 	resp := map[string]any{
-		"session": sess,
+		"session": toSessionDTO(sess),
 	}
 
 	if strings.TrimSpace(req.Prompt) != "" {
@@ -379,8 +439,13 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
+	principal, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
 	id := strings.TrimSpace(r.PathValue("id"))
-	sess, err := s.store.GetSession(r.Context(), id)
+	sess, err := s.sessions.Get(r.Context(), principal, id)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "session not found")
@@ -390,162 +455,158 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"session": sess,
+		"session": toSessionDTO(sess),
 	})
 }
 
 func (s *Server) handleGetSessionEvents(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.PathValue("id"))
-	sess, err := s.store.GetSession(r.Context(), id)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "session not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load session")
-		return
-	}
-
-	q := r.URL.Query()
-	limit := 100
-	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
-		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
-			limit = n
-		}
-	}
-	if limit > 1000 {
-		limit = 1000
-	}
-
-	var beforeSeq, afterSeq int64
-	if raw := strings.TrimSpace(q.Get("before_seq")); raw != "" {
-		beforeSeq, _ = strconv.ParseInt(raw, 10, 64)
-	}
-	if raw := strings.TrimSpace(q.Get("after_seq")); raw != "" {
-		afterSeq, _ = strconv.ParseInt(raw, 10, 64)
-	}
-
-	events, hasMore, err := s.store.ListCachedEvents(r.Context(), id, beforeSeq, afterSeq, limit)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to query cached events")
-		return
-	}
-
-	var coldSource string
-	shouldFetchCold := (beforeSeq > 0 && len(events) < limit && sess.NodeID != "" && s.nodeHub.IsOnline(sess.NodeID)) ||
-		(beforeSeq == 0 && afterSeq == 0 && len(events) == 0 && sess.NodeID != "" && sess.NativeID != "" && s.nodeHub.IsOnline(sess.NodeID))
-	if shouldFetchCold {
-		need := limit - len(events)
-		coldBefore := beforeSeq
-		if len(events) > 0 {
-			coldBefore = events[0].Seq
-		}
-		rpcResp, err := s.nodeHub.CallNode(r.Context(), sess.NodeID, "session.read_history", protocol.ReadHistoryRequest{
-			SessionID:   sess.ID,
-			NativeID:    sess.NativeID,
-			Engine:      sess.Engine,
-			AccountSlot: sess.AccountSlot,
-			Project:     sess.Project,
-			WorkDir:     sess.WorkDir,
-			BeforeSeq:   coldBefore,
-			Limit:       need,
-		}, 10*time.Second)
-		if err == nil && rpcResp.OK {
-			var hist protocol.ReadHistoryResponse
-			if json.Unmarshal(rpcResp.Result, &hist) == nil {
-				for i := range hist.Events {
-					if hist.Events[i].SessionID == "" {
-						hist.Events[i].SessionID = sess.ID
-					}
-				}
-				merged := mergeTranscriptEvents(hist.Events, events)
-				if len(hist.Events) > 0 {
-					if coldBefore == 0 {
-						if cacheErr := s.store.ReplaceSessionEvents(r.Context(), sess.ID, merged); cacheErr != nil {
-							s.logger.Warn("failed to replace cold history events", "session_id", sess.ID, "err", cacheErr)
-						}
-					} else {
-						if cacheErr := s.store.AppendCachedEvents(r.Context(), hist.Events); cacheErr != nil {
-							s.logger.Warn("failed to cache cold history events", "session_id", sess.ID, "err", cacheErr)
-						}
-					}
-				}
-				if coldBefore == 0 && len(hist.Events) > 0 {
-					if reloaded, reloadMore, reloadErr := s.store.ListCachedEvents(r.Context(), id, beforeSeq, afterSeq, limit); reloadErr == nil {
-						events = reloaded
-						hasMore = reloadMore || hist.HasMore
-					} else {
-						events = merged
-						hasMore = hist.HasMore
-					}
-				} else {
-					events = merged
-					hasMore = hist.HasMore
-				}
-				coldSource = "node"
-			}
-		} else if err != nil {
-			s.logger.Warn("cold history rpc failed", "session_id", sess.ID, "node_id", sess.NodeID, "err", err)
-		}
-	}
-
-	if events == nil {
-		events = []protocol.TranscriptEvent{}
-	}
-	resp := map[string]any{
-		"events":   events,
-		"has_more": hasMore,
-	}
-	if coldSource != "" {
-		resp["cold_source"] = coldSource
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-func mergeTranscriptEvents(older, newer []protocol.TranscriptEvent) []protocol.TranscriptEvent {
-	byKey := make(map[string]protocol.TranscriptEvent, len(older)+len(newer))
-	for _, ev := range older {
-		key := ev.EventID
-		if key == "" {
-			key = "seq:" + strconv.FormatInt(ev.Seq, 10)
-		}
-		byKey[key] = ev
-	}
-	for _, ev := range newer {
-		key := ev.EventID
-		if key == "" {
-			key = "seq:" + strconv.FormatInt(ev.Seq, 10)
-		}
-		byKey[key] = ev
-	}
-	out := make([]protocol.TranscriptEvent, 0, len(byKey))
-	for _, ev := range byKey {
-		out = append(out, ev)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Seq != out[j].Seq {
-			return out[i].Seq < out[j].Seq
-		}
-		return out[i].EmittedAt.Before(out[j].EmittedAt)
-	})
-	return out
-}
-
-func (s *Server) handleSendSessionMessage(w http.ResponseWriter, r *http.Request) {
-	p, ok := auth.PrincipalFromContext(r.Context())
+	principal, ok := auth.PrincipalFromContext(r.Context())
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
 		return
 	}
-
 	id := strings.TrimSpace(r.PathValue("id"))
-	sess, err := s.store.GetSession(r.Context(), id)
+	q := r.URL.Query()
+	for _, key := range []string{"before_cursor", "after_cursor", "before_seq", "after_seq", "limit"} {
+		if values, ok := q[key]; ok && len(values) != 1 {
+			code := "invalid_cursor"
+			message := "cursor parameter must be supplied once"
+			if key == "limit" {
+				code, message = "invalid_limit", "limit must be supplied once"
+			}
+			writeError(w, http.StatusBadRequest, code, message)
+			return
+		}
+	}
+	beforeCursor := strings.TrimSpace(q.Get("before_cursor"))
+	afterCursor := strings.TrimSpace(q.Get("after_cursor"))
+	_, hasBeforeSeq := q["before_seq"]
+	_, hasAfterSeq := q["after_seq"]
+	if (hasBeforeSeq || hasAfterSeq) && (q.Has("before_cursor") || q.Has("after_cursor")) {
+		writeError(w, http.StatusBadRequest, "invalid_cursor", "opaque cursors cannot be mixed with legacy sequence cursors")
+		return
+	}
+	_, hasBeforeCursor := q["before_cursor"]
+	_, hasAfterCursor := q["after_cursor"]
+	if hasBeforeCursor && beforeCursor == "" || hasAfterCursor && afterCursor == "" {
+		writeError(w, http.StatusBadRequest, "invalid_cursor", "cursor must not be empty")
+		return
+	}
+	if beforeCursor != "" && afterCursor != "" {
+		writeError(w, http.StatusBadRequest, "invalid_cursor", "before_cursor and after_cursor cannot be combined")
+		return
+	}
+	if beforeCursor != "" || afterCursor != "" || !hasBeforeSeq && !hasAfterSeq {
+		limit := 100
+		if _, ok := q["limit"]; ok {
+			n, err := strconv.Atoi(strings.TrimSpace(q.Get("limit")))
+			if err != nil || n < 1 || n > 200 {
+				writeError(w, http.StatusBadRequest, "invalid_limit", "limit must be between 1 and 200")
+				return
+			}
+			limit = n
+		}
+		page, err := s.sessions.CursorEvents(r.Context(), principal, strings.TrimSpace(r.PathValue("id")), hubsession.EventQuery{BeforeCursor: beforeCursor, AfterCursor: afterCursor, CursorMode: true, Limit: limit})
+		if err != nil {
+			writeSessionCursorError(w, err, "failed to query session events")
+			return
+		}
+		events := page.Events
+		if events == nil {
+			events = []protocol.TranscriptEvent{}
+		}
+		response := map[string]any{"events": events, "has_more": page.HasMore, "before_cursor": page.BeforeCursor, "next_after_cursor": page.NextAfterCursor, "live_cursor": page.AfterCursor, "history_gap": page.HistoryGap}
+		if page.EarliestCursor != "" {
+			response["earliest_cursor"] = page.EarliestCursor
+		}
+		if page.ColdSource != "" {
+			response["cold_source"] = page.ColdSource
+		}
+		writeJSON(w, http.StatusOK, response)
+		return
+	}
+	limit := 100
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 200 {
+			writeError(w, http.StatusBadRequest, "invalid_limit", "limit must be between 1 and 200")
+			return
+		}
+		limit = n
+	}
+	if hasBeforeSeq && strings.TrimSpace(q.Get("before_seq")) == "" || hasAfterSeq && strings.TrimSpace(q.Get("after_seq")) == "" || hasBeforeSeq && hasAfterSeq {
+		writeError(w, http.StatusBadRequest, "invalid_cursor", "provide one non-empty legacy sequence cursor")
+		return
+	}
+
+	var beforeSeq, afterSeq int64
+	if raw := strings.TrimSpace(q.Get("before_seq")); raw != "" {
+		parsed, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || parsed < 0 {
+			writeError(w, http.StatusBadRequest, "invalid_cursor", "before_seq must be a non-negative integer")
+			return
+		}
+		beforeSeq = parsed
+	}
+	if raw := strings.TrimSpace(q.Get("after_seq")); raw != "" {
+		parsed, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || parsed < 0 {
+			writeError(w, http.StatusBadRequest, "invalid_cursor", "after_seq must be a non-negative integer")
+			return
+		}
+		afterSeq = parsed
+	}
+
+	page, err := s.sessions.Events(r.Context(), principal, id, hubsession.EventQuery{
+		BeforeSeq: beforeSeq, AfterSeq: afterSeq, Limit: limit,
+	})
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "session not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load session")
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to query session events")
+		return
+	}
+	events := page.Events
+	if events == nil {
+		events = []protocol.TranscriptEvent{}
+	}
+	resp := map[string]any{
+		"events":      events,
+		"has_more":    page.HasMore,
+		"history_gap": page.HistoryGap,
+	}
+	if page.ColdSource != "" {
+		resp["cold_source"] = page.ColdSource
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func writeSessionCursorError(w http.ResponseWriter, err error, fallback string) {
+	switch {
+	case errors.Is(err, hubsession.ErrInvalidCursor), errors.Is(err, hubsession.ErrInvalid):
+		writeError(w, http.StatusBadRequest, "invalid_cursor", "invalid session cursor")
+	case errors.Is(err, hubsession.ErrCursorExpired), errors.Is(err, store.ErrCursorExpired):
+		body := map[string]any{"error": "cursor_expired", "message": "session cursor expired; restart from the latest page", "history_gap": true}
+		var expired *hubsession.ExpiredCursorError
+		if errors.As(err, &expired) && expired.EarliestCursor != "" {
+			body["earliest_cursor"] = expired.EarliestCursor
+		}
+		writeJSON(w, http.StatusGone, body)
+	case errors.Is(err, store.ErrNotFound):
+		writeError(w, http.StatusNotFound, "not_found", "session not found")
+	case errors.Is(err, hubsession.ErrUnauthorized), errors.Is(err, store.ErrOperatorUnauthorized):
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+	default:
+		writeError(w, http.StatusInternalServerError, "internal_error", fallback)
+	}
+}
+
+func (s *Server) handleSendSessionMessage(w http.ResponseWriter, r *http.Request) {
+	principal, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
 		return
 	}
 
@@ -558,8 +619,20 @@ func (s *Server) handleSendSessionMessage(w http.ResponseWriter, r *http.Request
 		Effort        string `json:"effort"`
 		Mode          string `json:"mode"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
+	if err := decodeSessionMessageJSON(w, r, &req); err != nil {
+		if errors.Is(err, errSessionMessagePayloadTooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "session message request exceeds the allowed size")
+		} else {
+			writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
+		}
+		return
+	}
+	if len([]byte(req.Text)) > 256*1024 {
+		writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "session message text exceeds 256 KiB")
+		return
+	}
+	if !utf8.ValidString(req.Text) {
+		writeError(w, http.StatusBadRequest, "invalid_request", "text must be valid UTF-8")
 		return
 	}
 	if strings.TrimSpace(req.Text) == "" {
@@ -578,211 +651,63 @@ func (s *Server) handleSendSessionMessage(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "invalid_request", "rotation_group must be at most 24 characters")
 		return
 	}
-	if req.AccountSlot > 0 || req.RotationGroup != "" || req.Model != "" || req.Effort != "" || req.Mode != "" {
-		if err := s.store.UpdateSessionRuntimeMeta(r.Context(), sess.ID, req.AccountSlot, req.RotationGroup, req.Model, req.Effort, req.Mode); err != nil {
-			writeError(w, http.StatusInternalServerError, "internal_error", "failed to update session runtime metadata")
-			return
-		}
-		if refreshed, err := s.store.GetSession(r.Context(), sess.ID); err == nil {
-			sess = refreshed
-		}
-	}
-	clientToken := strings.TrimSpace(req.ClientToken)
-	if clientToken == "" {
-		clientToken = uuid.NewString()
-	}
 
-	tokenCacheKey := sess.ID + ":" + clientToken
-	s.msgTokenMu.Lock()
-	if cached, exists := s.msgTokens[tokenCacheKey]; exists {
-		s.msgTokenMu.Unlock()
-		writeJSON(w, http.StatusOK, cached)
-		return
-	}
-	s.msgTokenMu.Unlock()
-
-	if sess.Archived {
-		if unarchived, unarchErr := s.store.SetSessionArchived(r.Context(), sess.ID, false); unarchErr != nil {
-			s.logger.Warn("failed to unarchive session before sending message", "session_id", sess.ID, "err", unarchErr)
-		} else {
-			sess = unarchived
-			s.broker.Publish("session.updated", toSessionDTO(sess))
-		}
-	}
-
-	if sess.Status == protocol.StatusRunning {
-		if sess.NodeID != "" {
-			argsBytes, _ := json.Marshal(map[string]any{"text": req.Text})
-			cmdRec, created, err := s.store.CreateOrGetCommand(r.Context(), store.CommandRecord{
-				ClientToken: clientToken,
-				NodeID:      sess.NodeID,
-				SessionID:   sess.ID,
-				Action:      "session.queue",
-				Args:        argsBytes,
-				Status:      "queued",
-				CreatedBy:   p.User.ID,
-			})
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "internal_error", "failed to record queued message")
-				return
-			}
-			if !created {
-				var existingItem store.PromptQueueItem
-				if len(cmdRec.Output) > 0 && json.Unmarshal(cmdRec.Output, &existingItem) == nil && existingItem.ID != "" {
-					writeJSON(w, http.StatusOK, sendMessageResponse{
-						Status:     "queued",
-						QueuedItem: &existingItem,
-					})
-					return
-				}
-				writeJSON(w, http.StatusOK, sendMessageResponse{
-					Status:    commandHTTPStatus(cmdRec.Status),
-					CommandID: cmdRec.ID,
-				})
-				return
-			}
-
-			item, err := s.store.EnqueuePrompt(r.Context(), store.PromptQueueItem{
-				SessionID: sess.ID,
-				Prompt:    req.Text,
-				Status:    "queued",
-				CreatedBy: p.User.ID,
-			})
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "internal_error", "failed to enqueue prompt")
-				return
-			}
-			itemBytes, _ := json.Marshal(item)
-			_ = s.store.UpdateCommandStatus(r.Context(), cmdRec.ID, "queued", "", "", itemBytes, nil)
-			s.broker.Publish("session.updated", sess)
-			s.broker.Publish("queue.updated", map[string]any{
-				"session_id": sess.ID,
-				"item":       item,
-			})
-
-			resp := sendMessageResponse{Status: "queued", QueuedItem: &item}
-			s.cacheMessageResponse(tokenCacheKey, resp)
-			writeJSON(w, http.StatusOK, resp)
-			return
-		}
-
-		item, err := s.store.EnqueuePrompt(r.Context(), store.PromptQueueItem{
-			SessionID: sess.ID,
-			Prompt:    req.Text,
-			Status:    "queued",
-			CreatedBy: p.User.ID,
-		})
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "internal_error", "failed to enqueue prompt")
-			return
-		}
-		s.broker.Publish("session.updated", sess)
-		s.broker.Publish("queue.updated", map[string]any{
-			"session_id": sess.ID,
-			"item":       item,
-		})
-		resp := sendMessageResponse{Status: "queued", QueuedItem: &item}
-		s.cacheMessageResponse(tokenCacheKey, resp)
-		writeJSON(w, http.StatusOK, resp)
-		return
-	}
-
-	if sess.NodeID == "" {
-		writeError(w, http.StatusBadRequest, "missing_node", "session has no target node")
-		return
-	}
-
-	argsBytes, _ := json.Marshal(hubSessionSendArgs{
-		SessionSendArgs: protocol.SessionSendArgs{
-			SessionID:     sess.ID,
-			NativeID:      sess.NativeID,
-			Engine:        sess.Engine,
-			Project:       sess.Project,
-			Text:          req.Text,
-			AccountSlot:   sess.AccountSlot,
-			RotationGroup: sess.RotationGroup,
-			Model:         sess.Model,
-			Effort:        sess.Effort,
-			Mode:          sess.Mode,
-			WorkDir:       sess.WorkDir,
-			StartSeq:      sess.LastSeq,
-		},
-		EnableBidirectionalControl: true,
-	})
-	cmdRec, created, err := s.store.CreateOrGetCommand(r.Context(), store.CommandRecord{
-		ClientToken: clientToken,
-		NodeID:      sess.NodeID,
-		SessionID:   sess.ID,
-		Action:      "session.send",
-		Args:        argsBytes,
-		Status:      "pending",
-		CreatedBy:   p.User.ID,
+	receipt, err := s.sessions.Append(r.Context(), principal, strings.TrimSpace(r.PathValue("id")), hubsession.AppendRequest{
+		Text: req.Text, ClientToken: req.ClientToken, AccountSlot: req.AccountSlot,
+		RotationGroup: req.RotationGroup, Model: req.Model, Effort: req.Effort, Mode: req.Mode,
 	})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to create command")
+		switch {
+		case errors.Is(err, store.ErrNativeAccountPinned):
+			writeError(w, http.StatusConflict, "session_account_pinned", "native session account cannot be changed")
+		case errors.Is(err, store.ErrInvalidClientToken):
+			writeError(w, http.StatusBadRequest, "invalid_client_token", "client_token must be 1-128 ASCII characters from [A-Za-z0-9._:-]")
+		case errors.Is(err, store.ErrConflict):
+			writeError(w, http.StatusConflict, "idempotency_conflict", "client_token is already bound to a different session message")
+		case errors.Is(err, hubsession.ErrUnauthorized):
+			writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		case errors.Is(err, store.ErrNotFound):
+			writeError(w, http.StatusNotFound, "not_found", "session not found")
+		case errors.Is(err, hubsession.ErrInvalid):
+			writeError(w, http.StatusBadRequest, "invalid_request", "invalid session message request")
+		default:
+			s.logger.Warn("session message operation failed", "session_id", r.PathValue("id"), "err", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to accept session message")
+		}
 		return
 	}
-	if !created {
-		if cmdRec.Action == "session.queue" && len(cmdRec.Output) > 0 {
-			var existingItem store.PromptQueueItem
-			if json.Unmarshal(cmdRec.Output, &existingItem) == nil && existingItem.ID != "" {
-				writeJSON(w, http.StatusOK, sendMessageResponse{
-					Status:     "queued",
-					QueuedItem: &existingItem,
-				})
-				return
-			}
-		}
-		writeJSON(w, http.StatusOK, sendMessageResponse{
-			Status:    commandHTTPStatus(cmdRec.Status),
-			CommandID: cmdRec.ID,
-		})
-		return
-	}
-
-	if lastSeq, appendErr := s.appendUserMessageEvent(r.Context(), sess.ID, req.Text); appendErr != nil {
-		s.logger.Warn("failed to append user message event", "session_id", sess.ID, "err", appendErr)
-	} else {
-		sess.LastSeq = lastSeq
-	}
-
-	prevStatus := sess.Status
-	markedRunning := false
-	if s.nodeHub.IsOnline(sess.NodeID) && prevStatus != protocol.StatusRunning {
-		if err := s.store.UpdateSessionStatus(r.Context(), sess.ID, protocol.StatusRunning, sess.LastSeq); err == nil {
-			markedRunning = true
-			if updated, err := s.store.GetSession(r.Context(), sess.ID); err == nil {
-				s.broker.Publish("session.updated", updated)
-			}
-		}
-	}
-
-	dispatched := s.tryDispatchCommand(r, cmdRec)
-	if !dispatched && markedRunning {
-		_ = s.store.UpdateSessionStatus(r.Context(), sess.ID, prevStatus, sess.LastSeq)
-		if updated, err := s.store.GetSession(r.Context(), sess.ID); err == nil {
-			s.broker.Publish("session.updated", updated)
-		}
-	}
-	statusStr := "queued"
-	if dispatched {
-		statusStr = "dispatched"
-	}
-	resp := sendMessageResponse{
-		Status:    statusStr,
-		CommandID: cmdRec.ID,
-	}
-	s.cacheMessageResponse(tokenCacheKey, resp)
-	writeJSON(w, http.StatusOK, resp)
+	writeJSON(w, http.StatusOK, sendMessageResponse{
+		Status: receipt.Status, OperationID: receipt.OperationID, ReceiptState: receipt.ReceiptState,
+		CommandID: receipt.CommandID, QueueItemID: receipt.QueueItemID, QueuedItem: receipt.QueuedItem,
+	})
 }
 
-func (s *Server) cacheMessageResponse(key string, resp sendMessageResponse) {
-	s.msgTokenMu.Lock()
-	if len(s.msgTokens) > 4096 {
-		clear(s.msgTokens)
+var errSessionMessagePayloadTooLarge = errors.New("session message payload too large")
+
+func decodeSessionMessageJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	if r.Body == nil {
+		return errors.New("empty request body")
 	}
-	s.msgTokens[key] = resp
-	s.msgTokenMu.Unlock()
+	const maxBodyBytes = 320 * 1024
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			return errSessionMessagePayloadTooLarge
+		}
+		return err
+	}
+	if len(raw) > maxBodyBytes {
+		return errSessionMessagePayloadTooLarge
+	}
+	if !utf8.Valid(raw) {
+		return errors.New("request JSON is not valid UTF-8")
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return err
+	}
+	return nil
 }
 
 func commandHTTPStatus(dbStatus string) string {
@@ -799,6 +724,11 @@ func (s *Server) tryDispatchCommand(r *http.Request, cmdRec store.CommandRecord)
 }
 
 func (s *Server) tryDispatchCommandCtx(ctx context.Context, cmdRec store.CommandRecord) bool {
+	dispatched, _ := s.tryDispatchCommandDetailed(ctx, cmdRec)
+	return dispatched
+}
+
+func (s *Server) tryDispatchCommandDetailed(ctx context.Context, cmdRec store.CommandRecord) (bool, error) {
 	if cmdRec.NodeID == "" || !s.nodeHub.IsOnline(cmdRec.NodeID) {
 		s.broker.Publish("command.updated", map[string]any{
 			"command_id": cmdRec.ID,
@@ -806,11 +736,15 @@ func (s *Server) tryDispatchCommandCtx(ctx context.Context, cmdRec store.Command
 			"node_id":    cmdRec.NodeID,
 			"status":     cmdRec.Status,
 		})
-		return false
+		return false, nil
+	}
+	claimed, err := s.store.ClaimSessionMessageDispatch(ctx, cmdRec.ID)
+	if err != nil || !claimed {
+		return false, err
 	}
 	nonce, err := randomHex(16)
 	if err != nil {
-		return false
+		return false, err
 	}
 	now := time.Now().UTC()
 	payload := protocol.CommandPayload{
@@ -826,51 +760,30 @@ func (s *Server) tryDispatchCommandCtx(ctx context.Context, cmdRec store.Command
 	signedCmd, err := protocol.SignCommand(s.hubPrivKey, payload)
 	if err != nil {
 		s.logger.Warn("failed to sign command", "command_id", cmdRec.ID, "err", err)
-		return false
+		return false, err
 	}
 	if err := s.nodeHub.SendCommand(ctx, cmdRec.NodeID, signedCmd); err != nil {
 		s.logger.Warn("failed to send command to node", "command_id", cmdRec.ID, "node_id", cmdRec.NodeID, "err", err)
-		return false
+		return false, err
 	}
-	_ = s.store.UpdateCommandStatus(ctx, cmdRec.ID, "dispatched", "", "", nil, nil)
+	if err := s.store.UpdateCommandStatus(context.WithoutCancel(ctx), cmdRec.ID, "dispatched", "", "", nil, nil); err != nil {
+		return false, err
+	}
+	current, err := s.store.GetCommand(context.WithoutCancel(ctx), cmdRec.ID)
+	if err != nil {
+		return false, err
+	}
 	s.broker.Publish("command.updated", map[string]any{
 		"command_id": cmdRec.ID,
 		"session_id": cmdRec.SessionID,
 		"node_id":    cmdRec.NodeID,
-		"status":     "dispatched",
+		"status":     current.Status,
 	})
-	return true
+	return true, nil
 }
 
 func (s *Server) appendUserMessageEvent(ctx context.Context, sessID, text string) (int64, error) {
-	unlock := s.seqLocks.lock(sessID)
-	defer unlock()
-
-	sess, err := s.store.GetSession(ctx, sessID)
-	if err != nil {
-		return 0, err
-	}
-	nextSeq := sess.LastSeq + 1
-	payloadBytes, _ := json.Marshal(map[string]string{"text": text})
-	ev := protocol.TranscriptEvent{
-		EventID:   uuid.NewString(),
-		SessionID: sessID,
-		Seq:       nextSeq,
-		Kind:      "user_message",
-		Payload:   payloadBytes,
-		EmittedAt: time.Now().UTC(),
-	}
-	if err := s.store.AppendCachedEvents(ctx, []protocol.TranscriptEvent{ev}); err != nil {
-		return sess.LastSeq, err
-	}
-	if err := s.store.UpdateSessionStatus(ctx, sessID, sess.Status, ev.Seq); err != nil {
-		return sess.LastSeq, err
-	}
-	s.broker.Publish("session.event", map[string]any{
-		"session_id": sessID,
-		"event":      ev,
-	})
-	return ev.Seq, nil
+	return s.sessions.AppendUserMessageEvent(ctx, sessID, text)
 }
 
 func (s *Server) drainPromptQueue(ctx context.Context, sessionID string) {
@@ -894,10 +807,12 @@ func (s *Server) drainPromptQueueOnce(ctx context.Context, sessionID string) (st
 		return "", false
 	}
 
-	if lastSeq, appendErr := s.appendUserMessageEvent(ctx, sess.ID, item.Prompt); appendErr != nil {
-		s.logger.Warn("failed to append queued user message event", "session_id", sess.ID, "err", appendErr)
-	} else {
-		sess.LastSeq = lastSeq
+	if item.OperationID == "" {
+		if lastSeq, appendErr := s.appendUserMessageEvent(ctx, sess.ID, item.Prompt); appendErr == nil {
+			sess.LastSeq = lastSeq
+		} else {
+			s.logger.Warn("failed to append queued user message event", "session_id", sess.ID, "err", appendErr)
+		}
 	}
 
 	argsBytes, _ := json.Marshal(hubSessionSendArgs{
@@ -917,40 +832,64 @@ func (s *Server) drainPromptQueueOnce(ctx context.Context, sessionID string) (st
 		},
 		EnableBidirectionalControl: true,
 	})
-	cmdRec, _, err := s.store.CreateOrGetCommand(ctx, store.CommandRecord{
-		ClientToken: "queue-" + item.ID,
+	clientToken := "queue-" + item.ID
+	if item.OperationID != "" {
+		clientToken = "session-op:" + item.OperationID
+	}
+	command := store.CommandRecord{
+		ID:          uuid.NewString(),
+		ClientToken: clientToken,
 		NodeID:      sess.NodeID,
 		SessionID:   sess.ID,
 		Action:      "session.send",
 		Args:        argsBytes,
 		Status:      "pending",
 		CreatedBy:   item.CreatedBy,
-	})
+	}
+	var cmdRec store.CommandRecord
+	if item.OperationID != "" {
+		if item.Command == nil {
+			return "", false
+		}
+		cmdRec = *item.Command
+	} else {
+		cmdRec, _, err = s.store.CreateOrGetCommand(ctx, command)
+	}
 	if err != nil {
 		s.logger.Warn("failed to create queued session.send command", "session_id", sess.ID, "queue_item_id", item.ID, "err", err)
 		_ = s.store.UpdatePromptQueueItem(ctx, sess.ID, item.ID, "queued", "", 0)
 		return "", false
 	}
 
-	if err := s.store.UpdateSessionStatus(ctx, sess.ID, protocol.StatusRunning, sess.LastSeq); err != nil {
-		s.logger.Warn("failed to update session running during queue drain", "session_id", sess.ID, "err", err)
-		_ = s.store.UpdatePromptQueueItem(ctx, sess.ID, item.ID, "queued", "", 0)
-		return "", false
+	if item.OperationID == "" {
+		if err := s.store.UpdateSessionStatus(ctx, sess.ID, protocol.StatusRunning, sess.LastSeq); err != nil {
+			s.logger.Warn("failed to update session running during legacy queue drain", "session_id", sess.ID, "err", err)
+			_ = s.store.UpdatePromptQueueItem(ctx, sess.ID, item.ID, "queued", "", 0)
+			return "", false
+		}
 	}
 	if updated, err := s.store.GetSession(ctx, sess.ID); err == nil {
-		s.broker.Publish("session.updated", updated)
+		s.broker.Publish("session.updated", toSessionDTO(updated))
 	}
 
-	if !s.tryDispatchCommandCtx(ctx, cmdRec) {
-		_ = s.store.UpdateSessionStatus(ctx, sess.ID, protocol.StatusIdle, sess.LastSeq)
-		_ = s.store.UpdatePromptQueueItem(ctx, sess.ID, item.ID, "queued", "", 0)
-		if updated, err := s.store.GetSession(ctx, sess.ID); err == nil {
-			s.broker.Publish("session.updated", updated)
+	dispatched, dispatchErr := s.tryDispatchCommandDetailed(ctx, cmdRec)
+	if dispatchErr != nil {
+		if item.OperationID != "" {
+			if err := s.store.SetSessionMessageReceiptState(context.WithoutCancel(ctx), item.OperationID, "dispatch_unknown"); err != nil {
+				s.logger.Warn("failed to preserve ambiguous operation receipt", "operation_id", item.OperationID, "err", err)
+			}
+		} else if err := s.store.UpdatePromptQueueItem(context.WithoutCancel(ctx), sess.ID, item.ID, "dispatch_unknown", "", 0); err != nil {
+			s.logger.Warn("failed to preserve ambiguous legacy queue status", "queue_item_id", item.ID, "err", err)
 		}
-		s.broker.Publish("queue.updated", map[string]any{
-			"session_id": sess.ID,
-			"item_id":    item.ID,
-		})
+		return "", false
+	}
+	if !dispatched {
+		if err := s.store.UpdateSessionStatus(ctx, sess.ID, protocol.StatusIdle, sess.LastSeq); err != nil {
+			s.logger.Warn("failed to restore idle session after confirmed pre-send failure", "session_id", sess.ID, "err", err)
+		}
+		if err := s.store.UpdatePromptQueueItem(ctx, sess.ID, item.ID, "queued", "", 0); err != nil {
+			s.logger.Warn("failed to restore queued prompt after confirmed pre-send failure", "queue_item_id", item.ID, "err", err)
+		}
 		return "", false
 	}
 
@@ -1059,6 +998,10 @@ func (s *Server) handleUpdateQueueItem(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.store.UpdatePromptQueueItem(r.Context(), sessionID, itemID, strings.TrimSpace(req.Status), req.Prompt, req.Position); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeError(w, http.StatusConflict, "queue_item_conflict", "accepted message cannot be modified or requeued")
+			return
+		}
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "queue item not found")
 			return
@@ -1087,6 +1030,14 @@ func (s *Server) handleDeleteQueueItem(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.store.DeletePromptQueueItem(r.Context(), sessionID, itemID); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeError(w, http.StatusConflict, "queue_item_conflict", "accepted message can no longer be cancelled")
+			return
+		}
+		if errors.Is(err, store.ErrConflict) {
+			writeError(w, http.StatusConflict, "queue_item_conflict", "accepted message cannot be modified or requeued")
+			return
+		}
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "queue item not found")
 			return
@@ -1176,8 +1127,24 @@ func (s *Server) handleSearchSessions(w http.ResponseWriter, r *http.Request) {
 	if events == nil {
 		events = []protocol.TranscriptEvent{}
 	}
+	cleanEvents := make([]protocol.TranscriptEvent, 0, len(events))
+	sessionCache := make(map[string]store.SessionRecord)
+	for _, event := range events {
+		sess, ok := sessionCache[event.SessionID]
+		if !ok {
+			var loadErr error
+			sess, loadErr = s.store.GetSession(r.Context(), event.SessionID)
+			if loadErr != nil {
+				continue
+			}
+			sessionCache[event.SessionID] = sess
+		}
+		if clean, keep := sanitizeTranscriptEvent(sess, event); keep {
+			cleanEvents = append(cleanEvents, clean)
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"events": events,
+		"events": cleanEvents,
 	})
 }
 
@@ -1215,27 +1182,13 @@ func (s *Server) handleGetCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var decodedOutput any
-	if trimmed := strings.TrimSpace(string(cmd.Output)); trimmed != "" && trimmed != "null" {
-		var v any
-		if json.Unmarshal([]byte(trimmed), &v) == nil {
-			decodedOutput = v
-		} else {
-			decodedOutput = trimmed
+	var session *store.SessionRecord
+	if cmd.SessionID != "" {
+		if loaded, loadErr := s.store.GetSession(r.Context(), cmd.SessionID); loadErr == nil {
+			session = &loaded
 		}
 	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"command":    cmd,
-		"id":         cmd.ID,
-		"node_id":    cmd.NodeID,
-		"session_id": cmd.SessionID,
-		"action":     cmd.Action,
-		"status":     cmd.Status,
-		"error_code": cmd.ErrorCode,
-		"message":    cmd.Message,
-		"output":     decodedOutput,
-	})
+	writeJSON(w, http.StatusOK, toCommandDTO(cmd, session))
 }
 
 func (s *Server) handleSearchSessionFiles(w http.ResponseWriter, r *http.Request) {
@@ -1254,10 +1207,9 @@ func (s *Server) handleSearchSessionFiles(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if strings.TrimSpace(sess.WorkDir) == "" {
-		writeJSON(w, http.StatusOK, protocol.FSSearchFilesResponse{
-			WorkDir:   "",
-			Files:     []string{},
-			Truncated: false,
+		writeJSON(w, http.StatusOK, map[string]any{
+			"files":     []string{},
+			"truncated": false,
 		})
 		return
 	}
@@ -1268,7 +1220,35 @@ func (s *Server) handleSearchSessionFiles(w http.ResponseWriter, r *http.Request
 		Query:   strings.TrimSpace(q.Get("q")),
 		Limit:   clampQueryInt(q.Get("limit"), 30, 1, 100),
 	}
-	s.proxyNodeRPC(w, r, sess.NodeID, "fs.search_files", req, 5*time.Second, json.RawMessage(`{"work_dir":"","files":[],"truncated":false}`))
+	rpcResp, rpcErr := s.nodeHub.CallNode(r.Context(), sess.NodeID, "fs.search_files", req, 5*time.Second)
+	if rpcErr != nil {
+		switch {
+		case errors.Is(rpcErr, realtime.ErrNodeOffline):
+			writeError(w, http.StatusServiceUnavailable, "node_offline", "target node is offline")
+		case errors.Is(rpcErr, realtime.ErrRPCTimeout), errors.Is(rpcErr, context.DeadlineExceeded):
+			writeError(w, http.StatusGatewayTimeout, "rpc_timeout", "node rpc timed out")
+		default:
+			writeError(w, http.StatusBadGateway, "rpc_error", "file search failed")
+		}
+		return
+	}
+	if !rpcResp.OK {
+		writeError(w, http.StatusBadGateway, "rpc_error", "file search failed")
+		return
+	}
+	var result protocol.FSSearchFilesResponse
+	if err := json.Unmarshal(rpcResp.Result, &result); err != nil {
+		writeError(w, http.StatusBadGateway, "rpc_error", "file search failed")
+		return
+	}
+	files := make([]string, 0, len(result.Files))
+	for _, file := range result.Files {
+		clean := sanitizePublicText(file, sess.WorkDir)
+		if clean != "" && clean != localPathRedacted && !isNodeAbsolutePath(clean) {
+			files = append(files, clean)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"files": files, "truncated": result.Truncated})
 }
 
 func (s *Server) handleSteerSession(w http.ResponseWriter, r *http.Request) {
@@ -1474,6 +1454,10 @@ func (s *Server) handleUpdateSessionRuntime(w http.ResponseWriter, r *http.Reque
 	}
 
 	if err := s.store.UpdateSessionRuntimeMeta(r.Context(), sess.ID, req.AccountSlot, req.RotationGroup, req.Model, req.Effort, req.Mode); err != nil {
+		if errors.Is(err, store.ErrNativeAccountPinned) {
+			writeError(w, http.StatusConflict, "session_account_pinned", "native session account cannot be changed")
+			return
+		}
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "session not found")
 			return

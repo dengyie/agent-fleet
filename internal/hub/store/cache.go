@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/dengyie/agent-fleet/internal/protocol"
+	"github.com/google/uuid"
 )
 
 const (
@@ -25,6 +26,75 @@ type CacheStats struct {
 	DBBytes      int64 `json:"db_bytes"`
 }
 
+type CachedEventPage struct {
+	Events             []protocol.TranscriptEvent
+	HasMore            bool
+	LiveCursor         int64
+	EarliestLiveCursor int64
+	Generation         string
+	GlobalHighWater    int64
+}
+
+func (s *Store) CursorGenerations(ctx context.Context) (cacheGeneration, directoryGeneration string, err error) {
+	if err = s.cacheDB.QueryRowContext(ctx, `SELECT cursor_generation FROM cache_metadata WHERE id=1`).Scan(&cacheGeneration); err != nil {
+		return "", "", err
+	}
+	if err = s.reader.QueryRowContext(ctx, `SELECT cursor_generation FROM directory_metadata WHERE id=1`).Scan(&directoryGeneration); err != nil {
+		return "", "", err
+	}
+	return cacheGeneration, directoryGeneration, nil
+}
+
+// AppendOperationEvent projects one committed user operation. It returns the
+// persisted event on replay so callers neither allocate another sequence nor
+// broadcast a duplicate. The cache transaction serializes repair and HTTP replay.
+func (s *Store) AppendOperationEvent(ctx context.Context, event protocol.TranscriptEvent) (protocol.TranscriptEvent, bool, error) {
+	tx, err := s.cacheDB.BeginTx(ctx, nil)
+	if err != nil {
+		return protocol.TranscriptEvent{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var existing protocol.TranscriptEvent
+	var payload, emitted string
+	key := event.IngestionKey
+	if key == "" {
+		return protocol.TranscriptEvent{}, false, errors.New("operation event requires an ingestion key")
+	}
+	err = tx.QueryRowContext(ctx, `SELECT event_id, session_id, seq, kind, payload_json, emitted_at, hub_cursor, capture_class FROM cached_events WHERE session_id = ? AND ingestion_key = ?`, event.SessionID, key).
+		Scan(&existing.EventID, &existing.SessionID, &existing.Seq, &existing.Kind, &payload, &emitted, &existing.HubCursor, &existing.CaptureClass)
+	if err == nil {
+		if existing.SessionID != event.SessionID {
+			return protocol.TranscriptEvent{}, false, ErrConflict
+		}
+		existing.Payload = json.RawMessage(payload)
+		existing.EmittedAt, err = parseTime(emitted)
+		if err != nil {
+			return protocol.TranscriptEvent{}, false, err
+		}
+		if existing.Kind != event.Kind || string(existing.Payload) != string(protocol.RedactJSON(event.Payload)) {
+			return protocol.TranscriptEvent{}, false, ErrConflict
+		}
+		return existing, false, tx.Commit()
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return protocol.TranscriptEvent{}, false, err
+	}
+	if err := insertCachedEventsOptionsTx(ctx, tx, []protocol.TranscriptEvent{event}, "live", []string{key}); err != nil {
+		return protocol.TranscriptEvent{}, false, err
+	}
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM cached_events WHERE session_id = ? AND ingestion_key = ?`, event.SessionID, key).Scan(&count); err != nil {
+		return protocol.TranscriptEvent{}, false, err
+	}
+	if count != 1 {
+		return protocol.TranscriptEvent{}, false, ErrConflict
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT hub_cursor,capture_class FROM cached_events WHERE session_id=? AND ingestion_key=?`, event.SessionID, key).Scan(&event.HubCursor, &event.CaptureClass); err != nil {
+		return protocol.TranscriptEvent{}, false, err
+	}
+	return event, true, tx.Commit()
+}
+
 func (s *Store) AppendCachedEvents(ctx context.Context, events []protocol.TranscriptEvent) error {
 	if len(events) == 0 {
 		return nil
@@ -38,7 +108,7 @@ func (s *Store) AppendCachedEvents(ctx context.Context, events []protocol.Transc
 		_ = tx.Rollback()
 	}()
 
-	if err := insertCachedEventsTx(ctx, tx, events); err != nil {
+	if err := insertCachedEventsOptionsTx(ctx, tx, events, "live", nil); err != nil {
 		return err
 	}
 
@@ -46,6 +116,44 @@ func (s *Store) AppendCachedEvents(ctx context.Context, events []protocol.Transc
 		return fmt.Errorf("commit append cached events: %w", err)
 	}
 	return nil
+}
+
+func (s *Store) AppendCachedEventsWithClass(ctx context.Context, events []protocol.TranscriptEvent, captureClass string) error {
+	if len(events) == 0 {
+		return nil
+	}
+	if captureClass != "live" && captureClass != "tail_seed" && captureClass != "history" {
+		return errors.New("invalid cached event capture class")
+	}
+	tx, err := s.cacheDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := insertCachedEventsOptionsTx(ctx, tx, events, captureClass, nil); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ReplaceSessionHistoryPage(ctx context.Context, sessionID string, events []protocol.TranscriptEvent) error {
+	tx, err := s.cacheDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM cached_events WHERE session_id=? AND capture_class='history'`, sessionID); err != nil {
+		return err
+	}
+	for i := range events {
+		events[i].SessionID = sessionID
+	}
+	if len(events) > 0 {
+		if err := insertCachedEventsOptionsTx(ctx, tx, events, "history", nil); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // ReplaceSessionEvents atomically replaces all cached transcript events for sessionID with events.
@@ -64,6 +172,9 @@ func (s *Store) ReplaceSessionEvents(ctx context.Context, sessionID string, even
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM cached_events WHERE session_id = ?`, sessionID); err != nil {
 		return fmt.Errorf("delete session cached events: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE cache_metadata SET cursor_generation = ? WHERE id = 1`, uuid.NewString()); err != nil {
+		return fmt.Errorf("rotate cache generation after event replacement: %w", err)
 	}
 
 	if len(events) > 0 {
@@ -84,10 +195,14 @@ func (s *Store) ReplaceSessionEvents(ctx context.Context, sessionID string, even
 }
 
 func insertCachedEventsTx(ctx context.Context, tx *sql.Tx, events []protocol.TranscriptEvent) error {
+	return insertCachedEventsOptionsTx(ctx, tx, events, "live", nil)
+}
+
+func insertCachedEventsOptionsTx(ctx context.Context, tx *sql.Tx, events []protocol.TranscriptEvent, captureClass string, ingestionKeys []string) error {
 	stmt, err := tx.PrepareContext(ctx,
 		`INSERT OR IGNORE INTO cached_events (
-		     event_id, session_id, seq, kind, payload_json, text_preview, emitted_at, cached_at
-		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		     event_id, session_id, seq, kind, payload_json, text_preview, emitted_at, cached_at, capture_class, ingestion_key
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 	)
 	if err != nil {
 		return fmt.Errorf("prepare insert cached events: %w", err)
@@ -95,7 +210,8 @@ func insertCachedEventsTx(ctx context.Context, tx *sql.Tx, events []protocol.Tra
 	defer stmt.Close()
 
 	cachedAt := time.Now().UTC().UnixMilli()
-	for _, ev := range events {
+	for index, ev := range events {
+		events[index].CaptureClass = captureClass
 		redacted := protocol.RedactJSON(ev.Payload)
 		payloadStr := string(redacted)
 		if payloadStr == "" {
@@ -106,13 +222,248 @@ func insertCachedEventsTx(ctx context.Context, tx *sql.Tx, events []protocol.Tra
 		if emitted.IsZero() {
 			emitted = time.Now().UTC()
 		}
-		if _, err := stmt.ExecContext(ctx,
-			ev.EventID, ev.SessionID, ev.Seq, ev.Kind, payloadStr, preview, formatTime(emitted), cachedAt,
-		); err != nil {
+		key := ""
+		if len(ingestionKeys) > index {
+			key = ingestionKeys[index]
+		} else if ev.IngestionKey != "" {
+			key = ev.IngestionKey
+		}
+		result, err := stmt.ExecContext(ctx,
+			ev.EventID, ev.SessionID, ev.Seq, ev.Kind, payloadStr, preview, formatTime(emitted), cachedAt, captureClass, nullString(key),
+		)
+		if err != nil {
 			return fmt.Errorf("insert cached event %s: %w", ev.EventID, err)
+		}
+		if key == "" {
+			if cursor, err := result.LastInsertId(); err == nil {
+				events[index].HubCursor = cursor
+			}
 		}
 	}
 	return nil
+}
+
+func (s *Store) GetCachedEventByHubCursor(ctx context.Context, sessionID string, cursor int64) (protocol.TranscriptEvent, error) {
+	var ev protocol.TranscriptEvent
+	var payload, emitted string
+	err := s.cacheDB.QueryRowContext(ctx, `SELECT hub_cursor,event_id,session_id,seq,kind,payload_json,emitted_at,capture_class FROM cached_events WHERE session_id=? AND hub_cursor=?`, sessionID, cursor).
+		Scan(&ev.HubCursor, &ev.EventID, &ev.SessionID, &ev.Seq, &ev.Kind, &payload, &emitted, &ev.CaptureClass)
+	if errors.Is(err, sql.ErrNoRows) {
+		return protocol.TranscriptEvent{}, ErrNotFound
+	}
+	if err != nil {
+		return protocol.TranscriptEvent{}, err
+	}
+	ev.Payload = json.RawMessage(payload)
+	ev.EmittedAt, err = parseTime(emitted)
+	return ev, err
+}
+
+func (s *Store) ListCachedEventTail(ctx context.Context, sessionID string, limit int) (CachedEventPage, error) {
+	limit = boundedEventLimit(limit)
+	tx, err := s.cacheDB.BeginTx(ctx, nil)
+	if err != nil {
+		return CachedEventPage{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	page, err := listCachedCursorPageTx(ctx, tx, sessionID, 0, limit, "live", "tail_seed")
+	if err != nil {
+		return CachedEventPage{}, err
+	}
+	if err := readCacheCursorState(ctx, tx, &page); err != nil {
+		return CachedEventPage{}, err
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(hub_cursor),0) FROM cached_events WHERE session_id=? AND capture_class='live'`, sessionID).Scan(&page.LiveCursor); err != nil {
+		return CachedEventPage{}, err
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MIN(hub_cursor),0) FROM cached_events WHERE session_id=? AND capture_class='live'`, sessionID).Scan(&page.EarliestLiveCursor); err != nil {
+		return CachedEventPage{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return CachedEventPage{}, err
+	}
+	return page, nil
+}
+
+func (s *Store) ListCachedEventsBeforeCursor(ctx context.Context, sessionID string, before int64, limit int) (CachedEventPage, error) {
+	if before <= 0 {
+		return CachedEventPage{}, errors.New("before cursor must be positive")
+	}
+	return s.listCachedCursorPage(ctx, sessionID, before, limit, "live", "tail_seed")
+}
+
+func (s *Store) ListCachedEventsAfterCursor(ctx context.Context, sessionID string, after int64, limit int) (CachedEventPage, error) {
+	if after < 0 {
+		return CachedEventPage{}, errors.New("after cursor must not be negative")
+	}
+	return s.listCachedEventsAfter(ctx, sessionID, after, limit, "live")
+}
+
+func boundedEventLimit(limit int) int {
+	if limit < 1 {
+		return 100
+	}
+	if limit > 200 {
+		return 200
+	}
+	return limit
+}
+
+func (s *Store) listCachedCursorPage(ctx context.Context, sessionID string, position int64, limit int, classes ...string) (CachedEventPage, error) {
+	limit = boundedEventLimit(limit)
+	tx, err := s.cacheDB.BeginTx(ctx, nil)
+	if err != nil {
+		return CachedEventPage{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	page, err := listCachedCursorPageTx(ctx, tx, sessionID, position, limit, classes...)
+	if err != nil {
+		return CachedEventPage{}, err
+	}
+	if err := readCacheCursorState(ctx, tx, &page); err != nil {
+		return CachedEventPage{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return CachedEventPage{}, err
+	}
+	return page, nil
+}
+
+func listCachedCursorPageTx(ctx context.Context, tx *sql.Tx, sessionID string, position int64, limit int, classes ...string) (CachedEventPage, error) {
+	limit = boundedEventLimit(limit)
+	if len(classes) == 0 {
+		return CachedEventPage{}, errors.New("capture classes required")
+	}
+	clause := make([]string, 0, len(classes))
+	args := []any{sessionID}
+	for _, class := range classes {
+		clause = append(clause, "?")
+		args = append(args, class)
+	}
+	query := `SELECT hub_cursor,event_id,session_id,seq,kind,payload_json,emitted_at,capture_class FROM cached_events WHERE session_id=? AND capture_class IN (` + strings.Join(clause, ",") + `)`
+	if position > 0 {
+		query += ` AND hub_cursor < ?`
+		args = append(args, position)
+	}
+	query += ` ORDER BY hub_cursor DESC LIMIT ?`
+	args = append(args, limit+1)
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return CachedEventPage{}, err
+	}
+	defer rows.Close()
+	page := CachedEventPage{}
+	for rows.Next() {
+		var ev protocol.TranscriptEvent
+		var payload, emitted string
+		if err := rows.Scan(&ev.HubCursor, &ev.EventID, &ev.SessionID, &ev.Seq, &ev.Kind, &payload, &emitted, &ev.CaptureClass); err != nil {
+			return CachedEventPage{}, err
+		}
+		ev.Payload = json.RawMessage(payload)
+		ev.EmittedAt, err = parseTime(emitted)
+		if err != nil {
+			return CachedEventPage{}, err
+		}
+		page.Events = append(page.Events, ev)
+	}
+	if err := rows.Err(); err != nil {
+		return CachedEventPage{}, err
+	}
+	if len(page.Events) > limit {
+		page.HasMore = true
+		page.Events = page.Events[:limit]
+	}
+	for i, j := 0, len(page.Events)-1; i < j; i, j = i+1, j-1 {
+		page.Events[i], page.Events[j] = page.Events[j], page.Events[i]
+	}
+	return page, nil
+}
+
+func (s *Store) ListCachedLiveEventsAfterCursor(ctx context.Context, sessionID string, after int64, limit int) (CachedEventPage, error) {
+	tx, err := s.cacheDB.BeginTx(ctx, nil)
+	if err != nil {
+		return CachedEventPage{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	page, err := listCachedEventsAfterTx(ctx, tx, sessionID, after, limit, "live")
+	if err != nil {
+		return page, err
+	}
+	if err := readCacheCursorState(ctx, tx, &page); err != nil {
+		return page, err
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MIN(hub_cursor),0),COALESCE(MAX(hub_cursor),0) FROM cached_events WHERE session_id=? AND capture_class='live'`, sessionID).Scan(&page.EarliestLiveCursor, &page.LiveCursor); err != nil {
+		return CachedEventPage{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return CachedEventPage{}, err
+	}
+	return page, nil
+}
+
+func readCacheCursorState(ctx context.Context, tx *sql.Tx, page *CachedEventPage) error {
+	if err := tx.QueryRowContext(ctx, `SELECT cursor_generation FROM cache_metadata WHERE id=1`).Scan(&page.Generation); err != nil {
+		return err
+	}
+	return tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='cached_events'),0)`).Scan(&page.GlobalHighWater)
+}
+
+func (s *Store) listCachedEventsAfter(ctx context.Context, sessionID string, after int64, limit int, classes ...string) (CachedEventPage, error) {
+	tx, err := s.cacheDB.BeginTx(ctx, nil)
+	if err != nil {
+		return CachedEventPage{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	page, err := listCachedEventsAfterTx(ctx, tx, sessionID, after, limit, classes...)
+	if err != nil {
+		return page, err
+	}
+	if err := tx.Commit(); err != nil {
+		return page, err
+	}
+	return page, nil
+}
+
+func listCachedEventsAfterTx(ctx context.Context, tx *sql.Tx, sessionID string, after int64, limit int, classes ...string) (CachedEventPage, error) {
+	limit = boundedEventLimit(limit)
+	if len(classes) == 0 {
+		return CachedEventPage{}, errors.New("capture classes required")
+	}
+	placeholders := make([]string, 0, len(classes))
+	args := []any{sessionID}
+	for _, class := range classes {
+		placeholders = append(placeholders, "?")
+		args = append(args, class)
+	}
+	query := `SELECT hub_cursor,event_id,session_id,seq,kind,payload_json,emitted_at,capture_class FROM cached_events WHERE session_id=? AND capture_class IN (` + strings.Join(placeholders, ",") + `) AND hub_cursor>? ORDER BY hub_cursor ASC LIMIT ?`
+	args = append(args, after, limit+1)
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return CachedEventPage{}, err
+	}
+	defer rows.Close()
+	page := CachedEventPage{}
+	for rows.Next() {
+		var ev protocol.TranscriptEvent
+		var payload, emitted string
+		if err := rows.Scan(&ev.HubCursor, &ev.EventID, &ev.SessionID, &ev.Seq, &ev.Kind, &payload, &emitted, &ev.CaptureClass); err != nil {
+			return page, err
+		}
+		ev.Payload = json.RawMessage(payload)
+		ev.EmittedAt, err = parseTime(emitted)
+		if err != nil {
+			return page, err
+		}
+		page.Events = append(page.Events, ev)
+	}
+	if err := rows.Err(); err != nil {
+		return page, err
+	}
+	if len(page.Events) > limit {
+		page.HasMore = true
+		page.Events = page.Events[:limit]
+	}
+	return page, nil
 }
 
 func (s *Store) ListCachedEvents(ctx context.Context, sessionID string, beforeSeq, afterSeq int64, limit int) ([]protocol.TranscriptEvent, bool, error) {
@@ -290,12 +641,12 @@ func (s *Store) EvictCache(ctx context.Context, maxAge time.Duration, maxPerSess
 		totalDeleted += n
 	}
 
-	// 2. Enforce per-session row cap, keeping the highest seq events per session.
+	// 2. Enforce per-session row cap, keeping the most recently ingested rows.
 	res, err = s.cacheDB.ExecContext(ctx,
 		`DELETE FROM cached_events
 		 WHERE rowid IN (
 		     SELECT rowid FROM (
-		         SELECT rowid, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY seq DESC) AS rn
+			         SELECT rowid, ROW_NUMBER() OVER (PARTITION BY session_id,CASE WHEN capture_class='history' THEN 'history' ELSE 'recent' END ORDER BY hub_cursor DESC) AS rn
 		         FROM cached_events
 		     )
 		     WHERE rn > ?
@@ -324,12 +675,11 @@ func (s *Store) EvictCache(ctx context.Context, maxAge time.Duration, maxPerSess
 		if dbBytes <= maxTotalBytes {
 			break
 		}
-
 		res, err := s.cacheDB.ExecContext(ctx,
 			`DELETE FROM cached_events
 			 WHERE rowid IN (
 			     SELECT rowid FROM cached_events
-			     ORDER BY cached_at ASC, seq ASC
+			     ORDER BY cached_at ASC, hub_cursor ASC
 			     LIMIT 200
 			 )`,
 		)

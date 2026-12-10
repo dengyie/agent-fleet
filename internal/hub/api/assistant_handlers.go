@@ -32,11 +32,12 @@ func (s *Server) handleListAssistantSessions(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to list assistant sessions")
 		return
 	}
-	if sessions == nil {
-		sessions = []store.SessionRecord{}
+	dtos := make([]SessionDTO, 0, len(sessions))
+	for _, sess := range sessions {
+		dtos = append(dtos, toSessionDTO(sess))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"sessions": sessions,
+		"sessions": dtos,
 	})
 }
 
@@ -78,13 +79,13 @@ func (s *Server) handleCreateAssistantSession(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	s.broker.Publish("session.updated", sess)
+	s.broker.Publish("session.updated", toSessionDTO(sess))
 	s.recordAudit(r.Context(), r, &p.User, "assistant.session.create", "session", sess.ID, map[string]string{
 		"title": sess.Title,
 	})
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"session": sess,
+		"session": toSessionDTO(sess),
 	})
 }
 

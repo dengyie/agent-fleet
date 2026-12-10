@@ -422,6 +422,14 @@ func TestWave63NodeFSAndSessionFilesRPCProxy(t *testing.T) {
 
 			case "fs.search_files":
 				_ = json.Unmarshal(rpcReq.Params, &lastSearchReq)
+				if lastSearchReq.Query == "bad" {
+					rf, _ := protocol.NewFrame(protocol.FrameRPCResponse, frame.ID, protocol.RPCResponse{
+						OK: false, Error: "failed to read /Users/private/secret-project with token " + credentialFixtureMarker,
+					})
+					b, _ := protocol.EncodeFrame(rf)
+					_ = wsConn.Write(ctx, websocket.MessageText, b)
+					continue
+				}
 				rf, _ := protocol.NewFrame(protocol.FrameRPCResponse, frame.ID, protocol.RPCResponse{
 					OK: true,
 					Result: mustJSON(protocol.FSSearchFilesResponse{
@@ -494,6 +502,13 @@ func TestWave63NodeFSAndSessionFilesRPCProxy(t *testing.T) {
 	}
 	if !strings.Contains(string(data), "cmd/main.go") {
 		t.Fatalf("expected search files output, got %s", data)
+	}
+	if strings.Contains(string(data), `"work_dir"`) || strings.Contains(string(data), "/workspace/repo") {
+		t.Fatalf("session file-search response exposed node root: %s", data)
+	}
+	resp, data = doJSONReq(t, env.client, http.MethodGet, env.srv.URL+"/api/v1/sessions/"+workSess.ID+"/files?q=bad", nil, nil)
+	if resp.StatusCode != http.StatusBadGateway || strings.Contains(string(data), "/Users/private/secret-project") || strings.Contains(string(data), credentialFixtureMarker) {
+		t.Fatalf("session file-search error was not fixed and redacted: status=%d body=%s", resp.StatusCode, data)
 	}
 
 	// 4. Offline node returns 503 node_offline.

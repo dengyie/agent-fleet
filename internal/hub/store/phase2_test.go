@@ -46,11 +46,11 @@ func TestPhase2JobsStepsAndRefCountedArtifacts(t *testing.T) {
 	}
 
 	job, steps, err := s.CreateJobWithSteps(ctx, JobRecord{
-		Title:           "Deploy Pipeline",
-		Kind:            "workflow",
-		NodeID:          node.ID,
-		SessionID:       sess.ID,
-		PayloadJSON:     json.RawMessage(`{"env":"staging"}`),
+		Title:       "Deploy Pipeline",
+		Kind:        "workflow",
+		NodeID:      node.ID,
+		SessionID:   sess.ID,
+		PayloadJSON: json.RawMessage(`{"env":"staging"}`),
 	}, []JobStepRecord{
 		{
 			StepKey: "build",

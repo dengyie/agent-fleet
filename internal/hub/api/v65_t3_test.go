@@ -737,7 +737,7 @@ func TestV65SteerSessionAndFallback(t *testing.T) {
 
 	// Transition session to running via POST /messages (also verifies enable_bidirectional_control in session.send).
 	resp, data = doJSONReq(t, env.client, http.MethodPost, env.srv.URL+"/api/v1/sessions/"+sessID+"/messages", map[string]any{
-		"text": "start long turn",
+		"text": "start long turn", "client_token": "v65-long-turn",
 	}, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /messages failed: %d %s", resp.StatusCode, data)
@@ -851,14 +851,16 @@ func TestV65UpdateSessionRuntime(t *testing.T) {
 	}
 
 	sess, err := env.app.Store().UpsertSession(context.Background(), store.SessionRecord{
-		ID:       "sess-runtime-1",
-		NodeID:   nodeID,
-		Source:   protocol.SourceNativeAgent,
-		Engine:   protocol.EngineAGY,
-		NativeID: "nat-runtime-1",
-		WorkDir:  "/srv/app",
-		Title:    "Runtime Session",
-		Status:   protocol.StatusIdle,
+		ID:            "sess-runtime-1",
+		NodeID:        nodeID,
+		Source:        protocol.SourceNativeAgent,
+		Engine:        protocol.EngineAGY,
+		NativeID:      "nat-runtime-1",
+		AccountSlot:   3,
+		RotationGroup: "team-alpha",
+		WorkDir:       "/srv/app",
+		Title:         "Runtime Session",
+		Status:        protocol.StatusIdle,
 	})
 	if err != nil {
 		t.Fatalf("UpsertSession: %v", err)
@@ -882,7 +884,7 @@ func TestV65UpdateSessionRuntime(t *testing.T) {
 		t.Fatalf("expected 400 for rotation_group > 24 runes, got %d", resp.StatusCode)
 	}
 
-	// Valid update persists and preserves work_dir & native_id.
+	// Model/mode updates preserve the already pinned native account and native ID.
 	resp, data := doJSONReq(t, env.client, http.MethodPatch, env.srv.URL+"/api/v1/sessions/"+sess.ID+"/runtime", map[string]any{
 		"account_slot":   3,
 		"rotation_group": " team-alpha ",
@@ -902,7 +904,7 @@ func TestV65UpdateSessionRuntime(t *testing.T) {
 		rtOut.Session.Model != "gemini-2.5-pro" ||
 		rtOut.Session.Effort != "high" ||
 		rtOut.Session.Mode != "confirm" ||
-		rtOut.Session.WorkDir != "/srv/app" ||
+		rtOut.Session.WorkDir != "" ||
 		rtOut.Session.NativeID != "nat-runtime-1" {
 		t.Fatalf("unexpected updated runtime session: %+v", rtOut.Session)
 	}
