@@ -347,3 +347,137 @@ test("an event arriving during the initial tail read triggers immediate follow-u
   await expect(page.getByText("Event during initial load", { exact: true })).toBeVisible({ timeout: 3000 });
   await expect(page.getByText("Initial snapshot", { exact: true })).toBeVisible();
 });
+
+test("same-session split panes share one recovery slot and keep another session independent", async ({ page }) => {
+  const errors = await setup(page);
+  await controlledStream(page);
+  await page.route("**/api/v1/sessions?*", route => route.fulfill({ json: { sessions: [session(), session("other")], has_more: false } }));
+  const bodies: Record<string, unknown>[] = [];
+  await page.route("**/api/v1/sessions/adapt/messages", route => {
+    bodies.push(route.request().postDataJSON());
+    return route.abort("failed");
+  });
+  await page.goto("/workspace?session=adapt");
+  await page.getByRole("button", { name: "双栏分屏", exact: true }).click();
+  await page.getByRole("combobox", { name: "切换窗格会话" }).nth(1).selectOption("adapt");
+  const composers = page.getByPlaceholder("输入指令（支持 / 命令、@ 引用文件，Enter 发送）");
+  await composers.nth(0).fill("Original uncertain operation");
+  await page.getByTitle("Send message").nth(0).click();
+  await expect(page.getByRole("button", { name: "使用相同请求重试", exact: true })).toHaveCount(2);
+  await expect(composers.nth(0)).toBeDisabled();
+  await expect(composers.nth(1)).toBeDisabled();
+  await page.getByRole("button", { name: "使用相同请求重试", exact: true }).nth(1).click();
+  await expect.poll(() => bodies.length).toBe(2);
+  expect(bodies[1]).toEqual(bodies[0]);
+  await expect(page.getByRole("button", { name: "使用相同请求重试", exact: true })).toHaveCount(2);
+  await page.getByRole("combobox", { name: "切换窗格会话" }).nth(1).selectOption("other");
+  await expect(composers.nth(1)).toBeEnabled();
+  await composers.nth(1).fill("Unsent other-session draft");
+  expect(await page.evaluate(() => JSON.parse(sessionStorage.getItem("agf:pending-message:test-user:adapt") || "{}").text)).toBe("Original uncertain operation");
+  await page.reload();
+  await expect(page.getByText("Original uncertain operation", { exact: false })).toBeVisible();
+  expect(bodies).toHaveLength(2);
+  expect(errors).toEqual([]);
+});
+
+test("failed send transfers text and attachments to recovery; retry cannot leave a duplicate draft", async ({ page }) => {
+  const errors = await setup(page);
+  let accepted = false;
+  const bodies: Record<string, unknown>[] = [];
+  await page.route("**/api/v1/artifacts", route => route.fulfill({ json: { artifact: { id: "attachment-1", name: "instruction.txt" } } }));
+  await page.route("**/api/v1/sessions/adapt/events**", route => route.fulfill({ json: tail(accepted ? [{ ...event("accepted", String(bodies[0].text), "user_message"), event_id: "session-op:retry-op" }] : []) }));
+  await page.route("**/api/v1/sessions/adapt/messages", route => {
+    bodies.push(route.request().postDataJSON());
+    if (bodies.length === 1) return route.abort("failed");
+    accepted = true;
+    return route.fulfill({ json: { status: "dispatched", receipt_state: "succeeded", operation_id: "retry-op", command_id: "retry-command" } });
+  });
+  await page.goto("/workspace?session=adapt");
+  const composer = page.getByPlaceholder("输入指令（支持 / 命令、@ 引用文件，Enter 发送）");
+  await composer.fill("Execute this once");
+  await page.locator('input[type="file"]').setInputFiles({ name: "instruction.txt", mimeType: "text/plain", buffer: Buffer.from("read only") });
+  await expect(page.getByText("instruction.txt", { exact: true })).toBeVisible();
+  await page.getByTitle("Send message").click();
+  await expect(page.getByRole("button", { name: "使用相同请求重试", exact: true })).toBeVisible();
+  await expect(composer).toHaveValue("");
+  await expect(page.getByText("instruction.txt", { exact: true })).toHaveCount(0);
+  expect(bodies[0].text).toContain("artifact:attachment-1");
+  await page.getByRole("button", { name: "使用相同请求重试", exact: true }).click();
+  await expect(page.getByText("执行完成", { exact: true })).toBeVisible();
+  await expect(composer).toBeEnabled();
+  await composer.press("Enter");
+  expect(bodies).toHaveLength(2);
+  expect(bodies[1]).toEqual(bodies[0]);
+  await expect(page.getByTitle("Send message")).toBeDisabled();
+  expect(errors).toEqual([]);
+});
+
+test("same-token recovery preserves a newer draft and attachments", async ({ page }) => {
+  await setup(page);
+  const bodies: Record<string, unknown>[] = [];
+  await page.route("**/api/v1/artifacts", route => route.fulfill({ json: { artifact: { id: "new-file", name: "new-draft.txt" } } }));
+  await page.route("**/api/v1/sessions/adapt/events**", route => route.fulfill({ json: tail(bodies.length > 1 ? [{ ...event("accepted", "Original operation", "user_message"), event_id: "session-op:old-op" }] : []) }));
+  await page.route("**/api/v1/sessions/adapt/messages", route => {
+    bodies.push(route.request().postDataJSON());
+    return bodies.length === 1 ? route.abort("failed") : route.fulfill({ json: { status: "dispatched", receipt_state: "succeeded", operation_id: "old-op" } });
+  });
+  await page.goto("/workspace?session=adapt");
+  const composer = page.getByPlaceholder("输入指令（支持 / 命令、@ 引用文件，Enter 发送）");
+  await composer.fill("Original operation");
+  await page.getByTitle("Send message").click();
+  await expect(page.getByRole("button", { name: "使用相同请求重试", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "使用相同请求重试", exact: true }).click();
+  await expect(page.getByText("执行完成", { exact: true })).toBeVisible();
+  await expect(composer).toBeEnabled();
+  await composer.fill("New draft must remain");
+  await page.locator('input[type="file"]').setInputFiles({ name: "new-draft.txt", mimeType: "text/plain", buffer: Buffer.from("new content") });
+  await expect(page.getByText("new-draft.txt", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "查询原请求回执" }).click();
+  await expect.poll(() => bodies.length).toBe(3);
+  await expect(composer).toHaveValue("New draft must remain");
+  await expect(page.getByText("new-draft.txt", { exact: true })).toBeVisible();
+  expect(bodies[1]).toEqual(bodies[0]);
+  expect(bodies[2]).toEqual(bodies[0]);
+});
+
+test("unavailable native history reanchors on node recovery and restores older-page continuation", async ({ page }) => {
+  const errors = await setup(page);
+  await controlledStream(page);
+  let online = false;
+  let tails = 0;
+  await page.route("**/api/v1/sessions/adapt/events**", route => {
+    const url = new URL(route.request().url());
+    if (url.searchParams.has("before_cursor")) return route.fulfill({ json: tail([event("older", "Earlier native history")]) });
+    if (url.searchParams.has("after_cursor")) return route.fulfill({ json: tail() });
+    tails++;
+    return route.fulfill({ json: online ? { ...tail([event("native", "Recovered native history")]), cold_source: "node", has_more: true } : { ...tail(), before_cursor: "", cold_source: "unavailable", history_gap: true } });
+  });
+  await page.goto("/workspace?session=adapt");
+  await expect(page.getByText(/历史来源不完整或暂时不可用/)).toBeVisible();
+  online = true;
+  await emit(page, "node.updated", { id: "owning-node", status: "online" });
+  await expect(page.getByText("Recovered native history", { exact: true })).toBeVisible();
+  expect(tails).toBeGreaterThanOrEqual(2);
+  await page.getByRole("button", { name: "加载更早历史" }).click();
+  await expect(page.getByText("Earlier native history", { exact: true })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test("manual native-history recovery keeps the gap on failure and preserves genuine source gaps", async ({ page }) => {
+  await setup(page);
+  let mode = "offline";
+  await page.route("**/api/v1/sessions/adapt/events**", route => {
+    if (mode === "error") return route.fulfill({ status: 503, json: { message: "Native history still unavailable" } });
+    return route.fulfill({ json: mode === "online" ? { ...tail([event("partial", "Partial native history")]), cold_source: "node", history_gap: true } : { ...tail(), cold_source: "unavailable", history_gap: true } });
+  });
+  await page.goto("/workspace?session=adapt");
+  await expect(page.getByRole("button", { name: "重新读取原生历史" })).toBeVisible();
+  mode = "error";
+  await page.getByRole("button", { name: "重新读取原生历史" }).click();
+  await expect(page.getByRole("alert")).toContainText("Native history still unavailable");
+  await expect(page.getByText(/历史来源不完整或暂时不可用/)).toBeVisible();
+  mode = "online";
+  await page.getByRole("button", { name: "重新读取原生历史" }).click();
+  await expect(page.getByText("Partial native history", { exact: true })).toBeVisible();
+  await expect(page.getByText(/历史来源不完整或暂时不可用/)).toBeVisible();
+});
