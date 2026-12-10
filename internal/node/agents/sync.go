@@ -17,12 +17,12 @@ import (
 )
 
 const (
-	defaultSyncInterval          = 60 * time.Second
-	defaultAGYQuotaInterval      = 15 * time.Minute
-	defaultAGYPostTurnDebounce   = 30 * time.Second
-	maxSessionParseEntries       = 16384
-	maxSyncEventPayloadBytes     = 8 * 1024
-	syncPayloadPreviewBytes      = 512
+	defaultSyncInterval        = 60 * time.Second
+	defaultAGYQuotaInterval    = 15 * time.Minute
+	defaultAGYPostTurnDebounce = 30 * time.Second
+	maxSessionParseEntries     = 16384
+	maxSyncEventPayloadBytes   = 8 * 1024
+	syncPayloadPreviewBytes    = 512
 )
 
 type sessionParseCacheKey struct {
@@ -62,6 +62,14 @@ func projectsSignature(projects []config.ProjectConfig) string {
 }
 
 func cloneSyncEntry(e protocol.SessionSyncEntry) protocol.SessionSyncEntry {
+	if e.StartedAt != nil {
+		value := *e.StartedAt
+		e.StartedAt = &value
+	}
+	if e.EndedAt != nil {
+		value := *e.EndedAt
+		e.EndedAt = &value
+	}
 	if len(e.RecentEvents) > 0 {
 		eventsCopy := make([]protocol.TranscriptEvent, len(e.RecentEvents))
 		copy(eventsCopy, e.RecentEvents)
@@ -159,16 +167,16 @@ type Syncer struct {
 	emit     func(protocol.SessionSyncPayload)
 	interval time.Duration
 
-	mu                  sync.Mutex
-	lastHash            string
-	runCtx              context.Context
-	quotaInterval       time.Duration
-	postTurnDebounce    time.Duration
-	postTurnLastAt      map[int]time.Time
-	postTurnInFlight    map[int]bool
-	periodicInFlight    bool
-	agyAvailableFn      func() bool
-	refreshAGYQuotaFn   func(context.Context, int) ([]protocol.AGYSlotSummary, error)
+	mu                sync.Mutex
+	lastHash          string
+	runCtx            context.Context
+	quotaInterval     time.Duration
+	postTurnDebounce  time.Duration
+	postTurnLastAt    map[int]time.Time
+	postTurnInFlight  map[int]bool
+	periodicInFlight  bool
+	agyAvailableFn    func() bool
+	refreshAGYQuotaFn func(context.Context, int) ([]protocol.AGYSlotSummary, error)
 }
 
 // NewSyncer constructs a Syncer polling every 60s by default and refreshing AGY quotas every 15m.

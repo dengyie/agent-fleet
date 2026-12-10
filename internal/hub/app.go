@@ -350,6 +350,13 @@ func (a *App) runMaintenanceOnce(ctx context.Context) {
 	} else if pruned > 0 {
 		a.logger.Info("pruned expired core table records", "affected", pruned)
 	}
+	if a.server != nil {
+		if repaired, err := a.server.RepairPendingSessionMessageProjections(evictCtx); err != nil {
+			a.logger.Warn("session message projection repair failed", "err", err)
+		} else if repaired > 0 {
+			a.logger.Info("repaired session message transcript projections", "completed", repaired)
+		}
+	}
 
 	a.reconcileStaleNodes(evictCtx, now)
 	a.reconcileStaleSessions(evictCtx, now)

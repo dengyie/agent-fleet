@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,6 +36,7 @@ type testEnv struct {
 	dataDir   string
 	webDir    string
 	hubPubKey ed25519.PublicKey
+	nodePriv  ed25519.PrivateKey
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -66,7 +68,14 @@ func newTestEnv(t *testing.T) *testEnv {
 		t.Fatalf("NewApp: %v", err)
 	}
 
-	ts := httptest.NewServer(app.Server())
+	// net/http and httptest do not wait for hijacked WebSocket handlers. Track
+	// their return explicitly so Windows never removes an open SQLite handle.
+	var handlers sync.WaitGroup
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handlers.Add(1)
+		defer handlers.Done()
+		app.Server().ServeHTTP(w, r)
+	}))
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		t.Fatalf("cookiejar: %v", err)
@@ -78,6 +87,14 @@ func newTestEnv(t *testing.T) *testEnv {
 
 	t.Cleanup(func() {
 		ts.Close()
+		app.NodeHub().CloseAll()
+		drained := make(chan struct{})
+		go func() { handlers.Wait(); close(drained) }()
+		select {
+		case <-drained:
+		case <-time.After(5 * time.Second):
+			t.Error("Hub request handlers did not drain before store cleanup")
+		}
 		_ = app.Close()
 	})
 
@@ -714,7 +731,7 @@ func TestNodeEnrollWSSignedCommandsColdHistoryAndSSE(t *testing.T) {
 	if err := json.Unmarshal(data, &eventsOut); err != nil {
 		t.Fatalf("unmarshal eventsOut: %v", err)
 	}
-	if eventsOut.ColdSource != "node" || len(eventsOut.Events) != 2 || eventsOut.Events[0].EventID != "cold-ev-1" || eventsOut.Events[1].Kind != "user_message" {
+	if eventsOut.ColdSource != "node" || len(eventsOut.Events) != 3 || eventsOut.Events[0].EventID != "cold-ev-1" || eventsOut.Events[1].Kind != "user_message" || eventsOut.Events[2].Kind != "user_message" {
 		t.Fatalf("unexpected cold history response: %+v", eventsOut)
 	}
 
@@ -781,8 +798,22 @@ func TestNodeEnrollWSSignedCommandsColdHistoryAndSSE(t *testing.T) {
 		"text":         "direct send prompt",
 		"client_token": "tok-send-1",
 	}, nil)
-	if resp.StatusCode != http.StatusOK || string(data2) != string(data) {
-		t.Fatalf("expected idempotent dispatched response, got %s vs %s", data2, data)
+	var firstReceipt, replayReceipt struct {
+		OperationID  string `json:"operation_id"`
+		CommandID    string `json:"command_id"`
+		ReceiptState string `json:"receipt_state"`
+	}
+	if err := json.Unmarshal(data, &firstReceipt); err != nil {
+		t.Fatalf("decode first receipt: %v", err)
+	}
+	if err := json.Unmarshal(data2, &replayReceipt); err != nil {
+		t.Fatalf("decode replay receipt: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || firstReceipt.OperationID == "" || firstReceipt.OperationID != replayReceipt.OperationID || firstReceipt.CommandID == "" || firstReceipt.CommandID != replayReceipt.CommandID {
+		t.Fatalf("idempotent replay changed operation or command: first=%s replay=%s", data, data2)
+	}
+	if replayReceipt.ReceiptState != "dispatched" && replayReceipt.ReceiptState != "running" {
+		t.Fatalf("retry did not return current receipt state: %s", data2)
 	}
 	select {
 	case extra := <-receivedCmds:

@@ -36,14 +36,14 @@ AgentFleet v6 provides a lightweight, zero-trust control plane for supervising a
 |  Managed Node: agf (Single Go Binary, Linux / macOS / Windows)        |
 |  - agf daemon (1 process, 1 WSS)  |  agf node install (launchd/systemd/Task)
 |  - 5 Native Engines: claude_code | codex | zcode (CLI + bridge)       |
-|                      hermes | agy (1-10 isolated slots, no ACP)       |
+|                      hermes | agy (1-10 isolated slots; ACP planned) |
 |  - Lean Process Sandbox & Cold History RPC (on-demand pagination)     |
 +-----------------------------------------------------------------------+
 ```
 
 ### Implemented v6 Capabilities / 已实现的核心能力
 
-- **5 Native Engines + AGY 1–10 Slots (No ACP)**: Bidirectional control for `claude_code`, `codex`, `zcode`, `hermes`, and native `agy` with 10 isolated account slots (`agf agy -1..-10`, `agf agy login -1..-10`, `agf agy accounts`) plus CLI passthrough (`agf claude|codex|zcode|hermes`).
+- **5 Agent adapters + AGY 1–10 Slots**: Published v6.5.0 provides `claude_code`, `codex`, `zcode`, `hermes`, and native `agy` adapters with isolated account slots (`agf agy -1..-10`, `agf agy login -1..-10`, `agf agy accounts`) plus CLI passthrough (`agf claude|codex|zcode|hermes`). The backend development branch adds an opt-in node-owned ACP preview; production default cutover remains gated on installed macOS/Windows AGY acceptance.
 - **ZCode Desktop Bridge**: Local extension bridge under `integrations/zcode/plugins/agent-fleet-bridge` (`extension.mjs`, `bridge.mjs`) supporting live ZCode desktop sessions alongside CLI sessions.
 - **Hub Assistant (OpenAI/Anthropic SSE + Memory + Cron)**: Configurable encrypted LLM profiles (`openai` / `anthropic`), SSE streaming tool-calling sessions (`/api/v1/assistant/*`), persistent memories (`/api/v1/memories`), and cron-scheduled fleet automation (`/api/v1/schedules`).
 - **Unified Workflow/DAG + Lean Sandbox + Content-Addressed Artifacts**: Single-task, preset (`dev-review-test-accept`), and custom DAG multi-step pipelines (`/api/v1/workflows/*`) with operator accept/reject/cancel/retry, bounded OS process sandboxing (`internal/node/sandbox`), and immutable SHA-256 deduplicated artifacts (`artifacts_dir/<sha256>`).
@@ -107,3 +107,5 @@ Reference templates and SOP scripts are provided in `deploy/`:
 - [`deploy/rollback.sh`](deploy/rollback.sh) — instant Nginx rollback (`:8791` -> `:8790`) with `:8790` health verification
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full architectural specification and subsystem details.
+
+For the current-versus-target native session HTTP contract and backend delivery plan, see [`docs/native-session-api.md`](docs/native-session-api.md) and [`docs/superpowers/plans/2026-12-10-v6-backend-adaptation.md`](docs/superpowers/plans/2026-12-10-v6-backend-adaptation.md).

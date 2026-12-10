@@ -29,10 +29,10 @@ const (
 var agyQuotaCacheMu sync.Mutex
 
 type rawAGYUsageEnvelope struct {
-	ConversationID string `json:"conversation_id"`
-	Status         string `json:"status"`
-	Message        string `json:"message"`
-	Error          any    `json:"error"`
+	ConversationID string             `json:"conversation_id"`
+	Status         string             `json:"status"`
+	Message        string             `json:"message"`
+	Error          any                `json:"error"`
 	Groups         []rawAGYUsageGroup `json:"groups"`
 	Command        *struct {
 		Name string `json:"name"`
@@ -45,9 +45,9 @@ type rawAGYUsageEnvelope struct {
 }
 
 type rawAGYUsageGroup struct {
-	Name        string               `json:"name"`
-	Description string               `json:"description"`
-	Buckets     []rawAGYUsageBucket  `json:"buckets"`
+	Name        string              `json:"name"`
+	Description string              `json:"description"`
+	Buckets     []rawAGYUsageBucket `json:"buckets"`
 }
 
 type rawAGYUsageBucket struct {

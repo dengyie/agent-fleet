@@ -25,8 +25,8 @@ const (
 )
 
 var (
-	ansiEscapeRE    = regexp.MustCompile("\x1b\\[[0-9;?]*[a-zA-Z]|\x1b\\][^\x07\x1b]*(?:\x07|\x1b\\\\)|\x1b[@-Z\\\\-_]")
-	googleOAuthRE   = regexp.MustCompile(`https://accounts\.google\.com/\S+`)
+	ansiEscapeRE  = regexp.MustCompile("\x1b\\[[0-9;?]*[a-zA-Z]|\x1b\\][^\x07\x1b]*(?:\x07|\x1b\\\\)|\x1b[@-Z\\\\-_]")
+	googleOAuthRE = regexp.MustCompile(`https://accounts\.google\.com/\S+`)
 )
 
 type agyLoginAttempt struct {

@@ -242,6 +242,17 @@ func TestV65CapabilityLedgerTruthfulnessAndVersionProbe(t *testing.T) {
 	t.Setenv("AGF_PI_BIN", missingBin)
 	t.Setenv("V65_VERSION_OUT", filepath.Join(t.TempDir(), "bin")+" claude 2.1.42 sk-proj-secret1234567890abcdef "+strings.Repeat("x", 80))
 
+	// On macOS a newly linked unsigned fixture may spend the entire production
+	// probe budget in the OS first-launch check. Test its wire output on a warm
+	// executable; a cold timeout correctly means installed/unknown in production.
+	warmCtx, warmCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer warmCancel()
+	warmStart := time.Now()
+	if out, err := exec.CommandContext(warmCtx, mockBin, "--version").Output(); err != nil || len(out) == 0 {
+		t.Fatalf("fixture first launch failed: %v", err)
+	}
+	t.Logf("fixture first launch took %s", time.Since(warmStart))
+
 	installed, ver := ProbeEngineVersion(context.Background(), protocol.EngineClaudeCode)
 	if !installed {
 		t.Fatal("expected claude_code to be detected as installed")
@@ -827,11 +838,11 @@ func TestV65DiscoveryMetadataModelModeAndCaptureQuality(t *testing.T) {
 	}
 
 	cl, ok := byID["cl-v65"]
-	if !ok || cl.Model != "claude-sonnet-4-5" || cl.Mode != "plan" || cl.CaptureQuality != "bounded_summary" {
+	if !ok || cl.Model != "claude-sonnet-4-5" || cl.Mode != "plan" || cl.CaptureQuality != "bounded_recent" {
 		t.Fatalf("unexpected claude discovery entry: %+v", cl)
 	}
 	cx, ok := byID["cx-v65"]
-	if !ok || cx.Model != "gpt-5-codex" || cx.Mode != "on-request" || cx.CaptureQuality != "bounded_summary" {
+	if !ok || cx.Model != "gpt-5-codex" || cx.Mode != "on-request" || cx.CaptureQuality != "bounded_recent" {
 		t.Fatalf("unexpected codex discovery entry: %+v", cx)
 	}
 }

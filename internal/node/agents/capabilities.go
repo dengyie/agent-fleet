@@ -214,6 +214,9 @@ func looksLikeHostPathToken(tok string) bool {
 }
 
 func engineWireProtocol(engine protocol.Engine) string {
+	if engine == protocol.EngineAGY && agyACPPreviewEnabled() {
+		return "acp_preview"
+	}
 	switch engine {
 	case protocol.EngineAGY, protocol.EngineClaudeCode:
 		return "stream_json"
@@ -354,6 +357,15 @@ func BuildEngineCapabilityEntry(engine protocol.Engine, installed bool, version 
 			"capture_quality",
 		} {
 			setEvidence(dim, protocol.CapUnsupported, "adapter_contract", "Pi adapter is not implemented in node agent manager")
+		}
+	}
+
+	if engine == protocol.EngineAGY && agyACPPreviewEnabled() {
+		for _, dim := range []string{"exact_resume", "streaming_text", "tool_timeline", "permission_approval", "cancel_interrupt", "model_mode_control", "plan_checkpoint", "capture_quality"} {
+			setEvidence(dim, protocol.CapPartial, "adapter_contract", "Opt-in ACP fixture path; installed native binary acceptance pending; controls require peer negotiation")
+		}
+		for _, dim := range []string{"generic_question", "active_steer", "usage_cost", "subagent_background"} {
+			setEvidence(dim, protocol.CapUnsupported, "adapter_contract", "No negotiated official ACP contract implemented for this dimension")
 		}
 	}
 

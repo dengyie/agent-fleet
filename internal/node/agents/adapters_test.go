@@ -45,6 +45,12 @@ func runHelperProcess() {
 	args := os.Args[1:]
 
 	switch mode {
+	case "acp_process_tree":
+		runACPProcessTreeFixture()
+		return
+	case "acp_peer":
+		_ = acpFixturePeer(os.Stdin, os.Stdout, os.Getenv("AGF_ACP_SCENARIO"))
+		return
 	case "slow":
 		fmtJSONLine(map[string]any{
 			"type":       "system",
@@ -215,8 +221,8 @@ func runHelperProcess() {
 			decisionLine = scanner.Text()
 		}
 		fmtJSONLine(map[string]any{
-			"type":   "assistant_message",
-			"text":   "decision=" + decisionLine,
+			"type": "assistant_message",
+			"text": "decision=" + decisionLine,
 		})
 		fmtJSONLine(map[string]any{
 			"type":       "result",
@@ -602,14 +608,15 @@ func TestZCodeDesktopBridgeAndCLIFallback(t *testing.T) {
 		t.Fatalf("expected desktop bridge events, got %d", len(events))
 	}
 
-	// Paginated ReadHistory via bridge
+	// The bridge has no reverse-cursor contract, so cursor-mode history must not
+	// walk every forward page and pretend its result is a complete tail.
 	hist, err := adapter.ReadHistory(context.Background(), protocol.ReadHistoryRequest{
 		SessionID: "sess-zd",
 		NativeID:  "zcode-desk-1",
 		Engine:    protocol.EngineZCode,
 		Limit:     2,
 	}, "")
-	if err != nil || len(hist.Events) != 2 || !hist.HasMore {
+	if err != nil || len(hist.Events) != 0 || hist.HistoryQuality != "partial" || hist.NextSourceCursor != "" {
 		t.Fatalf("unexpected ZCode bridge history page: %+v (err=%v)", hist, err)
 	}
 
@@ -826,11 +833,11 @@ func TestClaudeCodexHermesHistoryPaginationAndSyncerFingerprint(t *testing.T) {
 		t.Fatalf("bearer token leaked in history: %s", string(page1.Events[1].Payload))
 	}
 	page2, err := mgr.ReadHistory(context.Background(), protocol.ReadHistoryRequest{
-		SessionID: "s1",
-		NativeID:  "cl-1",
-		Engine:    protocol.EngineClaudeCode,
-		BeforeSeq: page1.Events[0].Seq,
-		Limit:     2,
+		SessionID:          "s1",
+		NativeID:           "cl-1",
+		Engine:             protocol.EngineClaudeCode,
+		SourceBeforeCursor: page1.NextSourceCursor,
+		Limit:              2,
 	})
 	if err != nil || len(page2.Events) != 2 || page2.HasMore {
 		t.Fatalf("unexpected page2: %+v (err=%v)", page2, err)

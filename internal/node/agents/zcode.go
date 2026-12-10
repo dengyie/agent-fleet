@@ -344,24 +344,26 @@ func (a *ZCodeAdapter) ReadHistory(ctx context.Context, req protocol.ReadHistory
 	if sessionID == "" {
 		sessionID = req.NativeID
 	}
-
-	if bridge, ok := a.loadBridge(); ok && a.bridgeHasSession(ctx, bridge, req.NativeID) {
-		events, err := a.fetchBridgeMessages(ctx, bridge, req.NativeID)
-		if err == nil {
-			for i := range events {
-				events[i].SessionID = sessionID
-			}
-			return paginateEvents(sessionID, events, req.BeforeSeq, req.Limit), nil
-		}
-	}
-
 	rolloutRoot := filepath.Join(resolveHomeDir("AGF_ZCODE_HOME", ".zcode"), "cli", "rollout")
 	path := findJSONLByNativeID(ctx, rolloutRoot, req.NativeID, "session_id", "sessionId", "id")
+	if path != "" && (req.SourceBeforeCursor == "" || strings.HasPrefix(req.SourceBeforeCursor, "j1.")) {
+		return readJSONLHistoryPage(path, sessionID, req, func(p, s string, readFn func(string, func(int, map[string]any)) error) parsedSessionMeta {
+			return parseGenericJSONLEventsWithReader(p, s, readFn)
+		})
+	}
+
+	if bridge, ok := a.loadBridge(); ok && a.bridgeHasSession(ctx, bridge, req.NativeID) {
+		// The bridge currently exposes a forward cursor but no stable reverse
+		// continuation contract. Do not walk its whole history to imitate paging.
+		return protocol.ReadHistoryResponse{SessionID: sessionID, Events: []protocol.TranscriptEvent{}, HistoryQuality: protocol.HistoryQualityPartial}, nil
+	}
+
 	if path == "" {
 		return protocol.ReadHistoryResponse{}, fmt.Errorf("zcode session %q not found", req.NativeID)
 	}
-	_, _, _, events := parseGenericJSONLEvents(path, sessionID)
-	return paginateEvents(sessionID, events, req.BeforeSeq, req.Limit), nil
+	return readJSONLHistoryPage(path, sessionID, req, func(p, s string, readFn func(string, func(int, map[string]any)) error) parsedSessionMeta {
+		return parseGenericJSONLEventsWithReader(p, s, readFn)
+	})
 }
 
 func (a *ZCodeAdapter) bridgeFilePath() string {
@@ -584,7 +586,7 @@ func parseBridgeSessions(resp map[string]any, projects []config.ProjectConfig) [
 			Status:         status,
 			Model:          extractString(m, "model"),
 			Mode:           extractString(m, "mode", "permissionMode", "permission_mode"),
-			CaptureQuality: "bounded_summary",
+			CaptureQuality: "partial",
 			WorkDir:        workDir,
 			Capabilities: protocol.SessionCapabilities{
 				Send:       true,
@@ -627,8 +629,9 @@ func parseZCodeRolloutFile(path string, projects []config.ProjectConfig) (protoc
 		Status:         protocol.StatusIdle,
 		Model:          meta.model,
 		Mode:           meta.mode,
-		CaptureQuality: "bounded_summary",
-		WorkDir:        workDir,
+		CaptureQuality: "bounded_recent",
+		ClientVersion:  meta.clientVersion, StartedAt: meta.startedAt, EndedAt: meta.endedAt, Effort: meta.effort, RotationGroup: meta.rotationGroup, Evidence: meta.observationEvidence(),
+		WorkDir: workDir,
 		Capabilities: protocol.SessionCapabilities{
 			Send:       true,
 			Stop:       true,

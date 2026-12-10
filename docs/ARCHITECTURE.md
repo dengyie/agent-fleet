@@ -25,17 +25,19 @@ The current frontend adaptation and interaction plan is documented in [`docs/sup
 
 ## 2. Engine Matrix & Node Lifecycle
 
-### Supported Engines (Web Bidirectional Control)
+### Published v6.5 Engine Adapters and Development Preview
 
 Web users can inspect transcripts, send prompts, queue/steer messages, interrupt/stop, and approve actions across five native engines:
 
-| Engine ID | Mode | Notes |
+| Engine ID | Published v6.5 mode | Planned backend adaptation |
 | --- | --- | --- |
-| `claude_code` | Native CLI + rollout discovery | Bidirectional session start/resume and live transcript streaming |
-| `codex` | Native CLI + rollout discovery | Bidirectional session start/resume and live transcript streaming |
-| `zcode` | CLI + `integrations/zcode` desktop bridge | Supports CLI sessions and live ZCode desktop conversations via `integrations/zcode/plugins/agent-fleet-bridge` (`extension.mjs`, `bridge.mjs`, `ctx.sessions.sendToSession`) |
-| `hermes` | Native adapter | Bidirectional session supervision and transcript streaming |
-| `agy` | Native adapter (slots `1`–`10`) | Isolated account homes (`slot-1`..`slot-10`), `agf agy -1..-10` / `login` / `accounts`; runs natively without ACP |
+| `claude_code` | Native CLI + rollout discovery | Preserve the current adapter; harden Hub ownership checks, safe DTOs and durable event/message receipts without moving execution off-node. |
+| `codex` | Native CLI + rollout discovery | Preserve the current adapter; app-server protocol changes require a separate provider contract and acceptance. |
+| `zcode` | CLI + `integrations/zcode` desktop bridge | Preserve CLI and desktop bridge; report capability and capture evidence per source. |
+| `hermes` | Native adapter | Preserve current execution and history reading; do not infer unsupported controls. |
+| `agy` | Native adapter (slots `1`–`10`), currently not ACP | Target is official node-owned `agy acp`, native user login, exact account/session binding, and no implicit print fallback. See [Native Session API](native-session-api.md) and [the adaptation plan](superpowers/plans/2026-12-10-v6-backend-adaptation.md). |
+
+The development branch implements an opt-in `AGF_AGY_ACP_PREVIEW=1` node-owned stdio adapter, with bounded transport and fixed account/session binding; the published default remains gated on real installed-CLI acceptance. Existing AGY sessions remain readable; writable ACP continuation requires exact native session resume evidence. Planned safety and compatibility gates are documented in the session API contract.
 
 ### Truthful T3 Capability Ledger, Bidirectional Control & Slot Hardening (v6.5)
 
@@ -63,7 +65,7 @@ Web users can inspect transcripts, send prompts, queue/steer messages, interrupt
 
 ### Explicitly Dropped from v6
 
-Legacy v5 components removed in v6: `browser-worker`, `dag_fixed_test`, `Delegation G`, `pi_rpc`, and ACP wrapping for `agy`.
+Legacy v5 components removed in v6: `browser-worker`, `dag_fixed_test`, `Delegation G`, and `pi_rpc`. The published v6.5 AGY adapter does not use ACP; the approved target adaptation restores official AGY ACP as a node-side protocol adapter rather than restoring the v5 wrapper.
 
 ---
 
@@ -127,6 +129,10 @@ Hub storage inside `data_dir` separates authoritative state, bounded hot cache, 
 ---
 
 ## 6. Five Web UI Pillars & Shadow Instance Cutover
+
+Session API compatibility, safe public DTOs, bounded history cursors, durable message receipts, and the planned AGY ACP node adapter are specified in [Native Session API](native-session-api.md). The staged, test-gated implementation sequence is [v6 backend adaptation plan](superpowers/plans/2026-12-10-v6-backend-adaptation.md). Those documents distinguish the published v6.5 baseline, implemented preview and external release gates.
+
+The allowlisted session DTO keeps a deprecated `work_dir` JSON alias containing only the safe project display label, so the current web client's `@file` gate continues to work without receiving the node path. A follow-up frontend change should switch to `file_search_available` and `project`, then the alias can be removed. Message refresh recovery still needs the web client to retain its operation token; the current web client creates a new token per send and does not consume directory/event cursors or expired-cursor recovery. These remain separate release gates.
 
 The `web/` SPA (`React 19` + `TypeScript` + `awesome-ui`) organizes operator workflows into five top-level pillars:
 1. **Workspace**: Live multi-session supervision, FTS5 transcript search, cold history pagination, review comments/queueing, diff & artifact preview, and engine/worktree launcher.

@@ -196,6 +196,28 @@ func (s *Store) UpdateUserPassword(ctx context.Context, id, passwordHash string)
 	return nil
 }
 
+// SetUserDisabled changes an operator's disabled state. Session use cases use
+// this recheck to prevent an already-authenticated request from admitting work
+// after the account has been revoked.
+func (s *Store) SetUserDisabled(ctx context.Context, id string, disabled bool) error {
+	n := 0
+	if disabled {
+		n = 1
+	}
+	res, err := s.writer.ExecContext(ctx, `UPDATE users SET disabled = ?, updated_at = ? WHERE id = ?`, n, formatTime(time.Now().UTC()), id)
+	if err != nil {
+		return fmt.Errorf("set user disabled: %w", err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("set user disabled rows: %w", err)
+	}
+	if rows == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (s *Store) CreateUserSession(ctx context.Context, sess UserSession) (UserSession, error) {
 	now := time.Now().UTC()
 	if sess.ID == "" {

@@ -21,7 +21,7 @@ func TestV65MigrationFreshAndFromV5(t *testing.T) {
 	if err := s.reader.QueryRowContext(ctx, "PRAGMA user_version").Scan(&userVersion); err != nil {
 		t.Fatalf("PRAGMA user_version: %v", err)
 	}
-	if userVersion != 6 {
+	if userVersion < 6 {
 		t.Fatalf("expected user_version=6, got %d", userVersion)
 	}
 
@@ -115,7 +115,7 @@ func TestV65MigrationFreshAndFromV5(t *testing.T) {
 	if err := upgraded.reader.QueryRowContext(ctx, "PRAGMA user_version").Scan(&postVer); err != nil {
 		t.Fatalf("read upgraded user_version: %v", err)
 	}
-	if postVer != 6 {
+	if postVer < 6 {
 		t.Fatalf("expected upgraded user_version=6, got %d", postVer)
 	}
 

@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/coder/websocket"
 	"github.com/dengyie/agent-fleet/internal/hub/monitor"
@@ -24,6 +23,36 @@ type heartbeatPayload struct {
 	NodeID    string                 `json:"node_id"`
 	NodeName  string                 `json:"node_name"`
 	Telemetry protocol.NodeTelemetry `json:"telemetry"`
+}
+
+const (
+	maxSecurityTelemetryKeys = 1024
+	securityTelemetryWindow  = time.Minute
+	securityTelemetryMaxAge  = time.Hour
+)
+
+func (s *Server) recordNodeBoundaryViolation(nodeID, reason string) {
+	key := nodeID + "\x00" + reason
+	now := time.Now().UTC()
+	s.securityTelemetryMu.Lock()
+	if len(s.securityTelemetryAt) >= maxSecurityTelemetryKeys {
+		for existing, at := range s.securityTelemetryAt {
+			if now.Sub(at) >= securityTelemetryMaxAge {
+				delete(s.securityTelemetryAt, existing)
+			}
+		}
+	}
+	if previous, exists := s.securityTelemetryAt[key]; exists && now.Sub(previous) < securityTelemetryWindow {
+		s.securityTelemetryMu.Unlock()
+		return
+	}
+	if _, exists := s.securityTelemetryAt[key]; !exists && len(s.securityTelemetryAt) >= maxSecurityTelemetryKeys {
+		s.securityTelemetryMu.Unlock()
+		return
+	}
+	s.securityTelemetryAt[key] = now
+	s.securityTelemetryMu.Unlock()
+	s.logger.Warn("rejected node protocol mutation", "node_id", nodeID, "reason", reason)
 }
 
 func (s *Server) authenticateNodeRequest(r *http.Request) (store.NodeRecord, error) {
@@ -108,6 +137,7 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	nc := s.nodeHub.Register(node.ID, conn, cancel)
+	go s.dispatchQueuedSessionMessages(node.ID)
 
 	if err := s.store.SetNodeStatus(context.Background(), node.ID, "online"); err != nil {
 		s.logger.Warn("failed to mark node online", "node_id", node.ID, "err", err)
@@ -152,6 +182,37 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) dispatchQueuedSessionMessages(nodeID string) {
+	for batch := 0; batch < 5; batch++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		commands, err := s.store.ListQueuedSessionMessageCommands(ctx, nodeID, 100)
+		if err != nil {
+			cancel()
+			s.logger.Warn("failed to list queued session messages on reconnect", "node_id", nodeID, "err", err)
+			return
+		}
+		if len(commands) == 0 {
+			cancel()
+			return
+		}
+		for _, command := range commands {
+			if !s.nodeHub.IsOnline(nodeID) {
+				cancel()
+				return
+			}
+			dispatched, dispatchErr := s.tryDispatchCommandDetailed(ctx, command)
+			if dispatchErr != nil || !dispatched {
+				if dispatchErr != nil {
+					s.logger.Warn("queued session message dispatch outcome is unknown", "node_id", nodeID, "command_id", command.ID, "err", dispatchErr)
+				}
+				cancel()
+				return
+			}
+		}
+		cancel()
+	}
+}
+
 func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtime.NodeConn, frame protocol.Frame) {
 	switch frame.Type {
 	case protocol.FrameHello:
@@ -184,38 +245,29 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			s.logger.Warn("invalid command_ack frame", "node_id", nodeID, "err", err)
 			return
 		}
-		cmd, cmdErr := s.store.GetCommand(ctx, ack.CommandID)
-		if cmdErr == nil && cmd.NodeID != nodeID {
-			s.logger.Warn("ignoring command_ack from non-owning node", "command_id", ack.CommandID, "node_id", nodeID, "owner_node_id", cmd.NodeID)
-			return
-		}
-		status := ack.Status
-		if status == "accepted" {
+		status := ""
+		switch ack.Status {
+		case "accepted":
 			status = "running"
-		}
-		if err := s.store.UpdateCommandStatusForNode(ctx, nodeID, ack.CommandID, status, "", ack.Reason, nil, nil); err != nil {
-			if errors.Is(err, store.ErrCommandOwnershipOrState) {
-				s.logger.Debug("ignoring command_ack due to ownership or terminal state", "command_id", ack.CommandID, "node_id", nodeID, "status", status, "err", err)
-				return
-			}
-			if errors.Is(err, store.ErrNotFound) {
-				s.logger.Debug("ignoring command_ack for unknown command", "command_id", ack.CommandID, "node_id", nodeID)
-				return
-			}
-			s.logger.Warn("failed to update command ack", "command_id", ack.CommandID, "node_id", nodeID, "err", err)
+		case "rejected":
+			status = "rejected"
+		default:
+			s.recordNodeBoundaryViolation(nodeID, "invalid_command_ack_status")
 			return
 		}
-		var sessionID string
-		if cmdErr == nil {
-			sessionID = cmd.SessionID
+		cmd, changed, err := s.store.ApplyNodeCommandStatus(ctx, nodeID, ack.CommandID, "", status, "", ack.Reason, nil, nil)
+		if err != nil {
+			if !errors.Is(err, store.ErrNotFound) {
+				s.logger.Warn("failed to apply node command ack", "node_id", nodeID, "err", err)
+			} else {
+				s.recordNodeBoundaryViolation(nodeID, "command_ack_not_owned")
+			}
+			return
 		}
-		s.broker.Publish("command.updated", map[string]any{
-			"command_id": ack.CommandID,
-			"session_id": sessionID,
-			"node_id":    nodeID,
-			"status":     status,
-			"reason":     ack.Reason,
-		})
+		if !changed {
+			return
+		}
+		s.broker.Publish("command.updated", commandUpdatePayload(cmd.ID, nodeID, cmd.SessionID, cmd.Status, cmd.ErrorCode, cmd.Message, cmd.Output, ""))
 
 	case protocol.FrameCommandResult:
 		res, err := protocol.DecodePayload[protocol.CommandResult](frame)
@@ -223,35 +275,34 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			s.logger.Warn("invalid command_result frame", "node_id", nodeID, "err", err)
 			return
 		}
-		cmd, cmdErr := s.store.GetCommand(ctx, res.CommandID)
-		if cmdErr == nil {
-			if cmd.NodeID != nodeID {
-				s.logger.Warn("ignoring command_result from non-owning node", "command_id", res.CommandID, "node_id", nodeID, "owner_node_id", cmd.NodeID)
-				return
-			}
-			if res.SessionID != "" && cmd.SessionID != "" && res.SessionID != cmd.SessionID {
-				s.logger.Warn("ignoring command_result with mismatched session_id", "command_id", res.CommandID, "node_id", nodeID, "result_session_id", res.SessionID, "cmd_session_id", cmd.SessionID)
-				return
-			}
+		if res.Status == "running" || !store.IsNodeCommandReceiptStatus(res.Status) {
+			s.recordNodeBoundaryViolation(nodeID, "invalid_command_result_status")
+			return
 		}
 		finishedAt := res.FinishedAt
 		if finishedAt.IsZero() {
 			finishedAt = time.Now().UTC()
 		}
-		if err := s.store.UpdateCommandStatusForNode(ctx, nodeID, res.CommandID, res.Status, res.ErrorCode, res.Message, res.Output, &finishedAt); err != nil {
-			if errors.Is(err, store.ErrCommandOwnershipOrState) {
-				s.logger.Warn("ignoring command_result due to ownership or terminal state", "command_id", res.CommandID, "node_id", nodeID, "err", err)
-				return
+		cmd, changed, err := s.store.ApplyNodeCommandStatus(ctx, nodeID, res.CommandID, res.SessionID, res.Status, res.ErrorCode, res.Message, res.Output, &finishedAt)
+		if err != nil {
+			if !errors.Is(err, store.ErrNotFound) {
+				s.logger.Warn("failed to apply node command result", "node_id", nodeID, "err", err)
+			} else {
+				s.recordNodeBoundaryViolation(nodeID, "command_result_not_owned")
 			}
-			if errors.Is(err, store.ErrNotFound) {
-				s.logger.Warn("ignoring command_result for unknown command", "command_id", res.CommandID, "node_id", nodeID)
-				return
-			}
-			s.logger.Warn("failed to update command result", "command_id", res.CommandID, "err", err)
+			return
 		}
-		sessionID := res.SessionID
-		if sessionID == "" && cmdErr == nil {
-			sessionID = cmd.SessionID
+		if !changed {
+			return
+		}
+		sessionID := cmd.SessionID
+		var commandSession store.SessionRecord
+		if sessionID != "" {
+			commandSession, err = s.store.GetSessionForNode(ctx, sessionID, nodeID)
+			if err != nil {
+				s.recordNodeBoundaryViolation(nodeID, "command_session_owner_changed")
+				return
+			}
 		}
 		if sessionID != "" {
 			sess, sessErr := s.store.GetSession(ctx, sessionID)
@@ -266,7 +317,7 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 					WorkDir  string `json:"work_dir"`
 				}
 				if json.Unmarshal(res.Output, &outRef) == nil && (outRef.NativeID != "" || outRef.WorkDir != "") {
-					if err := s.store.UpdateSessionNativeRef(ctx, sessionID, outRef.NativeID, outRef.WorkDir); err != nil {
+					if err := s.store.UpdateSessionNativeRefForNode(ctx, sessionID, nodeID, outRef.NativeID, outRef.WorkDir); err != nil {
 						if !errors.Is(err, store.ErrNotFound) {
 							s.logger.Warn("failed to update session native ref", "session_id", sessionID, "err", err)
 						}
@@ -275,10 +326,10 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 					}
 				}
 			}
-			if sessErr == nil {
+			if sess := commandSession; sess.ID != "" {
 				nextStatus := sess.Status
 				shouldDrain := false
-				if res.Status == "succeeded" && cmdErr == nil {
+				if res.Status == "succeeded" {
 					switch cmd.Action {
 					case "session.start", "session.send":
 						nextStatus = protocol.StatusIdle
@@ -290,15 +341,15 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 					nextStatus = protocol.StatusError
 				}
 				if nextStatus != sess.Status {
-					_ = s.store.UpdateSessionStatus(ctx, sessionID, nextStatus, sess.LastSeq)
+					_ = s.store.UpdateSessionStatusForNode(ctx, sessionID, nodeID, nextStatus, sess.LastSeq)
 				}
 				if nextStatus == protocol.StatusIdle || nextStatus == protocol.StatusError || nextStatus == protocol.StatusStopped {
 					s.clearPendingApprovals(sessionID)
 					s.clearPendingQuestions(sessionID)
 				}
 				if nextStatus != sess.Status || updatedNativeRef {
-					if updatedSess, err := s.store.GetSession(ctx, sessionID); err == nil {
-						s.broker.Publish("session.updated", updatedSess)
+					if updatedSess, err := s.store.GetSessionForNode(ctx, sessionID, nodeID); err == nil {
+						s.broker.Publish("session.updated", toSessionDTO(updatedSess))
 					}
 				}
 				if shouldDrain {
@@ -306,7 +357,7 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 				}
 			}
 		}
-		if cmdErr == nil && res.Status == "succeeded" && (cmd.Action == "agy.refresh_quota" || cmd.Action == "agy.set_group") && len(res.Output) > 0 {
+		if res.Status == "succeeded" && (cmd.Action == "agy.refresh_quota" || cmd.Action == "agy.set_group") && len(res.Output) > 0 {
 			var agyOut struct {
 				AGYSlots []protocol.AGYSlotSummary `json:"agy_slots"`
 			}
@@ -314,7 +365,7 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 				s.updateNodeAGYSlots(ctx, nodeID, agyOut.AGYSlots)
 			}
 		}
-		if cmdErr == nil && res.Status == "succeeded" && cmd.Action == "node.update_projects" && len(res.Output) > 0 {
+		if res.Status == "succeeded" && cmd.Action == "node.update_projects" && len(res.Output) > 0 {
 			var projOut struct {
 				Projects     []string               `json:"projects"`
 				ProjectRoots []protocol.ProjectRoot `json:"project_roots"`
@@ -323,21 +374,11 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 				s.updateNodeProjects(ctx, nodeID, projOut.Projects, projOut.ProjectRoots)
 			}
 		}
-		cmdPayload := map[string]any{
-			"command_id": res.CommandID,
-			"session_id": sessionID,
-			"node_id":    nodeID,
-			"status":     res.Status,
-			"error_code": res.ErrorCode,
-			"message":    res.Message,
-		}
-		if outVal := formatSSECommandOutput(res.Output); outVal != nil {
-			cmdPayload["output"] = outVal
-		}
-		s.broker.Publish("command.updated", cmdPayload)
+		workDir := commandSession.WorkDir
+		s.broker.Publish("command.updated", commandUpdatePayload(cmd.ID, nodeID, sessionID, cmd.Status, cmd.ErrorCode, cmd.Message, cmd.Output, workDir))
 		if s.workflow != nil {
-			if _, wfErr := s.workflow.OnCommandResult(ctx, res.CommandID, res.Status, res.Output, res.Message); wfErr != nil {
-				s.logger.Warn("workflow command result handling failed", "command_id", res.CommandID, "err", wfErr)
+			if _, wfErr := s.workflow.OnCommandResult(ctx, cmd.ID, cmd.Status, cmd.Output, cmd.Message); wfErr != nil {
+				s.logger.Warn("workflow command result handling failed", "command_id", cmd.ID, "err", wfErr)
 			}
 		}
 
@@ -358,9 +399,15 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			s.logger.Warn("invalid session_sync frame", "node_id", nodeID, "err", err)
 			return
 		}
+		if syncPayload.NodeID != "" && syncPayload.NodeID != nodeID {
+			s.recordNodeBoundaryViolation(nodeID, "session_sync_node_mismatch")
+			return
+		}
 		for _, entry := range syncPayload.Sessions {
 			sess, _, err := s.store.UpsertDiscoveredSession(ctx, nodeID, store.DiscoveredSessionInput{
-				NativeID:     entry.NativeID,
+				NativeID:      entry.NativeID,
+				RotationGroup: entry.RotationGroup, Effort: entry.Effort, ClientVersion: entry.ClientVersion,
+				StartedAt: entry.StartedAt, EndedAt: entry.EndedAt, Evidence: entry.Evidence, CaptureQuality: entry.CaptureQuality,
 				Engine:       entry.Engine,
 				Project:      entry.Project,
 				Title:        entry.Title,
@@ -378,18 +425,27 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			}
 			if len(entry.RecentEvents) > 0 {
 				var maxSeq int64
-				for i := range entry.RecentEvents {
-					if entry.RecentEvents[i].SessionID == "" || entry.RecentEvents[i].SessionID == entry.NativeID {
-						entry.RecentEvents[i].SessionID = sess.ID
+				cleanEvents := make([]protocol.TranscriptEvent, 0, len(entry.RecentEvents))
+				validEvents := true
+				for _, event := range entry.RecentEvents {
+					if event.SessionID != "" && event.SessionID != sess.ID && event.SessionID != entry.NativeID {
+						validEvents = false
+						break
 					}
-					if entry.RecentEvents[i].Seq > maxSeq {
-						maxSeq = entry.RecentEvents[i].Seq
+					event.SessionID = sess.ID
+					if clean, keep := sanitizeTranscriptEvent(sess, event); keep {
+						cleanEvents = append(cleanEvents, clean)
+						if clean.Seq > maxSeq {
+							maxSeq = clean.Seq
+						}
 					}
 				}
-				if err := s.store.AppendCachedEvents(ctx, entry.RecentEvents); err != nil {
+				if !validEvents {
+					s.recordNodeBoundaryViolation(nodeID, "session_sync_event_not_owned")
+				} else if err := s.store.AppendCachedEventsWithClass(ctx, cleanEvents, "tail_seed"); err != nil {
 					s.logger.Warn("failed to cache session_sync recent events", "session_id", sess.ID, "err", err)
 				} else if maxSeq > sess.LastSeq {
-					if err := s.store.UpdateSessionStatus(ctx, sess.ID, sess.Status, maxSeq); err == nil {
+					if err := s.store.UpdateSessionStatusForNode(ctx, sess.ID, nodeID, sess.Status, maxSeq); err == nil {
 						sess.LastSeq = maxSeq
 					}
 				}
@@ -398,7 +454,7 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 				s.clearPendingApprovals(sess.ID)
 				s.clearPendingQuestions(sess.ID)
 			}
-			s.broker.Publish("session.updated", sess)
+			s.broker.Publish("session.updated", toSessionDTO(sess))
 		}
 		if len(syncPayload.AGYSlots) > 0 {
 			if node, err := s.store.GetNode(ctx, nodeID); err == nil {
@@ -422,22 +478,24 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 		}
 		sessionID := turn.SessionID
 		if turn.CommandID != "" {
-			if cmd, cmdErr := s.store.GetCommand(ctx, turn.CommandID); cmdErr == nil {
-				if cmd.NodeID != nodeID {
-					s.logger.Warn("ignoring turn_result for non-owned command", "node_id", nodeID, "command_id", turn.CommandID, "owner_node_id", cmd.NodeID)
-					return
-				}
-				if sessionID == "" {
-					sessionID = cmd.SessionID
-				}
+			cmd, cmdErr := s.store.GetCommandForNode(ctx, turn.CommandID, nodeID)
+			if cmdErr != nil {
+				s.recordNodeBoundaryViolation(nodeID, "turn_command_not_owned")
+				return
 			}
+			if sessionID != "" && sessionID != cmd.SessionID {
+				s.recordNodeBoundaryViolation(nodeID, "turn_session_mismatch")
+				return
+			}
+			sessionID = cmd.SessionID
 		}
 		if sessionID == "" {
-			s.logger.Warn("ignoring turn_result without session_id", "node_id", nodeID, "command_id", turn.CommandID)
+			s.logger.Warn("ignored turn result without an owned session", "node_id", nodeID)
 			return
 		}
-		if sess, sessErr := s.store.GetSession(ctx, sessionID); sessErr == nil && sess.NodeID != "" && sess.NodeID != nodeID {
-			s.logger.Warn("ignoring turn_result from non-owning node", "node_id", nodeID, "session_id", sessionID, "owner_node_id", sess.NodeID)
+		turnSession, err := s.store.GetSessionForNode(ctx, sessionID, nodeID)
+		if err != nil {
+			s.recordNodeBoundaryViolation(nodeID, "turn_session_not_owned")
 			return
 		}
 		files := turn.Files
@@ -504,20 +562,18 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			s.clearPendingQuestions(sessionID)
 		}
 		if sessionID != "" && turn.AccountSlot > 0 {
-			if err := s.store.UpdateSessionSlot(ctx, sessionID, turn.AccountSlot); err != nil {
+			if err := s.store.UpdateSessionSlotForNode(ctx, sessionID, nodeID, turn.AccountSlot); err != nil {
 				if !errors.Is(err, store.ErrNotFound) {
 					s.logger.Warn("failed to update session slot from turn result", "session_id", sessionID, "slot", turn.AccountSlot, "err", err)
 				}
-			} else if updatedSess, getErr := s.store.GetSession(ctx, sessionID); getErr == nil {
-				s.broker.Publish("session.updated", updatedSess)
+			} else if updatedSess, getErr := s.store.GetSessionForNode(ctx, sessionID, nodeID); getErr == nil {
+				s.broker.Publish("session.updated", toSessionDTO(updatedSess))
 			}
 		}
 		if turn.TokensIn > 0 || turn.TokensOut > 0 || turn.CostUSD > 0 {
 			provider := ""
 			if sessionID != "" {
-				if sess, sessErr := s.store.GetSession(ctx, sessionID); sessErr == nil {
-					provider = string(sess.Engine)
-				}
+				provider = string(turnSession.Engine)
 			}
 			if provider == "" {
 				provider = "unknown"
@@ -544,24 +600,15 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			return
 		}
 		if req.NodeID != "" && req.NodeID != nodeID {
-			s.logger.Warn("ignoring approval_request with mismatched node_id", "node_id", nodeID, "payload_node_id", req.NodeID, "session_id", req.SessionID)
+			s.recordNodeBoundaryViolation(nodeID, "approval_node_mismatch")
 			return
 		}
-		var loadedSess store.SessionRecord
-		var hasSess bool
+		req.NodeID = nodeID
 		if req.SessionID != "" {
-			sess, err := s.store.GetSession(ctx, req.SessionID)
-			if err == nil {
-				if sess.NodeID != "" && sess.NodeID != nodeID {
-					s.logger.Warn("ignoring approval_request from non-owning node", "node_id", nodeID, "owner_node_id", sess.NodeID, "session_id", req.SessionID)
-					return
-				}
-				loadedSess = sess
-				hasSess = true
+			if _, ownerErr := s.store.GetSessionForNode(ctx, req.SessionID, nodeID); ownerErr != nil {
+				s.recordNodeBoundaryViolation(nodeID, "approval_session_not_owned")
+				return
 			}
-		}
-		if req.NodeID == "" {
-			req.NodeID = nodeID
 		}
 		if req.CreatedAt.IsZero() {
 			req.CreatedAt = time.Now().UTC()
@@ -575,10 +622,12 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			req.Args = protocol.RedactJSON(req.Args)
 		}
 		s.addPendingApproval(req)
-		if hasSess {
-			if err := s.store.UpdateSessionStatus(ctx, loadedSess.ID, protocol.StatusWaitingApproval, loadedSess.LastSeq); err == nil {
-				if updated, err := s.store.GetSession(ctx, loadedSess.ID); err == nil {
-					s.broker.Publish("session.updated", updated)
+		if req.SessionID != "" {
+			if sess, err := s.store.GetSessionForNode(ctx, req.SessionID, nodeID); err == nil {
+				if err := s.store.UpdateSessionStatusForNode(ctx, sess.ID, nodeID, protocol.StatusWaitingApproval, sess.LastSeq); err == nil {
+					if updated, err := s.store.GetSessionForNode(ctx, sess.ID, nodeID); err == nil {
+						s.broker.Publish("session.updated", toSessionDTO(updated))
+					}
 				}
 			}
 		}
@@ -632,17 +681,21 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			s.logger.Warn("ignoring question_request with mismatched node_id", "node_id", nodeID, "payload_node_id", req.NodeID, "session_id", req.SessionID)
 			return
 		}
-		var loadedSess store.SessionRecord
-		var hasSess bool
-		if req.SessionID != "" {
-			sess, err := s.store.GetSession(ctx, req.SessionID)
-			if err == nil {
-				if sess.NodeID != "" && sess.NodeID != nodeID {
-					s.logger.Warn("ignoring question_request from non-owning node", "node_id", nodeID, "owner_node_id", sess.NodeID, "session_id", req.SessionID)
-					return
-				}
-				loadedSess = sess
-				hasSess = true
+		loadedSess, ownerErr := s.store.GetSessionForNode(ctx, req.SessionID, nodeID)
+		if ownerErr != nil {
+			s.recordNodeBoundaryViolation(nodeID, "question_session_not_owned")
+			return
+		}
+		hasSess := true
+		if req.Delivery == "native_permission" && req.CommandID == "" {
+			s.recordNodeBoundaryViolation(nodeID, "permission_missing_command")
+			return
+		}
+		if req.CommandID != "" {
+			command, commandErr := s.store.GetCommandForNode(ctx, req.CommandID, nodeID)
+			if commandErr != nil || command.SessionID != req.SessionID {
+				s.recordNodeBoundaryViolation(nodeID, "question_command_mismatch")
+				return
 			}
 		}
 		if req.NodeID == "" {
@@ -651,13 +704,13 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 		if req.CreatedAt.IsZero() {
 			req.CreatedAt = time.Now().UTC()
 		}
-		req.Header = protocol.RedactText(req.Header)
-		req.Prompt = protocol.RedactText(req.Prompt)
+		req.Header = sanitizePublicText(req.Header, loadedSess.WorkDir)
+		req.Prompt = sanitizePublicText(req.Prompt, loadedSess.WorkDir)
 		if len(req.Options) > 0 {
 			cleanOpts := make([]protocol.QuestionOption, len(req.Options))
 			for i, opt := range req.Options {
-				opt.Label = protocol.RedactText(opt.Label)
-				opt.Description = protocol.RedactText(opt.Description)
+				opt.Label = sanitizePublicText(opt.Label, loadedSess.WorkDir)
+				opt.Description = sanitizePublicText(opt.Description, loadedSess.WorkDir)
 				cleanOpts[i] = opt
 			}
 			req.Options = cleanOpts
@@ -666,7 +719,7 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 		if hasSess {
 			if err := s.store.UpdateSessionStatus(ctx, loadedSess.ID, protocol.StatusWaitingInput, loadedSess.LastSeq); err == nil {
 				if updated, err := s.store.GetSession(ctx, loadedSess.ID); err == nil {
-					s.broker.Publish("session.updated", updated)
+					s.broker.Publish("session.updated", toSessionDTO(updated))
 				}
 			}
 		}
@@ -809,11 +862,16 @@ func (s *Server) publishNodeUpdated(nodeID string) {
 }
 
 func (s *Server) handleStreamEventsBatch(ctx context.Context, nodeID string, events []protocol.TranscriptEvent) {
+	if len(events) == 0 {
+		return
+	}
 	sessIDSet := make(map[string]struct{})
 	for _, ev := range events {
-		if ev.SessionID != "" {
-			sessIDSet[ev.SessionID] = struct{}{}
+		if ev.SessionID == "" {
+			s.recordNodeBoundaryViolation(nodeID, "stream_event_missing_session")
+			return
 		}
+		sessIDSet[ev.SessionID] = struct{}{}
 	}
 	sessIDs := make([]string, 0, len(sessIDSet))
 	for id := range sessIDSet {
@@ -822,7 +880,7 @@ func (s *Server) handleStreamEventsBatch(ctx context.Context, nodeID string, eve
 	sort.Strings(sessIDs)
 	unlocks := make([]func(), 0, len(sessIDs))
 	for _, id := range sessIDs {
-		unlocks = append(unlocks, s.seqLocks.lock(id))
+		unlocks = append(unlocks, s.sessions.LockSequence(id))
 	}
 	defer func() {
 		for i := len(unlocks) - 1; i >= 0; i-- {
@@ -832,59 +890,58 @@ func (s *Server) handleStreamEventsBatch(ctx context.Context, nodeID string, eve
 
 	sessionsByID := make(map[string]store.SessionRecord, len(sessIDs))
 	nextSeqBySession := make(map[string]int64, len(sessIDs))
-	disallowedSessions := make(map[string]struct{})
-	for _, id := range sessIDs {
-		if sess, err := s.store.GetSession(ctx, id); err == nil {
-			if sess.NodeID != "" && sess.NodeID != nodeID {
-				s.logger.Warn("ignoring stream_event from non-owning node", "node_id", nodeID, "owner_node_id", sess.NodeID, "session_id", id)
-				disallowedSessions[id] = struct{}{}
-				continue
-			}
-			sessionsByID[id] = sess
-			nextSeqBySession[id] = sess.LastSeq
-		}
-	}
 
-	if len(disallowedSessions) > 0 {
-		filtered := make([]protocol.TranscriptEvent, 0, len(events))
-		for _, ev := range events {
-			if _, blocked := disallowedSessions[ev.SessionID]; blocked {
-				continue
-			}
-			filtered = append(filtered, ev)
-		}
-		events = filtered
-		if len(events) == 0 {
+	for _, id := range sessIDs {
+		sess, err := s.store.GetSessionForNode(ctx, id, nodeID)
+		if err != nil {
+			s.recordNodeBoundaryViolation(nodeID, "stream_event_not_owned")
 			return
 		}
+		sessionsByID[id] = sess
+		nextSeqBySession[id] = sess.LastSeq
 	}
 
 	statusBySession := make(map[string]protocol.SessionStatus)
-	for i := range events {
-		ev := &events[i]
-		if ev.SessionID != "" {
-			nextSeq := nextSeqBySession[ev.SessionID]
-			if ev.Seq <= nextSeq {
-				ev.Seq = nextSeq + 1
+	safeEvents := make([]protocol.TranscriptEvent, 0, len(events))
+	for _, incoming := range events {
+		sess := sessionsByID[incoming.SessionID]
+		ev, keep := sanitizeTranscriptEvent(sess, incoming)
+		if !keep {
+			continue
+		}
+		nextSeq := nextSeqBySession[ev.SessionID]
+		if ev.Seq <= nextSeq {
+			ev.Seq = nextSeq + 1
+		}
+		nextSeqBySession[ev.SessionID] = ev.Seq
+		if ev.Kind == "status" {
+			var statusPayload struct {
+				Status protocol.SessionStatus `json:"status"`
 			}
-			nextSeqBySession[ev.SessionID] = ev.Seq
-
-			if ev.Kind == "status" {
-				var statusPayload struct {
-					Status protocol.SessionStatus `json:"status"`
-				}
-				if json.Unmarshal(ev.Payload, &statusPayload) == nil && statusPayload.Status != "" {
-					if norm, ok := protocol.NormalizeSessionStatus(statusPayload.Status); ok {
-						statusBySession[ev.SessionID] = norm
-					}
+			if json.Unmarshal(ev.Payload, &statusPayload) == nil && statusPayload.Status != "" {
+				if norm, ok := protocol.NormalizeSessionStatus(statusPayload.Status); ok {
+					statusBySession[ev.SessionID] = norm
 				}
 			}
 		}
+		safeEvents = append(safeEvents, ev)
 	}
+	if len(safeEvents) == 0 {
+		return
+	}
+	events = safeEvents
 
 	if err := s.store.AppendCachedEvents(ctx, events); err != nil {
 		s.logger.Warn("failed to cache stream events", "node_id", nodeID, "err", err)
 		return
+	}
+	for i := range events {
+		cursor, cursorErr := s.sessions.EncodeEventCursor(ctx, events[i].SessionID, events[i].HubCursor)
+		if cursorErr != nil {
+			s.logger.Warn("failed to encode ingested event cursor", "session_id", events[i].SessionID, "err", cursorErr)
+			continue
+		}
+		events[i].Cursor = cursor
 	}
 
 	var updatedSessions []store.SessionRecord
@@ -901,7 +958,7 @@ func (s *Server) handleStreamEventsBatch(ctx context.Context, nodeID string, eve
 			nextStatus = st
 		}
 		if maxSeq > sess.LastSeq || nextStatus != sess.Status {
-			if err := s.store.UpdateSessionStatus(ctx, sessID, nextStatus, maxSeq); err == nil {
+			if err := s.store.UpdateSessionStatusForNode(ctx, sessID, nodeID, nextStatus, maxSeq); err == nil {
 				if nextStatus == protocol.StatusIdle || nextStatus == protocol.StatusError || nextStatus == protocol.StatusStopped {
 					s.clearPendingApprovals(sessID)
 					s.clearPendingQuestions(sessID)
@@ -923,39 +980,11 @@ func (s *Server) handleStreamEventsBatch(ctx context.Context, nodeID string, eve
 		})
 	}
 	for _, updated := range updatedSessions {
-		s.broker.Publish("session.updated", updated)
+		s.broker.Publish("session.updated", toSessionDTO(updated))
 	}
 	for _, sessID := range drainSessions {
 		go s.drainPromptQueue(context.Background(), sessID)
 	}
-}
-
-const maxSSECommandOutputBytes = 8 * 1024
-
-func formatSSECommandOutput(raw json.RawMessage) any {
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" || trimmed == "null" || trimmed == "{}" {
-		return nil
-	}
-	if len(trimmed) <= maxSSECommandOutputBytes {
-		var v any
-		if json.Unmarshal([]byte(trimmed), &v) == nil {
-			return v
-		}
-		return trimmed
-	}
-	return truncateUTF8Bytes(trimmed, maxSSECommandOutputBytes)
-}
-
-func truncateUTF8Bytes(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	cut := maxBytes
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut]
 }
 
 func decodeStreamEvents(frame protocol.Frame) ([]protocol.TranscriptEvent, error) {

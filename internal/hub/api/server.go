@@ -29,6 +29,7 @@ import (
 	"github.com/dengyie/agent-fleet/internal/hub/monitor"
 	"github.com/dengyie/agent-fleet/internal/hub/muse"
 	"github.com/dengyie/agent-fleet/internal/hub/realtime"
+	hubsession "github.com/dengyie/agent-fleet/internal/hub/session"
 	"github.com/dengyie/agent-fleet/internal/hub/store"
 	"github.com/dengyie/agent-fleet/internal/hub/workflow"
 	"github.com/dengyie/agent-fleet/internal/protocol"
@@ -75,6 +76,7 @@ type Server struct {
 	broker     *realtime.Broker
 	artifacts  *artifacts.Store
 	workflow   *workflow.Engine
+	sessions   *hubsession.Service
 	assistant  *assistant.Service
 	muse       *muse.Service
 	monitor    *monitor.Manager
@@ -85,10 +87,10 @@ type Server struct {
 	logger     *slog.Logger
 	mux        *http.ServeMux
 
-	msgTokenMu sync.Mutex
-	msgTokens  map[string]sendMessageResponse
 	drainLocks *keyedLockMap
-	seqLocks   *keyedLockMap
+
+	securityTelemetryMu sync.Mutex
+	securityTelemetryAt map[string]time.Time
 
 	approvalsMu      sync.RWMutex
 	pendingApprovals map[string]map[string]protocol.ApprovalRequestPayload
@@ -171,29 +173,28 @@ func NewServer(deps ServerDependencies) (*Server, error) {
 	}
 
 	s := &Server{
-		cfg:        deps.Config,
-		store:      deps.Store,
-		keyRing:    deps.KeyRing,
-		hubPrivKey: deps.HubPrivKey,
-		hubPubKey:  deps.HubPubKey,
-		nodeHub:    deps.NodeHub,
-		broker:     deps.Broker,
-		artifacts:  deps.Artifacts,
-		workflow:   deps.Workflow,
-		assistant:  deps.Assistant,
-		muse:       deps.Muse,
-		monitor:    deps.Monitor,
-		notifier:   deps.Notifier,
-		mcp:        deps.MCP,
-		nonceCache: protocol.NewNonceCache(protocol.DefaultNonceTTL, protocol.DefaultMaxNonces),
-		buildInfo:  deps.BuildInfo,
-		logger:     deps.Logger,
-		mux:        http.NewServeMux(),
-		msgTokens:        make(map[string]sendMessageResponse),
-		drainLocks:       newKeyedLockMap(),
-		seqLocks:         newKeyedLockMap(),
-		pendingApprovals: make(map[string]map[string]protocol.ApprovalRequestPayload),
-		pendingQuestions: make(map[string]map[string]protocol.QuestionRequestPayload),
+		cfg:                 deps.Config,
+		store:               deps.Store,
+		keyRing:             deps.KeyRing,
+		hubPrivKey:          deps.HubPrivKey,
+		hubPubKey:           deps.HubPubKey,
+		nodeHub:             deps.NodeHub,
+		broker:              deps.Broker,
+		artifacts:           deps.Artifacts,
+		workflow:            deps.Workflow,
+		assistant:           deps.Assistant,
+		muse:                deps.Muse,
+		monitor:             deps.Monitor,
+		notifier:            deps.Notifier,
+		mcp:                 deps.MCP,
+		nonceCache:          protocol.NewNonceCache(protocol.DefaultNonceTTL, protocol.DefaultMaxNonces),
+		buildInfo:           deps.BuildInfo,
+		logger:              deps.Logger,
+		mux:                 http.NewServeMux(),
+		drainLocks:          newKeyedLockMap(),
+		securityTelemetryAt: make(map[string]time.Time),
+		pendingApprovals:    make(map[string]map[string]protocol.ApprovalRequestPayload),
+		pendingQuestions:    make(map[string]map[string]protocol.QuestionRequestPayload),
 	}
 	if s.workflow == nil {
 		s.workflow = workflow.NewEngine(s.store, s, s.broker)
@@ -201,6 +202,11 @@ func NewServer(deps ServerDependencies) (*Server, error) {
 	if s.mcp == nil {
 		s.mcp = mcp.NewService(s.store, s.keyRing)
 	}
+	sessionService, err := hubsession.NewService(s.store, s, s, sessionPublisher{server: s}, s, []byte(s.hubPrivKey))
+	if err != nil {
+		return nil, fmt.Errorf("construct session service: %w", err)
+	}
+	s.sessions = sessionService
 	if s.assistant == nil {
 		s.assistant = assistant.NewService(assistant.ServiceConfig{
 			Store:      s.store,
@@ -483,7 +489,7 @@ func (s *Server) DispatchSessionMessage(ctx context.Context, sessionID, text str
 		if err != nil {
 			return "", err
 		}
-		s.broker.Publish("session.updated", sess)
+		s.broker.Publish("session.updated", toSessionDTO(sess))
 		s.broker.Publish("queue.updated", map[string]any{
 			"session_id": sess.ID,
 			"item":       item,
@@ -538,7 +544,7 @@ func (s *Server) DispatchSessionMessage(ctx context.Context, sessionID, text str
 		if err := s.store.UpdateSessionStatus(ctx, sess.ID, protocol.StatusRunning, lastSeq); err == nil {
 			markedRunning = true
 			if updated, err := s.store.GetSession(ctx, sess.ID); err == nil {
-				s.broker.Publish("session.updated", updated)
+				s.broker.Publish("session.updated", toSessionDTO(updated))
 			}
 		}
 	}
@@ -547,7 +553,7 @@ func (s *Server) DispatchSessionMessage(ctx context.Context, sessionID, text str
 	if !dispatched && markedRunning {
 		_ = s.store.UpdateSessionStatus(ctx, sess.ID, prevStatus, lastSeq)
 		if updated, err := s.store.GetSession(ctx, sess.ID); err == nil {
-			s.broker.Publish("session.updated", updated)
+			s.broker.Publish("session.updated", toSessionDTO(updated))
 		}
 	}
 	return cmdRec.ID, nil

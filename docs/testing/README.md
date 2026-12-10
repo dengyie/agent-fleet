@@ -1,0 +1,155 @@
+# AgentFleet Testing Entry Points
+
+This is the test command index for the Go v6 repository. `origin/main` rebased baseline is `f5b31554` / v6.5.0; the current native-session backend adaptation is an unmerged development branch. A passing baseline CI run does not prove target-contract behavior until the matching branch tests run.
+
+## Current baseline checks
+
+Use the Go version required by `go.mod` (`1.27.1`).
+
+```bash
+go test ./internal/hub/api ./internal/hub/store
+go test ./internal/node/agents ./internal/node/daemon ./internal/protocol
+go vet ./...
+go test -race ./...
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -o /tmp/agf-darwin-arm64 ./cmd/agf
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o /tmp/agf-windows-amd64.exe ./cmd/agf
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/fleet-hub-linux-amd64 ./cmd/fleet-hub
+```
+
+Frontend contract checks (run because public response compatibility is part of the backend change):
+
+```bash
+cd web
+npm ci
+npx tsc --noEmit
+npm run build
+npm run test:e2e
+```
+
+The checked-in CI is `.github/workflows/ci.yml`: Linux `go vet`, `go test -race ./...`, Linux/macOS/Windows cross-builds, Windows `go test ./...`, frontend typecheck/build, and Playwright E2E.
+
+## Native-session adaptation focused checks
+
+As the implementation plan adds these files, each command should become runnable at the task where its package is introduced:
+
+```bash
+go test ./internal/hub/store ./internal/hub/session ./internal/hub/api
+go test ./internal/node/agents ./internal/node/daemon ./internal/protocol
+```
+
+Focused Task 2 ownership/privacy regression gate:
+
+```bash
+go test ./internal/hub/api ./internal/hub/store -count=1
+go test ./internal/hub/api -run 'TestTranscriptProjectionRedactsEventIdentity|TestCommandOutputProjectionFiltersCredentialFieldsAndBoundsBeforeDecode|TestNativeSessionPublicBoundariesRedactPathsAndCommandInternals|TestAuthenticatedNodeCannotMutateAnotherNodesCommandsOrSessions' -count=1
+```
+
+These tests use a temporary SQLite database and a simulated authenticated Node WebSocket. They cover ownership-scoped receipts, cross-session rejection, terminal status monotonicity, public DTO projection (including the path-free legacy `work_dir` display alias), path/credential redaction, mediated file search, and output bounds. They do not prove native Agent execution, Windows process behavior, or production readiness.
+
+Task 4 durable message acceptance and replay gate:
+
+```bash
+go test ./internal/hub/store ./internal/hub/session ./internal/hub/api ./internal/hub -count=1
+go test -race ./internal/hub/store ./internal/hub/session ./internal/hub/api -count=1
+go vet ./...
+```
+
+This gate exercises concurrent same-token HTTP submissions, a single command and visible user event, same-token conflict privacy, response-loss replay, terminal receipt recovery, disabled-operator rejection, queue option freezing and cancellation, one-time projection/recovery, pending-projection retention during pruning, conservative legacy queue adoption, migration rollback/upgrade, and at-most-once dispatch claims. `dispatch_unknown` is deliberately excluded from node-reconnect dispatch. Local green on these checks is still not a cross-platform ACP or production result.
+
+Task 5 cursor, migration, and directory gate:
+
+```bash
+go test ./internal/hub/store ./internal/hub/session ./internal/hub/api -count=1
+go test -race ./internal/hub/store ./internal/hub/session ./internal/hub/api -count=1
+```
+
+The focused suite covers HTTP tail/before/after pages, stable live anchors while older pages load, exact provider-continuation routing without comparing cold-page Hub cursors to tail-seed cursors, cache eviction recovery, invalid/duplicate/mixed cursors and limits, identical vendor identity/sequence rows receiving distinct Hub cursors, current-cache schema refusal without data reset, generation stability across ordinary restart and explicit restore invalidation, v1 cache migration/FTS rollback, directory snapshots across equal timestamps/updates/new inserts/deletion of the highest sequence, and filter rejection. Node history fixtures additionally verify JSONL line/byte bounds, same-line event ordinals, append-safe continuation, exact page concatenation, AGY SQLite step-index continuation, and explicit ZCode bridge partial quality. Task 5 local acceptance, migration recovery and whole-repository race have passed on macOS arm64 / Go 1.27.1; matching-branch Linux/Windows CI remains required. Exact local checkpoints are recorded in the plan.
+
+Focused source-continuation fixtures:
+
+```bash
+go test ./internal/node/agents -run 'TestJSONLHistory|TestAGYSQLiteHistoryPages|TestZCodeDesktopBridgeAndCLIFallback|TestClaudeCodexHermesHistoryPaginationAndSyncerFingerprint' -count=1
+go test ./internal/hub/api ./internal/hub/session -run 'TestCursorHistoryRejectsLegacySequenceAsUnboundedContinuation|Test.*Cursor' -count=1
+```
+
+These tests do not execute installed Agent CLIs. A node page reads at most 100 native JSONL source lines / 4 MiB, or 100 AGY SQLite step rows / 4 MiB of payload, per history call. Legacy sequence-only cold requests return `partial` rather than scanning a full native transcript. ZCode desktop bridge remains `partial` until its forward-only API has a precise reverse continuation.
+
+Expected focused behavior coverage:
+
+- Hub authenticated-node ownership for acknowledgements, results, turn results, stream events, and sync batches.
+- Path-free public session DTOs at list/detail and every `session.updated` SSE site; session command status/`command.updated` excludes raw args, client token, node paths, and unredacted output.
+- Mediated session file search returns only project-relative file names and a truncation flag; absolute workdir values and node error strings never reach browser responses.
+- Real SQLite concurrent ordinary-message idempotency, response-loss recovery, legacy-command adoption, token mismatch, permission revocation, terminal command status, approval-question separation, queue drain linkage, and projection repair after cache failure.
+- Atomic core/cache migrations from `fleet.db` schema v5 and `transcript_cache.db` schema v1; interrupted migration rollback and damaged/unsupported database refusal.
+- Event tail in Hub hot order, exact adapter order within each cold page, consecutive `before_cursor` pages, live-only `after_cursor`, same-source-sequence distinct Hub identity, concurrent live ingestion while an older page is fetched, empty history, malformed/foreign/expired/bad-HMAC cursor, exact cold continuation after cache eviction, legacy-source partial-gap semantics, cold-node unavailable, and strict per-session/age/byte/RPC bounds. Confirm `history` rows never enter tail/live queries and the cache retains no more than one 100-event cold page per session.
+- Transcript REST/SSE test sentinels prove local roots and credentials are redacted while safe tool lifecycle fields survive; hidden reasoning is never synthesized; oversized text/tool output is byte-bounded and explicitly marked truncated; FTS does not index pre-redaction payloads.
+- Stable directory pages with equal timestamps, cursor ties, and concurrent session insert/update.
+- Cache/directory generation changes after schema migration, reset/replacement, or explicit post-restore invalidation expire old cursors with `410 cursor_expired`; ordinary process restart preserves generations, and retained event rows prevent silently aliasing an evicted event.
+- Future/unknown schema version rejection and damaged non-empty version-zero database refusal; legacy `session.send` token exact-match adoption without another command.
+- Independent fake AGY ACP peer for JSON-RPC bytes, exact session resume, capability negotiation, interleaved text/tool events, permission binding, cancellation, malformed/oversized frames, loss-after-prompt unknown result, and process cleanup.
+
+Tests use temporary SQLite databases, deterministic fake node transports, and fake Agent executables/protocol peers. They do not call external models or perform Google login. Fixture success is not evidence that a particular installed AGY release supports the negotiated behavior.
+
+## Frontend contract gates
+
+The backend work preserves existing request fields and adds response fields, but several user-visible guarantees require a follow-up frontend change. `web/src/components/workspace/SessionPane.tsx` currently generates a fresh message token for each mutation and discards it on page refresh; lost-response recovery only works after the web client retains the original pending token. The web client currently ignores event cursors, does not follow session-directory cursors, and has no `410 cursor_expired` recovery UI. For compatibility, the backend's legacy `work_dir` response field contains only the safe project display label while `file_search_available` is true; the UI should migrate to that capability and the `project` label before the alias is removed.
+
+Keep these checks visible in the release report as separate gates: backend API + current web contract build, frontend token/cursor adoption, `410` UX, and eventual removal of the deprecated display-only alias. The current build can pass while these behaviors remain absent because the TypeScript client tolerates additional response fields and does not assert persisted runtime recovery state.
+
+## Platform acceptance matrix
+
+| Platform | Automated evidence | Separate native acceptance |
+| --- | --- | --- |
+| Linux Hub | `go vet ./...`; `go test -race ./...`; Hub cross-build | Staged deployment and recovery rehearsal before any production rollout |
+| macOS node | `GOOS=darwin` build; shared node tests | Native process cancellation/cleanup, installed `agy acp` handshake/resume, user-driven login state and exact selected account |
+| Windows node | Windows CI `go test ./...`; Windows cross-build | Native process-tree cleanup, profile path/ACL handling, installed `agy acp` handshake/resume, user-driven login state and exact selected account |
+| Web contract | Typecheck/build/E2E against the Hub API | A follow-up frontend update adopts cursor fields; no frontend change is part of the backend plan |
+
+## Evidence reporting
+
+Report the exact command, platform, Go version, exit result, and skipped tests. Keep CI, local fixture, installed Agent binary, user-driven login, external model, staging deployment, and production deployment as separate evidence levels. Do not infer a higher level from a lower one.
+
+## ACP preview, metadata and migration recovery
+
+```bash
+go test ./internal/node/agents -run 'TestACP|TestAGYACP|TestNativeMetadata|TestObservationSync' -count=1
+go test ./internal/node/daemon -run TestDaemonAGYACP -count=1
+go test ./internal/hub/api -run 'TestNativeObservation|TestNodeQuestionRequires|TestNativeSessionPublicBoundaries|TestTranscriptProjection' -count=1
+go test ./internal/hub/store -run 'TestDiscoveredObservation|TestObservationMigration|TestMigrationRollbackAtEveryDDLAndCopyBoundary' -count=1
+```
+
+The ACP helper peer validates independent literal JSON-RPC over pipes and a real owned helper child. It covers frame/pending/write bounds, UTF-8, partial EOF, strict IDs, exact resume/no sibling, negotiated model/mode, saturated stderr, command-bound permission choice, stale incarnation/replay, cancellation, account exclusion and no print fallback. The daemon fixture uses signed WSS turn/answer commands. No fixture runs an installed Agent, login or model. Preview configuration is node-only `AGF_AGY_ACP_PREVIEW=1`; it is not a production acceptance claim.
+
+Metadata tests cover all five JSONL parsers, observed timestamps/evidence, unknown preservation, DTO privacy and native-duration computation. Migration tests use the production transaction runner with injected faults at each checked-in SQL boundary for core 7/8/9 and cache 2; original schema/version/FTS and later normal upgrade are checked.
+
+macOS local frontend E2E checkpoint: 15 passed using existing cached Chromium 1248 via `PLAYWRIGHT_BROWSERS_PATH=/Users/mango/Library/Caches/ms-playwright npm run test:e2e`. An earlier attempt failed before browser startup because expected cache 1255 was absent; no browser was downloaded. CI must still use its matching Playwright browser. Local cross-builds do not replace native Windows process/ACL/stdio tests or branch CI.
+
+Final-review regressions include `TestNativeAGYAccountCannotBeReboundByAppendOrRuntimeUpdate`, `TestNativeAGYRuntimeAndMessageRejectAccountRebinding`, and `TestTranscriptProjectionBoundsCombinedStructuredFieldsWithoutDroppingEvent`. They reproduced native account mutation and dropped oversized structured events before the fixes. The version-format and daemon telemetry fixtures warm freshly linked unsigned mock binaries before checking the production two-second version probe; a real probe timeout still reports installed/unknown.
+
+Final-review continuation gates:
+
+```bash
+go test ./internal/hub/api -run 'TestRunningSessionDTODurationRequiresObservedStart|TestObservedSessionDTOComputesDurationAndRedactsMetadata' -count=1
+go test -race ./internal/node/agents -run TestACPOwnedProcessCleanupReapsDescendants -count=1
+```
+
+The duration regression failed before the fix; only observed native start/end or running start/current time yields a duration. Hub creation time is never substituted. The process-tree test uses this package's own executable: an owned parent starts a descendant after ownership assignment, and cleanup must close both processes' inherited stdout handles within three seconds. It runs on macOS locally and Windows in CI without invoking any installed Agent. This does not prove a vendor process cannot spawn before Windows job assignment, use breakaway behavior, or create external services; installed-vendor acceptance remains separate.
+
+Cross-platform path regression: `go test ./internal/hub/api -run TestNodePathProjectionIsIndependentOfHubOS -count=1` covers POSIX, Windows drive and UNC paths as project labels, native identities and transcript text on every host OS. The initial Windows CI run `48474083094` failed on this boundary while the other three jobs passed; rerun the complete branch CI after the portable classification fix.
+
+Windows teardown regression: the second branch CI `48475003042` passed portable path assertions but failed a temporary SQLite removal in `TestNativeSessionPublicBoundariesRedactPathsAndCommandInternals`. `newTestEnv` now waits for hijacked HTTP/WebSocket handlers to return before store closure. Repeat `go test -race ./internal/hub/api -run TestNativeSessionPublicBoundariesRedactPathsAndCommandInternals -count=5`, then run the complete matching-branch Windows CI. This fixture fix does not establish production worker shutdown behavior.
+
+Previous code acceptance checkpoint: `fb20bb57` passed [CI48476200292](https://github.com/dengyie/agent-fleet/actions/runs/48476200292), all four product jobs (Linux vet/race/cross-build, Windows Go, frontend typecheck/build and Playwright). Both earlier Windows failures were fixed; draft PR198 retains the separate frontend/vendor/production release gates. The final code adds no frontend product or deployment-workflow changes.
+
+Latest corrective loop: [CI48477293259](https://github.com/dengyie/agent-fleet/actions/runs/48477293259) passed Windows Go, frontend typecheck/build, and Playwright, but its Linux race job intermittently missed the accepted `user_steer` event. The adapter fix closes active steering admission and drains accepted calls before final Turn publication. The regression commands below are the fresh local evidence for that fix; matching-branch CI must be rerun after the history rewrite and must include GitGuardian.
+
+```bash
+go test ./internal/node/agents -run 'TestActiveSteer|TestV65LiveActiveSteerAndHonestFallback' -count=20
+go test -race ./internal/node/agents -run 'TestActiveSteerPublicationPrecedesTurnCompletion|TestActiveSteerFallbackReleasesLifetimeReference|TestV65LiveActiveSteerAndHonestFallback' -count=10
+```
+
+Both commands pass on macOS arm64 / Go 1.27.1. The deterministic test fails against the pre-fix adapter and passes after the fix. GitGuardian's historical fixture finding is handled by a source-fragmented compile-time marker plus a clean history rewrite; no redaction assertion is removed and no scanner is disabled.
+
+Rewritten-history checkpoint `c940e395` passed GitGuardian, but [CI48487323399](https://github.com/dengyie/agent-fleet/actions/runs/48487323399) caught an external-test-package constant reference in `wave63_test.go`. That external fixture now uses its own compile-time string construction; fresh `go vet ./...` passes. The API suite and full matching-branch CI remain the next acceptance gate.
+
+Current code acceptance: `29b591bd161379f3b5a5598948d396a79c68a671` passed [CI48488255318](https://github.com/dengyie/agent-fleet/actions/runs/48488255318), all four product jobs, and the same-head GitGuardian check. The package-reference correction passes `go test ./internal/hub/api -count=1` and `go vet ./...`; deterministic active-steer race tests pass with `-count=25`. The earlier full local Go/race run covered the steering implementation; the matching CI reran the entire corrected tree. No installed vendor or production acceptance is implied. Final document-only head checks are visible on draft PR198.

@@ -267,8 +267,9 @@ func (a *CodexAdapter) ReadHistory(ctx context.Context, req protocol.ReadHistory
 	if sessionID == "" {
 		sessionID = req.NativeID
 	}
-	_, _, _, events := parseCodexEvents(path, sessionID)
-	return paginateEvents(sessionID, events, req.BeforeSeq, req.Limit), nil
+	return readJSONLHistoryPage(path, sessionID, req, func(p, s string, readFn func(string, func(int, map[string]any)) error) parsedSessionMeta {
+		return parseCodexEventsWithReader(p, s, readFn)
+	})
 }
 
 func parseCodexSessionFile(path string, projects []config.ProjectConfig) (protocol.SessionSyncEntry, bool) {
@@ -303,8 +304,9 @@ func parseCodexSessionFile(path string, projects []config.ProjectConfig) (protoc
 		Status:         protocol.StatusIdle,
 		Model:          meta.model,
 		Mode:           meta.mode,
-		CaptureQuality: "bounded_summary",
-		WorkDir:        workDir,
+		CaptureQuality: "bounded_recent",
+		ClientVersion:  meta.clientVersion, StartedAt: meta.startedAt, EndedAt: meta.endedAt, Effort: meta.effort, RotationGroup: meta.rotationGroup, Evidence: meta.observationEvidence(),
+		WorkDir: workDir,
 		Capabilities: protocol.SessionCapabilities{
 			Send:       true,
 			Stop:       true,
@@ -338,6 +340,7 @@ func parseCodexEventsWithReader(
 	var out parsedSessionMeta
 	var fallbackSeq int64
 	_ = readFn(path, func(lineNum int, obj map[string]any) {
+		observeNativeMetadata(&out, obj)
 		var lineOffset int64
 		nextLineSeq := func() int64 {
 			if lineNum <= 0 {
@@ -370,6 +373,11 @@ func parseCodexEventsWithReader(
 		switch typ {
 		case "session_meta":
 			if payload != nil {
+				observeNativeMetadata(&out, payload)
+				if out.startedAt == nil && !ts.IsZero() {
+					value := ts
+					out.startedAt = &value
+				}
 				if out.nativeID == "" {
 					out.nativeID = extractString(payload, "id", "thread_id", "session_id")
 				}

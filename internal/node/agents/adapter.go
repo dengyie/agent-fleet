@@ -28,16 +28,257 @@ import (
 )
 
 const (
-	defaultHistoryLimit    = 50
-	maxHistoryLimit        = 200
-	maxStderrBytes         = 64 * 1024
-	discoveryMaxFiles      = 60
-	defaultDiscoveryMaxAge = 14 * 24 * time.Hour
-	discoveryHeadBytes     = 64 * 1024
-	discoveryTailBytes     = 128 * 1024
-	maxTurnCountEntries    = 1024
-	defaultApprovalTimeout = 5 * time.Minute
+	defaultHistoryLimit     = 50
+	maxHistoryLimit         = 200
+	maxStderrBytes          = 64 * 1024
+	discoveryMaxFiles       = 60
+	defaultDiscoveryMaxAge  = 14 * 24 * time.Hour
+	discoveryHeadBytes      = 64 * 1024
+	discoveryTailBytes      = 128 * 1024
+	maxHistoryPageBytes     = int64(4 * 1024 * 1024)
+	maxHistorySourceLines   = 100
+	maxHistoryLookupEntries = 20_000
+	maxHistoryLookupFiles   = 512
+	maxTurnCountEntries     = 1024
+	defaultApprovalTimeout  = 5 * time.Minute
 )
+
+type jsonlHistoryParser func(string, string, func(string, func(int, map[string]any)) error) parsedSessionMeta
+
+// readJSONLHistoryPage reads only a bounded byte window from an append-only native
+// JSONL transcript. Its continuation is a byte boundary plus a short content
+// fingerprint; it never includes a local path or a vendor event/sequence value.
+func readJSONLHistoryPage(path, sessionID string, req protocol.ReadHistoryRequest, parse jsonlHistoryParser) (protocol.ReadHistoryResponse, error) {
+
+	f, err := os.Open(path)
+	if err != nil {
+		return protocol.ReadHistoryResponse{}, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return protocol.ReadHistoryResponse{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return protocol.ReadHistoryResponse{}, fmt.Errorf("native history source is not a regular file")
+	}
+	size := info.Size()
+	prefixLength := min(int64(256), size)
+	fingerprint, err := jsonlSourceFingerprint(f, prefixLength)
+	if err != nil {
+		return protocol.ReadHistoryResponse{}, err
+	}
+	end := size
+	boundaryOffset := int64(0)
+	boundaryOrdinal := int64(0)
+	if req.SourceBeforeCursor != "" {
+		cursorFingerprint, cursorPrefixLength, offset, ordinal, decodeErr := decodeJSONLSourceCursor(req.SourceBeforeCursor)
+		if decodeErr != nil || cursorPrefixLength > size || offset > size {
+			return protocol.ReadHistoryResponse{}, fmt.Errorf("native history continuation is invalid")
+		}
+		fingerprint, err = jsonlSourceFingerprint(f, cursorPrefixLength)
+		if err != nil || cursorFingerprint != fingerprint {
+			return protocol.ReadHistoryResponse{}, fmt.Errorf("native history continuation is invalid")
+		}
+		prefixLength = cursorPrefixLength
+		boundaryOffset, boundaryOrdinal = offset, ordinal
+		end = offset
+		if ordinal > 0 {
+			if offset > 0 {
+				var previous [1]byte
+				if _, err := f.ReadAt(previous[:], offset-1); err != nil || previous[0] != '\n' {
+					return protocol.ReadHistoryResponse{}, fmt.Errorf("native history continuation boundary is invalid")
+				}
+			}
+			reader := bufio.NewReaderSize(io.NewSectionReader(f, offset, min(size-offset, maxHistoryPageBytes)), 32*1024)
+			line, readErr := reader.ReadBytes('\n')
+			if readErr != nil && !errors.Is(readErr, io.EOF) {
+				return protocol.ReadHistoryResponse{}, readErr
+			}
+			end = offset + int64(len(line))
+			if int64(len(line)) == maxHistoryPageBytes && line[len(line)-1] != '\n' {
+				return protocol.ReadHistoryResponse{}, fmt.Errorf("native history continuation line exceeds byte bound")
+			}
+
+		}
+	}
+	start := end - maxHistoryPageBytes
+	if start < 0 {
+		start = 0
+	}
+	window := make([]byte, int(end-start))
+	if _, err := f.ReadAt(window, start); err != nil {
+		return protocol.ReadHistoryResponse{}, fmt.Errorf("native history source changed during read")
+	}
+	if start > 0 {
+		var previous [1]byte
+		if _, err := f.ReadAt(previous[:], start-1); err != nil {
+			return protocol.ReadHistoryResponse{}, err
+		}
+		if previous[0] != '\n' {
+			aligned := bytes.IndexByte(window, '\n')
+			if aligned < 0 {
+				return protocol.ReadHistoryResponse{SessionID: sessionID, Events: []protocol.TranscriptEvent{}, HistoryQuality: protocol.HistoryQualityPartial}, nil
+			}
+			start += int64(aligned + 1)
+			window = window[aligned+1:]
+		}
+	}
+	legacyBoundary := req.SourceBeforeCursor == "" && (req.BeforeSeq > 0 || req.BeforeEventID != "")
+	// Global legacy line numbers can only be recovered within this byte budget.
+	if legacyBoundary && start > 0 {
+		return protocol.ReadHistoryResponse{SessionID: sessionID, Events: []protocol.TranscriptEvent{}, HistoryQuality: protocol.HistoryQualityPartial}, nil
+	}
+
+	lineStart := jsonlLastLinesStart(window, maxHistorySourceLines)
+	if legacyBoundary {
+		lineStart = 0
+	}
+	windowStart := start + int64(lineStart)
+	window = window[lineStart:]
+	lineOffsets := make(map[int]int64)
+	lineNum := 0
+	for pos := 0; pos < len(window); {
+		lineNum++
+		lineOffsets[lineNum] = windowStart + int64(pos)
+		next := bytes.IndexByte(window[pos:], '\n')
+		if next < 0 {
+			break
+		}
+		pos += next + 1
+	}
+	readFn := func(_ string, fn func(int, map[string]any)) error {
+		localLine := 0
+		return decodeJSONLFromReader(bufio.NewReaderSize(bytes.NewReader(window), 64*1024), &localLine, fn)
+	}
+	events := parse(path, sessionID, readFn).events
+	if legacyBoundary {
+		eligible := events[:0]
+		for _, ev := range events {
+			if req.BeforeEventID == "" && ev.Seq < req.BeforeSeq {
+				eligible = append(eligible, ev)
+			}
+		}
+		events = eligible
+	}
+	eventOffsets := make([]int64, len(events))
+	eventOrdinals := make([]int64, len(events))
+	filtered := make([]protocol.TranscriptEvent, 0, len(events))
+	filteredOffsets := make([]int64, 0, len(events))
+	filteredOrdinals := make([]int64, 0, len(events))
+	for i := range events {
+		line := int(events[i].Seq / 1000)
+		ordinal := events[i].Seq % 1000
+		if offset, ok := lineOffsets[line]; ok {
+			eventOffsets[i] = offset
+			eventOrdinals[i] = ordinal
+			events[i].EventID = deterministicEventID(sessionID, strconv.FormatInt(offset, 10), strconv.FormatInt(ordinal, 10), events[i].Kind)
+			if req.SourceBeforeCursor != "" && offset == boundaryOffset && boundaryOrdinal > 0 && ordinal >= boundaryOrdinal {
+				continue
+			}
+			filtered = append(filtered, events[i])
+			filteredOffsets = append(filteredOffsets, offset)
+			filteredOrdinals = append(filteredOrdinals, ordinal)
+		}
+	}
+	events, eventOffsets, eventOrdinals = filtered, filteredOffsets, filteredOrdinals
+	limit := req.Limit
+	if limit < 1 {
+		limit = defaultHistoryLimit
+	}
+	if limit > maxHistoryLimit {
+		limit = maxHistoryLimit
+	}
+	truncated := len(events) > limit
+	if truncated {
+		events = events[len(events)-limit:]
+		eventOffsets = eventOffsets[len(eventOffsets)-limit:]
+		eventOrdinals = eventOrdinals[len(eventOrdinals)-limit:]
+	}
+	if events == nil {
+		events = []protocol.TranscriptEvent{}
+	}
+	more := false
+	continuationOffset := windowStart
+	continuationOrdinal := int64(0)
+	if len(events) > 0 {
+		continuationOffset = eventOffsets[0]
+		continuationOrdinal = eventOrdinals[0]
+		more = truncated || windowStart > 0
+	} else {
+		more = windowStart > 0
+	}
+	quality := protocol.HistoryQualityComplete
+	next := ""
+	if more {
+		quality = protocol.HistoryQualityExact
+		next = encodeJSONLSourceCursor(fingerprint, prefixLength, continuationOffset, continuationOrdinal)
+	}
+	if legacyBoundary {
+		quality = protocol.HistoryQualityPartial
+		next = ""
+	}
+	return protocol.ReadHistoryResponse{
+		SessionID:        sessionID,
+		Events:           events,
+		HasMore:          more,
+		NextSourceCursor: next,
+		HistoryQuality:   quality,
+	}, nil
+}
+
+func jsonlSourceFingerprint(f *os.File, prefixLength int64) (string, error) {
+	buf := make([]byte, int(prefixLength))
+	if prefixLength > 0 {
+		if _, err := f.ReadAt(buf, 0); err != nil && !errors.Is(err, io.EOF) {
+			return "", err
+		}
+	}
+	digest := sha256.Sum256(buf)
+	return hex.EncodeToString(digest[:8]), nil
+}
+
+func jsonlLastLinesStart(data []byte, maxLines int) int {
+	if maxLines <= 0 || len(data) == 0 {
+		return 0
+	}
+	end := len(data)
+	if data[end-1] == '\n' {
+		end--
+	}
+	lineCount := 1
+	for i := end - 1; i >= 0; i-- {
+		if data[i] != '\n' {
+			continue
+		}
+		lineCount++
+		if lineCount > maxLines {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+func encodeJSONLSourceCursor(fingerprint string, prefixLength, offset, ordinal int64) string {
+	return "j1." + fingerprint + "." + strconv.FormatInt(prefixLength, 36) + "." + strconv.FormatInt(offset, 36) + "." + strconv.FormatInt(ordinal, 36)
+}
+
+func decodeJSONLSourceCursor(cursor string) (string, int64, int64, int64, error) {
+	parts := strings.Split(cursor, ".")
+	if len(parts) != 5 || parts[0] != "j1" || len(parts[1]) != 16 || len(parts[2]) == 0 || len(parts[3]) == 0 || len(parts[4]) == 0 || len(cursor) > 64 {
+		return "", 0, 0, 0, fmt.Errorf("invalid native history cursor")
+	}
+	if _, err := hex.DecodeString(parts[1]); err != nil {
+		return "", 0, 0, 0, fmt.Errorf("invalid native history fingerprint")
+	}
+	prefixLength, prefixErr := strconv.ParseInt(parts[2], 36, 64)
+	offset, offsetErr := strconv.ParseInt(parts[3], 36, 64)
+	ordinal, ordinalErr := strconv.ParseInt(parts[4], 36, 64)
+	if prefixErr != nil || offsetErr != nil || ordinalErr != nil || prefixLength < 0 || prefixLength > 256 || offset < 0 || ordinal < 0 || ordinal > 999 {
+		return "", 0, 0, 0, fmt.Errorf("invalid native history offset")
+	}
+	return parts[1], prefixLength, offset, ordinal, nil
+}
 
 var (
 	ErrApprovalDenied    = errors.New("tool execution denied by operator")
@@ -132,6 +373,8 @@ type activeTurnHandle struct {
 	mu        sync.Mutex
 	stdin     io.Writer
 	emit      func(protocol.TranscriptEvent)
+	closing   bool
+	steerWG   sync.WaitGroup
 }
 
 // Manager coordinates concurrency, project allowlists, worktrees, diffs, and adapter dispatch.
@@ -322,6 +565,16 @@ func (m *Manager) SteerSession(_ context.Context, req protocol.SessionSteerArgs)
 	requestedMode := strings.ToLower(strings.TrimSpace(req.Mode))
 
 	handle.mu.Lock()
+	if handle.closing {
+		handle.mu.Unlock()
+		return SteerResult{
+			Delivered: false,
+			Mode:      "not_running",
+			Reason:    "active turn is closing",
+		}, nil
+	}
+	handle.steerWG.Add(1)
+	defer handle.steerWG.Done()
 	stdin := handle.stdin
 	emit := handle.emit
 	if stdin == nil {
@@ -359,7 +612,6 @@ func (m *Manager) SteerSession(_ context.Context, req protocol.SessionSteerArgs)
 			Reason:    fmt.Sprintf("live stdin write failed: %v", writeErr),
 		}, nil
 	}
-
 	if emit != nil {
 		emit(newTranscriptEvent(sessionID, 0, "user_steer", map[string]any{
 			"text":       redactedText,
@@ -367,6 +619,7 @@ func (m *Manager) SteerSession(_ context.Context, req protocol.SessionSteerArgs)
 			"command_id": req.CommandID,
 		}, time.Now().UTC()))
 	}
+
 	return SteerResult{
 		Delivered: true,
 		Mode:      "live_stdin",
@@ -605,13 +858,21 @@ func (m *Manager) RunTurn(ctx context.Context, opts RunOptions, emit EventEmitte
 	m.mu.Lock()
 	m.activeTurns[resolvedOpts.SessionID] = handle
 	m.mu.Unlock()
-	defer func() {
-		m.mu.Lock()
-		if m.activeTurns[resolvedOpts.SessionID] == handle {
-			delete(m.activeTurns, resolvedOpts.SessionID)
-		}
-		m.mu.Unlock()
-	}()
+	var closeActiveTurnOnce sync.Once
+	closeActiveTurn := func() {
+		closeActiveTurnOnce.Do(func() {
+			handle.mu.Lock()
+			handle.closing = true
+			handle.mu.Unlock()
+			handle.steerWG.Wait()
+			m.mu.Lock()
+			if m.activeTurns[resolvedOpts.SessionID] == handle {
+				delete(m.activeTurns, resolvedOpts.SessionID)
+			}
+			m.mu.Unlock()
+		})
+	}
+	defer closeActiveTurn()
 
 	prevOnLiveStdin := resolvedOpts.onLiveStdin
 	resolvedOpts.onLiveStdin = func(w io.Writer) {
@@ -628,6 +889,10 @@ func (m *Manager) RunTurn(ctx context.Context, opts RunOptions, emit EventEmitte
 		res.WorkDir = resolvedOpts.WorkDir
 	}
 	res.Summary = protocol.RedactText(res.Summary)
+	// A live steer is accepted before its transcript event is emitted. Close
+	// admission and drain accepted steer calls before publishing the final turn,
+	// otherwise a caller can observe a completed turn before its own steer event.
+	closeActiveTurn()
 
 	if onTurn != nil {
 		diffCtx, diffCancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -1659,6 +1924,16 @@ func decodeJSONLFromReader(reader *bufio.Reader, lineNum *int, fn func(lineNum i
 			return readErr
 		}
 	}
+}
+
+func readJSONLPrefix(path string, maxBytes int64, fn func(int, map[string]any)) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	line := 0
+	return decodeJSONLFromReader(bufio.NewReaderSize(io.LimitReader(f, maxBytes), 32*1024), &line, fn)
 }
 
 func readJSONLLines(path string, fn func(lineNum int, obj map[string]any)) error {
