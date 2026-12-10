@@ -1,6 +1,6 @@
 # AgentFleet Testing Entry Points
 
-This is the test command index for the Go v6 repository. Native-session backend adaptation merged in PR198/199 (`ae1d5f58`, Hub v6.6.0 deployed); frontend receipt/cursor adoption merged in PR200. The selected-directory follow-up uses main `9c781db3` as its baseline. Match validation to the exact commit; a prior release's green CI does not verify later changes.
+This is the test command index for the Go v6 repository. Native-session backend adaptation merged in PR198/199; selected-directory forwarding merged in PR201 and was deployed with Hub v6.6.3 from main `ecd2a393`. Frontend receipt/cursor/history changes are merged through PR202. CI `48587412197` passed Linux race/cross-build, Windows Go tests, frontend build, and Playwright E2E for that main SHA. Match validation to the exact commit; a prior release's green CI does not verify later changes.
 
 ## Current baseline checks
 
