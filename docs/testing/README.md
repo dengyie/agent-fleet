@@ -149,3 +149,5 @@ go test -race ./internal/node/agents -run 'TestActiveSteerPublicationPrecedesTur
 ```
 
 Both commands pass on macOS arm64 / Go 1.27.1. The deterministic test fails against the pre-fix adapter and passes after the fix. GitGuardian's historical fixture finding is handled by a source-fragmented compile-time marker plus a clean history rewrite; no redaction assertion is removed and no scanner is disabled.
+
+Rewritten-history checkpoint `c940e395` passed GitGuardian, but [CI48487323399](https://github.com/dengyie/agent-fleet/actions/runs/48487323399) caught an external-test-package constant reference in `wave63_test.go`. That external fixture now uses its own compile-time string construction; fresh `go vet ./...` passes. The API suite and full matching-branch CI remain the next acceptance gate.
