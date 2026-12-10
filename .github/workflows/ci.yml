@@ -94,7 +94,9 @@ jobs:
 
   playwright-e2e:
     name: Playwright E2E
-    runs-on: ubuntu-latest
+    # Pin the supported Playwright dependency image; ubuntu-latest can move
+    # ahead of its apt/font dependency set (Ubuntu 26.04 currently fails).
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Checkout repository
