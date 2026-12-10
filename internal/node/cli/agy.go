@@ -38,6 +38,9 @@ func newAgyCmd() *cobra.Command {
 
 	agyCmd.AddCommand(
 		newAgyLoginCmd(),
+		newAgyLogoutCmd(),
+		newAgyAcpCmd(),
+		newAgyChatCmd(),
 		newAgyAccountsCmd(),
 		newAgyQuotaCmd(),
 		newAgyGroupsCmd(),
@@ -49,8 +52,55 @@ func newAgyCmd() *cobra.Command {
 
 func newAgyLoginCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:                "login [-1..-10] [args...]",
-		Short:              "Authenticate an isolated AGY account slot (1-10) via native agy interactive sign-in",
+		Use:                "login [-1..-10] [--headless] [args...]",
+		Short:              "Authenticate an isolated AGY account slot (1-10) via official `agy acp --login`",
+		DisableFlagParsing: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			slot, rawPassthrough, showHelp, err := parseAGYSlotArgs(args)
+			if err != nil {
+				return err
+			}
+			if showHelp {
+				return cmd.Help()
+			}
+			headless := false
+			passthrough := make([]string, 0, len(rawPassthrough))
+			for _, a := range rawPassthrough {
+				if a == "--headless" {
+					headless = true
+					continue
+				}
+				passthrough = append(passthrough, a)
+			}
+			profile, env, err := agents.PrepareAGYInteractiveEnv(slot)
+			if err != nil {
+				return err
+			}
+			if headless {
+				filtered := make([]string, 0, len(env))
+				for _, kv := range env {
+					k, _, _ := strings.Cut(kv, "=")
+					if strings.EqualFold(k, "DISPLAY") || strings.EqualFold(k, "WAYLAND_DISPLAY") {
+						continue
+					}
+					filtered = append(filtered, kv)
+				}
+				env = filtered
+			}
+			launchArgs := append(agents.BuildAGYACPSpawnArgs(profile.GeminiHome, ""), "--login")
+			launchArgs = append(launchArgs, passthrough...)
+			bin := agents.ResolveAGYBinary()
+			runErr := runInteractiveCommand(cmd.Context(), bin, launchArgs, env, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr())
+			agents.SyncAGYSlotTokens(slot)
+			return runErr
+		},
+	}
+}
+
+func newAgyAcpCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:                "acp [-1..-10] [args...]",
+		Short:              "Run isolated `agy acp` stdio server for slot 1-10 (t3code profile layout)",
 		DisableFlagParsing: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			slot, passthrough, showHelp, err := parseAGYSlotArgs(args)
@@ -60,7 +110,102 @@ func newAgyLoginCmd() *cobra.Command {
 			if showHelp {
 				return cmd.Help()
 			}
-			return launchNativeAGY(cmd.Context(), slot, passthrough, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr())
+			profile, env, err := agents.PrepareAGYProfile(slot)
+			if err != nil {
+				return err
+			}
+			launchArgs := append(agents.BuildAGYACPSpawnArgs(profile.GeminiHome, ""), passthrough...)
+			bin := agents.ResolveAGYBinary()
+			return runInteractiveCommand(cmd.Context(), bin, launchArgs, env, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr())
+		},
+	}
+}
+
+func newAgyChatCmd() *cobra.Command {
+	var slot int
+	var resumeID string
+	var model string
+	var mode string
+	var effort string
+	var asJSON bool
+
+	cmd := &cobra.Command{
+		Use:   "chat [--slot N] [--resume ID] [--model M] [--mode M] [--effort E] [--json] <prompt>",
+		Short: "Send a prompt to an isolated AGY slot via the t3code-mode ACP runtime",
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if slot < 0 || slot > 10 {
+				return fmt.Errorf("agy account slot %d out of range [0, 10]", slot)
+			}
+			wd, _ := os.Getwd()
+			prompt := strings.Join(args, " ")
+			adapter := agents.NewAGYAdapter()
+			defer adapter.Close()
+
+			res, err := adapter.StartOrSend(cmd.Context(), agents.RunOptions{
+				SessionID:   "cli-agy-chat",
+				NativeID:    strings.TrimSpace(resumeID),
+				WorkDir:     wd,
+				Prompt:      prompt,
+				AccountSlot: slot,
+				Model:       strings.TrimSpace(model),
+				Mode:        strings.TrimSpace(mode),
+				Effort:      strings.TrimSpace(effort),
+			}, func(ev protocol.TranscriptEvent) {
+				if asJSON {
+					return
+				}
+				if ev.Kind == "assistant_delta" {
+					var p struct {
+						Text string `json:"text"`
+					}
+					if json.Unmarshal(ev.Payload, &p) == nil && p.Text != "" {
+						_, _ = io.WriteString(cmd.OutOrStdout(), p.Text)
+					}
+				}
+			})
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				enc := json.NewEncoder(cmd.OutOrStdout())
+				enc.SetIndent("", "  ")
+				return enc.Encode(res)
+			}
+			if res.Summary != "" && !strings.HasSuffix(res.Summary, "\n") {
+				_, _ = io.WriteString(cmd.OutOrStdout(), "\n")
+			}
+			return nil
+		},
+	}
+	cmd.Flags().IntVar(&slot, "slot", 1, "isolated AGY account slot (0=default, 1-10=isolated)")
+	cmd.Flags().StringVar(&resumeID, "resume", "", "exact native AGY session ID to resume")
+	cmd.Flags().StringVar(&model, "model", "", "model ID to select")
+	cmd.Flags().StringVar(&mode, "mode", "approval-required", "permission mode (approval-required|auto-accept-edits|auto|full-access|plan)")
+	cmd.Flags().StringVar(&effort, "effort", "", "reasoning effort / thought_level")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "output structured RunResult JSON")
+	return cmd
+}
+
+func newAgyLogoutCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:                "logout [-1..-10]",
+		Short:              "Sign out an isolated AGY account slot (1-10) via ACP logout",
+		DisableFlagParsing: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			slot, _, showHelp, err := parseAGYSlotArgs(args)
+			if err != nil {
+				return err
+			}
+			if showHelp {
+				return cmd.Help()
+			}
+			mgr := agents.NewAGYLoginManager()
+			if err := mgr.Logout(cmd.Context(), slot); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Signed out AGY slot %d\n", slot)
+			return nil
 		},
 	}
 }
@@ -334,11 +479,7 @@ func launchNativeAGY(
 	stdout io.Writer,
 	stderr io.Writer,
 ) error {
-	env, _, err := agents.BuildAGYSlotEnv(slot)
-	if err != nil {
-		return err
-	}
-	geminiDir, err := agents.AGYSlotGeminiDir(slot)
+	profile, env, err := agents.PrepareAGYInteractiveEnv(slot)
 	if err != nil {
 		return err
 	}
@@ -346,12 +487,14 @@ func launchNativeAGY(
 	launchArgs := args
 	if !hasGeminiDirArg(args) {
 		launchArgs = make([]string, 0, len(args)+2)
-		launchArgs = append(launchArgs, "--gemini_dir", geminiDir)
+		launchArgs = append(launchArgs, "--gemini_dir", profile.GeminiHome)
 		launchArgs = append(launchArgs, args...)
 	}
 
 	bin := agents.ResolveAGYBinary()
-	return runInteractiveCommand(parentCtx, bin, launchArgs, env, stdin, stdout, stderr)
+	runErr := runInteractiveCommand(parentCtx, bin, launchArgs, env, stdin, stdout, stderr)
+	agents.SyncAGYSlotTokens(slot)
+	return runErr
 }
 
 func formatAGYSlotLabel(slot int) string {

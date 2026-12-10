@@ -43,35 +43,118 @@ func runAGYControlHelper(mode string, args []string) {
 			}
 		}
 		traceFile := os.Getenv("AGF_TEST_TRACE_FILE")
-		if traceFile != "" {
-			f, err := os.OpenFile(traceFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-			if err == nil {
-				_, _ = fmt.Fprintf(f, "slot=%s args=%s\n", slotTag, strings.Join(args, " "))
+		writeTrace := func(line string) {
+			if traceFile == "" {
+				return
+			}
+			if f, err := os.OpenFile(traceFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+				_, _ = fmt.Fprintln(f, line)
 				_ = f.Close()
 			}
 		}
+		isFailSlot := false
 		for _, bad := range strings.Split(failSlots, ",") {
 			if strings.TrimSpace(bad) == slotTag && slotTag != "" {
-				fmtJSONLine(map[string]any{
-					"type":       "system",
-					"session_id": "agy-sess-" + slotTag,
-				})
-				fmt.Fprintln(os.Stderr, "RPC error: RESOURCE_EXHAUSTED (429 quota exceeded)")
-				os.Exit(1)
+				isFailSlot = true
+				break
 			}
 		}
-		fmtJSONLine(map[string]any{
-			"type":       "assistant_message",
-			"session_id": "agy-sess-ok-" + slotTag,
-			"text":       "succeeded on slot-" + slotTag + " args=" + strings.Join(args, " "),
-		})
-		fmtJSONLine(map[string]any{
-			"type":       "result",
-			"session_id": "agy-sess-ok-" + slotTag,
-			"result":     "ok on slot-" + slotTag,
-		})
+		dec := json.NewDecoder(os.Stdin)
+		sid := "agy-sess-ok-" + slotTag
+		for {
+			var req map[string]any
+			if dec.Decode(&req) != nil {
+				return
+			}
+			method, _ := req["method"].(string)
+			result := `{}`
+			switch method {
+			case "initialize":
+				result = `{"protocolVersion":1,"agentInfo":{"name":"antigravity-acp","version":"1.5.27"},"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}`
+			case "session/new", "session/resume":
+				result = fmt.Sprintf(`{"sessionId":%q,"models":{"currentModelId":"gemini-2.5-pro","availableModels":[{"modelId":"gemini-2.5-pro"}]}}`, sid)
+			case "session/prompt":
+				promptText := ""
+				if p, ok := req["params"].(map[string]any); ok {
+					if blocks, ok := p["prompt"].([]any); ok && len(blocks) > 0 {
+						if b0, ok := blocks[0].(map[string]any); ok {
+							promptText, _ = b0["text"].(string)
+						}
+					}
+				}
+				writeTrace(fmt.Sprintf("slot=%s args=%s prompt=%s", slotTag, strings.Join(args, " "), promptText))
+				if isFailSlot {
+					result = `{"stopReason":"refusal"}`
+				} else {
+					fmtJSONLine(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": sid,
+							"update": map[string]any{
+								"sessionUpdate": "agent_message_chunk",
+								"content":       map[string]any{"type": "text", "text": "succeeded on slot-" + slotTag},
+							},
+						},
+					})
+					result = `{"stopReason":"end_turn"}`
+				}
+			}
+			if req["id"] != nil {
+				fmtJSONLine(map[string]any{"jsonrpc": "2.0", "id": req["id"], "result": json.RawMessage(result)})
+			}
+		}
 
-	case "flag_check_claude", "flag_check_codex", "flag_check_agy":
+	case "flag_check_agy":
+		// Verify dash-prefixed prompts NEVER leak onto argv (ACP carries prompts over JSON-RPC stdin).
+		for _, a := range args {
+			if a == "-help" || a == "--version" || a == "-h" {
+				fmt.Fprintf(os.Stderr, "flag %q leaked onto ACP argv!\n", a)
+				os.Exit(2)
+			}
+		}
+		dec := json.NewDecoder(os.Stdin)
+		sid := "flag-ok-1"
+		for {
+			var req map[string]any
+			if dec.Decode(&req) != nil {
+				return
+			}
+			method, _ := req["method"].(string)
+			result := `{}`
+			switch method {
+			case "initialize":
+				result = `{"protocolVersion":1,"agentInfo":{"name":"antigravity-acp","version":"1.5.27"},"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}`
+			case "session/new", "session/resume":
+				result = fmt.Sprintf(`{"sessionId":%q}`, sid)
+			case "session/prompt":
+				promptText := ""
+				if p, ok := req["params"].(map[string]any); ok {
+					if blocks, ok := p["prompt"].([]any); ok && len(blocks) > 0 {
+						if b0, ok := blocks[0].(map[string]any); ok {
+							promptText, _ = b0["text"].(string)
+						}
+					}
+				}
+				fmtJSONLine(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": sid,
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "acp_prompt=-- " + promptText},
+						},
+					},
+				})
+				result = `{"stopReason":"end_turn"}`
+			}
+			if req["id"] != nil {
+				fmtJSONLine(map[string]any{"jsonrpc": "2.0", "id": req["id"], "result": json.RawMessage(result)})
+			}
+		}
+
+	case "flag_check_claude", "flag_check_codex":
 		seenDashDash := false
 		seenIncludePartial := false
 		for _, a := range args {
@@ -125,16 +208,38 @@ func runAGYControlHelper(mode string, args []string) {
 	case "agy_slot0_check":
 		forceStorage := os.Getenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
 		summary := "force_file=" + forceStorage + " args=" + strings.Join(args, " ")
-		fmtJSONLine(map[string]any{
-			"type":       "assistant_message",
-			"session_id": "slot0-native",
-			"text":       summary,
-		})
-		fmtJSONLine(map[string]any{
-			"type":       "result",
-			"session_id": "slot0-native",
-			"result":     summary,
-		})
+		dec := json.NewDecoder(os.Stdin)
+		sid := "slot0-native"
+		for {
+			var req map[string]any
+			if dec.Decode(&req) != nil {
+				return
+			}
+			method, _ := req["method"].(string)
+			result := `{}`
+			switch method {
+			case "initialize":
+				result = `{"protocolVersion":1,"agentInfo":{"name":"antigravity-acp","version":"1.5.27"},"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}`
+			case "session/new", "session/resume":
+				result = fmt.Sprintf(`{"sessionId":%q}`, sid)
+			case "session/prompt":
+				fmtJSONLine(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": sid,
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": summary},
+						},
+					},
+				})
+				result = `{"stopReason":"end_turn"}`
+			}
+			if req["id"] != nil {
+				fmtJSONLine(map[string]any{"jsonrpc": "2.0", "id": req["id"], "result": json.RawMessage(result)})
+			}
+		}
 
 	case "agy_slot0_usage":
 		forceStorage := os.Getenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
@@ -665,6 +770,7 @@ func TestAGYAdapterFailoverAndPinnedNoRotate(t *testing.T) {
 	t.Setenv("AGF_TEST_FAIL_SLOTS", "1,2")
 
 	adapter := NewAGYAdapter()
+	defer adapter.Close()
 	var events []protocol.TranscriptEvent
 	res, err := adapter.StartOrSend(context.Background(), RunOptions{
 		SessionID:     "sess-rot",
@@ -686,8 +792,8 @@ func TestAGYAdapterFailoverAndPinnedNoRotate(t *testing.T) {
 	if !strings.Contains(trace, "slot=1 ") || !strings.Contains(trace, "slot=2 ") || !strings.Contains(trace, "slot=3 ") {
 		t.Fatalf("unexpected failover trace:\n%s", trace)
 	}
-	if !strings.Contains(trace, "slot=2 args=--gemini_dir ") || strings.Contains(trace, "--resume agy-sess-1") {
-		t.Fatalf("expected --gemini_dir without --resume agy-sess-1 on failover, trace:\n%s", trace)
+	if !strings.Contains(trace, "slot=2 args=acp --gemini-dir ") || strings.Contains(trace, "--resume agy-sess-1") {
+		t.Fatalf("expected t3code ACP args without --resume agy-sess-1 on failover, trace:\n%s", trace)
 	}
 	if !strings.Contains(trace, "switched to slot 2") {
 		t.Fatalf("expected handoff context line in failover prompt, trace:\n%s", trace)

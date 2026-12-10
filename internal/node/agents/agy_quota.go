@@ -22,7 +22,7 @@ import (
 
 const (
 	agyQuotaCacheFileName = "quota-cache.json"
-	agyQuotaProbeTimeout  = 15 * time.Second
+	agyQuotaProbeTimeout  = 30 * time.Second // Matches t3code antigravityUsageLimits.ts (30s for Windows unpack).
 	agyModelsPrefix       = "Models within this group:"
 )
 
@@ -296,50 +296,66 @@ func classifyAGYQuotaError(msg string) string {
 	return ""
 }
 
-// ProbeAGYSlotQuota executes `agy --gemini_dir <dir> usage --json` in the slot environment
-// (using default ~/.gemini without AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 for slot 0, or isolated slot 1..10)
-// and kills the child process as soon as stdout contains complete parseable quota JSON.
+// ProbeAGYSlotQuota mirrors t3code's antigravityUsageLimits.ts:
+// `agy usage` ignores GEMINI_HOME and reads its sign-in under `$HOME/.gemini/antigravity-cli/antigravity-oauth-token`.
+// For isolated slots (1..10), we copy the slot's active token into `<usageHome>/.gemini/antigravity-cli/antigravity-oauth-token`
+// and execute `agy usage --json` with HOME=USERPROFILE=<usageHome> and SSH_CONNECTION.
+// For slot 0 without an isolated token file, we leave HOME untouched so OS Keychain works natively.
 func ProbeAGYSlotQuota(ctx context.Context, slot int) *protocol.AGYSlotQuota {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var env []string
-	var geminiDir string
-	var err error
-	if slot == 0 {
-		env, _, err = buildAGYDefaultSlotEnv()
-		if err == nil {
-			geminiDir, err = agyDefaultGeminiDir()
+
+	var usageHome string
+	forceFileStorage := slot > 0
+	if slot > 0 {
+		geminiHome, err := AGYSlotGeminiDir(slot)
+		if err != nil {
+			return &protocol.AGYSlotQuota{
+				Status:    "error",
+				Message:   err.Error(),
+				UpdatedAt: time.Now().UTC(),
+			}
 		}
-	} else {
-		env, _, err = BuildAGYSlotEnv(slot)
-		if err == nil {
-			geminiDir, err = AGYSlotGeminiDir(slot)
+		uh, err := AGYSlotUsageHome(slot)
+		if err != nil {
+			return &protocol.AGYSlotQuota{
+				Status:    "error",
+				Message:   err.Error(),
+				UpdatedAt: time.Now().UTC(),
+			}
 		}
-	}
-	if err != nil {
-		return &protocol.AGYSlotQuota{
-			Status:    "error",
-			Message:   err.Error(),
-			UpdatedAt: time.Now().UTC(),
+		usageHome = uh
+		usageTokenPath := filepath.Join(usageHome, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+		if mkErr := os.MkdirAll(filepath.Dir(usageTokenPath), 0o700); mkErr != nil {
+			return &protocol.AGYSlotQuota{
+				Status:    "error",
+				Message:   mkErr.Error(),
+				UpdatedAt: time.Now().UTC(),
+			}
 		}
+		if srcToken := findAGYTokenFile(geminiHome); srcToken != "" {
+			if raw, rErr := os.ReadFile(srcToken); rErr == nil {
+				_ = writePrivateAtomicFile(usageTokenPath, raw)
+			}
+		} else {
+			_ = os.Remove(usageTokenPath)
+		}
+	} else if strings.TrimSpace(os.Getenv("AGF_AGY_DEFAULT_HOME")) != "" {
+		usageHome = agyDefaultUserHome()
 	}
 
-	probeEnv := make([]string, 0, len(env)+1)
-	for _, kv := range env {
-		key, _, hasEq := strings.Cut(kv, "=")
-		if hasEq && strings.EqualFold(key, "TERM") {
-			continue
-		}
-		probeEnv = append(probeEnv, kv)
-	}
-	probeEnv = append(probeEnv, "TERM=dumb")
+	caBundle := resolveAntigravityCABundle(os.Environ())
+	probeEnv := buildAGYUsageEnvironment(os.Environ(), usageHome, forceFileStorage, caBundle)
 
 	probeCtx, cancel := context.WithTimeout(ctx, agyQuotaProbeTimeout)
 	defer cancel()
 
 	bin := ResolveAGYBinary()
-	cmd := exec.CommandContext(probeCtx, bin, "--gemini_dir", geminiDir, "usage", "--json")
+	cmd := exec.CommandContext(probeCtx, bin, "usage", "--json")
+	if usageHome != "" {
+		cmd.Dir = usageHome
+	}
 	cmd.Env = probeEnv
 
 	stdout, err := cmd.StdoutPipe()
@@ -564,6 +580,10 @@ func RefreshAGYQuota(ctx context.Context, slot int) ([]protocol.AGYSlotSummary, 
 }
 
 func markAGYSlotExhausted(slot int, model string) {
+	markAGYSlotExhaustedWithReset(slot, model, "")
+}
+
+func markAGYSlotExhaustedWithReset(slot int, model, resetAt string) {
 	if slot < agyMinSlot || slot > agyMaxSlot {
 		return
 	}
@@ -589,17 +609,23 @@ func markAGYSlotExhausted(slot int, model string) {
 		if q.Claude5h != nil {
 			b := *q.Claude5h
 			b.Pct = 0
+			if resetAt != "" {
+				b.ResetTime = resetAt
+			}
 			q.Claude5h = &b
 		} else {
-			q.Claude5h = &protocol.AGYQuotaBucket{Pct: 0}
+			q.Claude5h = &protocol.AGYQuotaBucket{Pct: 0, ResetTime: resetAt}
 		}
 	} else {
 		if q.Gemini5h != nil {
 			b := *q.Gemini5h
 			b.Pct = 0
+			if resetAt != "" {
+				b.ResetTime = resetAt
+			}
 			q.Gemini5h = &b
 		} else {
-			q.Gemini5h = &protocol.AGYQuotaBucket{Pct: 0}
+			q.Gemini5h = &protocol.AGYQuotaBucket{Pct: 0, ResetTime: resetAt}
 		}
 	}
 

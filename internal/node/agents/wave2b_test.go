@@ -31,10 +31,15 @@ func TestMultiTurnStartSeqAndNormalizedIdleStatus(t *testing.T) {
 	t.Setenv("AGF_ZCODE_BRIDGE_FILE", filepath.Join(t.TempDir(), "missing.json"))
 	t.Setenv("AGF_HERMES_BIN", os.Args[0])
 	t.Setenv("AGF_AGY_BIN", os.Args[0])
+	if acpDir1, err := AGYSlotACPDir(1); err == nil {
+		_ = os.MkdirAll(acpDir1, 0o700)
+		_ = os.WriteFile(filepath.Join(acpDir1, "antigravity-oauth-token"), []byte(`{"id_token_email":"slot1@example.com"}`), 0o600)
+	}
 
 	mgr := NewManager(&config.NodeConfig{
 		Projects: []config.ProjectConfig{{Name: "proj", Path: repoDir}},
 	})
+	defer mgr.Close()
 
 	cases := []struct {
 		name   string
@@ -106,10 +111,15 @@ func TestCLIDashPromptInjectionSafetyAndIncludePartial(t *testing.T) {
 	t.Setenv("AGF_CLAUDE_BIN", os.Args[0])
 	t.Setenv("AGF_CODEX_BIN", os.Args[0])
 	t.Setenv("AGF_AGY_BIN", os.Args[0])
+	if acpDir1, err := AGYSlotACPDir(1); err == nil {
+		_ = os.MkdirAll(acpDir1, 0o700)
+		_ = os.WriteFile(filepath.Join(acpDir1, "antigravity-oauth-token"), []byte(`{"id_token_email":"slot1@example.com"}`), 0o600)
+	}
 
 	mgr := NewManager(&config.NodeConfig{
 		Projects: []config.ProjectConfig{{Name: "proj", Path: repoDir}},
 	})
+	defer mgr.Close()
 
 	for _, tc := range []struct {
 		engine protocol.Engine
@@ -431,7 +441,9 @@ func TestAGYSlot0DetectionProbeRefreshAndResume(t *testing.T) {
 	// AGYAdapter.StartOrSend resuming a discovered Slot 0 session keeps slot=0 without AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1.
 	t.Setenv("AGF_TEST_MODE", "agy_slot0_check")
 	t.Setenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1") // ensure buildAGYDefaultSlotEnv strips it
-	res, err := NewAGYAdapter().StartOrSend(context.Background(), RunOptions{
+	slot0Adapter := NewAGYAdapter()
+	defer slot0Adapter.Close()
+	res, err := slot0Adapter.StartOrSend(context.Background(), RunOptions{
 		SessionID:   "sess-slot0",
 		NativeID:    "slot0-native",
 		AccountSlot: 0,
@@ -443,8 +455,8 @@ func TestAGYSlot0DetectionProbeRefreshAndResume(t *testing.T) {
 	if res.AccountSlot != 0 {
 		t.Fatalf("expected AccountSlot=0, got %d", res.AccountSlot)
 	}
-	if !strings.Contains(res.Summary, "force_file= args=--gemini_dir "+filepath.Join(defaultHome, ".gemini")) {
-		t.Fatalf("expected Slot 0 env without AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 and default --gemini_dir, got %q", res.Summary)
+	if !strings.Contains(res.Summary, "force_file= args=acp --gemini-dir "+filepath.Join(defaultHome, ".gemini")+" --app-data-dir antigravity-acp") {
+		t.Fatalf("expected Slot 0 env without AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 and t3code default ACP args, got %q", res.Summary)
 	}
 }
 

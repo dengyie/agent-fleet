@@ -264,11 +264,16 @@ func TestAGYACPPermissionCannotReplayOrCrossIncarnation(t *testing.T) {
 	}
 }
 func TestAGYACPPreviewHasTruthfulCapabilitiesAndNoPrintFallback(t *testing.T) {
-	t.Setenv("AGF_AGY_ACP_PREVIEW", "1")
 	t.Setenv("AGF_AGY_SLOTS_DIR", t.TempDir())
 	t.Setenv("AGF_AGY_BIN", filepath.Join(t.TempDir(), "must-not-run"))
-	entry := BuildEngineCapabilityEntry(protocol.EngineAGY, true, "fixture")
-	if entry.Protocol != "acp_preview" || entry.Capabilities["generic_question"].Status != protocol.CapUnsupported || entry.Capabilities["exact_resume"].Status != protocol.CapPartial {
+	entry := BuildEngineCapabilityEntry(protocol.EngineAGY, true, "1.5.27")
+	if entry.Protocol != "acp" ||
+		entry.Capabilities["generic_question"].Status != protocol.CapSupported ||
+		entry.Capabilities["active_steer"].Status != protocol.CapSupported ||
+		entry.Capabilities["exact_resume"].Status != protocol.CapSupported ||
+		entry.Capabilities["plan_checkpoint"].Status != protocol.CapSupported ||
+		entry.Capabilities["file_broker"].Status != protocol.CapPartial ||
+		entry.Capabilities["terminal_broker"].Status != protocol.CapUnsupported {
 		t.Fatalf("untruthful ACP ledger: %+v", entry)
 	}
 	_, err := NewAGYAdapter().StartOrSend(context.Background(), RunOptions{AccountSlot: 2}, nil)

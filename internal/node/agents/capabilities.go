@@ -214,11 +214,10 @@ func looksLikeHostPathToken(tok string) bool {
 }
 
 func engineWireProtocol(engine protocol.Engine) string {
-	if engine == protocol.EngineAGY && agyACPPreviewEnabled() {
-		return "acp_preview"
-	}
 	switch engine {
-	case protocol.EngineAGY, protocol.EngineClaudeCode:
+	case protocol.EngineAGY:
+		return "acp"
+	case protocol.EngineClaudeCode:
 		return "stream_json"
 	case protocol.EngineCodex:
 		return "jsonl"
@@ -273,19 +272,20 @@ func BuildEngineCapabilityEntry(engine protocol.Engine, installed bool, version 
 	case protocol.EngineAGY:
 		setEvidence("native_terminal", protocol.CapSupported, "adapter_contract", "Interactive agy CLI available for native terminal execution")
 		setEvidence("slot_isolation", protocol.CapSupported, "adapter_contract", agySlotIsolationReason())
-		setEvidence("exact_resume", protocol.CapSupported, "adapter_contract", "Supports --resume with native AGY session/cascade ID")
-		setEvidence("streaming_text", protocol.CapSupported, "adapter_contract", "Streams assistant_delta and assistant_message over stream-json")
-		setEvidence("tool_timeline", protocol.CapSupported, "adapter_contract", "Emits tool_call and tool_result transcript events")
-		setEvidence("permission_approval", protocol.CapSupported, "adapter_contract", "Supports confirm-mode pre-approval and bidirectional stream-json approval_request")
-		setEvidence("generic_question", protocol.CapSupported, "adapter_contract", "Supports stream-json question_request and AskUserQuestion prompts")
-		setEvidence("active_steer", protocol.CapPartial, "adapter_contract", activeSteerReason)
-		setEvidence("cancel_interrupt", protocol.CapSupported, "adapter_contract", "Supports context cancellation and session.stop interruption")
-		setEvidence("model_mode_control", protocol.CapSupported, "adapter_contract", "Supports --model, --effort, and --mode flags")
-		setEvidence("usage_cost", protocol.CapSupported, "adapter_contract", "Extracts input/output tokens and cost_usd from stream events")
-		setEvidence("plan_checkpoint", protocol.CapSupported, "adapter_contract", "Collects plan_update/todo/checkpoint events into per-turn timeline")
-		setEvidence("subagent_background", protocol.CapSupported, "adapter_contract", "Collects subagent_event and background_task updates into per-turn timeline")
+		setEvidence("exact_resume", protocol.CapSupported, "adapter_contract", "Persistent t3code-mode ACP session/resume with exact native session identity")
+		setEvidence("streaming_text", protocol.CapSupported, "adapter_contract", "Streams agent_message_chunk and agent_thought_chunk over persistent ACP JSON-RPC")
+		setEvidence("tool_timeline", protocol.CapSupported, "adapter_contract", "Normalizes ACP tool_call/tool_call_update with non-zero exitCode repair and client read repair")
+		setEvidence("permission_approval", protocol.CapSupported, "adapter_contract", "Handles ACP session/request_permission with live client-side policy and security warnings")
+		setEvidence("generic_question", protocol.CapSupported, "adapter_contract", "Distinguishes interaction_ native questions and ask_question ACP elicitation forms")
+		setEvidence("active_steer", protocol.CapSupported, "adapter_contract", "Mid-turn concurrent ACP session/prompt steering on agy >= 1.5.0 with queue fallback")
+		setEvidence("cancel_interrupt", protocol.CapSupported, "adapter_contract", "Supports ACP session/cancel with graceful prompt wait and JobObject/PGID process tree cleanup")
+		setEvidence("model_mode_control", protocol.CapSupported, "adapter_contract", "Live ACP session/set_config_option, set_model, set_mode with client-policy mode mapping")
+		setEvidence("usage_cost", protocol.CapSupported, "adapter_contract", "Captures ACP usage_update tokens/cost and agy usage --json via isolated usage-home")
+		setEvidence("plan_checkpoint", protocol.CapSupported, "adapter_contract", "Converts agy Run update_steps tool calls and ACP plan updates into per-turn timeline")
+		setEvidence("subagent_background", protocol.CapSupported, "adapter_contract", "Classifies native subagent/swarm launches and tracks detached child work on disk")
 		setEvidence("per_turn_diff", protocol.CapSupported, "adapter_contract", "Captures bounded git diff with capture_state per turn")
-		setEvidence("capture_quality", protocol.CapPartial, "adapter_contract", "Live stream-json turns capture full output; SQLite/JSONL discovery uses bounded summaries")
+		setEvidence("file_broker", protocol.CapPartial, "adapter_contract", "Serves workspace-contained read-only ACP fs/read_text_file; writes use native diff edits")
+		setEvidence("capture_quality", protocol.CapPartial, "adapter_contract", "Live persistent ACP turns capture full stream plus SQLite TurnOutcome; discovery uses bounded summaries")
 
 	case protocol.EngineClaudeCode:
 		setEvidence("native_terminal", protocol.CapSupported, "adapter_contract", "Interactive claude CLI available for native terminal execution")
@@ -357,15 +357,6 @@ func BuildEngineCapabilityEntry(engine protocol.Engine, installed bool, version 
 			"capture_quality",
 		} {
 			setEvidence(dim, protocol.CapUnsupported, "adapter_contract", "Pi adapter is not implemented in node agent manager")
-		}
-	}
-
-	if engine == protocol.EngineAGY && agyACPPreviewEnabled() {
-		for _, dim := range []string{"exact_resume", "streaming_text", "tool_timeline", "permission_approval", "cancel_interrupt", "model_mode_control", "plan_checkpoint", "capture_quality"} {
-			setEvidence(dim, protocol.CapPartial, "adapter_contract", "Opt-in ACP fixture path; installed native binary acceptance pending; controls require peer negotiation")
-		}
-		for _, dim := range []string{"generic_question", "active_steer", "usage_cost", "subagent_background"} {
-			setEvidence(dim, protocol.CapUnsupported, "adapter_contract", "No negotiated official ACP contract implemented for this dimension")
 		}
 	}
 

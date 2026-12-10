@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,8 +21,9 @@ import (
 
 const (
 	agyLoginPollInterval = 500 * time.Millisecond
-	agyLoginMaxWait      = 75 * time.Second
-	agyLoginURLTTL       = 60
+	agyLoginMaxWait      = 300 * time.Second // Matches t3code AUTH_TIMEOUT_MS (5 minutes).
+	agyLoginURLTTL       = 300
+	agyLogoutTimeout     = 90 * time.Second
 )
 
 var (
@@ -34,13 +36,20 @@ type agyLoginAttempt struct {
 	sessionToken string
 	cancel       context.CancelFunc
 	done         chan struct{}
+
+	mu       sync.Mutex
+	pending  *AGYAuthorizationURL
+	stdin    io.WriteCloser
+	codeSent bool
 }
 
-// AGYLoginManager manages headless OAuth login sessions for isolated AGY slots 1..10.
+// AGYLoginManager manages headless OAuth login and ACP logout for isolated AGY slots 1..10,
+// mirroring t3code's AntigravityAuth.ts + AntigravityDriver.codeLogin (`agy acp --login`).
 type AGYLoginManager struct {
-	mu      sync.Mutex
-	byToken map[string]*agyLoginAttempt
-	bySlot  map[int]*agyLoginAttempt
+	mu          sync.Mutex
+	byToken     map[string]*agyLoginAttempt
+	bySlot      map[int]*agyLoginAttempt
+	onEvictSlot func(slot int)
 }
 
 // NewAGYLoginManager constructs an AGYLoginManager.
@@ -51,6 +60,13 @@ func NewAGYLoginManager() *AGYLoginManager {
 	}
 }
 
+// SetSlotEvictor registers a callback invoked before login/logout to tear down active ACP runtimes for a slot.
+func (m *AGYLoginManager) SetSlotEvictor(fn func(slot int)) {
+	m.mu.Lock()
+	m.onEvictSlot = fn
+	m.mu.Unlock()
+}
+
 func resolveAGYLoginBinary() string {
 	if v := strings.TrimSpace(os.Getenv("AGF_AGY_LOGIN_BIN")); v != "" {
 		return v
@@ -58,11 +74,11 @@ func resolveAGYLoginBinary() string {
 	return ResolveAGYBinary()
 }
 
-// Start initiates a headless OAuth login attempt for AGY slot (1..10).
-// It cancels any existing attempt for the same slot or sessionToken, spawns
-// `agy --gemini_dir <dir> -p /usage`, emits the discovered Google OAuth URL,
-// polls for antigravity-oauth-token completion, refreshes slot quota, and emits
-// the terminal "completed", "cancelled", or "error" event.
+// Start initiates a remote-friendly OAuth login attempt for AGY slot (1..10) using t3code's
+// official `agy acp --gemini-dir <geminiHome> --app-data-dir antigravity-acp --login` flow.
+// DISPLAY / WAYLAND_DISPLAY are stripped so the CLI prints the Google URL without opening a host browser.
+// Callers complete code-redirect logins via Respond(sessionToken, codeOrCallbackURL), while loopback
+// redirects continue to auto-complete when the token file is written.
 func (m *AGYLoginManager) Start(
 	ctx context.Context,
 	slot int,
@@ -81,56 +97,67 @@ func (m *AGYLoginManager) Start(
 	}
 
 	m.cancelExisting(slot, token)
+	m.evictSlot(slot)
 
-	env, _, err := BuildAGYSlotEnv(slot)
-	if err != nil {
-		return err
-	}
-	geminiDir, err := AGYSlotGeminiDir(slot)
-	if err != nil {
-		return err
-	}
-	cliDir, err := AGYSlotCLIDir(slot)
+	profile, env, err := PrepareAGYProfile(slot)
 	if err != nil {
 		return err
 	}
 
-	tokenPath := filepath.Join(cliDir, "antigravity-oauth-token")
-	var initialHash [32]byte
-	var hadInitial bool
-	if raw, rerr := os.ReadFile(tokenPath); rerr == nil && decodeAGYAuthPayload(raw) != nil {
-		initialHash = sha256.Sum256(raw)
-		hadInitial = true
+	tokenPaths := []string{
+		filepath.Join(profile.ACPDir, "antigravity-oauth-token"),
+		filepath.Join(profile.ACPDir, "acp_token.json"),
+		filepath.Join(profile.CLIDir, "antigravity-oauth-token"),
+	}
+	initialHashes := make(map[string][32]byte, len(tokenPaths))
+	for _, p := range tokenPaths {
+		if raw, rerr := os.ReadFile(p); rerr == nil && decodeAGYAuthPayload(raw) != nil {
+			initialHashes[p] = sha256.Sum256(raw)
+		}
 	}
 
-	runEnv := make([]string, 0, len(env)+1)
-	for _, kv := range env {
+	// Strip DISPLAY/WAYLAND_DISPLAY (t3code pattern) so `agy acp --login` prints the OAuth URL only.
+	runEnv := stripDisplayVars(env)
+	filteredEnv := make([]string, 0, len(runEnv)+1)
+	for _, kv := range runEnv {
 		key, _, hasEq := strings.Cut(kv, "=")
 		if hasEq && strings.EqualFold(key, "TERM") {
 			continue
 		}
-		runEnv = append(runEnv, kv)
+		filteredEnv = append(filteredEnv, kv)
 	}
-	runEnv = append(runEnv, "TERM=dumb")
+	filteredEnv = append(filteredEnv, "TERM=dumb")
 
 	attemptCtx, cancel := context.WithTimeout(ctx, agyLoginMaxWait)
 	bin := resolveAGYLoginBinary()
-	cmd := exec.Command(bin, "--gemini_dir", geminiDir, "-p", "/usage")
-	cmd.Env = runEnv
+	loginArgs := append(BuildAGYACPSpawnArgs(profile.GeminiHome, ""), "--login")
+	cmd := exec.Command(bin, loginArgs...)
+	cmd.Env = filteredEnv
 	setLoginProcessGroup(cmd)
 
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		cancel()
+		return fmt.Errorf("agy login stdin pipe: %w", err)
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		_ = stdin.Close()
 		cancel()
 		return fmt.Errorf("agy login stdout pipe: %w", err)
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
 		cancel()
 		return fmt.Errorf("agy login stderr pipe: %w", err)
 	}
 
 	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		_ = stderr.Close()
 		cancel()
 		return fmt.Errorf("start %s: %w", bin, err)
 	}
@@ -140,13 +167,156 @@ func (m *AGYLoginManager) Start(
 		sessionToken: token,
 		cancel:       cancel,
 		done:         make(chan struct{}),
+		stdin:        stdin,
 	}
 	m.mu.Lock()
 	m.byToken[token] = attempt
 	m.bySlot[slot] = attempt
 	m.mu.Unlock()
 
-	go m.monitorAttempt(attemptCtx, attempt, cmd, stdout, stderr, tokenPath, hadInitial, initialHash, emit)
+	go m.monitorAttempt(attemptCtx, attempt, cmd, stdin, stdout, stderr, tokenPaths, initialHashes, emit)
+	return nil
+}
+
+// Respond delivers the authorization code (or full antigravity.google/oauth-callback URL)
+// pasted by the user into `agy acp --login`'s stdin, mirroring t3code's AntigravityAuth.respond.
+func (m *AGYLoginManager) Respond(sessionToken, response string) error {
+	token := strings.TrimSpace(sessionToken)
+	if token == "" {
+		return errors.New("session_token is required")
+	}
+	m.mu.Lock()
+	attempt, ok := m.byToken[token]
+	m.mu.Unlock()
+	if !ok || attempt == nil {
+		return errors.New("this sign-in is no longer active")
+	}
+
+	attempt.mu.Lock()
+	defer attempt.mu.Unlock()
+
+	if attempt.codeSent {
+		return errors.New("the sign-in response was already sent")
+	}
+	if attempt.pending == nil {
+		return errors.New("wait for the Google sign-in link before submitting a code")
+	}
+	validated, ok := ValidateAntigravityLoginResponse(*attempt.pending, response)
+	if !ok {
+		return errors.New("paste the code from the Antigravity page, or that page's full URL")
+	}
+	if attempt.stdin == nil {
+		return errors.New("login input stream is closed")
+	}
+	if _, err := io.WriteString(attempt.stdin, validated+"\n"); err != nil {
+		return fmt.Errorf("submit agy login code: %w", err)
+	}
+	attempt.codeSent = true
+	return nil
+}
+
+// Logout signs out an isolated AGY slot via standard ACP `logout` RPC (mirroring t3code's
+// AntigravityAuth.logout) and removes any cached usage-home token copy.
+func (m *AGYLoginManager) Logout(ctx context.Context, slot int) error {
+	if slot < agyMinSlot || slot > agyMaxSlot {
+		return fmt.Errorf("agy account slot %d out of range [%d, %d]", slot, agyMinSlot, agyMaxSlot)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	m.cancelExisting(slot, "")
+	m.evictSlot(slot)
+
+	profile, env, err := PrepareAGYProfile(slot)
+	if err != nil {
+		return err
+	}
+
+	// Always clear usage-home token copy on sign-out (t3code antigravityUsageLimits.clear).
+	usageToken := filepath.Join(profile.UsageHome, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+	_ = os.Remove(usageToken)
+
+	logoutCtx, cancel := context.WithTimeout(ctx, agyLogoutTimeout)
+	defer cancel()
+
+	bin := ResolveAGYBinary()
+	args := BuildAGYACPSpawnArgs(profile.GeminiHome, "")
+	cmd := exec.Command(bin, args...)
+	cmd.WaitDelay = time.Second
+	cmd.Env = env
+	prepareACPProcess(cmd)
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("agy logout stdout pipe: %w", err)
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		_ = stdout.Close()
+		return fmt.Errorf("agy logout stdin pipe: %w", err)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		_ = stdout.Close()
+		_ = stdin.Close()
+		return fmt.Errorf("agy logout stderr pipe: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdout.Close()
+		_ = stdin.Close()
+		_ = stderr.Close()
+		return fmt.Errorf("start agy logout: %w", err)
+	}
+	cleanup, ownErr := ownACPProcess(cmd)
+	if ownErr != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return fmt.Errorf("own agy logout process: %w", ownErr)
+	}
+
+	conn := newACPConn(stdout, stdin, stderr, acpConnOptions{})
+	defer func() {
+		conn.Close()
+		cleanup()
+		_ = cmd.Wait()
+	}()
+
+	initRaw, err := conn.Call(logoutCtx, "initialize", map[string]any{
+		"protocolVersion":    1,
+		"clientInfo":         map[string]string{"name": "agent-fleet", "title": "Agent Fleet", "version": "6"},
+		"clientCapabilities": map[string]any{"fs": map[string]bool{"readTextFile": false, "writeTextFile": false}, "terminal": false},
+	})
+	if err != nil {
+		return fmt.Errorf("agy logout initialize: %w", err)
+	}
+	var init acpInitializeResult
+	if json.Unmarshal(initRaw, &init) != nil {
+		return errors.New("agy logout invalid initialize response")
+	}
+	if !acpObject(init.AgentCapabilities.Auth.Logout) {
+		return errors.New("this Antigravity version does not support ACP logout")
+	}
+	if _, err := conn.Call(logoutCtx, "logout", map[string]any{}); err != nil {
+		return fmt.Errorf("agy logout rpc: %w", err)
+	}
+
+	// Remove all isolated slot token copies so ListAGYSlots immediately reflects signed-out state.
+	for _, p := range []string{
+		filepath.Join(profile.ACPDir, "antigravity-oauth-token"),
+		filepath.Join(profile.ACPDir, "acp_token.json"),
+		filepath.Join(profile.CLIDir, "antigravity-oauth-token"),
+		usageToken,
+	} {
+		_ = os.Remove(p)
+	}
+
+	// Remove cached quota for the signed-out slot.
+	agyQuotaCacheMu.Lock()
+	cache := loadQuotaCacheLocked()
+	delete(cache, slot)
+	_ = saveQuotaCacheLocked(cache)
+	agyQuotaCacheMu.Unlock()
 	return nil
 }
 
@@ -166,14 +336,25 @@ func (m *AGYLoginManager) Cancel(sessionToken string) bool {
 	return true
 }
 
+func (m *AGYLoginManager) evictSlot(slot int) {
+	m.mu.Lock()
+	fn := m.onEvictSlot
+	m.mu.Unlock()
+	if fn != nil {
+		fn(slot)
+	}
+}
+
 func (m *AGYLoginManager) cancelExisting(slot int, sessionToken string) {
 	m.mu.Lock()
 	var prev []*agyLoginAttempt
 	if a, ok := m.bySlot[slot]; ok && a != nil {
 		prev = append(prev, a)
 	}
-	if a, ok := m.byToken[sessionToken]; ok && a != nil && (len(prev) == 0 || prev[0] != a) {
-		prev = append(prev, a)
+	if sessionToken != "" {
+		if a, ok := m.byToken[sessionToken]; ok && a != nil && (len(prev) == 0 || prev[0] != a) {
+			prev = append(prev, a)
+		}
 	}
 	m.mu.Unlock()
 
@@ -201,11 +382,11 @@ func (m *AGYLoginManager) monitorAttempt(
 	ctx context.Context,
 	attempt *agyLoginAttempt,
 	cmd *exec.Cmd,
+	stdin io.WriteCloser,
 	stdout io.ReadCloser,
 	stderr io.ReadCloser,
-	tokenPath string,
-	hadInitial bool,
-	initialHash [32]byte,
+	tokenPaths []string,
+	initialHashes map[string][32]byte,
 	emit func(protocol.AGYLoginEventPayload),
 ) {
 	defer close(attempt.done)
@@ -228,11 +409,29 @@ func (m *AGYLoginManager) monitorAttempt(
 				if !urlSent {
 					if foundURL := extractGoogleOAuthURL(combinedBuf.String()); foundURL != "" {
 						urlSent = true
+						mode := "loopback"
+						if parsed, pErr := ParseAntigravityAuthorizationURL(foundURL, ""); pErr == nil {
+							mode = parsed.Kind
+							attempt.mu.Lock()
+							attempt.pending = &parsed
+							attempt.mu.Unlock()
+						} else {
+							// Preserve compatibility with relaxed test mock URLs that omit redirect_uri.
+							fallback := AGYAuthorizationURL{
+								AuthorizationURL: foundURL,
+								RedirectURI:      AntigravityCodeRedirectURI,
+								Kind:             "code",
+							}
+							attempt.mu.Lock()
+							attempt.pending = &fallback
+							attempt.mu.Unlock()
+						}
 						if emit != nil {
 							emit(protocol.AGYLoginEventPayload{
 								Slot:         attempt.slot,
 								SessionToken: attempt.sessionToken,
 								Event:        "url",
+								Mode:         mode,
 								URL:          foundURL,
 								ExpiresIn:    agyLoginURLTTL,
 							})
@@ -268,21 +467,28 @@ func (m *AGYLoginManager) monitorAttempt(
 	defer ticker.Stop()
 
 	checkToken := func() (map[string]any, bool) {
-		raw, err := os.ReadFile(tokenPath)
-		if err != nil {
-			return nil, false
+		for _, tokenPath := range tokenPaths {
+			raw, err := os.ReadFile(tokenPath)
+			if err != nil {
+				continue
+			}
+			obj := decodeAGYAuthPayload(raw)
+			if obj == nil {
+				continue
+			}
+			if prev, had := initialHashes[tokenPath]; had && sha256.Sum256(raw) == prev {
+				continue
+			}
+			return obj, true
 		}
-		obj := decodeAGYAuthPayload(raw)
-		if obj == nil {
-			return nil, false
-		}
-		if hadInitial && sha256.Sum256(raw) == initialHash {
-			return nil, false
-		}
-		return obj, true
+		return nil, false
 	}
 
 	stopChild := func() {
+		attempt.mu.Lock()
+		attempt.stdin = nil
+		attempt.mu.Unlock()
+		_ = stdin.Close()
 		killLoginProcessTree(cmd)
 		_ = stdout.Close()
 		_ = stderr.Close()
@@ -294,7 +500,11 @@ func (m *AGYLoginManager) monitorAttempt(
 
 	completeWithToken := func(obj map[string]any) {
 		stopChild()
-		email := extractString(obj, "id_token_email", "email", "active", "account", "user", "account_email")
+		SyncAGYSlotTokens(attempt.slot)
+		email := ""
+		if obj != nil {
+			email = extractString(obj, "id_token_email", "email", "active", "account", "user", "account_email")
+		}
 		refreshCtx, refreshCancel := context.WithTimeout(context.Background(), agyQuotaProbeTimeout)
 		slots, rerr := RefreshAGYQuota(refreshCtx, attempt.slot)
 		refreshCancel()
@@ -333,7 +543,7 @@ func (m *AGYLoginManager) monitorAttempt(
 						Slot:         attempt.slot,
 						SessionToken: attempt.sessionToken,
 						Event:        "error",
-						Message:      "AGY login timed out waiting for OAuth callback",
+						Message:      "AGY login timed out waiting for OAuth completion",
 					})
 				}
 			}
@@ -342,6 +552,14 @@ func (m *AGYLoginManager) monitorAttempt(
 		case waitErr := <-waitCh:
 			if obj, ok := checkToken(); ok {
 				completeWithToken(obj)
+				return
+			}
+			// If `agy acp --login` exited cleanly after receiving the pasted code, treat as success.
+			attempt.mu.Lock()
+			submitted := attempt.codeSent
+			attempt.mu.Unlock()
+			if waitErr == nil && submitted {
+				completeWithToken(nil)
 				return
 			}
 			outMu.Lock()

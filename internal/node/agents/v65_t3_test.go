@@ -210,11 +210,42 @@ func main() {
 			"xdg_data":    os.Getenv("XDG_DATA_HOME"),
 			"xdg_cache":   os.Getenv("XDG_CACHE_HOME"),
 			"xdg_state":   os.Getenv("XDG_STATE_HOME"),
+			"gemini_home": os.Getenv("GEMINI_HOME"),
+			"ssh":         os.Getenv("SSH_CONNECTION"),
 			"args":        strings.Join(os.Args[1:], " "),
 		}
 		b, _ := json.Marshal(payload)
-		emit(map[string]any{"type": "assistant_message", "session_id": "agy-iso-1", "text": string(b)})
-		emit(map[string]any{"type": "result", "session_id": "agy-iso-1", "result": string(b)})
+		dec := json.NewDecoder(os.Stdin)
+		for {
+			var req map[string]any
+			if dec.Decode(&req) != nil {
+				return
+			}
+			method, _ := req["method"].(string)
+			result := "{}"
+			switch method {
+			case "initialize":
+				result = "{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"antigravity-acp\",\"version\":\"1.5.27\"},\"agentCapabilities\":{\"sessionCapabilities\":{\"resume\":{}}}}"
+			case "session/new", "session/resume":
+				result = "{\"sessionId\":\"agy-iso-1\"}"
+			case "session/prompt":
+				emit(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "agy-iso-1",
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": string(b)},
+						},
+					},
+				})
+				result = "{\"stopReason\":\"end_turn\"}"
+			}
+			if req["id"] != nil {
+				emit(map[string]any{"jsonrpc": "2.0", "id": req["id"], "result": json.RawMessage(result)})
+			}
+		}
 	}
 }
 `
@@ -290,18 +321,18 @@ func TestV65CapabilityLedgerTruthfulnessAndVersionProbe(t *testing.T) {
 		t.Fatalf("expected adapter_contract unsupported for file_broker, got %+v", missingEntry.Capabilities["file_broker"])
 	}
 
-	agyEntry := BuildEngineCapabilityEntry(protocol.EngineAGY, true, "1.5.25")
-	if agyEntry.Protocol != "stream_json" || len(agyEntry.Capabilities) != 17 {
+	agyEntry := BuildEngineCapabilityEntry(protocol.EngineAGY, true, "1.5.27")
+	if agyEntry.Protocol != "acp" || len(agyEntry.Capabilities) != 17 {
 		t.Fatalf("unexpected agy entry: %+v", agyEntry)
 	}
 	if agyEntry.Capabilities["slot_isolation"].Status != protocol.CapSupported {
 		t.Fatalf("expected agy slot_isolation supported, got %+v", agyEntry.Capabilities["slot_isolation"])
 	}
-	if agyEntry.Capabilities["active_steer"].Status != protocol.CapPartial {
-		t.Fatalf("expected active_steer partial, got %+v", agyEntry.Capabilities["active_steer"])
+	if agyEntry.Capabilities["active_steer"].Status != protocol.CapSupported {
+		t.Fatalf("expected active_steer supported on t3code ACP, got %+v", agyEntry.Capabilities["active_steer"])
 	}
-	if agyEntry.Capabilities["file_broker"].Status != protocol.CapUnsupported || agyEntry.Capabilities["terminal_broker"].Status != protocol.CapUnsupported {
-		t.Fatalf("expected file_broker and terminal_broker unsupported, got %+v", agyEntry.Capabilities)
+	if agyEntry.Capabilities["file_broker"].Status != protocol.CapPartial || agyEntry.Capabilities["terminal_broker"].Status != protocol.CapUnsupported {
+		t.Fatalf("expected file_broker partial and terminal_broker unsupported, got %+v", agyEntry.Capabilities)
 	}
 
 	claudeEntry := BuildEngineCapabilityEntry(protocol.EngineClaudeCode, true, ver)
@@ -725,11 +756,24 @@ func TestV65AGYIsolationHardeningAndConcurrentSlots(t *testing.T) {
 	}
 
 	// 3. Concurrent 2-slot AGY isolation test (slot 1 and slot 2 in parallel goroutines).
+	for _, sl := range []int{1, 2} {
+		acpDir, aerr := AGYSlotACPDir(sl)
+		if aerr != nil {
+			t.Fatal(aerr)
+		}
+		if err := os.MkdirAll(acpDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(acpDir, "antigravity-oauth-token"), []byte(`{"id_token_email":"u@example.com"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	mockBin := buildV65MockCLI(t)
 	t.Setenv("AGF_AGY_BIN", mockBin)
 	t.Setenv("V65_MOCK_MODE", "agy_slot_report")
 
 	adapter := NewAGYAdapter()
+	defer adapter.Close()
 	type slotReport struct {
 		Home        string `json:"home"`
 		UserProfile string `json:"userprofile"`
@@ -737,6 +781,8 @@ func TestV65AGYIsolationHardeningAndConcurrentSlots(t *testing.T) {
 		XDGData     string `json:"xdg_data"`
 		XDGCache    string `json:"xdg_cache"`
 		XDGState    string `json:"xdg_state"`
+		GeminiHome  string `json:"gemini_home"`
+		SSH         string `json:"ssh"`
 		Args        string `json:"args"`
 	}
 
@@ -785,8 +831,11 @@ func TestV65AGYIsolationHardeningAndConcurrentSlots(t *testing.T) {
 			!strings.HasPrefix(rep.XDGState, wantHome) {
 			t.Fatalf("slot %d XDG dirs leaked outside %q: %+v", sl, wantHome, rep)
 		}
-		if !strings.Contains(rep.Args, "--gemini_dir "+wantGemini) {
-			t.Fatalf("slot %d missing isolated --gemini_dir %q: %q", sl, wantGemini, rep.Args)
+		if !strings.Contains(rep.Args, "acp --gemini-dir "+wantGemini+" --app-data-dir antigravity-acp") {
+			t.Fatalf("slot %d missing t3code ACP args %q: %q", sl, wantGemini, rep.Args)
+		}
+		if rep.GeminiHome != wantGemini || rep.SSH == "" {
+			t.Fatalf("slot %d missing t3code GEMINI_HOME or SSH_CONNECTION: %+v", sl, rep)
 		}
 		if strings.Contains(rep.Home, otherTag) || strings.Contains(rep.Args, otherTag) {
 			t.Fatalf("cross-slot contamination in slot %d: %+v", sl, rep)

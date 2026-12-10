@@ -125,6 +125,7 @@ func New(cfg *config.NodeConfig, agentVersion string) (*Daemon, error) {
 		workflowCancels:  make(map[string]context.CancelFunc),
 		selfRestartDelay: 1500 * time.Millisecond,
 	}
+	d.agyLogin.SetSlotEvictor(agentMgr.EvictAGYSlot)
 	d.syncer = agents.NewSyncer(agentMgr, cfgCopy.NodeID, d.emitSessionSync)
 	return d, nil
 }
@@ -151,6 +152,7 @@ func (d *Daemon) Transport() *Transport {
 
 // Run maintains a persistent outbound WebSocket connection to the Hub until ctx is canceled.
 func (d *Daemon) Run(ctx context.Context) error {
+	defer d.agentMgr.Close()
 	backoff := initialBackoff
 
 	for {
@@ -883,6 +885,36 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 			Status: "succeeded",
 			Output: out,
 		}
+	case "agy.login.respond":
+		var args protocol.AGYLoginRespondArgs
+		if len(cmd.Args) > 0 {
+			if err := json.Unmarshal(cmd.Args, &args); err != nil {
+				return invalidArgsResult("invalid agy.login.respond args", err)
+			}
+		}
+		if d.agyLogin == nil {
+			return protocol.CommandResult{
+				Status:    "failed",
+				ErrorCode: "agy_login_failed",
+				Message:   "AGY login manager not initialized",
+			}
+		}
+		if err := d.agyLogin.Respond(args.SessionToken, args.Response); err != nil {
+			return protocol.CommandResult{
+				Status:    "failed",
+				ErrorCode: "agy_login_failed",
+				Message:   err.Error(),
+			}
+		}
+		out, _ := json.Marshal(map[string]any{
+			"submitted":     true,
+			"slot":          args.Slot,
+			"session_token": args.SessionToken,
+		})
+		return protocol.CommandResult{
+			Status: "succeeded",
+			Output: out,
+		}
 	case "agy.login.cancel":
 		var args protocol.AGYLoginCancelArgs
 		if len(cmd.Args) > 0 {
@@ -897,6 +929,38 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 		out, _ := json.Marshal(map[string]any{
 			"cancelled":     cancelled,
 			"session_token": args.SessionToken,
+		})
+		return protocol.CommandResult{
+			Status: "succeeded",
+			Output: out,
+		}
+	case "agy.logout":
+		var args protocol.AGYLogoutArgs
+		if len(cmd.Args) > 0 {
+			if err := json.Unmarshal(cmd.Args, &args); err != nil {
+				return invalidArgsResult("invalid agy.logout args", err)
+			}
+		}
+		if d.agyLogin == nil {
+			return protocol.CommandResult{
+				Status:    "failed",
+				ErrorCode: "agy_logout_failed",
+				Message:   "AGY login manager not initialized",
+			}
+		}
+		if err := d.agyLogin.Logout(ctx, args.Slot); err != nil {
+			return protocol.CommandResult{
+				Status:    "failed",
+				ErrorCode: "agy_logout_failed",
+				Message:   err.Error(),
+			}
+		}
+		slots := agents.ListAGYSlots()
+		d.publishAGYSlotSync(ctx, slots)
+		out, _ := json.Marshal(map[string]any{
+			"logged_out": true,
+			"slot":       args.Slot,
+			"agy_slots":  slots,
 		})
 		return protocol.CommandResult{
 			Status: "succeeded",

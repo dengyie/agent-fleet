@@ -405,16 +405,27 @@ type AGYLoginStartArgs struct {
 	SessionToken string `json:"session_token"`
 }
 
+type AGYLoginRespondArgs struct {
+	Slot         int    `json:"slot"`
+	SessionToken string `json:"session_token"`
+	Response     string `json:"response"`
+}
+
 type AGYLoginCancelArgs struct {
 	Slot         int    `json:"slot"`
 	SessionToken string `json:"session_token"`
+}
+
+type AGYLogoutArgs struct {
+	Slot int `json:"slot"`
 }
 
 type AGYLoginEventPayload struct {
 	NodeID       string           `json:"node_id,omitempty"`
 	Slot         int              `json:"slot"`
 	SessionToken string           `json:"session_token"`
-	Event        string           `json:"event"` // url | completed | error | cancelled
+	Event        string           `json:"event"`          // url | completed | error | cancelled
+	Mode         string           `json:"mode,omitempty"` // code | loopback
 	URL          string           `json:"url,omitempty"`
 	Email        string           `json:"email,omitempty"`
 	ExpiresIn    int              `json:"expires_in,omitempty"`

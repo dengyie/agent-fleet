@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"net/url"
 	"os"
@@ -128,90 +127,18 @@ func agyIsolationPathSteps(targetPath string) []string {
 	return steps
 }
 
-// BuildAGYSlotEnv prepares an isolated process environment and native-home directory for AGY slot 1..10.
+// BuildAGYSlotEnv prepares an isolated process environment and native-home directory for AGY slot 1..10
+// using the t3code Antigravity profile contract (GEMINI_HOME, SSH_CONNECTION, antigravity-acp/settings.json,
+// user config sync, and Windows/Unix isolation hardening).
 func BuildAGYSlotEnv(slot int) ([]string, string, error) {
-	homeDir, err := agySlotHomeDir(slot)
+	if slot < agyMinSlot || slot > agyMaxSlot {
+		return nil, "", fmt.Errorf("agy account slot %d out of range [%d, %d]", slot, agyMinSlot, agyMaxSlot)
+	}
+	profile, env, err := PrepareAGYProfile(slot)
 	if err != nil {
 		return nil, "", err
 	}
-	geminiDir, err := AGYSlotGeminiDir(slot)
-	if err != nil {
-		return nil, "", err
-	}
-	cliDir, err := AGYSlotCLIDir(slot)
-	if err != nil {
-		return nil, "", err
-	}
-
-	agySlotEnvLocks[slot].Lock()
-	defer agySlotEnvLocks[slot].Unlock()
-
-	slotRoot := filepath.Join(AGYSlotsRoot(), fmt.Sprintf("slot-%d", slot))
-	xdgConfig := filepath.Join(homeDir, ".config")
-	xdgData := filepath.Join(homeDir, ".local", "share")
-	xdgCache := filepath.Join(homeDir, ".cache")
-	xdgState := filepath.Join(homeDir, ".local", "state")
-	cliCache := filepath.Join(cliDir, "cache")
-
-	for _, dir := range []string{homeDir, xdgConfig, xdgData, xdgCache, xdgState, geminiDir, cliDir, cliCache} {
-		if vErr := verifyNotReparseOrSymlink(dir); vErr != nil {
-			return nil, "", vErr
-		}
-		if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
-			return nil, "", fmt.Errorf("create agy slot %d dir %q: %w", slot, dir, mkErr)
-		}
-	}
-
-	if hErr := hardenAGYSlotDirPermissions(slotRoot); hErr != nil {
-		return nil, "", hErr
-	}
-
-	keyringMarker := filepath.Join(cliCache, "antigravity-keyring-unavailable")
-	if vErr := verifyNotReparseOrSymlink(keyringMarker); vErr != nil {
-		return nil, "", vErr
-	}
-	now := time.Now()
-	if info, statErr := os.Stat(keyringMarker); statErr != nil || info.ModTime().Before(now.Add(365*24*time.Hour)) {
-		if wErr := os.WriteFile(keyringMarker, []byte{}, 0o600); wErr != nil {
-			return nil, "", fmt.Errorf("create agy slot %d keyring marker %q: %w", slot, keyringMarker, wErr)
-		}
-		future := now.Add(10 * 365 * 24 * time.Hour)
-		if chErr := os.Chtimes(keyringMarker, future, future); chErr != nil {
-			return nil, "", fmt.Errorf("set agy slot %d keyring marker mtime %q: %w", slot, keyringMarker, chErr)
-		}
-	}
-
-	env := make([]string, 0, len(os.Environ())+8)
-	for _, kv := range os.Environ() {
-		key, _, hasEq := strings.Cut(kv, "=")
-		if !hasEq {
-			continue
-		}
-		upper := strings.ToUpper(key)
-		if strings.HasPrefix(upper, "GOOGLE_") ||
-			strings.HasPrefix(upper, "GEMINI_") ||
-			strings.HasPrefix(upper, "ANTIGRAVITY_") {
-			continue
-		}
-		switch upper {
-		case "HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
-			"AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "AGY_CLI_DISABLE_AUTO_UPDATE":
-			continue
-		}
-		env = append(env, kv)
-	}
-
-	env = append(env,
-		"HOME="+homeDir,
-		"USERPROFILE="+homeDir,
-		"XDG_CONFIG_HOME="+xdgConfig,
-		"XDG_DATA_HOME="+xdgData,
-		"XDG_CACHE_HOME="+xdgCache,
-		"XDG_STATE_HOME="+xdgState,
-		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
-		"AGY_CLI_DISABLE_AUTO_UPDATE=true",
-	)
-	return env, homeDir, nil
+	return env, profile.HomeDir, nil
 }
 
 func agyDefaultUserHome() string {
@@ -236,39 +163,11 @@ func agyDefaultGeminiDir() (string, error) {
 // buildAGYDefaultSlotEnv prepares the environment for default Slot 0 (~/.gemini)
 // WITHOUT AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 so native OS keyring remains available.
 func buildAGYDefaultSlotEnv() ([]string, string, error) {
-	homeDir := agyDefaultUserHome()
-	if homeDir == "" {
-		return nil, "", errors.New("unable to resolve default user home directory for agy slot 0")
+	profile, env, err := PrepareAGYProfile(0)
+	if err != nil {
+		return nil, "", err
 	}
-	overrideHome := strings.TrimSpace(os.Getenv("AGF_AGY_DEFAULT_HOME")) != ""
-
-	env := make([]string, 0, len(os.Environ())+4)
-	for _, kv := range os.Environ() {
-		key, _, hasEq := strings.Cut(kv, "=")
-		if !hasEq {
-			continue
-		}
-		upper := strings.ToUpper(key)
-		if strings.HasPrefix(upper, "GOOGLE_") ||
-			strings.HasPrefix(upper, "GEMINI_") ||
-			strings.HasPrefix(upper, "ANTIGRAVITY_") {
-			continue
-		}
-		switch upper {
-		case "AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "AGY_CLI_DISABLE_AUTO_UPDATE":
-			continue
-		case "HOME", "USERPROFILE":
-			if overrideHome {
-				continue
-			}
-		}
-		env = append(env, kv)
-	}
-	if overrideHome {
-		env = append(env, "HOME="+homeDir, "USERPROFILE="+homeDir)
-	}
-	env = append(env, "AGY_CLI_DISABLE_AUTO_UPDATE=true")
-	return env, homeDir, nil
+	return env, profile.HomeDir, nil
 }
 
 // ListAGYSlots inspects default Slot 0 (~/.gemini) and isolated native AGY slots 1..10,
@@ -343,6 +242,8 @@ func inspectAGYSlotAuth(homeDir string) (bool, string) {
 		return false, ""
 	}
 	accountFiles := []string{
+		filepath.Join(homeDir, ".gemini", AntigravityAppDataDirName, "antigravity-oauth-token"),
+		filepath.Join(homeDir, ".gemini", AntigravityAppDataDirName, "acp_token.json"),
 		filepath.Join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
 		filepath.Join(homeDir, ".gemini", "google_accounts.json"),
 		filepath.Join(homeDir, ".gemini", "antigravity", "accounts.json"),
@@ -362,6 +263,8 @@ func inspectAGYSlotAuth(homeDir string) (bool, string) {
 	}
 
 	credFiles := []string{
+		filepath.Join(homeDir, ".gemini", AntigravityAppDataDirName, "antigravity-oauth-token"),
+		filepath.Join(homeDir, ".gemini", AntigravityAppDataDirName, "acp_token.json"),
 		filepath.Join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
 		filepath.Join(homeDir, ".gemini", "oauth_creds.json"),
 		filepath.Join(homeDir, ".gemini", "antigravity", "oauth_creds.json"),
@@ -446,12 +349,30 @@ func ResolveAGYBinary() string {
 	return "agy"
 }
 
-// AGYAdapter executes and inspects native-only Antigravity CLI sessions.
-type AGYAdapter struct{}
+// AGYAdapter executes Antigravity sessions via the persistent t3code-mode `agy acp` runtime pool.
+type AGYAdapter struct {
+	pool *agyRuntimePool
+}
 
-// NewAGYAdapter constructs a native-only AGYAdapter.
+// NewAGYAdapter constructs an AGYAdapter backed by the persistent t3code-mode ACP runtime pool.
 func NewAGYAdapter() *AGYAdapter {
-	return &AGYAdapter{}
+	return &AGYAdapter{
+		pool: newAGYRuntimePool(),
+	}
+}
+
+// Close terminates all pooled `agy acp` processes cleanly.
+func (a *AGYAdapter) Close() {
+	if a != nil && a.pool != nil {
+		a.pool.Close()
+	}
+}
+
+// EvictSlot closes all pooled `agy acp` processes bound to the specified slot.
+func (a *AGYAdapter) EvictSlot(slot int) {
+	if a != nil && a.pool != nil {
+		a.pool.EvictSlot(slot)
+	}
 }
 
 func (a *AGYAdapter) Engine() protocol.Engine {
@@ -463,9 +384,6 @@ func (a *AGYAdapter) Available() bool {
 }
 
 func (a *AGYAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit EventEmitter) (RunResult, error) {
-	if agyACPPreviewEnabled() {
-		return runAGYACP(ctx, opts, emit)
-	}
 	const maxFailoverAttempts = 2
 	canRotate := opts.AccountSlot == 0 && strings.TrimSpace(opts.RotationGroup) != ""
 	resumingSlot0 := opts.AccountSlot == 0 && strings.TrimSpace(opts.RotationGroup) == "" && strings.TrimSpace(opts.NativeID) != ""
@@ -493,21 +411,27 @@ func (a *AGYAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit Even
 	failovers := 0
 
 	for {
-		res, errDetail, runErr := a.runSingleAGYAttempt(ctx, slot, currentOpts, nextSeq, emit)
+		res, failure, runErr := runAGYACPWithPool(ctx, a.pool, slot, currentOpts, emit)
 		res.AccountSlot = slot
 		if runErr == nil {
 			return res, nil
 		}
-		if !canRotate || ctx.Err() != nil || failovers >= maxFailoverAttempts {
-			return res, runErr
+
+		isQuota := (failure != nil && failure.Class == "usage_limit") || isAGYQuotaExhaustedError(runErr, "")
+		if isQuota {
+			resetAt := ""
+			if failure != nil {
+				resetAt = failure.ResetAt
+			}
+			markAGYSlotExhaustedWithReset(slot, opts.Model, resetAt)
 		}
-		if !isAGYQuotaExhaustedError(runErr, errDetail) {
+
+		if !canRotate || ctx.Err() != nil || failovers >= maxFailoverAttempts || !isQuota {
 			return res, runErr
 		}
 
 		failovers++
 		excluded = append(excluded, slot)
-		markAGYSlotExhausted(slot, opts.Model)
 
 		nextSlot, selErr := SelectBestAGYSlot(opts.RotationGroup, opts.Model, excluded...)
 		if selErr != nil {
@@ -541,159 +465,6 @@ func (a *AGYAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit Even
 			)
 		}
 	}
-}
-
-func (a *AGYAdapter) runSingleAGYAttempt(
-	ctx context.Context,
-	slot int,
-	opts RunOptions,
-	nextSeq func() int64,
-	emit EventEmitter,
-) (RunResult, string, error) {
-	var env []string
-	var geminiDir string
-	var err error
-	if slot == 0 {
-		env, _, err = buildAGYDefaultSlotEnv()
-		if err != nil {
-			return RunResult{}, "", err
-		}
-		geminiDir, err = agyDefaultGeminiDir()
-		if err != nil {
-			return RunResult{}, "", err
-		}
-	} else {
-		env, _, err = BuildAGYSlotEnv(slot)
-		if err != nil {
-			return RunResult{}, "", err
-		}
-		geminiDir, err = AGYSlotGeminiDir(slot)
-		if err != nil {
-			return RunResult{}, "", err
-		}
-	}
-
-	bin := ResolveAGYBinary()
-	args := []string{"-p", "--output-format", "stream-json"}
-	if strings.TrimSpace(opts.NativeID) != "" {
-		args = append(args, "--resume", opts.NativeID)
-	}
-	if strings.TrimSpace(opts.Model) != "" {
-		args = append(args, "--model", opts.Model)
-	}
-	if strings.TrimSpace(opts.Effort) != "" {
-		args = append(args, "--effort", opts.Effort)
-	}
-	if strings.TrimSpace(opts.Mode) != "" {
-		args = append(args, "--mode", opts.Mode)
-	}
-	args = append(args, "--", opts.Prompt)
-	args = append([]string{"--gemini_dir", geminiDir}, args...)
-
-	res := RunResult{
-		NativeID:    opts.NativeID,
-		WorkDir:     opts.WorkDir,
-		Model:       opts.Model,
-		AccountSlot: slot,
-	}
-	var errDetail strings.Builder
-
-	_, runErr := streamCLIWithLiveStdin(ctx, bin, args, opts.WorkDir, env, opts.shouldEnableStreamStdin(), opts.onLiveStdin, func(line []byte, stdin io.Writer) {
-		var obj map[string]any
-		if uerr := json.Unmarshal(line, &obj); uerr != nil {
-			return
-		}
-		if sid := extractString(obj, "session_id", "sessionId", "cascade_id"); sid != "" {
-			res.NativeID = sid
-		}
-		if ntid := extractString(obj, "native_turn_id", "turn_id"); ntid != "" {
-			res.NativeTurnID = ntid
-		}
-		if model := extractString(obj, "model"); model != "" {
-			res.Model = model
-		}
-		if maybeHandleStreamApproval(ctx, opts, stdin, obj) {
-			return
-		}
-		if maybeHandleStreamQuestion(ctx, opts, stdin, obj) {
-			return
-		}
-
-		evType := extractString(obj, "type", "kind")
-		ts := parseTimestampAny(obj["timestamp"])
-		if evType != "assistant" {
-			extractAndEmitUsage(opts.SessionID, obj, ts, &res, nextSeq, emit, false)
-		}
-		if maybeEmitPlanOrSubagentEvent(opts.SessionID, evType, obj, ts, nextSeq, emit) {
-			return
-		}
-
-		switch evType {
-		case "assistant_delta":
-			if emit != nil {
-				emit(newTranscriptEvent(opts.SessionID, nextSeq(), "assistant_delta", map[string]any{
-					"text": extractString(obj, "text", "delta"),
-				}, ts))
-			}
-		case "assistant_message", "message":
-			txt := extractString(obj, "text", "content")
-			if txt != "" {
-				res.Summary = txt
-			}
-			if emit != nil && txt != "" {
-				emit(newTranscriptEvent(opts.SessionID, nextSeq(), "assistant_message", map[string]any{
-					"text": txt,
-				}, ts))
-			}
-		case "thinking":
-			if emit != nil {
-				emit(newTranscriptEvent(opts.SessionID, nextSeq(), "thinking", map[string]any{
-					"text": extractString(obj, "text", "thinking"),
-				}, ts))
-			}
-		case "error":
-			if msg := extractString(obj, "message", "error", "text", "code"); msg != "" {
-				errDetail.WriteString(msg)
-				errDetail.WriteByte('\n')
-			}
-			if emit != nil {
-				emit(newTranscriptEvent(opts.SessionID, nextSeq(), evType, obj, ts))
-			}
-		case "tool_call", "tool_result", "status":
-			if emit != nil {
-				kind := evType
-				payloadObj := obj
-				if evType == "status" {
-					kind, payloadObj = normalizeStatusEventPayload(obj)
-				}
-				emit(newTranscriptEvent(opts.SessionID, nextSeq(), kind, payloadObj, ts))
-			}
-		case "result":
-			if summary := extractString(obj, "result", "summary", "text"); summary != "" {
-				res.Summary = summary
-			}
-			if emit != nil {
-				emit(newTranscriptEvent(opts.SessionID, nextSeq(), "status", map[string]any{
-					"status":     string(protocol.StatusIdle),
-					"session_id": res.NativeID,
-				}, ts))
-			}
-		case "system":
-			if emit != nil {
-				emit(newTranscriptEvent(opts.SessionID, nextSeq(), "status", map[string]any{
-					"status":     "running",
-					"session_id": res.NativeID,
-					"model":      res.Model,
-				}, ts))
-			}
-		case "assistant":
-			(&ClaudeAdapter{}).handleAssistantMessageWithControl(ctx, opts, stdin, obj, ts, &res, nextSeq, emit)
-		case "user":
-			(&ClaudeAdapter{}).handleUserMessage(opts.SessionID, obj, ts, nextSeq, emit)
-		}
-	})
-
-	return res, errDetail.String(), runErr
 }
 
 func isAGYQuotaExhaustedError(runErr error, detail string) bool {

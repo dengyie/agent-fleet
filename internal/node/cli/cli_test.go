@@ -32,6 +32,30 @@ func TestMain(m *testing.M) {
 }
 
 func runCLIHelperProcess() {
+	if os.Getenv("AGF_CLI_TEST_NAME") == "agy_acp_chat" {
+		dec := json.NewDecoder(os.Stdin)
+		for {
+			var req map[string]any
+			if dec.Decode(&req) != nil {
+				os.Exit(0)
+			}
+			method, _ := req["method"].(string)
+			result := `{}`
+			switch method {
+			case "initialize":
+				result = `{"protocolVersion":2,"agentInfo":{"name":"antigravity-acp","version":"1.5.27"},"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}`
+			case "session/new", "session/resume":
+				result = `{"sessionId":"cli-chat-native-1"}`
+			case "session/prompt":
+				_, _ = os.Stdout.WriteString(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cli-chat-native-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"cli-acp-ok"}}}}` + "\n")
+				result = `{"stopReason":"end_turn"}`
+			}
+			if req["id"] != nil {
+				b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req["id"], "result": json.RawMessage(result)})
+				_, _ = os.Stdout.Write(append(b, '\n'))
+			}
+		}
+	}
 	if os.Getenv("AGF_CLI_TEST_NAME") == "agy" && len(os.Args) > 1 {
 		for i := 1; i < len(os.Args)-1; i++ {
 			if os.Args[i] == "usage" && os.Args[i+1] == "--json" {
@@ -56,6 +80,9 @@ func runCLIHelperProcess() {
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
 		uk := strings.ToUpper(k)
+		if uk == "GEMINI_HOME" {
+			continue // t3code contract explicitly sets isolated GEMINI_HOME
+		}
 		if strings.HasPrefix(uk, "GOOGLE_") || strings.HasPrefix(uk, "GEMINI_") || strings.HasPrefix(uk, "ANTIGRAVITY_") {
 			out.Leaked = append(out.Leaked, k)
 		}
@@ -104,7 +131,7 @@ func TestAgySlotShorthandAndLoginAndAccounts(t *testing.T) {
 		t.Fatalf("unexpected passthrough args: %v (want --gemini_dir %q --model gemini-2.5-pro)", got.Args, wantGemini3)
 	}
 
-	// 2. agf agy login -10
+	// 2. agf agy login -10 (runs official `agy acp --gemini-dir <dir> --app-data-dir antigravity-acp --login`)
 	stdout.Reset()
 	root = newRootCmd(BuildInfo{Version: "test"})
 	root.SetOut(&stdout)
@@ -120,8 +147,9 @@ func TestAgySlotShorthandAndLoginAndAccounts(t *testing.T) {
 		t.Fatalf("expected slot-10 home, got %q", got.Home)
 	}
 	wantGemini10, _ := agents.AGYSlotGeminiDir(10)
-	if len(got.Args) != 2 || got.Args[0] != "--gemini_dir" || got.Args[1] != wantGemini10 {
-		t.Fatalf("expected [--gemini_dir %q] args, got %v", wantGemini10, got.Args)
+	wantLoginArgs := []string{"acp", "--gemini-dir", wantGemini10, "--app-data-dir", agents.AntigravityAppDataDirName, "--login"}
+	if strings.Join(got.Args, "\x00") != strings.Join(wantLoginArgs, "\x00") {
+		t.Fatalf("expected %v args, got %v", wantLoginArgs, got.Args)
 	}
 
 	// 2b. --gemini_dir already supplied is not duplicated
@@ -582,5 +610,63 @@ func TestOpenDaemonLogFileCreateAppendAndRotate(t *testing.T) {
 	}
 	if string(freshContent) != "fresh-after-rotate\n" {
 		t.Fatalf("expected fresh log file after rotation, got %q", string(freshContent))
+	}
+}
+
+func TestAgyACPSubcommandHeadlessLoginAndChat(t *testing.T) {
+	slotsRoot := filepath.Join(t.TempDir(), "agy-slots")
+	t.Setenv("AGF_AGY_SLOTS_DIR", slotsRoot)
+	t.Setenv("GO_WANT_CLI_HELPER_PROCESS", "1")
+	t.Setenv("AGF_AGY_BIN", os.Args[0])
+	t.Setenv("AGF_CLI_TEST_NAME", "agy")
+
+	// 1. agf agy acp -4 passes canonical t3code args.
+	root := newRootCmd(BuildInfo{Version: "test"})
+	var stdout bytes.Buffer
+	root.SetOut(&stdout)
+	root.SetErr(&stdout)
+	root.SetArgs([]string{"agy", "acp", "-4", "--sandbox"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("agy acp -4 execute: %v", err)
+	}
+	var got struct {
+		Args []string `json:"args"`
+		Home string   `json:"home"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal agy acp output %q: %v", stdout.String(), err)
+	}
+	wantGemini4, _ := agents.AGYSlotGeminiDir(4)
+	wantArgs := []string{"acp", "--gemini-dir", wantGemini4, "--app-data-dir", agents.AntigravityAppDataDirName, "--sandbox"}
+	if strings.Join(got.Args, "\x00") != strings.Join(wantArgs, "\x00") {
+		t.Fatalf("unexpected agy acp args: got %v want %v", got.Args, wantArgs)
+	}
+
+	// 2. agf agy chat --slot 2 --json "hello" runs through the t3code ACP adapter.
+	acpDir2, err := agents.AGYSlotACPDir(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(acpDir2, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(acpDir2, "antigravity-oauth-token"), []byte(`{"id_token_email":"chat2@example.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGF_CLI_TEST_NAME", "agy_acp_chat")
+	stdout.Reset()
+	root = newRootCmd(BuildInfo{Version: "test"})
+	root.SetOut(&stdout)
+	root.SetErr(&stdout)
+	root.SetArgs([]string{"agy", "chat", "--slot", "2", "--json", "hello"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("agy chat execute: %v", err)
+	}
+	var res agents.RunResult
+	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+		t.Fatalf("unmarshal agy chat result %q: %v", stdout.String(), err)
+	}
+	if res.NativeID != "cli-chat-native-1" || res.Summary != "cli-acp-ok" || res.AccountSlot != 2 {
+		t.Fatalf("unexpected agy chat RunResult: %+v", res)
 	}
 }

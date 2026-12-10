@@ -44,6 +44,10 @@ func runHelperProcess() {
 	mode := os.Getenv("AGF_TEST_MODE")
 	args := os.Args[1:]
 
+	if runAGYT3CodeHelper(mode, args) {
+		return
+	}
+
 	switch mode {
 	case "acp_process_tree":
 		runACPProcessTreeFixture()
@@ -183,22 +187,51 @@ func runHelperProcess() {
 		for _, kv := range os.Environ() {
 			k, _, _ := strings.Cut(kv, "=")
 			uk := strings.ToUpper(k)
+			if uk == "GEMINI_HOME" {
+				continue // t3code contract explicitly sets isolated GEMINI_HOME
+			}
 			if strings.HasPrefix(uk, "GOOGLE_") || strings.HasPrefix(uk, "GEMINI_") || strings.HasPrefix(uk, "ANTIGRAVITY_") {
 				leaked = append(leaked, k)
 			}
 		}
-		fmtJSONLine(map[string]any{
-			"type":       "assistant_message",
-			"session_id": "agy-native-1",
-			"model":      "gemini-2.5-pro",
-			"text":       "home=" + os.Getenv("HOME") + " leaked=" + strings.Join(leaked, ",") + " args=" + strings.Join(args, " "),
-		})
-		fmtJSONLine(map[string]any{
-			"type":       "result",
-			"session_id": "agy-native-1",
-			"result":     "AGY done",
-			"usage":      map[string]any{"input_tokens": 90, "output_tokens": 40},
-		})
+		dec := json.NewDecoder(os.Stdin)
+		sid := "agy-native-1"
+		for {
+			var req map[string]any
+			if dec.Decode(&req) != nil {
+				return
+			}
+			method, _ := req["method"].(string)
+			result := `{}`
+			switch method {
+			case "initialize":
+				result = `{"protocolVersion":1,"agentInfo":{"name":"antigravity-acp","version":"1.5.27"},"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}`
+			case "session/new", "session/resume":
+				if p, ok := req["params"].(map[string]any); ok {
+					if s, ok := p["sessionId"].(string); ok && s != "" {
+						sid = s
+					}
+				}
+				result = `{"sessionId":"` + sid + `","models":{"currentModelId":"gemini-2.5-pro","availableModels":[{"modelId":"gemini-2.5-pro"}]},"modes":{"availableModes":[{"id":"default"},{"id":"auto"},{"id":"plan"}]}}`
+			case "session/prompt":
+				txt := "home=" + os.Getenv("HOME") + " gemini_home=" + os.Getenv("GEMINI_HOME") + " ssh=" + os.Getenv("SSH_CONNECTION") + " leaked=" + strings.Join(leaked, ",") + " args=" + strings.Join(args, " ")
+				fmtJSONLine(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": sid,
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": txt},
+						},
+					},
+				})
+				result = `{"stopReason":"end_turn"}`
+			}
+			if req["id"] != nil {
+				fmtJSONLine(map[string]any{"jsonrpc": "2.0", "id": req["id"], "result": json.RawMessage(result)})
+			}
+		}
 	case "claude_permission":
 		fmtJSONLine(map[string]any{
 			"type":       "system",
@@ -688,11 +721,12 @@ func TestAGYSlotEnvListSlotsAndSQLiteProtobuf(t *testing.T) {
 		t.Fatalf("expected slot 3 logged in as alice@example.com, got %+v", slots[3])
 	}
 
-	// Verify AGY StartOrSend executes with stripped env and flags
+	// Verify AGY StartOrSend executes via persistent t3code ACP with scrubbed env and canonical flags.
 	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
 	t.Setenv("AGF_AGY_BIN", os.Args[0])
 	t.Setenv("AGF_TEST_MODE", "agy_env_check")
 	adapter := NewAGYAdapter()
+	defer adapter.Close()
 	var agyEvents []protocol.TranscriptEvent
 	res, err := adapter.StartOrSend(context.Background(), RunOptions{
 		SessionID:   "sess-agy",
@@ -711,15 +745,14 @@ func TestAGYSlotEnvListSlotsAndSQLiteProtobuf(t *testing.T) {
 	if len(agyEvents) == 0 {
 		t.Fatal("expected AGY events")
 	}
-	msgPayload := string(agyEvents[0].Payload)
-	if !strings.Contains(msgPayload, "leaked= args=") {
-		t.Fatalf("unexpected leaked env vars in AGY payload: %s", msgPayload)
+	if !strings.Contains(res.Summary, "leaked= args=acp --gemini-dir ") {
+		t.Fatalf("unexpected leaked env vars or ACP args in AGY summary: %s", res.Summary)
 	}
-	if !strings.Contains(msgPayload, "--effort high --mode code -- inspect") {
-		t.Fatalf("expected model/effort/mode flags in AGY args, got %s", msgPayload)
+	if !strings.Contains(res.Summary, "--app-data-dir antigravity-acp") || !strings.Contains(res.Summary, "ssh=") {
+		t.Fatalf("expected t3code --app-data-dir and SSH_CONNECTION in AGY summary, got %s", res.Summary)
 	}
-	if res.NativeID != "agy-native-1" {
-		t.Fatalf("expected agy-native-1, got %+v", res)
+	if res.NativeID != "agy-prev" {
+		t.Fatalf("expected exact resumed NativeID agy-prev, got %+v", res)
 	}
 
 	// Build temporary AGY native SQLite fixture with bounded protobuf varints
