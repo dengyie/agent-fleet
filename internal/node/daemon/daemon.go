@@ -506,7 +506,6 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 		var args struct {
 			protocol.SessionStartArgs
 			NativeID                   string `json:"native_id,omitempty"`
-			WorkDir                    string `json:"work_dir,omitempty"`
 			EnableBidirectionalControl bool   `json:"enable_bidirectional_control,omitempty"`
 		}
 		if len(cmd.Args) > 0 {

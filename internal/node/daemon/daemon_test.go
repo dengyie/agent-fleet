@@ -620,6 +620,10 @@ func TestDaemonSessionStartStreamTurnAndSessionSync(t *testing.T) {
 	if err := os.MkdirAll(projDir, 0o755); err != nil {
 		t.Fatalf("mkdir projDir: %v", err)
 	}
+	selectedDir := filepath.Join(projDir, "selected")
+	if err := os.Mkdir(selectedDir, 0o755); err != nil {
+		t.Fatalf("mkdir selectedDir: %v", err)
+	}
 	claudeHome := filepath.Join(dir, "claude-home")
 	claudeProjDir := filepath.Join(claudeHome, "projects", "repo")
 	if err := os.MkdirAll(claudeProjDir, 0o755); err != nil {
@@ -694,6 +698,7 @@ func TestDaemonSessionStartStreamTurnAndSessionSync(t *testing.T) {
 			SessionID: "sess-ws-1",
 			Engine:    protocol.EngineClaudeCode,
 			Project:   "repo",
+			WorkDir:   selectedDir,
 			Prompt:    "run test turn",
 		})
 		signedStart, err := protocol.SignCommand(hubPriv, protocol.CommandPayload{
@@ -774,7 +779,7 @@ func TestDaemonSessionStartStreamTurnAndSessionSync(t *testing.T) {
 						NativeID string `json:"native_id"`
 						WorkDir  string `json:"work_dir"`
 					}
-					if err := json.Unmarshal(res.Output, &out); err != nil || out.NativeID != "claude-daemon-native-1" || out.WorkDir == "" {
+					if err := json.Unmarshal(res.Output, &out); err != nil || out.NativeID != "claude-daemon-native-1" || out.WorkDir != selectedDir {
 						t.Errorf("unexpected command output: %s (err=%v)", string(res.Output), err)
 					}
 					gotResult = true

@@ -1,6 +1,6 @@
 # AgentFleet Testing Entry Points
 
-This is the test command index for the Go v6 repository. `origin/main` rebased baseline is `f5b31554` / v6.5.0; the current native-session backend adaptation is an unmerged development branch. A passing baseline CI run does not prove target-contract behavior until the matching branch tests run.
+This is the test command index for the Go v6 repository. Native-session backend adaptation merged in PR198/199 (`ae1d5f58`, Hub v6.6.0 deployed); frontend receipt/cursor adoption merged in PR200. The selected-directory follow-up uses main `9c781db3` as its baseline. Match validation to the exact commit; a prior release's green CI does not verify later changes.
 
 ## Current baseline checks
 
@@ -29,6 +29,16 @@ npm run test:e2e
 The checked-in CI is `.github/workflows/ci.yml`: Linux `go vet`, `go test -race ./...`, Linux/macOS/Windows cross-builds, Windows `go test ./...`, frontend typecheck/build, and Playwright E2E.
 
 ## Native-session adaptation focused checks
+
+Selected-directory create contract regression ([repair plan](../superpowers/plans/2026-12-10-session-create-workdir.md)):
+
+```bash
+go test ./internal/hub/api -run 'TestCreateSession.*WorkDir' -count=1
+go test ./internal/node/agents -run TestSelectedSessionWorkDirUsesNodeProjectAllowlist -count=1
+go test ./internal/protocol ./internal/node/daemon ./internal/hub/api -count=1
+```
+
+These exercise real HTTP plus authenticated signed-command WSS with temporary SQLite: POSIX/Windows/UNC selection, initial-prompt and deferred-first-message paths, private stored directory versus safe HTTP/SSE display alias, and invalid/oversized/relative/worktree-conflicting input without session side effects. Node resolver tests cover allowed subdirectories and rejected outside directories for new Claude/Codex/AGY sessions without launching any CLI. Existing tests retain omitted-directory and worktree behavior. They do not replace actual Windows filesystem/process or vendor acceptance.
 
 As the implementation plan adds these files, each command should become runnable at the task where its package is introduced:
 

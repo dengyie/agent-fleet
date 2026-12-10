@@ -277,6 +277,7 @@ func TestPhase1PayloadJSONRoundtrips(t *testing.T) {
 		SessionID:   "sess-start-1",
 		Engine:      EngineCodex,
 		Project:     "agent-fleet",
+		WorkDir:     "/workspace/agent-fleet/selected",
 		Prompt:      "Implement protocol types",
 		UseWorktree: true,
 		AccountSlot: 3,
