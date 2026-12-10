@@ -584,9 +584,21 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   const [runtimePanelOpen, setRuntimePanelOpen] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
   const storageKey = pendingMessageKey(operatorId, sessionId ?? "");
-  const [pendingUser, setPendingUser] = useState<PendingSessionMessage | null>(() => readPendingMessage(storageKey));
-  const pendingUserRef = useRef(pendingUser);
-  const savePending = useCallback((value: PendingSessionMessage | null, requireStorage = false) => {
+  // The recovery slot belongs to the operator/session, not to a visual pane.
+  // Reuse the shared query cache so split panes observe one synchronous source.
+  const pendingKey = ["pending-session-message", storageKey] as const;
+  const { data: pendingUser = null } = useQuery({
+    queryKey: pendingKey,
+    queryFn: () => readPendingMessage(storageKey),
+    initialData: () => readPendingMessage(storageKey),
+    enabled: false,
+  });
+  const currentPending = useCallback(() => queryClient.getQueryData<PendingSessionMessage | null>(["pending-session-message", storageKey]) ?? null, [queryClient, storageKey]);
+  const savePending = useCallback((value: PendingSessionMessage | null, requireStorage = false, expectedToken?: string) => {
+    const current = queryClient.getQueryData<PendingSessionMessage | null>(["pending-session-message", storageKey]);
+    // Late responses and effects must never replace a newer recovery record.
+    if (expectedToken && current?.token !== expectedToken) return false;
+    if (value && current && current.token !== value.token && (!current.confirmed || current.delivery === "sending")) return false;
     try {
       if (value) sessionStorage.setItem(storageKey, JSON.stringify(value));
       else sessionStorage.removeItem(storageKey);
@@ -594,10 +606,9 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
       setComposerError("浏览器无法保存请求恢复信息；请保留当前页面并开启站点存储。");
       if (requireStorage) return false;
     }
-    pendingUserRef.current = value;
-    setPendingUser(value);
+    queryClient.setQueryData(["pending-session-message", storageKey], value);
     return true;
-  }, [storageKey]);
+  }, [queryClient, storageKey]);
   const receiptCommandId = pendingUser?.receipt?.command_id;
   const receiptTerminal = Boolean(pendingUser?.receipt && terminalReceiptStates.has(pendingUser.receipt.receipt_state || pendingUser.receipt.status));
   const commandQuery = useQuery({
@@ -608,13 +619,13 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     retry: false,
   });
   const applyCommandStatus = useCallback((commandId: string, status: string) => {
-    const current = pendingUserRef.current;
+    const current = currentPending();
     if (!current?.receipt || current.receipt.command_id !== commandId) return;
     if (!["queued", "dispatched", "running", "dispatch_unknown", ...terminalReceiptStates].includes(status)) return;
     const receipt = advanceReceipt(current.receipt, { ...current.receipt, receipt_state: status });
     if (receipt.receipt_state === (current.receipt.receipt_state || current.receipt.status)) return;
-    savePending({ ...current, receipt });
-  }, [savePending]);
+    savePending({ ...current, receipt }, false, current.token);
+  }, [currentPending, savePending]);
   useEffect(() => {
     if (commandQuery.data) applyCommandStatus(commandQuery.data.id, commandQuery.data.status);
   }, [commandQuery.data, applyCommandStatus]);
@@ -775,9 +786,10 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   // Keep the receipt visible after transcript confirmation, while allowing the
   // next message. Only a deliberate new send replaces this recoverable record.
   useEffect(() => {
-    if (pendingUser && pendingInHistory && !pendingUser.confirmed) savePending({ ...pendingUser, confirmed: true });
-  }, [pendingUser, pendingInHistory, savePending]);
-  const pendingBlocksSend = Boolean(pendingUser && !pendingUser.confirmed && !pendingInHistory);
+    const current = currentPending();
+    if (current && current.token === pendingUser?.token && pendingInHistory && !current.confirmed) savePending({ ...current, confirmed: true }, false, current.token);
+  }, [pendingUser, pendingInHistory, currentPending, savePending]);
+  const pendingBlocksSend = Boolean(pendingUser && (pendingUser.delivery === "sending" || (!pendingUser.confirmed && !pendingInHistory)));
 
   const displayBlocks = useMemo(() => {
     const blocks = buildDisplayBlocks(mergedEvents);
@@ -823,27 +835,18 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   };
 
   const sendMutation = useMutation({
-    mutationFn: ({ id, message }: { id: string; message: PendingSessionMessage; clearDraft?: boolean }) =>
+    mutationFn: ({ id, message }: { id: string; message: PendingSessionMessage }) =>
       api.sendSessionMessage(id, message.text, message.token, message.options),
-    onMutate: ({ message }) => {
-      savePending({ ...message, delivery: "sending" });
-      setComposerError(null);
-    },
-    onSuccess: (receipt, { id, message, clearDraft }) => {
-      const current = pendingUserRef.current;
-      const sameMessage = current?.token === message.token ? current : undefined;
-      savePending({ ...message, confirmed: sameMessage?.confirmed ?? message.confirmed, receipt: advanceReceipt(sameMessage?.receipt, receipt), delivery: "queued" });
-      if (clearDraft) {
-        setPromptText("");
-        setAttachments([]);
-      }
+    onSuccess: (receipt, { id, message }) => {
+      const current = currentPending();
+      if (current?.token === message.token) savePending({ ...current, receipt: advanceReceipt(current.receipt, receipt), delivery: "queued" }, false, message.token);
       void queryClient.invalidateQueries({ queryKey: ["session-events", id] });
       void queryClient.invalidateQueries({ queryKey: ["session-queue", id] });
       void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
     },
     onError: (err, { message }) => {
-      const current = pendingUserRef.current;
-      savePending({ ...(current?.token === message.token ? current : message), delivery: "failed" });
+      const current = currentPending();
+      if (current?.token === message.token) savePending({ ...current, delivery: "failed" }, false, message.token);
       setComposerError(err instanceof Error ? err.message : "请求结果待确认");
     },
   });
@@ -1172,7 +1175,14 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
       },
       delivery: "sending",
     };
-    if (savePending(message, true)) sendMutation.mutate({ id: sessionId, message, clearDraft: true });
+    if (savePending(message, true)) {
+      // Ownership moves to the durable recovery record before dispatch. Retry
+      // and receipt refresh never touch a later draft or its attachments.
+      setPromptText("");
+      setAttachments([]);
+      setComposerError(null);
+      sendMutation.mutate({ id: sessionId, message });
+    }
   };
 
   const handleComposerKeyDown = (
@@ -1466,12 +1476,22 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
             </div>
           )}
 
-          {(eventsQuery.data?.history_gap || eventsQuery.data?.recovery_notice || history.historyError) && <div role="status" className="rounded-xl border border-amber-200 bg-amber-50/50 p-3 text-xs text-amber-800 dark:bg-amber-950/30 dark:text-amber-200">{history.historyError || eventsQuery.data?.recovery_notice || "历史来源不完整或暂时不可用，当前内容不代表完整会话。"}</div>}
+          {(eventsQuery.data?.history_gap || eventsQuery.data?.recovery_notice || history.historyError) && <div role="status" className="rounded-xl border border-amber-200 bg-amber-50/50 p-3 text-xs text-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
+            {history.historyError || eventsQuery.data?.recovery_notice || "历史来源不完整或暂时不可用，当前内容不代表完整会话。"}
+            {eventsQuery.data?.cold_source === "unavailable" && <button type="button" disabled={eventsQuery.isFetching} onClick={() => void eventsQuery.refetch()} className="ml-3 underline disabled:opacity-50">{eventsQuery.isFetching ? "读取中…" : "重新读取原生历史"}</button>}
+          </div>}
           {commandQuery.isError && pendingUser?.receipt && <p role="status" className="text-xs text-amber-700">回执状态刷新失败，保留上次确认状态；可查询原请求回执。</p>}
           {pendingUser && <div role="status" className="rounded-xl border border-zinc-300 p-3 text-xs space-y-2">
             <p>{pendingUser.receipt ? receiptLabel(pendingUser.receipt) : pendingUser.delivery === "sending" ? "正在发送到节点…" : "请求结果待确认 · 原消息和参数已保留"}</p>
-            {pendingUser.delivery !== "sending" && <button type="button" disabled={sendMutation.isPending} onClick={() => sendMutation.mutate({ id: sessionId!, message: pendingUser })} className="mr-4 underline">{pendingUser.receipt ? "查询原请求回执" : "使用相同请求重试"}</button>}
-            {pendingUser.delivery !== "sending" && <button type="button" onClick={() => { savePending(null); setComposerError(null); }} className="underline">关闭恢复记录并开始新消息</button>}
+            {pendingUser.delivery !== "sending" && <button type="button" disabled={sendMutation.isPending} onClick={() => {
+              const current = currentPending();
+              if (!current || current.token !== pendingUser.token || current.delivery === "sending") return;
+              if (savePending({ ...current, delivery: "sending" }, false, current.token)) {
+                setComposerError(null);
+                sendMutation.mutate({ id: sessionId!, message: current });
+              }
+            }} className="mr-4 underline">{pendingUser.receipt ? "查询原请求回执" : "使用相同请求重试"}</button>}
+            {pendingUser.delivery !== "sending" && <button type="button" onClick={() => { savePending(null, false, pendingUser.token); setComposerError(null); }} className="underline">关闭恢复记录并开始新消息</button>}
           </div>}
           {canLoadOlder && (
             <div className="flex justify-center pb-2">

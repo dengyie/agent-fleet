@@ -5,6 +5,7 @@ import type {
   AGYLoginEvent,
   CommandUpdateEvent,
   QuestionRequest,
+  SessionEventsResponse,
   TranscriptEvent,
   WorkflowStepLog,
 } from "./types";
@@ -125,6 +126,15 @@ export function useFleetSSE(enabled: boolean): StatusType {
 
     const onNodeUpdated = () => {
       void queryClient.invalidateQueries({ queryKey: ["nodes"] });
+      // A node transition can make a previously unavailable native history
+      // readable. The history hook will choose a tail re-anchor for that gap.
+      void queryClient.invalidateQueries({
+        queryKey: ["session-events"],
+        predicate: query => {
+          const history = query.state.data as SessionEventsResponse | undefined;
+          return history?.cold_source === "unavailable" && history.events.length === 0;
+        },
+      });
     };
 
     const onSessionUpdated = (ev: MessageEvent<string>) => {

@@ -21,7 +21,11 @@ export function useSessionHistory(sessionId: string | null) {
       await olderRequest.current?.done;
       signal.throwIfAborted();
       const previous = client.getQueryData<SessionEventsResponse>(key);
-      if (!previous?.live_cursor) return api.getSessionEvents(sessionId!, undefined, signal);
+      // A cold native source can return a live cursor while unavailable. Keep
+      // that cursor for incremental reads, but re-anchor from tail once the
+      // node comes back so native history is seeded without a full reload.
+      const needsColdReanchor = Boolean(previous?.cold_source === "unavailable" && previous.history_gap && previous.events.length === 0);
+      if (!previous?.live_cursor || needsColdReanchor) return api.getSessionEvents(sessionId!, undefined, signal);
       let cursor = previous.live_cursor;
       let events = previous.events;
       let historyGap = previous.history_gap;
