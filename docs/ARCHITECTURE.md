@@ -35,9 +35,9 @@ Web users can inspect transcripts, send prompts, queue/steer messages, interrupt
 | `codex` | Native CLI + rollout discovery | Preserve the current adapter; app-server protocol changes require a separate provider contract and acceptance. |
 | `zcode` | CLI + `integrations/zcode` desktop bridge | Preserve CLI and desktop bridge; report capability and capture evidence per source. |
 | `hermes` | Native adapter | Preserve current execution and history reading; do not infer unsupported controls. |
-| `agy` | Native adapter (slots `1`–`10`), currently not ACP | Target is official node-owned `agy acp`, native user login, exact account/session binding, and no implicit print fallback. See [Native Session API](native-session-api.md) and [the adaptation plan](superpowers/plans/2026-12-10-v6-backend-adaptation.md). |
+| `agy` | Official node-owned ACP adapter with isolated slots `1`–`10` | Interactive sessions use the persistent, per-session `agy acp` runtime, exact native session identity, selected-profile authentication, and bounded control. Login remains user initiated. See [Native Session API](native-session-api.md) and [the adaptation plan](superpowers/plans/2026-12-10-v6-backend-adaptation.md). |
 
-The development branch implements an opt-in `AGF_AGY_ACP_PREVIEW=1` node-owned stdio adapter, with bounded transport and fixed account/session binding; the published default remains gated on real installed-CLI acceptance. Existing AGY sessions remain readable; writable ACP continuation requires exact native session resume evidence. Planned safety and compatibility gates are documented in the session API contract.
+PR205 made the node-owned ACP runtime the default AGY interactive path on `main`. The runtime keeps one ACP child per session/profile and resumes the exact native ID; quota failure never authorizes replay to another account. Existing AGY history remains readable, while installed-binary compatibility and exact legacy-session resume still require user-driven macOS/Windows acceptance. The production node rollout is separate from the Hub release.
 
 ### Truthful T3 Capability Ledger, Bidirectional Control & Slot Hardening (v6.5)
 
@@ -130,7 +130,7 @@ Hub storage inside `data_dir` separates authoritative state, bounded hot cache, 
 
 ## 6. Five Web UI Pillars & Shadow Instance Cutover
 
-Session API compatibility, safe public DTOs, bounded history cursors, durable message receipts, and the planned AGY ACP node adapter are specified in [Native Session API](native-session-api.md). The staged, test-gated implementation sequence is [v6 backend adaptation plan](superpowers/plans/2026-12-10-v6-backend-adaptation.md). Those documents distinguish the published v6.5 baseline, implemented preview and external release gates.
+Session API compatibility, safe public DTOs, bounded history cursors, durable message receipts, and the AGY ACP node adapter are specified in [Native Session API](native-session-api.md). The staged implementation and remaining acceptance gates are recorded in [the v6 backend adaptation plan](superpowers/plans/2026-12-10-v6-backend-adaptation.md). Those documents distinguish merged code, installed-Agent acceptance, and node deployment.
 
 The allowlisted session DTO keeps a deprecated `work_dir` JSON alias containing only the safe project display label, so the current web client's `@file` gate continues to work without receiving the node path. A follow-up frontend change should switch to `file_search_available` and `project`, then the alias can be removed. Message refresh recovery still needs the web client to retain its operation token; the current web client creates a new token per send and does not consume directory/event cursors or expired-cursor recovery. These remain separate release gates.
 
