@@ -1,6 +1,6 @@
 # Native Session API and Backend Evolution Contract
 
-Status: backend adaptation merged in PR198/199 (`ae1d5f58`, Hub v6.6.0 deployed). Frontend receipt/cursor adoption merged in PR200; its production acceptance and real vendor ACP acceptance remain separate gates. This follow-up is based on main `9c781db3`. The original v6.4.2 review below is historical.
+Status: backend adaptation merged in PR198/199 (`ae1d5f58`); selected-directory forwarding merged in PR201 (`e3b0a86b`) and deployed in Hub v6.6.3 from main `ecd2a393`. Frontend receipt/cursor/history changes are merged through PR202; this backend-only rollout preserved the existing static web directory. Production browser acceptance and real vendor ACP acceptance remain separate gates. The original v6.4.2 review below is historical.
 
 Implementation sequence and acceptance gates: [v6 backend adaptation plan](superpowers/plans/2026-12-10-v6-backend-adaptation.md). Current architecture and deployment baseline: [Architecture](ARCHITECTURE.md) and the operator-maintained deployment runbook.
 

@@ -33,12 +33,12 @@
 - [x] Document create request/response and error semantics; update prior draft/frontend status using merged evidence.
 - [x] Run focused regressions, `go test ./... -count=1`, `go test -race ./... -count=1`, `go vet ./...`, and Linux/macOS/Windows cross-builds. All passed on macOS arm64. After strengthening the daemon selected-directory assertion, reran the focused four-package HTTP/resolver/daemon/protocol command successfully.
 - [x] Review only this diff, check `git diff --check`, UTF-8 without BOM (11 files), and absence of schema/frontend changes.
-- [ ] Fetch/rebase latest main before merge, inspect CI for the exact commit, and deploy using the canonical production runbook with backups and read-only postchecks.
+- [x] Rebase/merge PR #201; latest main `ecd2a393` CI `48587412197` passed all four jobs. Deploy Hub v6.6.3 after isolated acceptance and verified pre-deploy DB snapshots; read-only postchecks passed.
 
 ## Evidence and remaining boundaries
 
 The initial regression accidentally referenced a nonexistent protocol field and was corrected to decode the existing Node extension before collecting the runtime failure above. Compiler errors were not used as proof of the user-visible defect.
 
-Pre-release read-only production check found the actual Hub already at v6.6.1 / `9c781db3`, not the earlier runbook's v6.6.0. Core schema9/cache2 passed quick/FK checks; all 443 sessions were idle with no active command. Deployment must preserve that newer runtime and its database writes as the rollback baseline.
+Pre-release production check found Hub v6.6.1 / `9c781db3` with core schema9/cache2. Immediately before switching v6.6.3, a fresh backup at `/var/backups/agent-fleet/v6.6.1-pre-v6.6.3-ecd2a393` passed quick/integrity/FK checks; there were no active sessions or commands. After deploy the binary SHA matched the candidate, service stayed active with restart count 0, public health returned v6.6.3, anonymous sessions returned 401, database schemas/integrity remained unchanged, and the existing static web tree was byte-identical. Production had 444 idle sessions and no active commands during postcheck. PR #202 frontend static assets were not deployed as part of this backend-only rollout.
 
 Cold-history source continuation persistence, transactionality of session creation, directory/worktree composition, and real AGY ACP acceptance are separate scopes. This repair does not claim they are complete.

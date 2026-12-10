@@ -10,7 +10,7 @@
 
 ## Baseline update (2026-12-10)
 
-**Delivery update:** Tasks 1–9 merged through PR198/199 as `ae1d5f58` and Hub v6.6.0 was deployed; PR200 now contains frontend receipt/cursor adoption. Vendor ACP and deployed frontend acceptance remain independent. Further bounded repair: [selected session directory](2026-12-10-session-create-workdir.md), based on main `9c781db3`.
+**Delivery update:** Tasks 1–9 merged through PR198/199 as `ae1d5f58`; frontend receipt/cursor/history work is merged through PR200/202. The selected-directory contract was fixed in PR201 (`e3b0a86b`) and deployed in Hub v6.6.3 from main `ecd2a393` (CI `48587412197`). The backend-only rollout preserved production static assets. Vendor ACP and browser deployment acceptance remain independent. See [selected session directory](2026-12-10-session-create-workdir.md).
 
 Fetched latest main `f5b31554` (v6.5.0) and rebased the isolated development branch. Preserve its published core migration 006 (immutable Turn timeline) unchanged. This work uses 007 message operations, 008 directory cursor, and 009 observation evidence; cache migration 002 is unchanged. Reuse v6.5.0 capability ledger, native parser model/mode observations, ownership checks and bidirectional control instead of reimplementing them. Original v6.4.2 findings below describe the initial audit, not the current production baseline. No `web/` product code is changed by this branch.
 
