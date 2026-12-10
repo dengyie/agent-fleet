@@ -309,15 +309,6 @@ func TestPhase3MonitorServicesIncidentsAndSettings(t *testing.T) {
 	}))
 	defer komariSrv.Close()
 
-	// Configure KeyRing for monitor & notifier using AllowPrivate=true for httptest servers.
-	kr := env.app.Monitor()
-	_ = kr
-	testNotifier := monitor.NewNotifier(monitor.NotifierConfig{
-		Store:        env.app.Store(),
-		AllowPrivate: true,
-	})
-	_ = testNotifier
-
 	// 1. Notifications settings masking & secret preservation.
 	resp, data := doJSONReq(t, env.client, http.MethodPut, env.srv.URL+"/api/v1/settings/notifications", map[string]any{
 		"telegram_bot_token":     "123456:telegram-secret-9876",
@@ -359,6 +350,27 @@ func TestPhase3MonitorServicesIncidentsAndSettings(t *testing.T) {
 	}, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("PUT /settings/notifications preserve failed: status=%d body=%s", resp.StatusCode, data)
+	}
+
+	// The health-check test opens an incident below. Remove its synthetic Telegram
+	// credential first so the default notifier cannot send a test alert to the
+	// external Telegram API. The localhost webhook remains configured and is
+	// rejected by the default SSRF policy, which is the behavior this test covers.
+	resp, data = doJSONReq(t, env.client, http.MethodPut, env.srv.URL+"/api/v1/settings/notifications", map[string]any{
+		"telegram_bot_token":       "***9876",
+		"telegram_chat_id":         "-100999",
+		"webhook_url":              "",
+		"notify_on_incident":       true,
+		"notify_on_resolve":        false,
+		"notify_on_node_offline":   true,
+		"clear_telegram_bot_token": true,
+	}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /settings/notifications clear test credential failed: status=%d body=%s", resp.StatusCode, data)
+	}
+	resp, data = doJSONReq(t, env.client, http.MethodGet, env.srv.URL+"/api/v1/settings/notifications", nil, nil)
+	if resp.StatusCode != http.StatusOK || strings.Contains(string(data), "***9876") {
+		t.Fatalf("expected test Telegram credential to be cleared before incident checks, status=%d body=%s", resp.StatusCode, data)
 	}
 
 	// 2. Komari settings masking, preservation & summary.

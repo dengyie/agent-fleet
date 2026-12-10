@@ -1,6 +1,6 @@
 # AgentFleet Testing Entry Points
 
-This is the test command index for the Go v6 repository. Native-session backend adaptation merged in PR198/199; selected-directory forwarding merged in PR201 and was deployed with Hub v6.6.3 from main `ecd2a393`. Frontend receipt/cursor/history changes are merged through PR202. CI `48587412197` passed Linux race/cross-build, Windows Go tests, frontend build, and Playwright E2E for that main SHA. Match validation to the exact commit; a prior release's green CI does not verify later changes.
+This is the test command index for the Go v6 repository. Native-session backend adaptation merged in PR198/199; selected-directory forwarding merged in PR201 and was deployed with Hub v6.6.3 from runtime source `ecd2a393`. Frontend receipt/cursor/history changes are merged and deployed through PR202. At the PR204 review base, documentation-only PR203 had advanced `main` to `a6363864`; the production Hub remained the verified v6.6.3 binary from `ecd2a393`, with no runtime changes since that release. CI `48587412197` passed Linux race/cross-build, Windows Go tests, frontend build, and Playwright E2E for the runtime source SHA. PR204 changes only a test fixture and documentation, so it does not require a runtime deployment. Match validation to the exact code commit; a prior release's green CI does not verify later runtime changes.
 
 ## Current baseline checks
 
@@ -9,12 +9,15 @@ Use the Go version required by `go.mod` (`1.27.1`).
 ```bash
 go test ./internal/hub/api ./internal/hub/store
 go test ./internal/node/agents ./internal/node/daemon ./internal/protocol
+go test ./internal/hub/api -run '^TestPhase3MonitorServicesIncidentsAndSettings$' -count=5
 go vet ./...
 go test -race ./...
 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -o /tmp/agf-darwin-arm64 ./cmd/agf
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o /tmp/agf-windows-amd64.exe ./cmd/agf
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/fleet-hub-linux-amd64 ./cmd/fleet-hub
 ```
+
+`TestPhase3MonitorServicesIncidentsAndSettings` clears its synthetic Telegram credential before generating an incident. The intended local-webhook SSRF assertion must never send a fixture token to the external Telegram API.
 
 Frontend contract checks (run because public response compatibility is part of the backend change):
 
