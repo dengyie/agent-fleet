@@ -71,8 +71,8 @@ UI 延续现有 awesome-ui-kit 的 `ToolCallBadge`、`ThinkingBlock`、状态组
 ### 5. E2E 回归与合并
 
 - [x] 更新旧目录测试桩为 cursor API。
-- [x] 增加 `session-adaptation.spec.ts`，覆盖重复来源 ID、cursor 重复替换、旧页顺序、实时多页、冷热并发、410、失败重建、原请求恢复、回执状态、跨会话隔离与存储失败。
-- [x] 完整运行 TypeScript/Vite build、原有用户流程及新增 E2E；25 条全部通过。
+- [x] 增加 `session-adaptation.spec.ts`，覆盖重复来源 ID、cursor 重复替换、旧页顺序、实时多页、冷热并发、410、失败重建、原请求恢复、回执状态、跨会话隔离与存储失败，以及首屏加载中的 SSE 追赶。
+- [x] 完整运行 TypeScript/Vite build、原有用户流程及新增 E2E；26 条全部通过。
 - [ ] 检查 diff、UTF-8 无 BOM、后端零改动；独立分支 rebase 最新 main 后合并。
 
 ## 测试与交付证据
@@ -85,7 +85,7 @@ npm run build
 PLAYWRIGHT_BROWSERS_PATH=/Users/mango/Library/Caches/ms-playwright npm run test:e2e
 ```
 
-测试使用隔离的真实 Go Hub 承载静态页面；会话分页/故障/命令时序使用受控公开 API 响应和 EventSource。已有流程继续验证首次管理员登录、设置持久化、XSS、浮层、主题、移动导航、主助手、节点创建、AGY 绑定、T3 提问和工作流。2026-12-10 最终本地结果：TypeScript/Vite build 通过，Playwright **25 passed**（原有 15 条 + 新增 10 条）。独立执行旧版事件合并函数，确认相同 `event_id/seq` 的两个不同 cursor 会丢失一条；当前函数保留两条并正确替换相同 cursor。`git diff --check`、16 个修改/新增文件 UTF-8 无 BOM 与前端/文档范围检查通过。Vite 仍有既有大包体提醒（约 961 kB 原始 JS），不据此宣称已完成性能优化。合并与远端 CI 状态以 GitHub PR 为准。
+测试使用隔离的真实 Go Hub 承载静态页面；会话分页/故障/命令时序使用受控公开 API 响应和 EventSource。已有流程继续验证首次管理员登录、设置持久化、XSS、浮层、主题、移动导航、主助手、节点创建、AGY 绑定、T3 提问和工作流。2026-12-10 最终本地结果：TypeScript/Vite build 通过，Playwright **26 passed**（原有 15 条 + 新增 11 条）。独立执行旧版事件合并函数，确认相同 `event_id/seq` 的两个不同 cursor 会丢失一条；当前函数保留两条并正确替换相同 cursor。`git diff --check`、16 个修改/新增文件 UTF-8 无 BOM 与前端/文档范围检查通过。回归同时发现并修正原有侧栏折叠按钮随栏宽移动的问题，验收现在等待动画结束再比较坐标；回执 HTTP 迟到不能覆盖 SSE 终态，查询回执不能清空新草稿。Vite 仍有既有大包体提醒（约 961 kB 原始 JS），不据此宣称已完成性能优化。合并与远端 CI 状态以 GitHub PR 为准。
 
 ## 后续扩展边界
 

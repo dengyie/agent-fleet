@@ -248,6 +248,7 @@ test("confirmed message retains live receipt, does not regress, and allows the n
   await page.getByRole("button", { name: "查询原请求回执" }).click();
   await expect.poll(() => posts).toBe(2);
   await expect(composer).toHaveValue("Next unsent draft");
+  await expect(page.getByText("执行完成", { exact: true })).toBeVisible();
   expect(posts).toBe(2);
   expect(errors).toEqual([]);
 });
@@ -321,4 +322,28 @@ test("live cursor expiry reanchors and keeps a confirmed receipt from locking th
   await expect(page.getByPlaceholder("输入指令（支持 / 命令、@ 引用文件，Enter 发送）")).toBeEnabled();
   await expect(page.getByText("Earlier accepted instruction", { exact: true })).toHaveCount(0);
   expect(errors).toEqual([]);
+});
+
+test("an event arriving during the initial tail read triggers immediate follow-up catchup", async ({ page }) => {
+  await setup(page);
+  await controlledStream(page);
+  let release!: () => void;
+  let started = false;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/v1/sessions/adapt/events**", async route => {
+    if (new URL(route.request().url()).searchParams.has("after_cursor")) {
+      return route.fulfill({ json: { ...tail([event("live", "Event during initial load")]), next_after_cursor: "live-2" } });
+    }
+    started = true;
+    await gate;
+    return route.fulfill({ json: tail([event("initial", "Initial snapshot")]) });
+  });
+  await page.goto("/workspace?session=adapt");
+  await expect.poll(() => started).toBe(true);
+  await emit(page, "session.event", { session_id: "adapt", kind: "assistant_message" });
+  // Hold the response beyond the 100ms coalescing window to join the pending read.
+  await page.waitForTimeout(200);
+  release();
+  await expect(page.getByText("Event during initial load", { exact: true })).toBeVisible({ timeout: 3000 });
+  await expect(page.getByText("Initial snapshot", { exact: true })).toBeVisible();
 });

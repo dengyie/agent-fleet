@@ -87,7 +87,11 @@ export function useFleetSSE(enabled: boolean): StatusType {
         dirtySessions.delete(sessionId);
         refreshingSessions.add(sessionId);
         try {
-          await queryClient.invalidateQueries({ queryKey: ["session-events", sessionId] }, { cancelRefetch: false });
+          const key = ["session-events", sessionId];
+          const joinedExistingRead = queryClient.getQueryState(key)?.fetchStatus === "fetching";
+          await queryClient.invalidateQueries({ queryKey: key }, { cancelRefetch: false });
+          // The request we joined may have taken its snapshot before this event.
+          if (joinedExistingRead) dirtySessions.add(sessionId);
         } finally {
           refreshingSessions.delete(sessionId);
           if (!closed && dirtySessions.has(sessionId)) scheduleHistoryRefresh(sessionId);

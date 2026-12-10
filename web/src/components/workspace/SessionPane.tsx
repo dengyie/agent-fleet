@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSessionHistory } from "../../hooks/useSessionHistory";
-import { pendingMessageKey, readPendingMessage, receiptLabel, terminalReceiptStates, type PendingSessionMessage } from "./sessionMessage";
+import { pendingMessageKey, readPendingMessage, advanceReceipt, receiptLabel, terminalReceiptStates, type PendingSessionMessage } from "./sessionMessage";
 import { api } from "../../api/client";
 import { subscribeCommandUpdates } from "../../api/sse";
 import type {
@@ -585,6 +585,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   const [composerError, setComposerError] = useState<string | null>(null);
   const storageKey = pendingMessageKey(operatorId, sessionId ?? "");
   const [pendingUser, setPendingUser] = useState<PendingSessionMessage | null>(() => readPendingMessage(storageKey));
+  const pendingUserRef = useRef(pendingUser);
   const savePending = useCallback((value: PendingSessionMessage | null, requireStorage = false) => {
     try {
       if (value) sessionStorage.setItem(storageKey, JSON.stringify(value));
@@ -593,6 +594,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
       setComposerError("浏览器无法保存请求恢复信息；请保留当前页面并开启站点存储。");
       if (requireStorage) return false;
     }
+    pendingUserRef.current = value;
     setPendingUser(value);
     return true;
   }, [storageKey]);
@@ -606,16 +608,13 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     retry: false,
   });
   const applyCommandStatus = useCallback((commandId: string, status: string) => {
-    if (!pendingUser?.receipt || pendingUser.receipt.command_id !== commandId || receiptTerminal) return;
+    const current = pendingUserRef.current;
+    if (!current?.receipt || current.receipt.command_id !== commandId) return;
     if (!["queued", "dispatched", "running", "dispatch_unknown", ...terminalReceiptStates].includes(status)) return;
-    if (status === (pendingUser.receipt.receipt_state || pendingUser.receipt.status)) return;
-    // A GET begun before an SSE update must not regress running to queued/dispatched.
-    const current = pendingUser.receipt.receipt_state || pendingUser.receipt.status;
-    if (current === "running" && ["queued", "dispatched", "dispatch_unknown"].includes(status)) return;
-    if (["dispatched", "dispatch_unknown"].includes(current) && status === "queued") return;
-    if (current === "dispatch_unknown" && status === "dispatched") return;
-    savePending({ ...pendingUser, receipt: { ...pendingUser.receipt, receipt_state: status } });
-  }, [pendingUser, receiptTerminal, savePending]);
+    const receipt = advanceReceipt(current.receipt, { ...current.receipt, receipt_state: status });
+    if (receipt.receipt_state === (current.receipt.receipt_state || current.receipt.status)) return;
+    savePending({ ...current, receipt });
+  }, [savePending]);
   useEffect(() => {
     if (commandQuery.data) applyCommandStatus(commandQuery.data.id, commandQuery.data.status);
   }, [commandQuery.data, applyCommandStatus]);
@@ -831,7 +830,9 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
       setComposerError(null);
     },
     onSuccess: (receipt, { id, message, clearDraft }) => {
-      savePending({ ...message, receipt, delivery: "queued" });
+      const current = pendingUserRef.current;
+      const sameMessage = current?.token === message.token ? current : undefined;
+      savePending({ ...message, confirmed: sameMessage?.confirmed ?? message.confirmed, receipt: advanceReceipt(sameMessage?.receipt, receipt), delivery: "queued" });
       if (clearDraft) {
         setPromptText("");
         setAttachments([]);
@@ -841,7 +842,8 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
       void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
     },
     onError: (err, { message }) => {
-      savePending({ ...message, delivery: "failed" });
+      const current = pendingUserRef.current;
+      savePending({ ...(current?.token === message.token ? current : message), delivery: "failed" });
       setComposerError(err instanceof Error ? err.message : "请求结果待确认");
     },
   });
