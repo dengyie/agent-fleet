@@ -310,9 +310,12 @@ test.describe.serial("Agent Fleet v6 E2E Suite", () => {
     await page.reload();
     await expect(page.locator("html")).toHaveAttribute("data-theme", "auto");
     const collapse = page.getByRole("button", { name: "收起侧边栏" });
+    await expect(collapse).toBeVisible();
     const initial = await collapse.boundingBox();
+    expect(initial).not.toBeNull();
     await collapse.click();
     const expand = page.getByRole("button", { name: "展开侧边栏" });
+    await expect.poll(async () => (await page.locator("aside").first().boundingBox())?.width).toBe(64);
     await expect.poll(async () => {
       const final = await expand.boundingBox();
       return Math.abs((final?.x ?? 0) - (initial?.x ?? 0));
@@ -549,7 +552,7 @@ test.describe.serial("Agent Fleet v6 E2E Suite", () => {
       updated_at: new Date().toISOString(),
     };
 
-    await page.route("**/api/v1/sessions", (route) => route.fulfill({
+    await page.route("**/api/v1/sessions?*", (route) => route.fulfill({
       status: 200,
       contentType: "application/json",
       body: JSON.stringify({ sessions: [session], archived_count: 0 }),
@@ -707,7 +710,7 @@ test.describe.serial("Agent Fleet v6 E2E Suite", () => {
       },
     ];
 
-    await page.route("**/api/v1/sessions", (route) =>
+    await page.route("**/api/v1/sessions?*", (route) =>
       route.fulfill({
         status: 200,
         contentType: "application/json",

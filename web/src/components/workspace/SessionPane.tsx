@@ -1,5 +1,7 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useSessionHistory } from "../../hooks/useSessionHistory";
+import { pendingMessageKey, readPendingMessage, advanceReceipt, receiptLabel, terminalReceiptStates, type PendingSessionMessage } from "./sessionMessage";
 import { api } from "../../api/client";
 import { subscribeCommandUpdates } from "../../api/sse";
 import type {
@@ -27,6 +29,7 @@ import { PromptQueueBar } from "./PromptQueueBar";
 
 export interface SessionPaneProps {
   session: SessionSummary | null;
+  operatorId: string;
   node?: NodeRecord;
   allSessions?: SessionSummary[];
   paneLabel?: string;
@@ -61,15 +64,6 @@ function extractText(payload: unknown): string {
     }
   }
   return "";
-}
-
-function mergeEvents(older: TranscriptEvent[], latest: TranscriptEvent[]): TranscriptEvent[] {
-  const byKey = new Map<string, TranscriptEvent>();
-  for (const ev of [...older, ...latest]) {
-    const key = ev.event_id || `seq:${ev.seq}`;
-    byKey.set(key, ev);
-  }
-  return Array.from(byKey.values()).sort((a, b) => a.seq - b.seq);
 }
 
 function extractPlanPayload(payload: unknown): { title?: string; items: AgentTaskItem[] } {
@@ -124,7 +118,7 @@ function extractPlanPayload(payload: unknown): { title?: string; items: AgentTas
 }
 
 type DisplayBlock =
-  | { kind: "user"; key: string; text: string; emittedAt: string; delivery?: "sending" | "queued" | "failed"; retryToken?: string }
+  | { kind: "user"; key: string; text: string; emittedAt: string; delivery?: "sending" | "queued" | "failed" }
   | { kind: "steer"; key: string; text: string; mode?: string; emittedAt: string }
   | { kind: "assistant"; key: string; text: string; isDeltaStream: boolean; emittedAt: string }
   | { kind: "thinking"; key: string; text: string; durationSeconds?: number }
@@ -139,6 +133,7 @@ type DisplayBlock =
       args?: Record<string, unknown> | string;
       output?: unknown;
       error?: string;
+      truncated?: boolean;
     }
   | {
       kind: "approval";
@@ -159,7 +154,7 @@ function buildDisplayBlocks(events: TranscriptEvent[]): DisplayBlock[] {
 
   for (const ev of events) {
     const obj = asRecord(ev.payload);
-    const key = ev.event_id || `seq-${ev.seq}`;
+    const key = ev.cursor || `uncursored-${blocks.length}-${ev.event_id}`;
 
     if (ev.kind === "user_message") {
       blocks.push({
@@ -284,7 +279,7 @@ function buildDisplayBlocks(events: TranscriptEvent[]): DisplayBlock[] {
       continue;
     }
 
-    if (ev.kind === "thinking" || ev.kind === "reasoning") {
+    if (ev.kind === "thinking" || ev.kind === "reasoning" || ev.kind === "reasoning_delta") {
       const durationSeconds =
         typeof obj.duration_seconds === "number" ? obj.duration_seconds : undefined;
       blocks.push({
@@ -323,7 +318,7 @@ function buildDisplayBlocks(events: TranscriptEvent[]): DisplayBlock[] {
       continue;
     }
 
-    if (ev.kind === "tool_call") {
+    if (ev.kind === "tool_call" || ev.kind === "tool_update") {
       const callId =
         (typeof obj.call_id === "string" && obj.call_id) ||
         (typeof obj.tool_call_id === "string" && obj.tool_call_id) ||
@@ -336,7 +331,20 @@ function buildDisplayBlocks(events: TranscriptEvent[]): DisplayBlock[] {
         "tool";
       const rawStatus = obj.status;
       const status: "running" | "success" | "error" =
-        rawStatus === "success" || rawStatus === "error" ? rawStatus : "running";
+        rawStatus === "success" || rawStatus === "completed" ? "success" : rawStatus === "error" || rawStatus === "failed" ? "error" : "running";
+      const existingIndex = callId ? toolIndexByCallId.get(callId) : undefined;
+      if (existingIndex !== undefined) {
+        const current = blocks[existingIndex];
+        if (current.kind === "tool") {
+          current.status = status;
+          if (name !== "tool") current.name = name;
+          current.args = (obj.args ?? obj.arguments ?? obj.input ?? current.args) as Record<string, unknown> | string | undefined;
+          current.output = obj.output ?? obj.result ?? current.output;
+          if (obj.truncated === true) current.truncated = true;
+          if (typeof obj.error === "string") current.error = obj.error;
+          continue;
+        }
+      }
       const idx = blocks.length;
       if (callId) {
         toolIndexByCallId.set(callId, idx);
@@ -346,6 +354,7 @@ function buildDisplayBlocks(events: TranscriptEvent[]): DisplayBlock[] {
         key,
         name,
         status,
+        truncated: obj.truncated === true,
         args: (obj.args ?? obj.arguments ?? obj.input) as Record<string, unknown> | string | undefined,
         output: obj.output ?? obj.result,
         error: typeof obj.error === "string" ? obj.error : undefined,
@@ -360,7 +369,7 @@ function buildDisplayBlocks(events: TranscriptEvent[]): DisplayBlock[] {
         (typeof obj.id === "string" && obj.id) ||
         "";
       const errText = typeof obj.error === "string" ? obj.error : undefined;
-      const isError = Boolean(errText) || obj.is_error === true || obj.status === "error";
+      const isError = Boolean(errText) || obj.is_error === true || (obj.status === "error" || obj.status === "failed");
       const output = obj.output ?? obj.result ?? (errText ? undefined : extractText(ev.payload));
 
       if (callId && toolIndexByCallId.has(callId)) {
@@ -368,14 +377,18 @@ function buildDisplayBlocks(events: TranscriptEvent[]): DisplayBlock[] {
         if (target && target.kind === "tool") {
           target.status = isError ? "error" : "success";
           target.output = output;
+          if (obj.truncated === true) target.truncated = true;
           if (errText) target.error = errText;
           continue;
         }
       }
 
+      if (callId) toolIndexByCallId.set(callId, blocks.length);
       blocks.push({
         kind: "tool",
         key,
+        truncated: obj.truncated === true,
+        args: obj.arguments as Record<string, unknown> | string | undefined,
         name:
           (typeof obj.name === "string" && obj.name) ||
           (typeof obj.tool_name === "string" && obj.tool_name) ||
@@ -434,6 +447,8 @@ function mapSessionStatus(status: SessionSummary["status"]): {
       return { indicator: "error", label: "异常" };
     case "archived":
       return { indicator: "offline", label: "已归档" };
+    case "stopped":
+      return { indicator: "offline", label: "已停止" };
     case "idle":
     default:
       return { indicator: "online", label: "就绪" };
@@ -542,6 +557,7 @@ function formatApprovalArgs(ap: PendingApproval): Record<string, unknown> | stri
 
 export const SessionPane: React.FC<SessionPaneProps> = ({
   session,
+  operatorId,
   node,
   allSessions,
   paneLabel,
@@ -567,12 +583,42 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   const [modeOverride, setModeOverride] = useState("");
   const [runtimePanelOpen, setRuntimePanelOpen] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
-  const [pendingUser, setPendingUser] = useState<{
-    text: string;
-    token: string;
-    baseSeq: number;
-    delivery: "sending" | "queued" | "failed";
-  } | null>(null);
+  const storageKey = pendingMessageKey(operatorId, sessionId ?? "");
+  const [pendingUser, setPendingUser] = useState<PendingSessionMessage | null>(() => readPendingMessage(storageKey));
+  const pendingUserRef = useRef(pendingUser);
+  const savePending = useCallback((value: PendingSessionMessage | null, requireStorage = false) => {
+    try {
+      if (value) sessionStorage.setItem(storageKey, JSON.stringify(value));
+      else sessionStorage.removeItem(storageKey);
+    } catch {
+      setComposerError("浏览器无法保存请求恢复信息；请保留当前页面并开启站点存储。");
+      if (requireStorage) return false;
+    }
+    pendingUserRef.current = value;
+    setPendingUser(value);
+    return true;
+  }, [storageKey]);
+  const receiptCommandId = pendingUser?.receipt?.command_id;
+  const receiptTerminal = Boolean(pendingUser?.receipt && terminalReceiptStates.has(pendingUser.receipt.receipt_state || pendingUser.receipt.status));
+  const commandQuery = useQuery({
+    queryKey: ["session-message-command", sessionId, receiptCommandId],
+    queryFn: () => api.getCommand(receiptCommandId!),
+    enabled: Boolean(receiptCommandId && !receiptTerminal),
+    refetchInterval: receiptTerminal ? false : 5000,
+    retry: false,
+  });
+  const applyCommandStatus = useCallback((commandId: string, status: string) => {
+    const current = pendingUserRef.current;
+    if (!current?.receipt || current.receipt.command_id !== commandId) return;
+    if (!["queued", "dispatched", "running", "dispatch_unknown", ...terminalReceiptStates].includes(status)) return;
+    const receipt = advanceReceipt(current.receipt, { ...current.receipt, receipt_state: status });
+    if (receipt.receipt_state === (current.receipt.receipt_state || current.receipt.status)) return;
+    savePending({ ...current, receipt });
+  }, [savePending]);
+  useEffect(() => {
+    if (commandQuery.data) applyCommandStatus(commandQuery.data.id, commandQuery.data.status);
+  }, [commandQuery.data, applyCommandStatus]);
+  useEffect(() => subscribeCommandUpdates(event => applyCommandStatus(event.command_id, event.status)), [applyCommandStatus]);
   const [approvalError, setApprovalError] = useState<string | null>(null);
   const [pendingApprovalReqId, setPendingApprovalReqId] = useState<string | null>(null);
   const [approvalOverrides, setApprovalOverrides] = useState<Record<string, ToolApprovalStatus>>({});
@@ -589,44 +635,14 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   const [mentionDismissedToken, setMentionDismissedToken] = useState<string | null>(null);
   const [debouncedMentionQuery, setDebouncedMentionQuery] = useState("");
   const [mentionActiveIndex, setMentionActiveIndex] = useState(0);
-  const [olderEvents, setOlderEvents] = useState<TranscriptEvent[]>([]);
-  const [olderHasMore, setOlderHasMore] = useState<boolean | null>(null);
-  const [noMoreColdHistory, setNoMoreColdHistory] = useState(false);
-  const [coldSourceNote, setColdSourceNote] = useState<string | undefined>(undefined);
-  const [loadingOlder, setLoadingOlder] = useState(false);
-
-  useEffect(() => {
-    setOlderEvents([]);
-    setOlderHasMore(null);
-    setNoMoreColdHistory(false);
-    setColdSourceNote(undefined);
-    setComposerError(null);
-    setPendingUser(null);
-    setApprovalError(null);
-    setPendingApprovalReqId(null);
-    setApprovalOverrides({});
-    setQuestionIndex(0);
-    setQuestionError(null);
-    setSteerFeedback(null);
-    setPendingSteerCmdId(null);
-    setAttachments([]);
-    setRuntimePanelOpen(false);
-    setSlashDismissed(false);
-    setMentionDismissedToken(null);
-  }, [sessionId]);
-
   useEffect(() => {
     setModelOverride(session?.model ?? "");
     setEffortOverride(session?.effort ?? "");
     setModeOverride(session?.mode ?? "");
   }, [sessionId, session?.model, session?.effort, session?.mode]);
 
-  const eventsQuery = useQuery({
-    queryKey: ["session-events", sessionId],
-    queryFn: () => api.getSessionEvents(sessionId!, { limit: 100 }),
-    enabled: Boolean(sessionId),
-  });
-
+  const history = useSessionHistory(sessionId);
+  const eventsQuery = history.query;
   const approvalsQuery = useQuery({
     queryKey: ["session-approvals", sessionId],
     queryFn: () => api.getSessionApprovals(sessionId!),
@@ -710,7 +726,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   }, [promptText]);
 
   // @file mention matching & 200ms debounce
-  const hasWorkDir = Boolean(session?.work_dir?.trim());
+  const hasWorkDir = session?.file_search_available === true;
   const mentionMatch = useMemo(() => {
     if (!hasWorkDir || slashPopoverOpen) return null;
     return detectMentionAtCursor(promptText, cursorPos);
@@ -751,69 +767,30 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     setMentionActiveIndex(0);
   }, [mentionFiles.length, debouncedMentionQuery]);
 
-  const mergedEvents = useMemo(
-    () => mergeEvents(olderEvents, eventsQuery.data?.events ?? []),
-    [olderEvents, eventsQuery.data?.events]
-  );
-
+  const mergedEvents = eventsQuery.data?.events ?? [];
+  // event_id correlates the receipt; only cursor determines event identity.
+  const pendingInHistory = Boolean(pendingUser?.receipt?.operation_id && mergedEvents.some(
+    event => event.event_id === `session-op:${pendingUser.receipt!.operation_id}`
+  ));
+  // Keep the receipt visible after transcript confirmation, while allowing the
+  // next message. Only a deliberate new send replaces this recoverable record.
   useEffect(() => {
-    if (!pendingUser) return;
-    const confirmed = mergedEvents.some((event) =>
-      event.kind === "user_message" && event.seq > pendingUser.baseSeq &&
-      extractText(event.payload) === pendingUser.text
-    );
-    if (confirmed) setPendingUser(null);
-  }, [mergedEvents, pendingUser]);
+    if (pendingUser && pendingInHistory && !pendingUser.confirmed) savePending({ ...pendingUser, confirmed: true });
+  }, [pendingUser, pendingInHistory, savePending]);
+  const pendingBlocksSend = Boolean(pendingUser && !pendingUser.confirmed && !pendingInHistory);
 
   const displayBlocks = useMemo(() => {
     const blocks = buildDisplayBlocks(mergedEvents);
-    if (!pendingUser) return blocks;
-    const alreadyInHistory = mergedEvents.some((event) =>
-      event.kind === "user_message" && event.seq > pendingUser.baseSeq &&
-      extractText(event.payload) === pendingUser.text
-    );
-    if (!alreadyInHistory) blocks.push({
-      kind: "user",
-      key: `pending:${pendingUser.token}`,
-      text: pendingUser.text,
-      emittedAt: new Date().toISOString(),
-      delivery: pendingUser.delivery,
-      retryToken: pendingUser.delivery === "failed" ? pendingUser.token : undefined,
+    if (pendingUser && !pendingUser.confirmed && !pendingInHistory) blocks.push({
+      kind: "user", key: `pending:${pendingUser.token}`, text: pendingUser.text,
+      emittedAt: pendingUser.createdAt, delivery: pendingUser.delivery,
     });
     return blocks;
-  }, [mergedEvents, pendingUser]);
-
-  const hasMoreHistory =
-    olderHasMore !== null ? olderHasMore : (eventsQuery.data?.has_more ?? false);
-  const canLoadOlder =
-    mergedEvents.length > 0 && (hasMoreHistory || !noMoreColdHistory);
-  const activeColdSource = coldSourceNote || eventsQuery.data?.cold_source;
-
-  const handleLoadOlder = async () => {
-    if (!sessionId || loadingOlder || mergedEvents.length === 0) return;
-    const earliestSeq = mergedEvents[0].seq;
-    setLoadingOlder(true);
-    try {
-      const res = await api.getSessionEvents(sessionId, {
-        limit: 100,
-        before_seq: earliestSeq,
-      });
-      const existingIds = new Set(mergedEvents.map((e) => e.event_id || `seq:${e.seq}`));
-      const newlyFetched = res.events.filter(
-        (e) => !existingIds.has(e.event_id || `seq:${e.seq}`)
-      );
-      setOlderEvents((prev) => mergeEvents(res.events, prev));
-      setOlderHasMore(res.has_more);
-      if (!res.has_more && newlyFetched.length === 0) {
-        setNoMoreColdHistory(true);
-      }
-      if (res.cold_source) setColdSourceNote(res.cold_source);
-    } catch (err) {
-      setComposerError(err instanceof Error ? err.message : "加载更早历史失败");
-    } finally {
-      setLoadingOlder(false);
-    }
-  };
+  }, [mergedEvents, pendingUser, pendingInHistory]);
+  const canLoadOlder = Boolean(eventsQuery.data?.has_more && eventsQuery.data.before_cursor);
+  const activeColdSource = eventsQuery.data?.cold_source;
+  const loadingOlder = history.loadingOlder;
+  const handleLoadOlder = history.loadOlder;
 
   const handleAddAttachment = async (file: File) => {
     if (!sessionId) return;
@@ -846,39 +823,28 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   };
 
   const sendMutation = useMutation({
-    mutationFn: ({ id, text, token }: { id: string; text: string; token: string }) => {
-      const trimmedModel = modelOverride.trim();
-      const trimmedEffort = effortOverride.trim();
-      const trimmedMode = modeOverride.trim();
-      const hasRuntimeOpts =
-        Boolean(trimmedModel) || Boolean(trimmedEffort) || Boolean(trimmedMode);
-      return api.sendSessionMessage(
-        id,
-        text,
-        token,
-        hasRuntimeOpts
-          ? {
-              model: trimmedModel || undefined,
-              effort: trimmedEffort || undefined,
-              mode: trimmedMode || undefined,
-            }
-          : undefined
-      );
-    },
-    onSuccess: (_result, variables) => {
-      setPendingUser((current) => current?.token === variables.token ? { ...current, delivery: "queued" } : current);
-      setPromptText("");
-      setAttachments([]);
+    mutationFn: ({ id, message }: { id: string; message: PendingSessionMessage; clearDraft?: boolean }) =>
+      api.sendSessionMessage(id, message.text, message.token, message.options),
+    onMutate: ({ message }) => {
+      savePending({ ...message, delivery: "sending" });
       setComposerError(null);
-      if (sessionId) {
-        void queryClient.invalidateQueries({ queryKey: ["session-events", sessionId] });
-        void queryClient.invalidateQueries({ queryKey: ["session-queue", sessionId] });
-      }
-      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
     },
-    onError: (err, variables) => {
-      setPendingUser((current) => current?.token === variables.token ? { ...current, delivery: "failed" } : current);
-      setComposerError(err instanceof Error ? err.message : "发送消息失败");
+    onSuccess: (receipt, { id, message, clearDraft }) => {
+      const current = pendingUserRef.current;
+      const sameMessage = current?.token === message.token ? current : undefined;
+      savePending({ ...message, confirmed: sameMessage?.confirmed ?? message.confirmed, receipt: advanceReceipt(sameMessage?.receipt, receipt), delivery: "queued" });
+      if (clearDraft) {
+        setPromptText("");
+        setAttachments([]);
+      }
+      void queryClient.invalidateQueries({ queryKey: ["session-events", id] });
+      void queryClient.invalidateQueries({ queryKey: ["session-queue", id] });
+      void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
+    },
+    onError: (err, { message }) => {
+      const current = pendingUserRef.current;
+      savePending({ ...(current?.token === message.token ? current : message), delivery: "failed" });
+      setComposerError(err instanceof Error ? err.message : "请求结果待确认");
     },
   });
 
@@ -888,7 +854,8 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
       if (sessionId) {
         void queryClient.invalidateQueries({ queryKey: ["session-events", sessionId] });
       }
-      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
+      void queryClient.invalidateQueries({ queryKey: ["session-detail", sessionId] });
     },
     onError: (err) => {
       setComposerError(err instanceof Error ? err.message : "停止会话失败");
@@ -922,7 +889,8 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
         void queryClient.invalidateQueries({ queryKey: ["session-questions", sessionId] });
         void queryClient.invalidateQueries({ queryKey: ["session-events", sessionId] });
       }
-      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
+      void queryClient.invalidateQueries({ queryKey: ["session-detail", sessionId] });
     },
     onError: (err) => {
       setQuestionError(err instanceof Error ? err.message : "提交问题回复失败");
@@ -968,7 +936,6 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
         void queryClient.invalidateQueries({ queryKey: ["session-events", sessionId] });
         void queryClient.invalidateQueries({ queryKey: ["session-queue", sessionId] });
       }
-      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
     },
     onError: (err) => {
       setPendingSteerCmdId(null);
@@ -1007,7 +974,8 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
         void queryClient.invalidateQueries({ queryKey: ["session-approvals", sessionId] });
         void queryClient.invalidateQueries({ queryKey: ["session-events", sessionId] });
       }
-      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
+      void queryClient.invalidateQueries({ queryKey: ["session-detail", sessionId] });
     },
     onError: (err, vars) => {
       setPendingApprovalReqId(null);
@@ -1179,7 +1147,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
       return;
     }
 
-    if (pendingUser) return;
+    if (pendingBlocksSend || sendMutation.isPending) return;
     const attachmentSuffix =
       attachments.length > 0
         ? `\n\n[Attached Artifacts]\n${attachments
@@ -1193,17 +1161,18 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
         : "";
     const text = `${trimmed}${attachmentSuffix}`.trim();
     const token = createClientToken();
-    setPendingUser({
-      text,
-      token,
-      baseSeq: mergedEvents.reduce((max, event) => Math.max(max, event.seq), 0),
+    const message: PendingSessionMessage = {
+      text, token, createdAt: new Date().toISOString(), attachments,
+      options: {
+        model: modelOverride.trim() || session?.model || undefined,
+        effort: effortOverride.trim() || session?.effort || undefined,
+        mode: modeOverride.trim() || session?.mode || undefined,
+        account_slot: session?.account_slot ?? 0,
+        rotation_group: session?.rotation_group || undefined,
+      },
       delivery: "sending",
-    });
-    sendMutation.mutate({
-      id: sessionId,
-      text,
-      token,
-    });
+    };
+    if (savePending(message, true)) sendMutation.mutate({ id: sessionId, message, clearDraft: true });
   };
 
   const handleComposerKeyDown = (
@@ -1392,9 +1361,9 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                   {node.name}
                 </span>
               )}
-              {(session.work_dir || session.project) && (
-                <span className="font-mono truncate max-w-[220px]" title={session.work_dir || session.project}>
-                  {session.work_dir || session.project}
+              {session.project && (
+                <span className="font-mono truncate max-w-[220px]" title={session.project}>
+                  {session.project}
                 </span>
               )}
               <span className="inline-flex items-center gap-1">
@@ -1466,7 +1435,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
             <span className="truncate">
               正在接管本地终端会话 — 在此发送消息将直接续写该原生终端会话（Native ID:{" "}
               <code className="font-mono text-[11px]">{session.native_id}</code>
-              {session.work_dir ? ` · ${session.work_dir}` : ""}）
+              {session.project ? ` · ${session.project}` : ""}）
             </span>
           </div>
         </div>
@@ -1497,6 +1466,13 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
             </div>
           )}
 
+          {(eventsQuery.data?.history_gap || eventsQuery.data?.recovery_notice || history.historyError) && <div role="status" className="rounded-xl border border-amber-200 bg-amber-50/50 p-3 text-xs text-amber-800 dark:bg-amber-950/30 dark:text-amber-200">{history.historyError || eventsQuery.data?.recovery_notice || "历史来源不完整或暂时不可用，当前内容不代表完整会话。"}</div>}
+          {commandQuery.isError && pendingUser?.receipt && <p role="status" className="text-xs text-amber-700">回执状态刷新失败，保留上次确认状态；可查询原请求回执。</p>}
+          {pendingUser && <div role="status" className="rounded-xl border border-zinc-300 p-3 text-xs space-y-2">
+            <p>{pendingUser.receipt ? receiptLabel(pendingUser.receipt) : pendingUser.delivery === "sending" ? "正在发送到节点…" : "请求结果待确认 · 原消息和参数已保留"}</p>
+            {pendingUser.delivery !== "sending" && <button type="button" disabled={sendMutation.isPending} onClick={() => sendMutation.mutate({ id: sessionId!, message: pendingUser })} className="mr-4 underline">{pendingUser.receipt ? "查询原请求回执" : "使用相同请求重试"}</button>}
+            {pendingUser.delivery !== "sending" && <button type="button" onClick={() => { savePending(null); setComposerError(null); }} className="underline">关闭恢复记录并开始新消息</button>}
+          </div>}
           {canLoadOlder && (
             <div className="flex justify-center pb-2">
               <button
@@ -1538,12 +1514,8 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                       {block.text}
                       {block.delivery && (
                         <div className="mt-1.5 flex items-center justify-between gap-4 text-[10px] opacity-80" aria-live="polite">
-                          <span>{block.delivery === "sending" ? "正在发送到节点…" : block.delivery === "queued" ? "已接收 · 等待节点反馈" : "发送失败 · 原消息已保留"}</span>
-                          {block.retryToken && (
-                            <button type="button" onClick={() => sendMutation.mutate({ id: sessionId!, text: block.text, token: block.retryToken! })} className="underline underline-offset-2">
-                              使用相同请求重试
-                            </button>
-                          )}
+                          <span>{block.delivery === "sending" ? "正在发送到节点…" : block.delivery === "queued" ? "已接收 · 等待节点反馈" : "发送结果待确认 · 原消息已保留"}</span>
+
                         </div>
                       )}
                     </div>
@@ -1671,6 +1643,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                     args={block.args}
                     output={block.output}
                     error={block.error}
+                    truncated={block.truncated}
                   />
                 );
               }
@@ -1980,7 +1953,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
           disabled={
             session.capabilities?.read_only ||
             sendMutation.isPending ||
-            Boolean(pendingUser) ||
+            pendingBlocksSend ||
             uploadingAttachment
           }
           allowAttachments={!session.capabilities?.read_only}
@@ -2112,7 +2085,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                     !promptText.trim() ||
                     steerMutation.isPending ||
                     sendMutation.isPending ||
-                    Boolean(pendingUser)
+                    pendingBlocksSend
                   }
                   onClick={() => {
                     const text = promptText.trim();
@@ -2136,7 +2109,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                   (!promptText.trim() && attachments.length === 0) ||
                   sendMutation.isPending ||
                   steerMutation.isPending ||
-                  Boolean(pendingUser)
+                  pendingBlocksSend
                 }
                 onClick={handleSubmitComposer}
                 className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-1.5 text-[11px] font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800 transition-colors disabled:opacity-40"

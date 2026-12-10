@@ -8,6 +8,7 @@ import { CommandPalette, type CommandItem } from "../components/ui/CommandPalett
 import { StatusIndicator } from "../components/ui/StatusIndicator";
 import { ThemeToggle } from "../components/ui/ThemeToggle";
 import { UiIcon, type UiIconName } from "../components/ui/UiIcon";
+import { useSessionDirectory } from "../hooks/useSessionDirectory";
 import { formatEngine } from "../utils/format";
 
 interface NavItem {
@@ -40,10 +41,8 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
   const queryClient = useQueryClient();
   const sseStatus = useFleetSSE(true);
 
-  const { data: sessionsData } = useQuery({
-    queryKey: ["sessions"],
-    queryFn: () => api.listSessions(),
-  });
+  const directory = useSessionDirectory();
+  const sessionsData = { sessions: directory.sessions.filter(session => !session.archived) };
 
   const { data: nodesData } = useQuery({
     queryKey: ["nodes"],
@@ -173,11 +172,11 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
 
   const sidebarContent = (isMobile: boolean) => (
     <div className="flex h-full flex-col border-r border-[var(--fleet-border)] bg-[var(--fleet-sidebar)] text-[var(--fleet-text)]">
-      <div className="flex h-14 items-center justify-between px-3 border-b border-zinc-100 dark:border-zinc-800 shrink-0">
+      <div className={`relative flex h-14 items-center border-b border-zinc-100 dark:border-zinc-800 shrink-0 ${isMobile ? "justify-between px-3" : "pl-12 pr-3"}`}>
         <button
           type="button"
           onClick={() => navigate("/workspace")}
-          className="flex items-center gap-2.5 min-w-0 text-left"
+          className={`${collapsed && !isMobile ? "hidden" : "flex"} items-center gap-2.5 min-w-0 text-left`}
         >
           <img
             src="/logo.png"
@@ -210,7 +209,7 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
             type="button"
             onClick={() => setCollapsed((v) => !v)}
             aria-label={collapsed ? "展开侧边栏" : "收起侧边栏"}
-            className="hidden lg:inline-flex p-1.5 rounded-lg text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+            className="absolute left-3 top-1/2 -translate-y-1/2 hidden lg:inline-flex p-1.5 rounded-lg text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
           >
             <UiIcon name={collapsed ? "chevron-right" : "chevron-left"} size={15} />
           </button>

@@ -15,6 +15,7 @@ export type SessionStatus =
   | "waiting_approval"
   | "waiting_input"
   | "error"
+  | "stopped"
   | "archived";
 
 export interface UserInfo {
@@ -166,7 +167,15 @@ export interface SessionSummary {
   engine: Engine;
   project?: string;
   native_id?: string;
-  work_dir?: string;
+  file_search_available?: boolean;
+  client_version?: string | null;
+  started_at?: string | null;
+  ended_at?: string | null;
+  duration_seconds?: number | null;
+  capture_quality?: string;
+  evidence?: Record<string, string>;
+  created_at?: string;
+  last_seq?: number;
   account_slot?: number;
   rotation_group?: string;
   model?: string;
@@ -181,7 +190,15 @@ export interface SessionSummary {
   updated_at: string;
 }
 
+export interface SessionDirectoryPage {
+  sessions: SessionSummary[];
+  archived_count?: number;
+  has_more: boolean;
+  next_cursor: string;
+}
+
 export interface TranscriptEvent {
+  cursor?: string;
   event_id: string;
   session_id: string;
   seq: number;
@@ -194,6 +211,12 @@ export interface SessionEventsResponse {
   events: TranscriptEvent[];
   has_more: boolean;
   cold_source?: string;
+  before_cursor?: string;
+  live_cursor?: string;
+  next_after_cursor?: string;
+  earliest_cursor?: string;
+  history_gap?: boolean;
+  recovery_notice?: string;
 }
 
 export interface PromptQueueItem {
@@ -303,8 +326,19 @@ export interface SearchSessionsResponse {
   sessions?: SessionSummary[];
 }
 
+export interface SessionRuntimeOptions {
+  account_slot?: number;
+  rotation_group?: string;
+  model?: string;
+  effort?: string;
+  mode?: string;
+}
+
 export interface SendMessageResponse {
   status: string;
+  operation_id?: string;
+  receipt_state?: string;
+  queue_item_id?: string;
   command_id?: string;
   queued_item?: PromptQueueItem;
 }
@@ -737,7 +771,6 @@ export interface FSListDirResponse {
 }
 
 export interface FSSearchFilesResponse {
-  work_dir: string;
   files: string[];
   truncated?: boolean;
 }

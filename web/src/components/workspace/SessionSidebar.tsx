@@ -23,6 +23,12 @@ const ENGINE_PILLS: Array<{ id: EngineFilter; label: string }> = [
 
 export interface SessionSidebarProps {
   sessions: SessionSummary[];
+  directoryLoading?: boolean;
+  directoryError?: string;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
+  onRefresh?: () => void;
   nodes: NodeRecord[];
   activeSessionId: string | null;
   user: UserInfo;
@@ -63,6 +69,7 @@ function extractSnippet(payload: unknown): string {
 
 export const SessionSidebar: React.FC<SessionSidebarProps> = ({
   sessions,
+  directoryLoading, directoryError, hasMore, loadingMore, onLoadMore, onRefresh,
   nodes,
   activeSessionId,
   user,
@@ -183,7 +190,7 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
         sessionId: s.id,
         title: s.title || formatEngine(s.engine),
         engine: s.engine,
-        snippet: s.project || s.work_dir || "",
+        snippet: s.project || "",
       });
     }
 
@@ -492,7 +499,7 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
       {/* Archive filter toggle & Batch cleanup popover */}
       {(onToggleShowArchived || onBatchArchive) && (
         <div className="flex items-center justify-between gap-1.5">
-          {onToggleShowArchived && (archivedCount > 0 || showArchived) ? (
+          {onToggleShowArchived ? (
             <button
               type="button"
               onClick={onToggleShowArchived}
@@ -578,6 +585,11 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
         </div>
       )}
 
+      <div className="space-y-1 text-[11px] text-zinc-500" aria-live="polite">
+        <div className="flex justify-between"><span>{directoryLoading ? "正在加载会话…" : "统计与筛选基于已加载会话"}</span><button type="button" onClick={onRefresh} className="underline">刷新目录</button></div>
+        {directoryError && <p role="alert">目录加载失败：{directoryError}。请刷新目录重试。</p>}
+        {hasMore && <button type="button" disabled={loadingMore} onClick={onLoadMore} className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 p-2 disabled:opacity-50">{loadingMore ? "正在加载…" : "加载更多会话"}</button>}
+      </div>
       <ChatSessionList
         sessions={chatSessionItems}
         activeId={activeSessionId}
