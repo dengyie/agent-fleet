@@ -108,6 +108,37 @@ func TestMarkSessionRunningForCommandDoesNotReopenTerminalSession(t *testing.T) 
 	}
 }
 
+func TestMarkSessionRunningForCommandPreservesNativeInteractionWaits(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	seedMessageOperation(t, st)
+	command, _, err := st.CreateOrGetCommand(ctx, CommandRecord{
+		ClientToken: "interaction-before-dispatch-return", NodeID: "node-operations", SessionID: "session-a",
+		Action: "session.send", Status: "running",
+	})
+	if err != nil {
+		t.Fatalf("create command: %v", err)
+	}
+	for _, status := range []protocol.SessionStatus{protocol.StatusWaitingApproval, protocol.StatusWaitingInput} {
+		t.Run(string(status), func(t *testing.T) {
+			if err := st.UpdateSessionStatusForNode(ctx, "session-a", "node-operations", status, 0); err != nil {
+				t.Fatalf("apply fast native interaction: %v", err)
+			}
+			changed, err := st.MarkSessionRunningForCommand(ctx, "session-a", "node-operations", command.ID)
+			if err != nil {
+				t.Fatalf("mark session running: %v", err)
+			}
+			sess, err := st.GetSession(ctx, "session-a")
+			if err != nil {
+				t.Fatalf("get session: %v", err)
+			}
+			if changed || sess.Status != status {
+				t.Fatalf("dispatch return overwrote native wait: changed=%t status=%q want=%q", changed, sess.Status, status)
+			}
+		})
+	}
+}
+
 func TestAcceptSessionMessageOperationIsAtomicAndConcurrentIdempotent(t *testing.T) {
 	st := openTestStore(t)
 	seedMessageOperation(t, st)

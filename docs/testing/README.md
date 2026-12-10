@@ -42,9 +42,12 @@ Focused Task 2 ownership/privacy regression gate:
 ```bash
 go test ./internal/hub/api ./internal/hub/store -count=1
 go test ./internal/hub/api -run 'TestTranscriptProjectionRedactsEventIdentity|TestCommandOutputProjectionFiltersCredentialFieldsAndBoundsBeforeDecode|TestNativeSessionPublicBoundariesRedactPathsAndCommandInternals|TestAuthenticatedNodeCannotMutateAnotherNodesCommandsOrSessions' -count=1
+go test ./internal/hub/api ./internal/hub/store -run 'TestSessionDTO|TestNativeSessionPublicBoundaries|TestMarkSessionRunningForCommand' -count=1
 ```
 
 These tests use a temporary SQLite database and a simulated authenticated Node WebSocket. They cover ownership-scoped receipts, cross-session rejection, terminal status monotonicity, public DTO projection (including the path-free legacy `work_dir` display alias), path/credential redaction, mediated file search, and output bounds. They do not prove native Agent execution, Windows process behavior, or production readiness.
+
+The final review regressions also cover dispatch returning after a terminal receipt or a native approval/input wait. The session-running update checks command/session/node binding and active command state in one SQLite statement; it may transition only idle/error/stopped sessions. Both native wait states failed the regression before that restriction and pass afterward. The current UI's deprecated `work_dir` presence check remains satisfied by a safe project label, verified across REST/SSE; this is not a node filesystem argument.
 
 Task 4 durable message acceptance and replay gate:
 
