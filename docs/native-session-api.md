@@ -1,6 +1,6 @@
 # Native Session API and Backend Evolution Contract
 
-Status: implemented development contract for the AgentFleet Go v6 backend adaptation dated 2026-12-10, based on `origin/main` `f5b31554` / v6.5.0. Implementation is in draft PR198; production rollout and frontend/vendor acceptance remain separate gates. The original v6.4.2 review below is historical.
+Status: backend adaptation merged in PR198/199 (`ae1d5f58`, Hub v6.6.0 deployed). Frontend receipt/cursor adoption merged in PR200; its production acceptance and real vendor ACP acceptance remain separate gates. This follow-up is based on main `9c781db3`. The original v6.4.2 review below is historical.
 
 Implementation sequence and acceptance gates: [v6 backend adaptation plan](superpowers/plans/2026-12-10-v6-backend-adaptation.md). Current architecture and deployment baseline: [Architecture](ARCHITECTURE.md) and the operator-maintained deployment runbook.
 
@@ -35,9 +35,34 @@ The current route family is `/api/v1/sessions`, not the historical Flask `/api/s
 
 The Go implementation is a new v6 system. Do not port Python v5 Flask routes, schemas, provider process ownership, or cursor formats as if they were current. Additive API changes should preserve current browser request fields until the frontend adopts new cursors.
 
-Compatibility gate: the current `SessionPane` calls `createClientToken()` inside each mutation, and that token is not persisted when the request is pending or the page reloads. The backend can guarantee exact replay only when the caller resubmits the original token. A follow-up web change must retain the pending operation token (and enough UI state to retry) until a receipt is recovered or the user explicitly starts a new turn. There is intentionally no endpoint that searches operations by body or returns another operator's token/receipt. Until that web change ships, durable idempotency protects same-token retries made by a caller that kept the token, but does not by itself provide refresh recovery in the current UI.
+Compatibility: PR200 now persists pending message tokens and adopts event/directory cursors in the web client. The backend guarantees exact replay only when the caller resubmits the original token. There is intentionally no endpoint that searches operations by body or returns another operator's token/receipt. Merged frontend code still requires its own deployed browser acceptance.
 
 DTO compatibility: the current web client reads `work_dir` to enable `@file` lookup and display the project location. The backend keeps this legacy JSON key temporarily, but its value is an allowlisted display label derived from the project name (or the root basename) and is never a filesystem path or RPC argument. It is present only when `file_search_available` is true. The file-search API continues to resolve the root from the authorized session ID on the server. New clients should use `file_search_available` and `project`; remove the alias after the coordinated frontend migration. The DTO retains `native_id` as an opaque adapter session reference for current native-terminal behavior; it must not contain a path or credential. Keep actual node paths inside Hub/Node storage and signed commands.
+
+## Creating a session in a selected directory
+
+The existing authenticated endpoint accepts the directory selected through the mediated Node directory browser:
+
+```http
+POST /api/v1/sessions
+Content-Type: application/json
+
+{"node_id":"node-id","engine":"codex","project":"app","work_dir":"C:\\Projects\\app\\src","prompt":"Review this module"}
+```
+
+The Hub preserves `work_dir` in private session storage and the signed `session.start` command. Without a prompt, it creates an idle session and preserves the same directory for its first later `session.send`. Omitted or space-only input preserves the existing project-default behavior. No database migration is required.
+
+The wire value must be an absolute POSIX, Windows drive, or UNC path, at most 4096 UTF-8 bytes, without control characters. Surrounding spaces are trimmed. The Hub never resolves it against the Hub host filesystem; the owning Node performs the existing project allowlist and filesystem checks before invoking an Agent. HTTP acceptance is not proof that a Node has accepted or executed the directory. A rejected Node command follows the existing failed-command receipt flow.
+
+An explicit `work_dir` cannot be combined with `use_worktree:true`: this returns `400 {"error":"invalid_request","message":"work_dir and use_worktree cannot be combined"}` before creating a session or command. Supporting a selected subdirectory inside a newly isolated worktree is a separate contract. Invalid/oversized/relative directory values likewise return a bounded `400 invalid_request` without echoing the supplied path. Authentication behavior is unchanged.
+
+Successful responses retain the public DTO, for example:
+
+```json
+{"session":{"id":"session-id","project":"app","work_dir":"app","file_search_available":true,"status":"running"},"command_id":"command-id"}
+```
+
+This abbreviated example shows the relevant fields. The response `work_dir` remains a safe display alias and cannot be used as a filesystem argument. HTTP/SSE never echo the private selected path. The current web create payload is compatible; selecting a directory together with worktree isolation now produces an explicit error instead of silently ignoring one choice. Repair evidence and scope: [selected-directory plan](superpowers/plans/2026-12-10-session-create-workdir.md).
 
 ## Session directory pagination
 

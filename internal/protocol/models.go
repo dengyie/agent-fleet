@@ -242,6 +242,7 @@ type SessionStartArgs struct {
 	SessionID     string `json:"session_id,omitempty"`
 	Engine        Engine `json:"engine"`
 	Project       string `json:"project,omitempty"`
+	WorkDir       string `json:"work_dir,omitempty"`
 	Prompt        string `json:"prompt"`
 	UseWorktree   bool   `json:"use_worktree,omitempty"`
 	AccountSlot   int    `json:"account_slot,omitempty"`

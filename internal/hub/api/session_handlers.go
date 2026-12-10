@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/dengyie/agent-fleet/internal/hub/auth"
@@ -285,6 +286,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		Source        protocol.SessionSource `json:"source"`
 		Engine        protocol.Engine        `json:"engine"`
 		Project       string                 `json:"project"`
+		WorkDir       string                 `json:"work_dir"`
 		Title         string                 `json:"title"`
 		Prompt        string                 `json:"prompt"`
 		UseWorktree   bool                   `json:"use_worktree"`
@@ -313,6 +315,22 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	if req.AccountSlot < 0 {
 		writeError(w, http.StatusBadRequest, "invalid_request", "account_slot must be non-negative")
 		return
+	}
+	if !utf8.ValidString(req.WorkDir) || len(req.WorkDir) > 4096 || strings.IndexFunc(req.WorkDir, unicode.IsControl) >= 0 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "work_dir must be at most 4096 UTF-8 bytes without control characters")
+		return
+	}
+	req.WorkDir = strings.TrimSpace(req.WorkDir)
+	if req.WorkDir != "" {
+		// This is a node path: the Hub must not resolve it using its own OS.
+		if !strings.HasPrefix(req.WorkDir, "/") && !isWindowsAbsolutePath(req.WorkDir) && !strings.HasPrefix(req.WorkDir, `\\`) {
+			writeError(w, http.StatusBadRequest, "invalid_request", "work_dir must be an absolute node path")
+			return
+		}
+		if req.UseWorktree {
+			writeError(w, http.StatusBadRequest, "invalid_request", "work_dir and use_worktree cannot be combined")
+			return
+		}
 	}
 	if len([]rune(req.RotationGroup)) > 24 {
 		writeError(w, http.StatusBadRequest, "invalid_request", "rotation_group must be at most 24 characters")
@@ -352,6 +370,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		Source:        source,
 		Engine:        req.Engine,
 		Project:       req.Project,
+		WorkDir:       req.WorkDir,
 		AccountSlot:   req.AccountSlot,
 		RotationGroup: req.RotationGroup,
 		Model:         req.Model,
@@ -407,6 +426,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 				SessionID:     sess.ID,
 				Engine:        sess.Engine,
 				Project:       sess.Project,
+				WorkDir:       sess.WorkDir,
 				Prompt:        req.Prompt,
 				UseWorktree:   sess.UseWorktree,
 				AccountSlot:   sess.AccountSlot,
