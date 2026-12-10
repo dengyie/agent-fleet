@@ -20,8 +20,9 @@ import (
 var migrationsFS embed.FS
 
 const (
-	sqliteDriver = "sqlite"
-	timeFormat   = "2006-01-02T15:04:05.000000000Z"
+	sqliteDriver                   = "sqlite"
+	timeFormat                     = "2006-01-02T15:04:05.000000000Z"
+	coreSchemaCompatibilityCeiling = 10
 )
 
 var (
@@ -157,7 +158,7 @@ func (s *Store) initAndMigrate() error {
 	if err != nil {
 		return fmt.Errorf("read cache schema version: %w", err)
 	}
-	if err := applyMigrations(ctx, s.writer, coreMigrations, false); err != nil {
+	if err := applyMigrationsWithVersionCeiling(ctx, s.writer, coreMigrations, false, coreSchemaCompatibilityCeiling); err != nil {
 		return fmt.Errorf("migrate core db: %w", err)
 	}
 	if err := applyMigrations(ctx, s.cacheDB, cacheMigrations, true); err != nil {
@@ -300,6 +301,12 @@ func requireSQLiteColumns(ctx context.Context, db *sql.DB, table string, require
 }
 
 func applyMigrations(ctx context.Context, db *sql.DB, migrations []migration, ensureIncrementalVacuum bool) error {
+	return applyMigrationsWithVersionCeiling(ctx, db, migrations, ensureIncrementalVacuum, maxMigrationVersion(migrations))
+}
+
+// applyMigrationsWithVersionCeiling lets rollback-compatible binaries accept
+// one known additive schema version while applying only migrations they know.
+func applyMigrationsWithVersionCeiling(ctx context.Context, db *sql.DB, migrations []migration, ensureIncrementalVacuum bool, versionCeiling int) error {
 	var currentVersion int
 	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&currentVersion); err != nil {
 		return fmt.Errorf("read user_version: %w", err)
@@ -309,6 +316,9 @@ func applyMigrations(ctx context.Context, db *sql.DB, migrations []migration, en
 		if migration.version > maxVersion {
 			maxVersion = migration.version
 		}
+	}
+	if versionCeiling > maxVersion {
+		maxVersion = versionCeiling
 	}
 	if currentVersion > maxVersion {
 		return fmt.Errorf("unsupported sqlite schema version %d (maximum supported %d)", currentVersion, maxVersion)

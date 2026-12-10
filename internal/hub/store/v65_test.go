@@ -131,6 +131,68 @@ func TestV65MigrationFreshAndFromV5(t *testing.T) {
 	}
 }
 
+func TestV65RollbackHubOpensNextAdditiveCoreSchema(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+
+	current, err := Open(dataDir)
+	if err != nil {
+		t.Fatalf("open current schema: %v", err)
+	}
+	if err := current.Close(); err != nil {
+		t.Fatalf("close current schema: %v", err)
+	}
+
+	db, err := sql.Open(sqliteDriver, buildSQLiteDSN(filepath.Join(dataDir, "fleet.db"), "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)"))
+	if err != nil {
+		t.Fatalf("open current database: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE future_additive_feature (id TEXT PRIMARY KEY)`); err != nil {
+		_ = db.Close()
+		t.Fatalf("add next-version additive table: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `PRAGMA user_version = 10`); err != nil {
+		_ = db.Close()
+		t.Fatalf("advance to next schema version: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close future schema: %v", err)
+	}
+
+	rollback, err := Open(dataDir)
+	if err != nil {
+		t.Fatalf("rollback Hub rejected additive schema 10: %v", err)
+	}
+	var version int
+	if err := rollback.reader.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != 10 {
+		t.Fatalf("rollback Hub changed future schema version: got %d, err=%v", version, err)
+	}
+	var tableCount int
+	if err := rollback.reader.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='future_additive_feature'`).Scan(&tableCount); err != nil || tableCount != 1 {
+		t.Fatalf("rollback Hub changed additive table: count=%d, err=%v", tableCount, err)
+	}
+	if err := rollback.Close(); err != nil {
+		t.Fatalf("close rollback Hub: %v", err)
+	}
+
+	db, err = sql.Open(sqliteDriver, buildSQLiteDSN(filepath.Join(dataDir, "fleet.db"), "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)"))
+	if err != nil {
+		t.Fatalf("reopen future schema: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `PRAGMA user_version = 11`); err != nil {
+		_ = db.Close()
+		t.Fatalf("advance beyond compatibility ceiling: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close schema beyond compatibility ceiling: %v", err)
+	}
+	if unexpected, err := Open(dataDir); err == nil {
+		_ = unexpected.Close()
+		t.Fatal("rollback Hub accepted schema version above its compatibility ceiling")
+	}
+}
+
 func TestV65SaveTurnResultImmutabilityByCommandID(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
