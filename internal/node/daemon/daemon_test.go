@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -572,14 +573,28 @@ func runDaemonHelperProcess() {
 				break
 			}
 		}
-		for _, line := range []map[string]any{
-			{"type": "assistant_message", "session_id": "agy-daemon-slot-" + slot, "text": "agy ran on slot-" + slot},
-			{"type": "result", "session_id": "agy-daemon-slot-" + slot, "result": "agy done slot-" + slot},
-		} {
-			b, _ := json.Marshal(line)
-			_, _ = os.Stdout.Write(append(b, '\n'))
+		dec := json.NewDecoder(os.Stdin)
+		sid := "agy-daemon-slot-" + slot
+		for {
+			var req map[string]any
+			if dec.Decode(&req) != nil {
+				os.Exit(0)
+			}
+			method, _ := req["method"].(string)
+			result := `{}`
+			switch method {
+			case "initialize":
+				result = `{"protocolVersion":1,"agentInfo":{"name":"antigravity-acp","version":"1.5.27"},"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}`
+			case "session/new", "session/resume":
+				result = fmt.Sprintf(`{"sessionId":%q,"models":{"currentModelId":"gemini-2.5-pro","availableModels":[{"modelId":"gemini-2.5-pro"}]},"modes":{"availableModes":[{"id":"default"},{"id":"auto"},{"id":"plan"}]}}`, sid)
+			case "session/prompt":
+				fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":%q,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"agy ran on slot-%s"}}}}`+"\n", sid, slot)
+				result = `{"stopReason":"end_turn"}`
+			}
+			if req["id"] != nil {
+				fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%v,"result":%s}`+"\n", req["id"], result)
+			}
 		}
-		os.Exit(0)
 	}
 	lines := []map[string]any{
 		{

@@ -314,6 +314,18 @@ func TestDaemonStartSeqAccountSlotAndSelfRestartHook(t *testing.T) {
 	t.Setenv("AGF_HERMES_HOME", filepath.Join(dir, "hermes-home"))
 	t.Setenv("AGF_ZCODE_HOME", filepath.Join(dir, "zcode-home"))
 
+	// Seed isolated slot 2 auth token for t3code ACP execution.
+	acpDir2, err := agents.AGYSlotACPDir(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(acpDir2, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(acpDir2, "antigravity-oauth-token"), []byte(`{"id_token_email":"slot2@example.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	nodePub, nodePriv, err := protocol.GenerateKeyPair()
 	if err != nil {
 		t.Fatal(err)

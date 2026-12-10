@@ -1,0 +1,895 @@
+package agents
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	// AntigravityAuthStdoutPrefix is emitted on stdout by agy ACP when interactive browser auth is requested.
+	AntigravityAuthStdoutPrefix = "Open the following link to authenticate the ACP server: "
+	// AntigravityAuthBrowserMarker is emitted on stderr by our BROWSER suppression helper.
+	AntigravityAuthBrowserMarker = "__AGF_ANTIGRAVITY_AUTH_URL__"
+	// AntigravitySignInRequiredMessage matches t3code's safe user-facing sign-in error.
+	AntigravitySignInRequiredMessage = "Sign in to Antigravity before you continue."
+	// AntigravityCodeRedirectURI is the OAuth redirect target used by `agy acp --login`.
+	AntigravityCodeRedirectURI = "https://antigravity.google/oauth-callback"
+	// AntigravityAppDataDirName isolates ACP state/credentials from interactive CLI state.
+	AntigravityAppDataDirName = "antigravity-acp"
+
+	agyMaxAuthURLLength     = 16_384
+	agyDefaultSSHConnection = "127.0.0.1 0 127.0.0.1 0"
+	agyRuleCopiesManifest   = ".agf-rule-copies.json"
+)
+
+var (
+	agyLoopbackRedirectRE = regexp.MustCompile(`^http://127\.0\.0\.1:[1-9][0-9]{0,4}/$`)
+	agyLoginCodeRE        = regexp.MustCompile(`^[\w./~-]+$`)
+)
+
+// agyRemovedEnvKeys mirrors t3code's removedEnvironmentKeys (case-insensitive).
+var agyRemovedEnvKeys = map[string]struct{}{
+	"GEMINI_API_KEY":                   {},
+	"GOOGLE_API_KEY":                   {},
+	"GOOGLE_APPLICATION_CREDENTIALS":   {},
+	"GOOGLE_CLOUD_PROJECT":             {},
+	"GOOGLE_CLOUD_LOCATION":            {},
+	"GOOGLE_CLOUD_QUOTA_PROJECT":       {},
+	"GOOGLE_GENAI_USE_VERTEXAI":        {},
+	"GCLOUD_PROJECT":                   {},
+	"CLOUDSDK_CORE_PROJECT":            {},
+	"AGY_ACP_CCPA_PROJECT":             {},
+	"AGY_ACP_ENABLE_OAUTH":             {},
+	"GEMINI_HOME":                      {},
+	"AGY_ACP_FORCE_FILE_STORAGE":       {},
+	"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": {},
+	"AGY_CLI_DISABLE_AUTO_UPDATE":      {},
+	"BROWSER":                          {},
+	"PYTHONUNBUFFERED":                 {},
+	"ELECTRON_RUN_AS_NODE":             {},
+	"CHROME_CRASHPAD_PIPE_NAME":        {},
+}
+
+// agyUserConfigFiles mirrors t3code's antigravityUserConfigFiles linked/copied from real ~/.gemini.
+var agyUserConfigFiles = [][]string{
+	{"AGENTS.md"},
+	{"GEMINI.md"},
+	{"config", "skills.json"},
+	{"config", "mcp_config.json"},
+}
+
+// AGYAuthMethod identifies the Antigravity authentication method (mirrors t3code AntigravityAuthMethod).
+type AGYAuthMethod string
+
+const (
+	AGYAuthOAuthPersonal AGYAuthMethod = "oauth-personal"
+	AGYAuthOAuthBusiness AGYAuthMethod = "oauth-business"
+	AGYAuthGeminiAPIKey  AGYAuthMethod = "gemini-api-key"
+	AGYAuthAgentPlatform AGYAuthMethod = "agent-platform"
+)
+
+// AGYAuthConfig configures an AGY profile's authentication method.
+type AGYAuthConfig struct {
+	AuthMethod  AGYAuthMethod
+	APIKey      string
+	GCPProject  string
+	GCPLocation string
+}
+
+// AGYProfile represents a prepared isolated Antigravity profile mirroring t3code's AntigravityProfile.
+type AGYProfile struct {
+	Slot           int
+	HomeDir        string
+	GeminiHome     string
+	ACPDir         string
+	CLIDir         string
+	UsageHome      string
+	TokenPath      string
+	SettingsPath   string
+	BrowserCommand string
+	CABundlePath   string
+	Auth           AGYAuthConfig
+}
+
+// AGYAuthorizationURL represents a validated Google OAuth URL returned by agy.
+type AGYAuthorizationURL struct {
+	AuthorizationURL string
+	RedirectURI      string
+	State            string
+	Kind             string // "code" | "loopback"
+}
+
+// AGYSlotACPDir returns the isolated .gemini/antigravity-acp directory for AGY slot 1..10.
+func AGYSlotACPDir(slot int) (string, error) {
+	geminiDir, err := AGYSlotGeminiDir(slot)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(geminiDir, AntigravityAppDataDirName), nil
+}
+
+// AGYSlotUsageHome returns the isolated usage-home directory used for `agy usage --json`.
+func AGYSlotUsageHome(slot int) (string, error) {
+	homeDir, err := agySlotHomeDir(slot)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(filepath.Dir(homeDir), "usage-home"), nil
+}
+
+// PrepareAGYProfile prepares an isolated slot (1..10) or default slot (0) profile following t3code's
+// antigravityAuthSupport.ts contract:
+//   - creates <geminiHome>/antigravity-acp with 0700 permissions and Windows ACL hardening
+//   - writes antigravity-acp/settings.json with auth.type (never holds credentials)
+//   - links/copies global ~/.gemini skills, AGENTS.md, GEMINI.md, mcp_config.json into isolated profiles
+//   - builds the scrubbed, SSH_CONNECTION-aware environment and BROWSER suppression command
+func PrepareAGYProfile(slot int) (*AGYProfile, []string, error) {
+	auth := AGYAuthConfig{AuthMethod: AGYAuthOAuthPersonal}
+	if slot == 0 {
+		return prepareAGYDefaultProfile(auth)
+	}
+	if slot < agyMinSlot || slot > agyMaxSlot {
+		return nil, nil, fmt.Errorf("agy account slot %d out of range [%d, %d]", slot, agyMinSlot, agyMaxSlot)
+	}
+
+	homeDir, err := agySlotHomeDir(slot)
+	if err != nil {
+		return nil, nil, err
+	}
+	geminiHome, err := AGYSlotGeminiDir(slot)
+	if err != nil {
+		return nil, nil, err
+	}
+	cliDir, err := AGYSlotCLIDir(slot)
+	if err != nil {
+		return nil, nil, err
+	}
+	acpDir, err := AGYSlotACPDir(slot)
+	if err != nil {
+		return nil, nil, err
+	}
+	usageHome, err := AGYSlotUsageHome(slot)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	agySlotEnvLocks[slot].Lock()
+	defer agySlotEnvLocks[slot].Unlock()
+
+	slotRoot := filepath.Join(AGYSlotsRoot(), fmt.Sprintf("slot-%d", slot))
+	xdgConfig := filepath.Join(homeDir, ".config")
+	xdgData := filepath.Join(homeDir, ".local", "share")
+	xdgCache := filepath.Join(homeDir, ".cache")
+	xdgState := filepath.Join(homeDir, ".local", "state")
+	cliCache := filepath.Join(cliDir, "cache")
+	acpLogDir := filepath.Join(acpDir, "log")
+
+	for _, dir := range []string{homeDir, xdgConfig, xdgData, xdgCache, xdgState, geminiHome, cliDir, cliCache, acpDir, acpLogDir, usageHome} {
+		if vErr := verifyNotReparseOrSymlink(dir); vErr != nil {
+			return nil, nil, vErr
+		}
+		if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
+			return nil, nil, fmt.Errorf("create agy slot %d dir %q: %w", slot, dir, mkErr)
+		}
+	}
+
+	if hErr := hardenAGYSlotDirPermissions(slotRoot); hErr != nil {
+		return nil, nil, hErr
+	}
+
+	// Keep the keyring-unavailable marker in antigravity-cli/cache for interactive CLI compatibility.
+	keyringMarker := filepath.Join(cliCache, "antigravity-keyring-unavailable")
+	if vErr := verifyNotReparseOrSymlink(keyringMarker); vErr != nil {
+		return nil, nil, vErr
+	}
+	now := time.Now()
+	if info, statErr := os.Stat(keyringMarker); statErr != nil || info.ModTime().Before(now.Add(365*24*time.Hour)) {
+		if wErr := os.WriteFile(keyringMarker, []byte{}, 0o600); wErr != nil {
+			return nil, nil, fmt.Errorf("create agy slot %d keyring marker %q: %w", slot, keyringMarker, wErr)
+		}
+		future := now.Add(10 * 365 * 24 * time.Hour)
+		if chErr := os.Chtimes(keyringMarker, future, future); chErr != nil {
+			return nil, nil, fmt.Errorf("set agy slot %d keyring marker mtime %q: %w", slot, keyringMarker, chErr)
+		}
+	}
+
+	// Write antigravity-acp/settings.json only when missing or changed so concurrent reads/cleanups
+	// don't observe unnecessary temp-file churn.
+	settingsPath := filepath.Join(acpDir, "settings.json")
+	desiredSettings := []byte(encodeAGYProfileSettings(auth))
+	if existing, rErr := os.ReadFile(settingsPath); rErr != nil || !bytes.Equal(existing, desiredSettings) {
+		if err := writePrivateAtomicFile(settingsPath, desiredSettings); err != nil {
+			return nil, nil, fmt.Errorf("write agy slot %d settings: %w", slot, err)
+		}
+	}
+
+	// Sync token between antigravity-acp and antigravity-cli within this isolated slot
+	// so logging in via `agy acp --login` or native `agf agy -N` works seamlessly in both modes.
+	syncAGYSlotTokensLocked(acpDir, cliDir)
+
+	// Share user's real ~/.gemini global skills, AGENTS.md, GEMINI.md, mcp_config.json safely.
+	if userHome := resolveRealAGYUserHome(); userHome != "" && !pathsEquivalent(userHome, homeDir) {
+		syncAGYUserConfig(geminiHome, userHome)
+	}
+
+	browserCmd := buildAGYBrowserSuppressCommand()
+	caBundle := resolveAntigravityCABundle(os.Environ())
+
+	profile := &AGYProfile{
+		Slot:           slot,
+		HomeDir:        homeDir,
+		GeminiHome:     geminiHome,
+		ACPDir:         acpDir,
+		CLIDir:         cliDir,
+		UsageHome:      usageHome,
+		TokenPath:      filepath.Join(acpDir, "antigravity-oauth-token"),
+		SettingsPath:   settingsPath,
+		BrowserCommand: browserCmd,
+		CABundlePath:   caBundle,
+		Auth:           auth,
+	}
+
+	env := buildAGYProfileEnvironment(profile, os.Environ(), true)
+	return profile, env, nil
+}
+
+// PrepareAGYInteractiveEnv prepares an isolated slot profile for interactive terminal usage
+// (`agf agy -N`, `agf agy login -N`), preserving the user's real BROWSER variable instead of
+// injecting the headless `__agy-browser-helper` suppressor.
+func PrepareAGYInteractiveEnv(slot int) (*AGYProfile, []string, error) {
+	profile, env, err := PrepareAGYProfile(slot)
+	if err != nil {
+		return nil, nil, err
+	}
+	userBrowser := os.Getenv("BROWSER")
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		key, _, hasEq := strings.Cut(kv, "=")
+		if hasEq && strings.EqualFold(key, "BROWSER") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	if userBrowser != "" {
+		out = append(out, "BROWSER="+userBrowser)
+	}
+	return profile, out, nil
+}
+
+// SyncAGYSlotTokens mirrors the newest OAuth token file between antigravity-acp and
+// antigravity-cli within the same isolated slot (1..10).
+func SyncAGYSlotTokens(slot int) {
+	if slot < agyMinSlot || slot > agyMaxSlot {
+		return
+	}
+	acpDir, err1 := AGYSlotACPDir(slot)
+	cliDir, err2 := AGYSlotCLIDir(slot)
+	if err1 != nil || err2 != nil {
+		return
+	}
+	agySlotEnvLocks[slot].Lock()
+	defer agySlotEnvLocks[slot].Unlock()
+	syncAGYSlotTokensLocked(acpDir, cliDir)
+}
+
+func syncAGYSlotTokensLocked(acpDir, cliDir string) {
+	acpTok := filepath.Join(acpDir, "antigravity-oauth-token")
+	cliTok := filepath.Join(cliDir, "antigravity-oauth-token")
+
+	acpInfo, acpErr := os.Lstat(acpTok)
+	cliInfo, cliErr := os.Lstat(cliTok)
+
+	acpValid := acpErr == nil && acpInfo.Mode().IsRegular() && acpInfo.Mode()&os.ModeSymlink == 0 && acpInfo.Size() > 2
+	cliValid := cliErr == nil && cliInfo.Mode().IsRegular() && cliInfo.Mode()&os.ModeSymlink == 0 && cliInfo.Size() > 2
+
+	switch {
+	case acpValid && (!cliValid || acpInfo.ModTime().After(cliInfo.ModTime())):
+		if raw, err := os.ReadFile(acpTok); err == nil {
+			_ = writePrivateAtomicFile(cliTok, raw)
+		}
+	case cliValid && (!acpValid || cliInfo.ModTime().After(acpInfo.ModTime())):
+		if raw, err := os.ReadFile(cliTok); err == nil {
+			_ = writePrivateAtomicFile(acpTok, raw)
+		}
+	}
+}
+
+func prepareAGYDefaultProfile(auth AGYAuthConfig) (*AGYProfile, []string, error) {
+	homeDir := agyDefaultUserHome()
+	if homeDir == "" {
+		return nil, nil, errors.New("unable to resolve default user home directory for agy slot 0")
+	}
+	geminiHome := filepath.Join(homeDir, ".gemini")
+	acpDir := filepath.Join(geminiHome, AntigravityAppDataDirName)
+	cliDir := filepath.Join(geminiHome, "antigravity-cli")
+	usageHome := filepath.Join(homeDir, ".cache", "agent-fleet", "agy-slot-0-usage-home")
+
+	overrideHome := strings.TrimSpace(os.Getenv("AGF_AGY_DEFAULT_HOME")) != ""
+	browserCmd := buildAGYBrowserSuppressCommand()
+	caBundle := resolveAntigravityCABundle(os.Environ())
+
+	profile := &AGYProfile{
+		Slot:           0,
+		HomeDir:        homeDir,
+		GeminiHome:     geminiHome,
+		ACPDir:         acpDir,
+		CLIDir:         cliDir,
+		UsageHome:      usageHome,
+		TokenPath:      filepath.Join(acpDir, "antigravity-oauth-token"),
+		SettingsPath:   filepath.Join(acpDir, "settings.json"),
+		BrowserCommand: browserCmd,
+		CABundlePath:   caBundle,
+		Auth:           auth,
+	}
+
+	env := buildAGYProfileEnvironment(profile, os.Environ(), overrideHome)
+	return profile, env, nil
+}
+
+// buildAGYProfileEnvironment constructs a clean environment matching t3code's antigravityEnvironment().
+// When isolateHome is true (slots 1..10), HOME/USERPROFILE/XDG_*/SSH_CONNECTION/AGY_ACP_FORCE_FILE_STORAGE
+// are forced so agy 1.5 stores credentials in isolated files instead of the shared OS keyring.
+func buildAGYProfileEnvironment(profile *AGYProfile, baseEnv []string, isolateHome bool) []string {
+	var existingSSH string
+	var hasSSLCertFile, hasSSLCertDir bool
+
+	env := make([]string, 0, len(baseEnv)+14)
+	for _, kv := range baseEnv {
+		key, val, hasEq := strings.Cut(kv, "=")
+		if !hasEq {
+			continue
+		}
+		upper := strings.ToUpper(key)
+		if upper == "SSH_CONNECTION" && strings.TrimSpace(val) != "" {
+			existingSSH = val
+		}
+		if upper == "SSL_CERT_FILE" {
+			hasSSLCertFile = true
+		}
+		if upper == "SSL_CERT_DIR" {
+			hasSSLCertDir = true
+		}
+		if _, drop := agyRemovedEnvKeys[upper]; drop {
+			continue
+		}
+		if strings.HasPrefix(upper, "GOOGLE_") ||
+			strings.HasPrefix(upper, "GEMINI_") ||
+			strings.HasPrefix(upper, "ANTIGRAVITY_") {
+			continue
+		}
+		if isolateHome {
+			switch upper {
+			case "HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "SSH_CONNECTION":
+				continue
+			}
+		}
+		env = append(env, kv)
+	}
+
+	if profile.Auth.AuthMethod == AGYAuthGeminiAPIKey && profile.Auth.APIKey != "" {
+		env = append(env, "GEMINI_API_KEY="+profile.Auth.APIKey)
+	} else if profile.Auth.AuthMethod == AGYAuthAgentPlatform && profile.Auth.APIKey != "" {
+		env = append(env, "GOOGLE_API_KEY="+profile.Auth.APIKey)
+	}
+
+	if profile.CABundlePath != "" && !hasSSLCertFile && !hasSSLCertDir {
+		env = append(env, "SSL_CERT_FILE="+profile.CABundlePath)
+	}
+
+	if isolateHome {
+		sshConn := existingSSH
+		if sshConn == "" {
+			sshConn = agyDefaultSSHConnection
+		}
+		env = append(env,
+			"HOME="+profile.HomeDir,
+			"USERPROFILE="+profile.HomeDir,
+			"XDG_CONFIG_HOME="+filepath.Join(profile.HomeDir, ".config"),
+			"XDG_DATA_HOME="+filepath.Join(profile.HomeDir, ".local", "share"),
+			"XDG_CACHE_HOME="+filepath.Join(profile.HomeDir, ".cache"),
+			"XDG_STATE_HOME="+filepath.Join(profile.HomeDir, ".local", "state"),
+		)
+		if profile.Slot > 0 {
+			// agy 1.5 ignores AGY_ACP_FORCE_FILE_STORAGE unless it believes it runs over SSH.
+			if profile.Auth.AuthMethod == AGYAuthOAuthPersonal {
+				env = append(env, "SSH_CONNECTION="+sshConn)
+			}
+			env = append(env,
+				"AGY_ACP_FORCE_FILE_STORAGE=1",
+				"AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
+			)
+		}
+	}
+
+	env = append(env,
+		"GEMINI_HOME="+profile.GeminiHome,
+		"AGY_CLI_DISABLE_AUTO_UPDATE=true",
+		"PYTHONUNBUFFERED=1",
+	)
+	if profile.BrowserCommand != "" {
+		env = append(env, "BROWSER="+profile.BrowserCommand)
+	}
+	return env
+}
+
+// buildAGYUsageEnvironment mirrors t3code's antigravityUsageEnvironment().
+// `agy usage` ignores GEMINI_HOME and reads under $HOME/.gemini/antigravity-cli/antigravity-oauth-token.
+func buildAGYUsageEnvironment(baseEnv []string, usageHome string, forceFileStorage bool, caBundle string) []string {
+	var existingSSH string
+	var hasSSLCertFile, hasSSLCertDir bool
+
+	env := make([]string, 0, len(baseEnv)+8)
+	for _, kv := range baseEnv {
+		key, val, hasEq := strings.Cut(kv, "=")
+		if !hasEq {
+			continue
+		}
+		upper := strings.ToUpper(key)
+		if upper == "SSH_CONNECTION" && strings.TrimSpace(val) != "" {
+			existingSSH = val
+		}
+		if upper == "SSL_CERT_FILE" {
+			hasSSLCertFile = true
+		}
+		if upper == "SSL_CERT_DIR" {
+			hasSSLCertDir = true
+		}
+		if _, drop := agyRemovedEnvKeys[upper]; drop {
+			continue
+		}
+		if strings.HasPrefix(upper, "GOOGLE_") ||
+			strings.HasPrefix(upper, "GEMINI_") ||
+			strings.HasPrefix(upper, "ANTIGRAVITY_") {
+			continue
+		}
+		switch upper {
+		case "TERM":
+			continue
+		case "HOME", "USERPROFILE":
+			if usageHome != "" {
+				continue
+			}
+		case "SSH_CONNECTION":
+			if forceFileStorage {
+				continue
+			}
+		}
+		env = append(env, kv)
+	}
+
+	if caBundle != "" && !hasSSLCertFile && !hasSSLCertDir {
+		env = append(env, "SSL_CERT_FILE="+caBundle)
+	}
+	if usageHome != "" {
+		env = append(env, "HOME="+usageHome, "USERPROFILE="+usageHome)
+	}
+	if forceFileStorage {
+		sshConn := existingSSH
+		if sshConn == "" {
+			sshConn = agyDefaultSSHConnection
+		}
+		env = append(env,
+			"SSH_CONNECTION="+sshConn,
+			"AGY_ACP_FORCE_FILE_STORAGE=1",
+			"AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
+		)
+	}
+	env = append(env,
+		"AGY_CLI_DISABLE_AUTO_UPDATE=true",
+		"TERM=dumb",
+	)
+	return env
+}
+
+// BuildAGYACPSpawnArgs builds the canonical t3code spawn args:
+// `acp --gemini-dir <geminiHome> --app-data-dir antigravity-acp [--log-file <logFile>]`.
+func BuildAGYACPSpawnArgs(geminiHome, logFile string) []string {
+	args := []string{
+		"acp",
+		"--gemini-dir", geminiHome,
+		"--app-data-dir", AntigravityAppDataDirName,
+	}
+	if strings.TrimSpace(logFile) != "" {
+		args = append(args, "--log-file", logFile)
+	}
+	return args
+}
+
+// stripDisplayVars removes DISPLAY and WAYLAND_DISPLAY so `agy acp --login` prints
+// the Google OAuth URL without attempting to open a browser on the host machine.
+func stripDisplayVars(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		key, _, hasEq := strings.Cut(kv, "=")
+		if !hasEq {
+			continue
+		}
+		upper := strings.ToUpper(key)
+		if upper == "DISPLAY" || upper == "WAYLAND_DISPLAY" {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+func encodeAGYProfileSettings(auth AGYAuthConfig) string {
+	type gcpCfg struct {
+		Project  string `json:"project,omitempty"`
+		Location string `json:"location,omitempty"`
+	}
+	type settingsDoc struct {
+		Auth struct {
+			Type string `json:"type"`
+		} `json:"auth"`
+		GCP *gcpCfg `json:"gcp,omitempty"`
+	}
+	var doc settingsDoc
+	method := auth.AuthMethod
+	if method == "" {
+		method = AGYAuthOAuthPersonal
+	}
+	doc.Auth.Type = string(method)
+	if auth.GCPProject != "" || auth.GCPLocation != "" {
+		doc.GCP = &gcpCfg{Project: auth.GCPProject, Location: auth.GCPLocation}
+	}
+	raw, _ := json.Marshal(doc)
+	return string(raw) + "\n"
+}
+
+func resolveAntigravityCABundle(baseEnv []string) string {
+	if runtime.GOOS != "linux" {
+		return ""
+	}
+	var nixCert string
+	for _, kv := range baseEnv {
+		if k, v, ok := strings.Cut(kv, "="); ok && k == "NIX_SSL_CERT_FILE" {
+			nixCert = strings.TrimSpace(v)
+		}
+	}
+	candidates := []string{
+		nixCert,
+		"/etc/ssl/certs/ca-bundle.crt",
+		"/etc/ssl/certs/ca-certificates.crt",
+		"/etc/pki/tls/certs/ca-bundle.crt",
+		"/etc/ssl/cert.pem",
+	}
+	for _, c := range candidates {
+		if c != "" && filepath.IsAbs(c) {
+			if info, err := os.Stat(c); err == nil && !info.IsDir() {
+				return c
+			}
+		}
+	}
+	return ""
+}
+
+func quoteBrowserArg(v string) string {
+	return "'" + strings.ReplaceAll(v, "'", `'"'"'`) + "'"
+}
+
+// buildAGYBrowserSuppressCommand constructs a BROWSER command pointing back to agf's own
+// built-in `__agy-browser-helper` subcommand (zero Node.js dependency).
+// If the current executable path is unsuitable (e.g., contains PATH list separator or is a go test binary),
+// returns "" so tests aren't disrupted and non-CLI processes fail safe.
+func buildAGYBrowserSuppressCommand() string {
+	exe, err := os.Executable()
+	if err != nil || strings.TrimSpace(exe) == "" {
+		return ""
+	}
+	if isSelfTestBinary(exe) {
+		return ""
+	}
+	helperExe := exe
+	if runtime.GOOS == "windows" {
+		helperExe = strings.ReplaceAll(helperExe, "\\", "/")
+	}
+	if strings.ContainsAny(helperExe, "\r\n\x00") || strings.Contains(helperExe, "%s") {
+		return ""
+	}
+	sep := ":"
+	if runtime.GOOS == "windows" {
+		sep = ";"
+	}
+	cmd := strings.Join([]string{
+		quoteBrowserArg(helperExe),
+		quoteBrowserArg("__agy-browser-helper"),
+		quoteBrowserArg("%s"),
+	}, " ")
+	if strings.Contains(cmd, sep) {
+		return ""
+	}
+	return cmd
+}
+
+func resolveRealAGYUserHome() string {
+	if v := strings.TrimSpace(os.Getenv("AGF_AGY_USER_HOME")); v != "" {
+		return filepath.Clean(v)
+	}
+	// Never bleed the host developer's real ~/.gemini into isolated unit test temp slots.
+	if inTestHelperEnvironment() || isSelfTestBinary(os.Args[0]) {
+		return ""
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return filepath.Clean(home)
+}
+
+func pathsEquivalent(a, b string) bool {
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
+// syncAGYUserConfig mirrors t3code's linkAntigravityUserConfig + copyAntigravityUserConfigFiles:
+// shares global ~/.gemini skills, AGENTS.md, GEMINI.md, config/skills.json, and config/mcp_config.json
+// into isolated profile directories without overwriting profile-owned edits.
+func syncAGYUserConfig(profileGeminiDir, userHome string) {
+	userGemini := filepath.Join(userHome, ".gemini")
+	if info, err := os.Stat(userGemini); err != nil || !info.IsDir() {
+		return
+	}
+
+	// On Unix, symlink skill dirs and config files. On Windows, copy config files with a manifest
+	// (avoids requiring Developer Mode/elevation and keeps verifyNotReparseOrSymlink clean).
+	if runtime.GOOS != "windows" {
+		skillDirs := [][]string{
+			{"config", "skills"},
+			{"antigravity-cli", "skills"},
+		}
+		for _, segs := range skillDirs {
+			link := filepath.Join(append([]string{profileGeminiDir}, segs...)...)
+			target := filepath.Join(append([]string{userGemini}, segs...)...)
+			linkAGYUserPath(link, target, true)
+		}
+		for _, segs := range agyUserConfigFiles {
+			link := filepath.Join(append([]string{profileGeminiDir}, segs...)...)
+			target := filepath.Join(append([]string{userGemini}, segs...)...)
+			linkAGYUserPath(link, target, false)
+		}
+		return
+	}
+
+	copyAGYUserConfigFiles(profileGeminiDir, userGemini)
+}
+
+func linkAGYUserPath(link, target string, isDir bool) {
+	tInfo, err := os.Stat(target)
+	if err != nil || tInfo.IsDir() != isDir {
+		if lInfo, lErr := os.Lstat(link); lErr == nil && lInfo.Mode()&os.ModeSymlink != 0 {
+			_ = os.Remove(link)
+		}
+		return
+	}
+	if existing, rErr := os.Readlink(link); rErr == nil {
+		resolved := existing
+		if !filepath.IsAbs(resolved) {
+			resolved = filepath.Clean(filepath.Join(filepath.Dir(link), existing))
+		}
+		if resolved == filepath.Clean(target) {
+			return
+		}
+		_ = os.Remove(link)
+	} else if lInfo, lErr := os.Lstat(link); lErr == nil {
+		// Remove empty placeholder files/dirs created by agy (e.g., 0-byte mcp_config.json).
+		if (!lInfo.IsDir() && lInfo.Size() == 0) || lInfo.IsDir() {
+			if os.Remove(link) != nil {
+				return
+			}
+		} else {
+			return
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(link), 0o700); err != nil {
+		return
+	}
+	_ = os.Symlink(target, link)
+}
+
+func copyAGYUserConfigFiles(profileGeminiDir, userGemini string) {
+	manifestPath := filepath.Join(profileGeminiDir, agyRuleCopiesManifest)
+	copies := make(map[string]string)
+	if raw, err := os.ReadFile(manifestPath); err == nil {
+		_ = json.Unmarshal(raw, &copies)
+	}
+
+	changed := false
+	for _, segs := range agyUserConfigFiles {
+		key := strings.Join(segs, "/")
+		dest := filepath.Join(append([]string{profileGeminiDir}, segs...)...)
+		src := filepath.Join(append([]string{userGemini}, segs...)...)
+
+		curBytes, curErr := os.ReadFile(dest)
+		hasCur := curErr == nil
+		if hasCur && len(curBytes) > 0 {
+			curHash := sha256Hex(curBytes)
+			if prevHash, tracked := copies[key]; !tracked || (prevHash != curHash && prevHash != string(curBytes)) {
+				// Profile owns/edited this file; leave it untouched.
+				if tracked {
+					delete(copies, key)
+					changed = true
+				}
+				continue
+			}
+		}
+
+		srcBytes, srcErr := os.ReadFile(src)
+		if srcErr != nil {
+			if hasCur {
+				_ = os.Remove(dest)
+			}
+			if _, tracked := copies[key]; tracked {
+				delete(copies, key)
+				changed = true
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
+			continue
+		}
+		if err := os.WriteFile(dest, srcBytes, 0o600); err != nil {
+			continue
+		}
+		copies[key] = sha256Hex(srcBytes)
+		changed = true
+	}
+
+	if changed {
+		if raw, err := json.Marshal(copies); err == nil {
+			_ = writePrivateAtomicFile(manifestPath, raw)
+		}
+	}
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// ParseAntigravityAuthorizationURL mirrors t3code's parseAntigravityAuthorizationUrl().
+// kind must be "loopback" or "code" (or "" to auto-detect either).
+func ParseAntigravityAuthorizationURL(rawURL string, kind string) (AGYAuthorizationURL, error) {
+	invalid := errors.New("Antigravity returned an invalid Google sign-in URL")
+	if len(rawURL) == 0 || len(rawURL) > agyMaxAuthURLLength {
+		return AGYAuthorizationURL{}, invalid
+	}
+	for _, r := range rawURL {
+		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+			return AGYAuthorizationURL{}, invalid
+		}
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return AGYAuthorizationURL{}, invalid
+	}
+	if parsed.Scheme != "https" || parsed.Host != "accounts.google.com" || parsed.User != nil || parsed.Fragment != "" {
+		return AGYAuthorizationURL{}, invalid
+	}
+
+	resolvedKind := kind
+	if resolvedKind == "" {
+		switch parsed.Path {
+		case "/o/oauth2/auth":
+			resolvedKind = "code"
+		case "/o/oauth2/v2/auth":
+			resolvedKind = "loopback"
+		default:
+			return AGYAuthorizationURL{}, invalid
+		}
+	}
+
+	expectedPath := "/o/oauth2/v2/auth"
+	if resolvedKind == "code" {
+		expectedPath = "/o/oauth2/auth"
+	}
+	if parsed.Path != expectedPath {
+		return AGYAuthorizationURL{}, invalid
+	}
+
+	q := parsed.Query()
+	states := q["state"]
+	redirects := q["redirect_uri"]
+	respTypes := q["response_type"]
+	if len(states) != 1 || len(redirects) != 1 || len(respTypes) != 1 {
+		return AGYAuthorizationURL{}, invalid
+	}
+	state := states[0]
+	redirectURI := redirects[0]
+	if respTypes[0] != "code" || state == "" || len(state) > 512 || strings.ContainsAny(state, " \t\r\n") {
+		return AGYAuthorizationURL{}, invalid
+	}
+
+	if resolvedKind == "code" {
+		if redirectURI != AntigravityCodeRedirectURI {
+			return AGYAuthorizationURL{}, invalid
+		}
+		return AGYAuthorizationURL{
+			AuthorizationURL: rawURL,
+			RedirectURI:      redirectURI,
+			State:            state,
+			Kind:             "code",
+		}, nil
+	}
+
+	if !agyLoopbackRedirectRE.MatchString(redirectURI) {
+		return AGYAuthorizationURL{}, invalid
+	}
+	redirParsed, err := url.Parse(redirectURI)
+	if err != nil {
+		return AGYAuthorizationURL{}, invalid
+	}
+	port, err := strconv.Atoi(redirParsed.Port())
+	if err != nil || port < 1024 || port > 65535 {
+		return AGYAuthorizationURL{}, invalid
+	}
+	return AGYAuthorizationURL{
+		AuthorizationURL: rawURL,
+		RedirectURI:      redirectURI,
+		State:            state,
+		Kind:             "loopback",
+	}, nil
+}
+
+// ValidateAntigravityLoginResponse mirrors t3code's antigravityLoginResponse():
+// accepts either the raw code displayed on antigravity.google/oauth-callback OR
+// that full callback URL matching the pending sign-in's redirect_uri and state.
+func ValidateAntigravityLoginResponse(pending AGYAuthorizationURL, response string) (string, bool) {
+	value := strings.TrimSpace(response)
+	if value == "" {
+		return "", false
+	}
+	if len(value) <= 2048 && agyLoginCodeRE.MatchString(value) {
+		return value, true
+	}
+	if len(value) > agyMaxAuthURLLength || strings.ContainsAny(value, " \t\r\n") {
+		return "", false
+	}
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.User != nil {
+		return "", false
+	}
+	originPath := parsed.Scheme + "://" + parsed.Host + parsed.Path
+	if originPath != pending.RedirectURI {
+		return "", false
+	}
+	q := parsed.Query()
+	if len(q["state"]) != 1 || q["state"][0] != pending.State {
+		return "", false
+	}
+	if len(q["code"]) != 1 || strings.TrimSpace(q["code"][0]) == "" {
+		return "", false
+	}
+	return value, true
+}
+
+// findAGYTokenFile locates the active OAuth token file for a slot, preferring the t3code
+// antigravity-acp location and falling back to antigravity-cli for backward compatibility.
+func findAGYTokenFile(geminiHome string) string {
+	candidates := []string{
+		filepath.Join(geminiHome, AntigravityAppDataDirName, "antigravity-oauth-token"),
+		filepath.Join(geminiHome, AntigravityAppDataDirName, "acp_token.json"),
+		filepath.Join(geminiHome, "antigravity-cli", "antigravity-oauth-token"),
+	}
+	for _, p := range candidates {
+		if info, err := os.Stat(p); err == nil && !info.IsDir() && info.Size() > 2 {
+			return p
+		}
+	}
+	return ""
+}

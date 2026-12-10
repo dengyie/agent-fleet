@@ -118,6 +118,54 @@ func (s *Server) handleStartNodeAGYLogin(w http.ResponseWriter, r *http.Request)
 	})
 }
 
+func (s *Server) handleRespondNodeAGYLogin(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+
+	node, ok := s.loadNodeForAGY(w, r)
+	if !ok {
+		return
+	}
+
+	var req struct {
+		Slot         int    `json:"slot"`
+		SessionToken string `json:"session_token"`
+		Response     string `json:"response"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
+		return
+	}
+	if req.Slot < 1 || req.Slot > 10 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "slot must be between 1 and 10")
+		return
+	}
+	sessionToken := strings.TrimSpace(req.SessionToken)
+	if sessionToken == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "session_token is required")
+		return
+	}
+	responseVal := strings.TrimSpace(req.Response)
+	if responseVal == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "response is required")
+		return
+	}
+
+	s.dispatchNodeAGYCommandWithExtra(w, r, p, node, "agy.login.respond", protocol.AGYLoginRespondArgs{
+		Slot:         req.Slot,
+		SessionToken: sessionToken,
+		Response:     responseVal,
+	}, map[string]any{
+		"slot":          req.Slot,
+		"session_token": sessionToken,
+	}, map[string]any{
+		"session_token": sessionToken,
+	})
+}
+
 func (s *Server) handleCancelNodeAGYLogin(w http.ResponseWriter, r *http.Request) {
 	p, ok := auth.PrincipalFromContext(r.Context())
 	if !ok {
@@ -156,6 +204,37 @@ func (s *Server) handleCancelNodeAGYLogin(w http.ResponseWriter, r *http.Request
 		"session_token": sessionToken,
 	}, map[string]any{
 		"session_token": sessionToken,
+	})
+}
+
+func (s *Server) handleLogoutNodeAGY(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+
+	node, ok := s.loadNodeForAGY(w, r)
+	if !ok {
+		return
+	}
+
+	var req struct {
+		Slot int `json:"slot"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
+		return
+	}
+	if req.Slot < 1 || req.Slot > 10 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "slot must be between 1 and 10")
+		return
+	}
+
+	s.dispatchNodeAGYCommand(w, r, p, node, "agy.logout", protocol.AGYLogoutArgs{
+		Slot: req.Slot,
+	}, map[string]any{
+		"slot": req.Slot,
 	})
 }
 

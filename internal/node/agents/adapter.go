@@ -323,6 +323,7 @@ type RunOptions struct {
 	OnQuestionRequest          func(protocol.QuestionRequestPayload)
 	RequestQuestion            func(ctx context.Context, req protocol.QuestionRequestPayload) (protocol.QuestionAnswerArgs, error)
 	onLiveStdin                func(io.Writer)
+	onLiveSteer                func(func(ctx context.Context, text string) error)
 }
 
 func (o RunOptions) shouldEnableStreamStdin() bool {
@@ -372,6 +373,7 @@ type activeTurnHandle struct {
 	commandID string
 	mu        sync.Mutex
 	stdin     io.Writer
+	steerFn   func(ctx context.Context, text string) error
 	emit      func(protocol.TranscriptEvent)
 	closing   bool
 	steerWG   sync.WaitGroup
@@ -427,6 +429,26 @@ func NewManager(cfg *config.NodeConfig) *Manager {
 	}
 
 	return m
+}
+
+// Close shuts down any persistent adapter runtimes (such as pooled AGY ACP processes).
+func (m *Manager) Close() {
+	if m == nil {
+		return
+	}
+	if agy, ok := m.adapters[protocol.EngineAGY].(*AGYAdapter); ok && agy != nil {
+		agy.Close()
+	}
+}
+
+// EvictAGYSlot closes any pooled AGY ACP runtimes bound to the given slot.
+func (m *Manager) EvictAGYSlot(slot int) {
+	if m == nil {
+		return
+	}
+	if agy, ok := m.adapters[protocol.EngineAGY].(*AGYAdapter); ok && agy != nil {
+		agy.EvictSlot(slot)
+	}
 }
 
 // AvailableEngines reports which registered agent engines are available on this node.
@@ -576,21 +598,46 @@ func (m *Manager) SteerSession(_ context.Context, req protocol.SessionSteerArgs)
 	handle.steerWG.Add(1)
 	defer handle.steerWG.Done()
 	stdin := handle.stdin
+	steerFn := handle.steerFn
 	emit := handle.emit
-	if stdin == nil {
-		handle.mu.Unlock()
-		return SteerResult{
-			Delivered: false,
-			Mode:      "queue_fallback",
-			Reason:    "active turn does not expose a live stdin pipe",
-		}, nil
-	}
 	if requestedMode == "queue_fallback" {
 		handle.mu.Unlock()
 		return SteerResult{
 			Delivered: false,
 			Mode:      "queue_fallback",
 			Reason:    "steer mode requested queue_fallback",
+		}, nil
+	}
+	if steerFn != nil {
+		handle.mu.Unlock()
+		steerCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		steerErr := steerFn(steerCtx, redactedText)
+		cancel()
+		if steerErr != nil {
+			return SteerResult{
+				Delivered: false,
+				Mode:      "queue_fallback",
+				Reason:    fmt.Sprintf("live ACP steer failed: %v", steerErr),
+			}, nil
+		}
+		if emit != nil {
+			emit(newTranscriptEvent(sessionID, 0, "user_steer", map[string]any{
+				"text":       redactedText,
+				"mode":       "live_acp_prompt",
+				"command_id": req.CommandID,
+			}, time.Now().UTC()))
+		}
+		return SteerResult{
+			Delivered: true,
+			Mode:      "live_acp_prompt",
+		}, nil
+	}
+	if stdin == nil {
+		handle.mu.Unlock()
+		return SteerResult{
+			Delivered: false,
+			Mode:      "queue_fallback",
+			Reason:    "active turn does not expose a live stdin pipe",
 		}, nil
 	}
 	payloadBytes, err := json.Marshal(map[string]any{
@@ -881,6 +928,15 @@ func (m *Manager) RunTurn(ctx context.Context, opts RunOptions, emit EventEmitte
 		handle.mu.Unlock()
 		if prevOnLiveStdin != nil {
 			prevOnLiveStdin(w)
+		}
+	}
+	prevOnLiveSteer := resolvedOpts.onLiveSteer
+	resolvedOpts.onLiveSteer = func(fn func(ctx context.Context, text string) error) {
+		handle.mu.Lock()
+		handle.steerFn = fn
+		handle.mu.Unlock()
+		if prevOnLiveSteer != nil {
+			prevOnLiveSteer(fn)
 		}
 	}
 

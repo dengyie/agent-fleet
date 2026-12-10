@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/dengyie/agent-fleet/internal/node/agents"
 	"github.com/dengyie/agent-fleet/internal/node/config"
 	"github.com/dengyie/agent-fleet/internal/node/daemon"
 	"github.com/spf13/cobra"
@@ -67,9 +69,34 @@ func newRootCmd(info BuildInfo) *cobra.Command {
 		newHermesCmd(),
 		newUpgradeCmd(&cfgPath, &proxyMode, info.Version),
 		newVersionCmd(info),
+		newAgyBrowserHelperCmd(),
 	)
 
 	return rootCmd
+}
+
+// newAgyBrowserHelperCmd is invoked via BROWSER="<agf> __agy-browser-helper %s" to suppress
+// surprise host browser popups during `agy acp` and report the URL cleanly on stderr (t3code pattern).
+func newAgyBrowserHelperCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:                "__agy-browser-helper [url]",
+		Hidden:             true,
+		DisableFlagParsing: true,
+		SilenceUsage:       true,
+		SilenceErrors:      true,
+		RunE: func(_ *cobra.Command, args []string) error {
+			target := ""
+			if len(args) > 0 {
+				target = args[0]
+			}
+			encoded, err := json.Marshal(target)
+			if err != nil {
+				return nil
+			}
+			_, _ = fmt.Fprintf(os.Stderr, "%s%s\n", agents.AntigravityAuthBrowserMarker, string(encoded))
+			return nil
+		},
+	}
 }
 
 const daemonLogMaxBytes int64 = 10 << 20

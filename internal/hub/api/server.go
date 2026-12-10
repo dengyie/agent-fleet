@@ -716,7 +716,9 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/v1/nodes/{id}/agy/refresh-quota", authWrap(s.handleRefreshNodeAGYQuota))
 	s.mux.Handle("POST /api/v1/nodes/{id}/agy/group", authWrap(s.handleSetNodeAGYGroup))
 	s.mux.Handle("POST /api/v1/nodes/{id}/agy/login/start", authWrap(s.handleStartNodeAGYLogin))
+	s.mux.Handle("POST /api/v1/nodes/{id}/agy/login/respond", authWrap(s.handleRespondNodeAGYLogin))
 	s.mux.Handle("POST /api/v1/nodes/{id}/agy/login/cancel", authWrap(s.handleCancelNodeAGYLogin))
+	s.mux.Handle("POST /api/v1/nodes/{id}/agy/logout", authWrap(s.handleLogoutNodeAGY))
 	s.mux.Handle("DELETE /api/v1/nodes/{id}", adminWrap(s.handleDeleteNode))
 
 	// Operator command status endpoint.
