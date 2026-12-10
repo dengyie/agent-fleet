@@ -28,7 +28,7 @@ The current route family is `/api/v1/sessions`, not the historical Flask `/api/s
 | Method and route | Current request/response summary |
 | --- | --- |
 | `GET /api/v1/sessions` | Returns a recent session list and `archived_count`; the current store sorts by mutable `updated_at DESC`, without a continuation cursor or default SQL limit. |
-| `GET /api/v1/sessions/{id}` | Returns the session record. Current DTO mapping returns the store record directly, including `work_dir`; this is a privacy defect to remove before expanding the API. |
+| `GET /api/v1/sessions/{id}` | Returns an allowlisted session DTO. A deprecated `work_dir` compatibility field contains only the safe project display label when `file_search_available` is true; it never contains the Node path. |
 | `GET /api/v1/sessions/{id}/events?limit=&before_seq=&after_seq=` | Returns `{events,has_more}` from the bounded hot cache and may ask the online node for cold history. Current event pagination uses native/legacy `seq`; parse errors are ignored and treated as an absent cursor. |
 | `POST /api/v1/sessions/{id}/messages` | Current web client sends `{text,client_token}` and optional runtime fields. The Hub returns a dispatch/queue status and sometimes a `command_id` or `queued_item`. Current in-process token memoization is not a restart-safe receipt. |
 | `POST /api/v1/sessions/{id}/approve` | Existing interaction-question/approval contract. Keep its `request_id` and current client-token behavior separate from ordinary user-turn append. |
@@ -37,7 +37,7 @@ The Go implementation is a new v6 system. Do not port Python v5 Flask routes, sc
 
 Compatibility gate: the current `SessionPane` calls `createClientToken()` inside each mutation, and that token is not persisted when the request is pending or the page reloads. The backend can guarantee exact replay only when the caller resubmits the original token. A follow-up web change must retain the pending operation token (and enough UI state to retry) until a receipt is recovered or the user explicitly starts a new turn. There is intentionally no endpoint that searches operations by body or returns another operator's token/receipt. Until that web change ships, durable idempotency protects same-token retries made by a caller that kept the token, but does not by itself provide refresh recovery in the current UI.
 
-DTO migration gate: the current web client also reads `work_dir` to enable `@file` lookup and display the project location, and reads `native_id` to identify native-terminal sessions. The target allowlist DTO deliberately omits node filesystem paths. Do not remove `work_dir` from the current JSON contract without a coordinated frontend change: the UI must gate file lookup on a path-free capability/session field, display an allowlisted project label, and use the session ID for server-mediated file lookup. Keep node paths inside Hub/Node storage and signed commands. `native_id` may be kept only if the selected adapter confirms it is a non-secret native session reference; otherwise add a boolean/evidence field and migrate the banner to that field. This workstream does not edit `web/`, so path-free DTO release is blocked on that separately reviewed frontend contract update.
+DTO compatibility: the current web client reads `work_dir` to enable `@file` lookup and display the project location. The backend keeps this legacy JSON key temporarily, but its value is an allowlisted display label derived from the project name (or the root basename) and is never a filesystem path or RPC argument. It is present only when `file_search_available` is true. The file-search API continues to resolve the root from the authorized session ID on the server. New clients should use `file_search_available` and `project`; remove the alias after the coordinated frontend migration. The DTO retains `native_id` as an opaque adapter session reference for current native-terminal behavior; it must not contain a path or credential. Keep actual node paths inside Hub/Node storage and signed commands.
 
 ## Session directory pagination
 
@@ -199,7 +199,7 @@ The public session DTO may include:
 - Capture quality is `bounded_recent`, `bounded_summary`, `partial`, `unsupported`, `unavailable`, `exact`, or `unknown`. Discovery stays `bounded_recent`; it never claims a complete inventory.
 - Capabilities that are factual and observed. Capability evidence never grants authorization; every mutation still checks operator identity, session ownership, node state, and action policy.
 
-Do not expose local `work_dir`, file paths, native SQLite rows, raw ACP frames, process arguments, account credential files, OAuth URLs, tokens, or unredacted command output. Missing model, client version, duration, reasoning, or tool evidence is `unknown`/`unsupported`, never a value inferred from the Agent family.
+Do not expose local filesystem paths, native SQLite rows, raw ACP frames, process arguments, account credential files, OAuth URLs, tokens, or unredacted command output. The legacy `work_dir` DTO key is a path-free project display label only. Missing model, client version, duration, reasoning, or tool evidence is `unknown`/`unsupported`, never a value inferred from the Agent family.
 
 ## AGY ACP preview and cutover gate
 

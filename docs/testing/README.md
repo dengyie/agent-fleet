@@ -44,7 +44,7 @@ go test ./internal/hub/api ./internal/hub/store -count=1
 go test ./internal/hub/api -run 'TestTranscriptProjectionRedactsEventIdentity|TestCommandOutputProjectionFiltersCredentialFieldsAndBoundsBeforeDecode|TestNativeSessionPublicBoundariesRedactPathsAndCommandInternals|TestAuthenticatedNodeCannotMutateAnotherNodesCommandsOrSessions' -count=1
 ```
 
-These tests use a temporary SQLite database and a simulated authenticated Node WebSocket. They cover ownership-scoped receipts, cross-session rejection, terminal status monotonicity, public DTO projection, path/credential redaction, mediated file search, and output bounds. They do not prove the current web UI's `work_dir` migration, native Agent execution, Windows process behavior, or production readiness.
+These tests use a temporary SQLite database and a simulated authenticated Node WebSocket. They cover ownership-scoped receipts, cross-session rejection, terminal status monotonicity, public DTO projection (including the path-free legacy `work_dir` display alias), path/credential redaction, mediated file search, and output bounds. They do not prove native Agent execution, Windows process behavior, or production readiness.
 
 Task 4 durable message acceptance and replay gate:
 
@@ -92,9 +92,9 @@ Tests use temporary SQLite databases, deterministic fake node transports, and fa
 
 ## Frontend contract gates
 
-The backend work preserves existing request fields and adds response fields, but several user-visible guarantees require a follow-up frontend change. `web/src/components/workspace/SessionPane.tsx` currently generates a fresh message token for each mutation and discards it on page refresh; lost-response recovery only works after the web client retains the original pending token. The web client currently ignores event cursors, does not follow session-directory cursors, and has no `410 cursor_expired` recovery UI. It also reads `work_dir` to enable `@file` search and display the project path. Do not ship the path-free session DTO on the existing route until the UI uses a path-free capability and project label; backend-only tests cannot prove that compatibility transition.
+The backend work preserves existing request fields and adds response fields, but several user-visible guarantees require a follow-up frontend change. `web/src/components/workspace/SessionPane.tsx` currently generates a fresh message token for each mutation and discards it on page refresh; lost-response recovery only works after the web client retains the original pending token. The web client currently ignores event cursors, does not follow session-directory cursors, and has no `410 cursor_expired` recovery UI. For compatibility, the backend's legacy `work_dir` response field contains only the safe project display label while `file_search_available` is true; the UI should migrate to that capability and the `project` label before the alias is removed.
 
-Keep these checks visible in the release report as separate gates: backend API + current web contract build, frontend token/cursor adoption, `410` UX, and path-free DTO rollout. The current build can pass while these behaviors remain absent because the TypeScript client tolerates additional response fields and does not assert persisted runtime recovery state.
+Keep these checks visible in the release report as separate gates: backend API + current web contract build, frontend token/cursor adoption, `410` UX, and eventual removal of the deprecated display-only alias. The current build can pass while these behaviors remain absent because the TypeScript client tolerates additional response fields and does not assert persisted runtime recovery state.
 
 ## Platform acceptance matrix
 

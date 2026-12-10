@@ -19,11 +19,8 @@ func (s *Server) DispatchSessionCommand(ctx context.Context, command store.Comma
 		return dispatched, err
 	}
 	if command.SessionID != "" {
-		if sess, getErr := s.store.GetSessionForNode(ctx, command.SessionID, command.NodeID); getErr == nil {
-			if sess.Status != protocol.StatusRunning {
-				_ = s.store.UpdateSessionStatusForNode(ctx, sess.ID, command.NodeID, protocol.StatusRunning, sess.LastSeq)
-			}
-			if updated, getErr := s.store.GetSessionForNode(ctx, sess.ID, command.NodeID); getErr == nil {
+		if changed, markErr := s.store.MarkSessionRunningForCommand(ctx, command.SessionID, command.NodeID, command.ID); markErr == nil && changed {
+			if updated, getErr := s.store.GetSessionForNode(ctx, command.SessionID, command.NodeID); getErr == nil {
 				s.broker.Publish("session.updated", toSessionDTO(updated))
 			}
 		}

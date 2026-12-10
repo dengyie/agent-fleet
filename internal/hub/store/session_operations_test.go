@@ -52,6 +52,62 @@ func seedMessageOperation(t *testing.T, st *Store) {
 	}
 }
 
+func TestMarkSessionRunningForCommandDoesNotReopenTerminalSession(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	seedMessageOperation(t, st)
+	command, _, err := st.CreateOrGetCommand(ctx, CommandRecord{
+		ClientToken: "late-terminal-command", NodeID: "node-operations", SessionID: "session-a",
+		Action: "session.send", Status: "pending",
+	})
+	if err != nil {
+		t.Fatalf("create command: %v", err)
+	}
+	if _, _, err := st.ApplyNodeCommandStatus(ctx, "node-operations", command.ID, "session-a", "succeeded", "", "", nil, nil); err != nil {
+		t.Fatalf("apply fast terminal receipt: %v", err)
+	}
+	if err := st.UpdateSessionStatusForNode(ctx, "session-a", "node-operations", protocol.StatusIdle, 0); err != nil {
+		t.Fatalf("apply terminal session status: %v", err)
+	}
+
+	changed, err := st.MarkSessionRunningForCommand(ctx, "session-a", "node-operations", command.ID)
+	if err != nil {
+		t.Fatalf("mark running after dispatch: %v", err)
+	}
+	if changed {
+		t.Fatal("terminal command reopened its session")
+	}
+	sess, err := st.GetSession(ctx, "session-a")
+	if err != nil {
+		t.Fatalf("get session: %v", err)
+	}
+	if sess.Status != protocol.StatusIdle {
+		t.Fatalf("terminal session status=%q, want idle", sess.Status)
+	}
+
+	active, _, err := st.CreateOrGetCommand(ctx, CommandRecord{
+		ClientToken: "active-dispatch-command", NodeID: "node-operations", SessionID: "session-a",
+		Action: "session.send", Status: "pending",
+	})
+	if err != nil {
+		t.Fatalf("create active command: %v", err)
+	}
+	changed, err = st.MarkSessionRunningForCommand(ctx, "session-a", "node-operations", active.ID)
+	if err != nil {
+		t.Fatalf("mark active command session running: %v", err)
+	}
+	if !changed {
+		t.Fatal("active command did not update session status")
+	}
+	sess, err = st.GetSession(ctx, "session-a")
+	if err != nil {
+		t.Fatalf("get active session: %v", err)
+	}
+	if sess.Status != protocol.StatusRunning {
+		t.Fatalf("active session status=%q, want running", sess.Status)
+	}
+}
+
 func TestAcceptSessionMessageOperationIsAtomicAndConcurrentIdempotent(t *testing.T) {
 	st := openTestStore(t)
 	seedMessageOperation(t, st)

@@ -27,7 +27,7 @@ func TestSessionDTOIsAllowlistedAndPathFree(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal SessionDTO: %v", err)
 	}
-	for _, marker := range []string{`"work_dir"`, "/Users/alice/private-project"} {
+	for _, marker := range []string{"/Users/alice/private-project"} {
 		if strings.Contains(string(encoded), marker) {
 			t.Fatalf("SessionDTO leaked %q: %s", marker, encoded)
 		}
@@ -36,11 +36,40 @@ func TestSessionDTOIsAllowlistedAndPathFree(t *testing.T) {
 	if err := json.Unmarshal(encoded, &dto); err != nil {
 		t.Fatalf("unmarshal SessionDTO: %v", err)
 	}
-	if dto.Project != "private-project" || dto.RotationGroup != "personal-slot" || !dto.FileSearchAvailable {
+	if dto.Project != "private-project" || dto.WorkDir != "private-project" || dto.RotationGroup != "personal-slot" || !dto.FileSearchAvailable {
 		t.Fatalf("unexpected safe session projection: %+v", dto)
 	}
 	if dto.ClientVersion != nil || dto.StartedAt != nil || dto.DurationSeconds != nil || dto.CaptureQuality != "unknown" {
 		t.Fatalf("unobserved metadata was inferred: %+v", dto)
+	}
+}
+
+func TestSessionDTOOmitsWorkDirAliasWhenFileSearchIsUnavailable(t *testing.T) {
+	dto := toSessionDTO(store.SessionRecord{ID: "offline-session", Project: "/Users/alice/private-project", WorkDir: "/Users/alice/private-project"})
+	if dto.FileSearchAvailable || dto.WorkDir != "" {
+		t.Fatalf("unavailable file search exposed legacy alias: %+v", dto)
+	}
+}
+
+func TestSessionDTOKeepsSafeDeprecatedWorkDirCapabilityAlias(t *testing.T) {
+	sess := store.SessionRecord{
+		ID: "session-file-search", NodeID: "node-1", Project: "/Users/alice/private-project",
+		WorkDir: "/Users/alice/private-project", Status: protocol.StatusIdle,
+		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}
+	dto := toSessionDTO(sess)
+	if !dto.FileSearchAvailable {
+		t.Fatal("file search capability unexpectedly disabled")
+	}
+	if dto.WorkDir != "private-project" {
+		t.Fatalf("safe deprecated work_dir alias=%q, want private-project", dto.WorkDir)
+	}
+	raw, err := json.Marshal(dto)
+	if err != nil {
+		t.Fatalf("marshal SessionDTO: %v", err)
+	}
+	if strings.Contains(string(raw), sess.WorkDir) {
+		t.Fatalf("deprecated work_dir alias leaked node path: %s", raw)
 	}
 }
 

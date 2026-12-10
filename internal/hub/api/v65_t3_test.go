@@ -904,7 +904,7 @@ func TestV65UpdateSessionRuntime(t *testing.T) {
 		rtOut.Session.Model != "gemini-2.5-pro" ||
 		rtOut.Session.Effort != "high" ||
 		rtOut.Session.Mode != "confirm" ||
-		rtOut.Session.WorkDir != "" ||
+		rtOut.Session.WorkDir != "app" ||
 		rtOut.Session.NativeID != "nat-runtime-1" {
 		t.Fatalf("unexpected updated runtime session: %+v", rtOut.Session)
 	}

@@ -861,6 +861,33 @@ func (s *Store) UpdateSessionStatusForNode(ctx context.Context, id, nodeID strin
 	return nil
 }
 
+// MarkSessionRunningForCommand reflects an accepted dispatch only while the
+// same node-owned command is still active. A fast terminal Node receipt may
+// arrive before the dispatching goroutine resumes; the conditional write keeps
+// that receipt's session status from being overwritten with running.
+func (s *Store) MarkSessionRunningForCommand(ctx context.Context, id, nodeID, commandID string) (bool, error) {
+	now := formatTime(time.Now().UTC())
+	res, err := s.writer.ExecContext(ctx,
+		`UPDATE sessions
+		 SET status = ?, updated_at = ?
+		 WHERE id = ? AND node_id = ? AND status != ?
+		   AND EXISTS (
+		       SELECT 1 FROM commands c
+		       WHERE c.id = ? AND c.session_id = sessions.id AND c.node_id = sessions.node_id
+		         AND c.status IN ('pending', 'dispatch_unknown', 'dispatched', 'running')
+	   )`,
+		string(protocol.StatusRunning), now, id, nodeID, string(protocol.StatusRunning), commandID,
+	)
+	if err != nil {
+		return false, fmt.Errorf("mark session running for active command: %w", err)
+	}
+	changed, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("mark session running rows: %w", err)
+	}
+	return changed > 0, nil
+}
+
 // ReconcileStaleRunningSessions transitions stale running sessions without active commands back to idle.
 func (s *Store) ReconcileStaleRunningSessions(ctx context.Context, cutoff time.Time) (int64, error) {
 	now := time.Now().UTC()

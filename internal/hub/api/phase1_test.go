@@ -326,7 +326,7 @@ func TestPhase1SessionSyncDedupeColdHistoryAndTakeover(t *testing.T) {
 			agySess = s
 		}
 	}
-	if claudeSess.Title != "Discovered Session 1" || claudeSess.WorkDir != "" || claudeSess.AccountSlot != 2 {
+	if claudeSess.Title != "Discovered Session 1" || claudeSess.WorkDir != "fleet" || claudeSess.AccountSlot != 2 {
 		t.Fatalf("unexpected claude discovered session: %+v", claudeSess)
 	}
 	internalClaude, err := env.app.Store().GetSession(context.Background(), claudeSess.ID)
@@ -387,8 +387,8 @@ func TestPhase1SessionSyncDedupeColdHistoryAndTakeover(t *testing.T) {
 	// Wait for CommandResult output to update native_id and work_dir.
 	waitForSSE(t, sseEvents, "session.updated", "nat-updated-1")
 	resp, data = doJSONReq(t, env.client, http.MethodGet, env.srv.URL+"/api/v1/sessions/"+claudeSess.ID, nil, nil)
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(data), `"nat-updated-1"`) || strings.Contains(string(data), `"work_dir"`) || strings.Contains(string(data), `"/repo/wt-1"`) {
-		t.Fatalf("expected updated native_id without public work_dir, got %d %s", resp.StatusCode, data)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(data), `"nat-updated-1"`) || !strings.Contains(string(data), `"work_dir":"fleet"`) || strings.Contains(string(data), `"/repo/wt-1"`) {
+		t.Fatalf("expected updated native_id with safe work_dir alias, got %d %s", resp.StatusCode, data)
 	}
 	internalClaude, err = env.app.Store().GetSession(context.Background(), claudeSess.ID)
 	if err != nil || internalClaude.WorkDir != "/repo/wt-1" {

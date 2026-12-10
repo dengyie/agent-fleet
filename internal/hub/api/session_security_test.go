@@ -43,10 +43,13 @@ func TestNativeSessionPublicBoundariesRedactPathsAndCommandInternals(t *testing.
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("GET %s status=%d body=%s", endpoint, resp.StatusCode, body)
 		}
-		for _, marker := range []string{privateSessionRoot, `"work_dir"`} {
+		for _, marker := range []string{privateSessionRoot} {
 			if strings.Contains(string(body), marker) {
 				t.Errorf("GET %s leaked %q: %s", endpoint, marker, body)
 			}
+		}
+		if !strings.Contains(string(body), `"work_dir":"agent-fleet"`) || !strings.Contains(string(body), `"file_search_available":true`) {
+			t.Errorf("GET %s broke the safe legacy file-search capability alias: %s", endpoint, body)
 		}
 	}
 
@@ -80,7 +83,7 @@ func TestNativeSessionPublicBoundariesRedactPathsAndCommandInternals(t *testing.
 		t.Fatalf("archive status=%d body=%s", resp.StatusCode, body)
 	}
 	updated := waitForSSE(t, sseEvents, "session.updated", sess.ID)
-	if strings.Contains(updated, privateSessionRoot) || strings.Contains(updated, `"work_dir"`) {
+	if strings.Contains(updated, privateSessionRoot) || !strings.Contains(updated, `"work_dir":"agent-fleet"`) {
 		t.Fatalf("session.updated leaked local path: %s", updated)
 	}
 
@@ -89,7 +92,7 @@ func TestNativeSessionPublicBoundariesRedactPathsAndCommandInternals(t *testing.
 		RequestID: "safe-question", SessionID: sess.ID, Prompt: "Choose " + privateSessionRoot + "/file", Options: []protocol.QuestionOption{{ID: "yes", Label: "Yes"}}, CreatedAt: time.Now().UTC(),
 	})
 	questionUpdate := waitForSSE(t, sseEvents, "session.updated", sess.ID)
-	if strings.Contains(questionUpdate, privateSessionRoot) || strings.Contains(questionUpdate, `"work_dir"`) {
+	if strings.Contains(questionUpdate, privateSessionRoot) || !strings.Contains(questionUpdate, `"work_dir":"agent-fleet"`) {
 		t.Fatalf("question status leaked record: %s", questionUpdate)
 	}
 	_, questionBody := doJSONReq(t, env.client, http.MethodGet, env.srv.URL+"/api/v1/sessions/"+sess.ID+"/questions", nil, nil)
@@ -101,7 +104,7 @@ func TestNativeSessionPublicBoundariesRedactPathsAndCommandInternals(t *testing.
 		t.Fatalf("answer status=%d %s", resp.StatusCode, body)
 	}
 	answerUpdate := waitForSSE(t, sseEvents, "session.updated", sess.ID)
-	if strings.Contains(answerUpdate, privateSessionRoot) || strings.Contains(answerUpdate, `"work_dir"`) {
+	if strings.Contains(answerUpdate, privateSessionRoot) || !strings.Contains(answerUpdate, `"work_dir":"agent-fleet"`) {
 		t.Fatalf("answer status leaked record: %s", answerUpdate)
 	}
 

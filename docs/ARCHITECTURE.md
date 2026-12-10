@@ -132,7 +132,7 @@ Hub storage inside `data_dir` separates authoritative state, bounded hot cache, 
 
 Session API compatibility, safe public DTOs, bounded history cursors, durable message receipts, and the planned AGY ACP node adapter are specified in [Native Session API](native-session-api.md). The staged, test-gated implementation sequence is [v6 backend adaptation plan](superpowers/plans/2026-12-10-v6-backend-adaptation.md). Those documents distinguish the published v6.5 baseline, implemented preview and external release gates.
 
-The path-free session DTO, message refresh recovery, directory cursor navigation, and expired-event-cursor UX require a coordinated frontend contract update. The current web client uses `work_dir`, creates a new token per send, and does not consume directory/event cursors; the backend plan records these as release gates and does not silently break the deployed v6 client.
+The allowlisted session DTO keeps a deprecated `work_dir` JSON alias containing only the safe project display label, so the current web client's `@file` gate continues to work without receiving the node path. A follow-up frontend change should switch to `file_search_available` and `project`, then the alias can be removed. Message refresh recovery still needs the web client to retain its operation token; the current web client creates a new token per send and does not consume directory/event cursors or expired-cursor recovery. These remain separate release gates.
 
 The `web/` SPA (`React 19` + `TypeScript` + `awesome-ui`) organizes operator workflows into five top-level pillars:
 1. **Workspace**: Live multi-session supervision, FTS5 transcript search, cold history pagination, review comments/queueing, diff & artifact preview, and engine/worktree launcher.
