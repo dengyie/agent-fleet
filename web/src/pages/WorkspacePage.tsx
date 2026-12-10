@@ -3,6 +3,7 @@ import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
 import type { NodeRecord, SessionSummary, UserInfo } from "../api/types";
+import { useSessionDirectory } from "../hooks/useSessionDirectory";
 import { UiIcon } from "../components/ui/UiIcon";
 import { DiffReviewDrawer } from "../components/workspace/DiffReviewDrawer";
 import { HubAssistantPane } from "../components/workspace/HubAssistantPane";
@@ -35,10 +36,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
   const [showArchived, setShowArchived] = useState(false);
   const [justCreatedSession, setJustCreatedSession] = useState<SessionSummary | null>(null);
 
-  const sessionsQuery = useQuery({
-    queryKey: ["sessions", { includeArchived: showArchived }],
-    queryFn: () => api.listSessions({ include_archived: showArchived }),
-  });
+  const directory = useSessionDirectory();
 
   const archiveMutation = useMutation({
     mutationFn: ({
@@ -49,7 +47,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
       archived: boolean;
     }) => api.archiveSession(sessionId, archived),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
     },
   });
 
@@ -62,7 +60,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
       archived?: boolean;
     }) => api.batchArchiveSessions(req),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
     },
   });
 
@@ -90,8 +88,8 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
 
   const sessions = useMemo(
     () => {
-      const listed = (sessionsQuery.data?.sessions ?? []).filter(
-        (s) => s.source !== "assistant"
+      const listed = directory.sessions.filter(
+        (s) => s.source !== "assistant" && Boolean(s.archived) === showArchived
       );
       if (
         !justCreatedSession ||
@@ -102,9 +100,9 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
       }
       return [justCreatedSession, ...listed];
     },
-    [sessionsQuery.data?.sessions, justCreatedSession, showArchived]
+    [directory.sessions, justCreatedSession, showArchived]
   );
-  const archivedCount = sessionsQuery.data?.archived_count ?? 0;
+  const archivedCount = directory.sessions.filter(session => session.archived).length;
   const assistantSessions = useMemo(
     () => assistantSessionsQuery.data?.sessions ?? [],
     [assistantSessionsQuery.data?.sessions]
@@ -137,16 +135,23 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
   }, [searchParams, setSearchParams]);
 
   const paramSessionId = searchParams.get("session");
+  const selectedQuery = useQuery({
+    queryKey: ["session-detail", paramSessionId],
+    queryFn: ({ signal }) => api.getSession(paramSessionId!, signal),
+    enabled: Boolean(paramSessionId && !directory.isPending && !sessionById.has(paramSessionId)),
+    retry: false,
+  });
   const primarySession = useMemo(() => {
     if (paramSessionId && sessionById.has(paramSessionId)) {
       return sessionById.get(paramSessionId)!;
     }
+    if (paramSessionId) return selectedQuery.data?.session ?? null;
     if (justCreatedSession && (!paramSessionId || justCreatedSession.id === paramSessionId)) {
       return justCreatedSession;
     }
     if (sessions.length === 0) return null;
     return sessions[0];
-  }, [sessions, paramSessionId, sessionById, justCreatedSession]);
+  }, [sessions, paramSessionId, sessionById, justCreatedSession, selectedQuery.data]);
 
   const secondarySession = useMemo(() => {
     if (!splitMode || sessions.length === 0) return null;
@@ -192,6 +197,12 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
 
   const sidebarNode = (
     <SessionSidebar
+      directoryLoading={directory.isPending}
+      directoryError={directory.error?.message}
+      hasMore={Boolean(directory.hasNextPage)}
+      loadingMore={directory.isFetchingNextPage}
+      onLoadMore={() => void directory.fetchNextPage()}
+      onRefresh={() => void directory.reset()}
       sessions={sessions}
       nodes={nodes}
       activeSessionId={activePaneSession?.id ?? null}
@@ -253,6 +264,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
         />
       ) : (
         <div className="flex flex-1 flex-col min-w-0 h-full overflow-hidden">
+        {paramSessionId && !sessionById.has(paramSessionId) && selectedQuery.isError && <div role="alert" className="p-3 text-sm text-rose-600">无法打开所选会话：{selectedQuery.error.message}<button type="button" onClick={() => void selectedQuery.refetch()} className="ml-3 underline">重试</button></div>}
         {/* Workspace Multi-Pane Control Bar */}
         <div className="flex items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-950/70 px-3 py-1.5 shrink-0">
           <div className="flex items-center gap-2 text-[11px] text-zinc-500 dark:text-zinc-400 min-w-0">
@@ -333,7 +345,13 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
               splitMode ? "grid grid-cols-1 xl:grid-cols-2 divide-y xl:divide-y-0 xl:divide-x divide-zinc-200 dark:divide-zinc-800" : ""
             }`}
           >
-            <SessionPane
+            {paramSessionId && !primarySession ? (
+              <div role="status" className="flex flex-1 items-center justify-center p-8 text-sm text-zinc-500">
+                {selectedQuery.isError ? "所选会话暂时不可用，请重试或选择其他会话。" : "正在加载所选会话…"}
+              </div>
+            ) : <SessionPane
+              key={`primary:${user.id}:${primarySession?.id ?? "empty"}`}
+              operatorId={user.id}
               session={primarySession}
               node={primarySession?.node_id ? nodeById.get(primarySession.node_id) : undefined}
               allSessions={sessions}
@@ -349,10 +367,12 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
               }}
               onOpenMobileList={() => setMobileListOpen(true)}
               onNewSession={() => setNewModalOpen(true)}
-            />
+            />}
 
             {splitMode && (
               <SessionPane
+                key={`secondary:${user.id}:${secondarySession?.id ?? "empty"}`}
+                operatorId={user.id}
                 session={secondarySession}
                 node={
                   secondarySession?.node_id
@@ -394,18 +414,9 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
         onClose={() => setNewModalOpen(false)}
         onCreated={(created) => {
           setJustCreatedSession(created);
-          const upsert = (current: { sessions: SessionSummary[]; archived_count?: number } | undefined) => {
-            if (!current) return { sessions: [created], archived_count: 0 };
-            const existing = current.sessions.some((item) => item.id === created.id);
-            return {
-              ...current,
-              sessions: existing
-                ? current.sessions.map((item) => (item.id === created.id ? created : item))
-                : [created, ...current.sessions],
-            };
-          };
-          queryClient.setQueryData(["sessions", { includeArchived: false }], upsert);
-          queryClient.setQueryData(["sessions"], upsert);
+          void directory.reset();
+          setShowArchived(false);
+          queryClient.setQueryData(["session-detail", created.id], { session: created });
           handleSelectSession(created.id);
         }}
       />

@@ -8,6 +8,7 @@ import { CommandPalette, type CommandItem } from "../components/ui/CommandPalett
 import { StatusIndicator } from "../components/ui/StatusIndicator";
 import { ThemeToggle } from "../components/ui/ThemeToggle";
 import { UiIcon, type UiIconName } from "../components/ui/UiIcon";
+import { useSessionDirectory } from "../hooks/useSessionDirectory";
 import { formatEngine } from "../utils/format";
 
 interface NavItem {
@@ -40,10 +41,8 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
   const queryClient = useQueryClient();
   const sseStatus = useFleetSSE(true);
 
-  const { data: sessionsData } = useQuery({
-    queryKey: ["sessions"],
-    queryFn: () => api.listSessions(),
-  });
+  const directory = useSessionDirectory();
+  const sessionsData = { sessions: directory.sessions.filter(session => !session.archived) };
 
   const { data: nodesData } = useQuery({
     queryKey: ["nodes"],

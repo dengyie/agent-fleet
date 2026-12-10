@@ -63,7 +63,7 @@ export const PromptQueueBar: React.FC<PromptQueueBarProps> = ({
   const invalidateQueue = () => {
     void queryClient.invalidateQueries({ queryKey: ["session-queue", sessionId] });
     void queryClient.refetchQueries({ queryKey: ["session-queue", sessionId] });
-    void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+    void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
   };
 
   const enqueueMutation = useMutation({

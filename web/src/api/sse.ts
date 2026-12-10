@@ -5,8 +5,6 @@ import type {
   AGYLoginEvent,
   CommandUpdateEvent,
   QuestionRequest,
-  SessionEventsResponse,
-  SessionSummary,
   TranscriptEvent,
   WorkflowStepLog,
 } from "./types";
@@ -65,23 +63,6 @@ function extractSessionId(raw: string): string | undefined {
   return undefined;
 }
 
-function mergeTranscriptEvent(
-  existing: TranscriptEvent[],
-  incoming: TranscriptEvent
-): TranscriptEvent[] {
-  const byKey = new Map<string, TranscriptEvent>();
-  for (const item of existing) {
-    const k = item.event_id || `seq:${item.seq}`;
-    byKey.set(k, item);
-  }
-  const incomingKey = incoming.event_id || `seq:${incoming.seq}`;
-  byKey.set(incomingKey, incoming);
-  return Array.from(byKey.values()).sort((a, b) => {
-    if (a.seq !== b.seq) return a.seq - b.seq;
-    return a.emitted_at.localeCompare(b.emitted_at);
-  });
-}
-
 export function useFleetSSE(enabled: boolean): StatusType {
   const queryClient = useQueryClient();
   const [status, setStatus] = useState<StatusType>(enabled ? "connecting" : "offline");
@@ -94,17 +75,41 @@ export function useFleetSSE(enabled: boolean): StatusType {
 
     setStatus("connecting");
     const source = new EventSource("/api/v1/stream", { withCredentials: true });
+    const eventTimers = new Map<string, ReturnType<typeof setTimeout>>();
+    const refreshingSessions = new Set<string>();
+    const dirtySessions = new Set<string>();
+    let closed = false;
+    const scheduleHistoryRefresh = (sessionId: string) => {
+      dirtySessions.add(sessionId);
+      if (eventTimers.has(sessionId) || refreshingSessions.has(sessionId)) return;
+      eventTimers.set(sessionId, setTimeout(async () => {
+        eventTimers.delete(sessionId);
+        dirtySessions.delete(sessionId);
+        refreshingSessions.add(sessionId);
+        try {
+          await queryClient.invalidateQueries({ queryKey: ["session-events", sessionId] }, { cancelRefetch: false });
+        } finally {
+          refreshingSessions.delete(sessionId);
+          if (!closed && dirtySessions.has(sessionId)) scheduleHistoryRefresh(sessionId);
+        }
+      }, 100));
+    };
     let sessionsInvalidateTimer: ReturnType<typeof setTimeout> | null = null;
 
     const scheduleSessionsInvalidate = () => {
       if (sessionsInvalidateTimer !== null) return;
       sessionsInvalidateTimer = setTimeout(() => {
         sessionsInvalidateTimer = null;
-        void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+        void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
       }, 250);
     };
 
-    const onOpen = () => setStatus("online");
+    const onOpen = () => {
+      setStatus("online");
+      void queryClient.invalidateQueries({ queryKey: ["session-events"] });
+      void queryClient.invalidateQueries({ queryKey: ["session-detail"] });
+      void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
+    };
 
     const onError = () => {
       if (source.readyState === EventSource.CONNECTING) {
@@ -120,8 +125,9 @@ export function useFleetSSE(enabled: boolean): StatusType {
 
     const onSessionUpdated = (ev: MessageEvent<string>) => {
       const sessionId = extractSessionId(ev.data);
-      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
       if (sessionId) {
+        void queryClient.invalidateQueries({ queryKey: ["session-detail", sessionId] });
         void queryClient.invalidateQueries({ queryKey: ["session-queue", sessionId] });
         void queryClient.invalidateQueries({ queryKey: ["session-turns", sessionId] });
       } else {
@@ -165,7 +171,7 @@ export function useFleetSSE(enabled: boolean): StatusType {
       } else {
         void queryClient.invalidateQueries({ queryKey: ["session-approvals"] });
       }
-      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
     };
 
     const onQuestionRequested = (ev: MessageEvent<string>) => {
@@ -207,22 +213,11 @@ export function useFleetSSE(enabled: boolean): StatusType {
           );
         }
         void queryClient.invalidateQueries({ queryKey: ["session-questions", sessionId] });
-        queryClient.setQueriesData<{ sessions: SessionSummary[]; archived_count?: number }>(
-          { queryKey: ["sessions"] },
-          (old) => {
-            if (!old?.sessions) return old;
-            return {
-              ...old,
-              sessions: old.sessions.map((s) =>
-                s.id === sessionId ? { ...s, status: "waiting_input" } : s
-              ),
-            };
-          }
-        );
+        void queryClient.invalidateQueries({ queryKey: ["session-detail", sessionId] });
       } else {
         void queryClient.invalidateQueries({ queryKey: ["session-questions"] });
       }
-      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
     };
 
     const onQuestionAnswered = (ev: MessageEvent<string>) => {
@@ -253,7 +248,7 @@ export function useFleetSSE(enabled: boolean): StatusType {
       } else {
         void queryClient.invalidateQueries({ queryKey: ["session-questions"] });
       }
-      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
     };
 
     const onSessionEvent = (ev: MessageEvent<string>) => {
@@ -278,27 +273,7 @@ export function useFleetSSE(enabled: boolean): StatusType {
       const kind = inner && typeof inner.kind === "string" ? inner.kind : undefined;
 
       if (sessionId && inner && kind) {
-        const transcriptEv: TranscriptEvent = {
-          event_id: inner.event_id ?? `${sessionId}-${inner.seq ?? Date.now()}`,
-          session_id: sessionId,
-          seq: typeof inner.seq === "number" ? inner.seq : 0,
-          kind,
-          payload: inner.payload ?? {},
-          emitted_at: inner.emitted_at ?? new Date().toISOString(),
-        };
-
-        const eventsKey = ["session-events", sessionId] as const;
-        const currentEvents = queryClient.getQueryData<SessionEventsResponse>(eventsKey);
-        if (currentEvents) {
-          queryClient.setQueryData<SessionEventsResponse>(eventsKey, {
-            ...currentEvents,
-            events: mergeTranscriptEvent(currentEvents.events ?? [], transcriptEv),
-          });
-        } else {
-          // A transcript event may beat the initial history request. With no cache to
-          // merge into, force an active query to fetch a snapshot that includes it.
-          void queryClient.invalidateQueries({ queryKey: eventsKey });
-        }
+        scheduleHistoryRefresh(sessionId);
 
         if (kind === "status") {
           scheduleSessionsInvalidate();
@@ -374,6 +349,7 @@ export function useFleetSSE(enabled: boolean): StatusType {
 
       if (inner && sessionId && kind) {
         const transcriptEv: TranscriptEvent = {
+          cursor: typeof inner.cursor === "string" ? inner.cursor : undefined,
           event_id: inner.event_id ?? `${sessionId}-${inner.seq ?? Date.now()}`,
           session_id: sessionId,
           seq: typeof inner.seq === "number" ? inner.seq : 0,
@@ -548,6 +524,8 @@ export function useFleetSSE(enabled: boolean): StatusType {
     source.addEventListener("incident.updated", onIncidentUpdated as EventListener);
 
     return () => {
+      closed = true;
+      for (const timer of eventTimers.values()) clearTimeout(timer);
       if (sessionsInvalidateTimer !== null) {
         clearTimeout(sessionsInvalidateTimer);
       }

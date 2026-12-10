@@ -549,7 +549,7 @@ test.describe.serial("Agent Fleet v6 E2E Suite", () => {
       updated_at: new Date().toISOString(),
     };
 
-    await page.route("**/api/v1/sessions", (route) => route.fulfill({
+    await page.route("**/api/v1/sessions?*", (route) => route.fulfill({
       status: 200,
       contentType: "application/json",
       body: JSON.stringify({ sessions: [session], archived_count: 0 }),
@@ -707,7 +707,7 @@ test.describe.serial("Agent Fleet v6 E2E Suite", () => {
       },
     ];
 
-    await page.route("**/api/v1/sessions", (route) =>
+    await page.route("**/api/v1/sessions?*", (route) =>
       route.fulfill({
         status: 200,
         contentType: "application/json",

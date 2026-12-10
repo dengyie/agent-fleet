@@ -37,9 +37,11 @@ import type {
   ScheduleRecord,
   SearchSessionsResponse,
   SendMessageResponse,
+  SessionRuntimeOptions,
   ServiceMeta,
   ServiceRecord,
   SessionEventsResponse,
+  SessionDirectoryPage,
   SessionSummary,
   SystemInfoResponse,
   TurnResult,
@@ -237,14 +239,14 @@ export const api = {
       `/api/v1/commands/${encodeURIComponent(id)}`
     ),
 
-  listSessions: (opts?: { include_archived?: boolean }) => {
-    const qs = new URLSearchParams();
-    if (opts?.include_archived === true) qs.set("include_archived", "1");
-    const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return apiFetch<{ sessions: SessionSummary[]; archived_count?: number }>(
-      `/api/v1/sessions${suffix}`
-    );
+  listSessionPage: (cursor?: string, signal?: AbortSignal) => {
+    const qs = new URLSearchParams({ pagination: "cursor", limit: "50" });
+    if (cursor) qs.set("cursor", cursor);
+    return apiFetch<SessionDirectoryPage>(`/api/v1/sessions?${qs}`, { signal });
   },
+
+  getSession: (id: string, signal?: AbortSignal) =>
+    apiFetch<{ session: SessionSummary }>(`/api/v1/sessions/${encodeURIComponent(id)}`, { signal }),
 
   archiveSession: (sessionId: string, archived: boolean) =>
     apiFetch<{ session: SessionSummary }>(
@@ -305,14 +307,15 @@ export const api = {
 
   getSessionEvents: (
     id: string,
-    params?: { limit?: number; before_seq?: number; after_seq?: number }
+    params?: { limit?: number; before_cursor?: string; after_cursor?: string },
+    signal?: AbortSignal
   ) => {
     const qs = new URLSearchParams();
     qs.set("limit", String(params?.limit ?? 100));
-    if (params?.before_seq !== undefined) qs.set("before_seq", String(params.before_seq));
-    if (params?.after_seq !== undefined) qs.set("after_seq", String(params.after_seq));
+    if (params?.before_cursor) qs.set("before_cursor", params.before_cursor);
+    if (params?.after_cursor) qs.set("after_cursor", params.after_cursor);
     return apiFetch<SessionEventsResponse>(
-      `/api/v1/sessions/${encodeURIComponent(id)}/events?${qs.toString()}`
+      `/api/v1/sessions/${encodeURIComponent(id)}/events?${qs.toString()}`, { signal }
     );
   },
 
@@ -320,13 +323,7 @@ export const api = {
     id: string,
     text: string,
     clientToken: string,
-    opts?: {
-      account_slot?: number;
-      rotation_group?: string;
-      model?: string;
-      effort?: string;
-      mode?: string;
-    }
+    opts?: SessionRuntimeOptions
   ) =>
     apiFetch<SendMessageResponse>(
       `/api/v1/sessions/${encodeURIComponent(id)}/messages`,
