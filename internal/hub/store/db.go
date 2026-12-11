@@ -128,18 +128,20 @@ func Open(dataDir string) (*Store, error) {
 }
 
 func buildSQLiteDSN(path string, rawQuery string) string {
-	// Use a file: URI with forward slashes so Windows drive paths (e.g. C:/...) work reliably
-	// alongside modernc.org/sqlite _pragma query parameters.
+	// Always use a standards-compliant file URI. In particular, a Windows drive
+	// path must be rendered as file:///C:/...; the shorthand file:C:/... can be
+	// parsed as a URI with an authority and make the core/cache paths alias on
+	// Windows, causing the cache migration runner to see the core schema version.
 	slashPath := filepath.ToSlash(path)
-	if strings.HasPrefix(slashPath, "/") {
-		u := &url.URL{
-			Scheme:   "file",
-			Path:     slashPath,
-			RawQuery: rawQuery,
-		}
-		return u.String()
+	if len(slashPath) >= 2 && slashPath[1] == ':' {
+		slashPath = "/" + slashPath
 	}
-	return "file:" + slashPath + "?" + rawQuery
+	u := &url.URL{
+		Scheme:   "file",
+		Path:     slashPath,
+		RawQuery: rawQuery,
+	}
+	return u.String()
 }
 
 func (s *Store) initAndMigrate() error {
