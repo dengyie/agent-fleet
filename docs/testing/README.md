@@ -1,10 +1,20 @@
 # AgentFleet Testing Entry Points
 
-This is the test command index for the Go v6 repository. The current upstream baseline is `origin/main` `7989260c` (PR208/v6.7.1), including the t3code-aligned node-owned AGY ACP runtime. The continuation below adds Hub receipt/outbox recovery, public turn projection, SSE recovery, Claude dialog routing, and Windows AGY profile isolation fixes. Historical checkpoints later in this file describe the earlier PR198/v6.5 adaptation and are not current status.
+This is the test command index for the Go v6 repository. The current upstream baseline is `origin/main` `5c2cd1f7` (PR210/v6.7.2), including the t3code-aligned node-owned AGY ACP runtime and the root-fix continuation. Historical checkpoints later in this file describe earlier PR198/v6.5 and PR208/v6.7.1 work and are not current status.
+
+## Current production acceptance (2026-12-11)
+
+PR210 is merged on `main` as `5c2cd1f7`. Main CI run `48743015906` passed the Linux backend race/vet/cross-build jobs, Windows Go tests, frontend typecheck/build, Playwright E2E, and the matching-head security checks. The production Hub/Web/AGF release is `v6.7.2`; Hub health reports `{"ok":true,"version":"v6.7.2"}`, the public SPA returns HTTP 200, and anonymous `/api/v1/sessions` remains protected with HTTP 401. The production service is active with `NRestarts=0`.
+
+The release rehearsal used a production snapshot and a real schema-9 to schema-10 migration copy. The previous `v6.7.1` Hub binary opened the migrated schema-10 copy successfully, proving the documented binary rollback path. A shadow Hub on `127.0.0.1:18799` passed health, SPA, authentication, schema, SQLite integrity, and foreign-key checks before the atomic production replacement. The production backup and rollback artifacts remain under `/var/backups/agent-fleet/v6.7.1-pre-v6.7.2-5c2cd1f7/`.
+
+This release published signed `v6.7.2` AGF packages for Linux amd64, macOS arm64, and Windows amd64 and verified each manifest download length, SHA256, and Hub Ed25519 signature. Publication does not mean that every online node installed the package: the current telemetry still reports `mac-local` on AGF `v6.5.0` and `win-local` on AGF `v6.7.1`; node upgrade acceptance remains a separate pending gate. The telemetry currently reports installed macOS AGY `1.5.25`; an earlier `agy 1.5.27` initialize handshake is retained only as historical read-only evidence and must not be treated as the current installed version.
+
+The following acceptance boundaries remain pending and are intentionally separate from CI, fixtures, migration rehearsal, and shadow deployment: user-driven Google/OAuth login, exact native-session resume against the installed AGY, multiple real external-model turns, native Windows ACL/process-tree acceptance, and vendor-provider execution. These must be recorded only after direct evidence on the relevant node/account; fixture or fake ACP success cannot close them.
 
 ## Current root-fix continuation (2026-12-11)
 
-The continuation is rebased onto `7989260c` before final acceptance. Its core schema migration is 010 (the upstream baseline is schema 9); migration 010 adds durable turn receipt/outbox and pending-question state while retaining the published migrations 006–009. Production was last recorded at Hub and AGF `v6.7.1` from `7989260c`, core schema 9 and cache schema 2. Hub deployment does not update the separately distributed AGF node package. A read-only installed `agy 1.5.27` initialize handshake is recorded; login, exact resume, multi-turn model execution, and native Windows ACL acceptance remain distinct gates. Do not treat fixture tests as installed-AGY, OAuth, external-model, or production evidence.
+The continuation was rebased onto `5c2cd1f7` before the PR210 merge. Its core schema migration is 010 (the upstream baseline was schema 9); migration 010 adds durable turn receipt/outbox and pending-question state while retaining the published migrations 006–009. Production now runs Hub/Web/AGF release `v6.7.2` from `5c2cd1f7`, core schema 10 and cache schema 2. Hub deployment does not update the separately distributed AGF node package. Direct installed-AGY login, exact resume, multi-turn model execution, native Windows ACL acceptance, and per-node AGF installation remain distinct gates. Do not treat fixture tests as installed-AGY, OAuth, external-model, node-upgrade, or production evidence.
 
 Current focused checks for the continuation:
 
@@ -17,7 +27,7 @@ go vet ./...
 go test -race ./... -count=1
 ```
 
-The local focused and full Go gates have been run after the PR208 rebase; fresh race, cross-build, matching-head GitHub Actions, and deployment evidence remain separate release gates. The final gate also includes Darwin arm64 and Windows amd64 AGF cross-builds, Linux amd64 Hub cross-build, matching-head GitHub Actions (Linux race/vet, Windows Go, frontend build and Playwright), and same-head security scanning. Use a real schema-10 database copy to validate the schema-9 rollback binary before rollout; the in-code migration tests alone do not prove that operational rollback path. Do not upgrade the production database until its snapshot, shadow health check and rollback binary are verified.
+The local focused and full Go gates, fresh race/cross-build checks, matching-head GitHub Actions, schema-10 rollback rehearsal, and shadow deployment evidence are complete for PR210. The final automated gate includes Darwin arm64 and Windows amd64 AGF cross-builds, Linux amd64 Hub cross-build, matching-head GitHub Actions (Linux race/vet, Windows Go, frontend build and Playwright), and same-head security scanning. The production migration was performed only after the snapshot, shadow health check, and rollback binary rehearsal described above. Future schema changes must repeat those operational checks; in-code migration tests alone do not prove rollback safety.
 
 The deployment acceptance remains separate: run the signed AGF release and node-upgrade flow for online nodes, report offline nodes as pending, and record installed AGY handshake/resume/login/model acceptance separately. Production Hub success does not prove the node package was updated.
 ## Current baseline checks
