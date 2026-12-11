@@ -47,7 +47,7 @@ The statuses below reflect the exact `adapter_contract` emitted by `BuildEngineC
 | 5 | `tool_timeline` | `supported` | `supported` | `supported` | `supported` | `supported` | `unsupported` |
 | 6 | `permission_approval` | `partial` | `supported` | `partial` | `partial` | `partial` | `unsupported` |
 | 7 | `generic_question` | `partial` | `partial` | `partial` | `partial` | `partial` | `unsupported` |
-| 8 | `active_steer` | `partial` | `partial` | `partial` | `partial` | `partial` | `unsupported` |
+| 8 | `active_steer` | `supported` | `partial` | `partial` | `partial` | `partial` | `unsupported` |
 | 9 | `cancel_interrupt` | `supported` | `supported` | `supported` | `supported` | `supported` | `unsupported` |
 | 10 | `model_mode_control` | `supported` | `supported` | `partial` | `partial` | `partial` | `unsupported` |
 | 11 | `usage_cost` | `supported` | `supported` | `partial` | `supported` | `supported` | `unsupported` |
@@ -71,7 +71,7 @@ All implemented dimension statuses below originate from `source: adapter_contrac
 | `tool_timeline` | `supported` for `agy`, `claude_code`, `codex` (`command_execution`, `mcp_tool_call`, `file_change`), `zcode`, `hermes`; `unsupported` for `pi`. |
 | `permission_approval` | `partial` for `agy` (manager confirm-mode and ACP permission handling are implemented, but installed-vendor wire acceptance remains separate); `supported` for `claude_code` (confirm-mode pre-approval + SDK permission requests); `partial` for `codex` (`codex exec --json` is non-interactive by default), `zcode`, `hermes`; `unsupported` for `pi`. |
 | `generic_question` | `partial` for `agy` (ACP interaction questions and elicitation forms are mapped to the Hub question flow, but installed-vendor wire acceptance remains separate); `partial` for `claude_code` (single-question SDK `AskUserQuestionPermissionDialog`; other dialog kinds and multi-question requests are cancelled); `partial` for `codex`, `zcode`, `hermes` (hooked when emitted, rare on non-interactive runs); `unsupported` for `pi`. |
-| `active_steer` | `partial` for `agy`, `claude_code`, `codex`, `zcode`, `hermes` (active sessions can use live steering when the provider transport permits it; one-shot/offline turns fall back honestly to the `queue_fallback` priority queue); `unsupported` for `pi`. |
+| `active_steer` | `supported` for `agy` through concurrent ACP prompt/session steering with queue fallback; `partial` for `claude_code`, `codex`, `zcode`, and `hermes` (active sessions can use live steering when the provider transport permits it; one-shot/offline turns fall back honestly to the `queue_fallback` priority queue); `unsupported` for `pi`. |
 | `cancel_interrupt` | `supported` for `agy`, `claude_code`, `codex`, `zcode`, `hermes` (context cancellation + `session.stop` interruption); `unsupported` for `pi`. |
 | `model_mode_control` | `supported` for `agy` (`--model`, `--effort`, `--mode`) and `claude_code` (`--model` + manager confirm/ask mode controls); `partial` for `codex`, `zcode`, `hermes` (`--model` flag; effort/mode rely on manager/CLI defaults); `unsupported` for `pi`. |
 | `usage_cost` | `supported` for `agy`, `claude_code` (includes cache tokens + `total_cost_usd`), `zcode`, `hermes`; `partial` for `codex` (tokens on `turn.completed`; `cost_usd` depends on CLI output); `unsupported` for `pi`. |
@@ -80,7 +80,7 @@ All implemented dimension statuses below originate from `source: adapter_contrac
 | `per_turn_diff` | `supported` for `agy`, `claude_code`, `codex`, `zcode`, `hermes` (bounded git diff with explicit `capture_state` stored per turn); `unsupported` for `pi`. |
 | `file_broker` | `partial` for `agy` because the adapter serves workspace-contained read-only ACP `fs/read_text_file`; `unsupported` for the other five engines. The general managed file/terminal broker remains disabled. |
 | `terminal_broker` | Explicitly `unsupported` across all 6 engines (`"Managed file/terminal capability broker is not enabled; execution delegates to local CLI sandbox"`). |
-| `capture_quality` | `partial` for `agy`, `claude_code`, `codex`, `zcode`, `hermes` (live `stream_json` / JSONL turns capture full streamed output, whereas SQLite/JSONL/rollout session discovery uses bounded summaries); `unsupported` for `pi`. |
+| `capture_quality` | `partial` for `agy`, `claude_code`, `codex`, `zcode`, `hermes` (live ACP/stream-json/JSONL turns capture full streamed output, whereas SQLite/JSONL/rollout session discovery uses bounded summaries); `unsupported` for `pi`. |
 
 ---
 
