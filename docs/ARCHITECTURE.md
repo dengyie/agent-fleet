@@ -2,7 +2,7 @@
 
 This document is the canonical architectural reference for **AgentFleet v6** (`github.com/dengyie/agent-fleet`). It covers the technology stack, engine matrix, zero-trust node security, storage layout, Hub subsystems, and Shadow Instance v5-to-v6 cutover SOP.
 
-For the pre-v6 Python AGF/AGY review and migration handoff, see [`AGF / AGY CLI: Python ACP Review and v6 T3 Capability Handoff`](reviews/2026-12-10-agf-agy-t3code-cli-review.md) (Python findings are pinned to their source commit and are not Go v6 findings). For the current Go v6.7.1 mainline T3 capability ledger, real host binary baseline, and evidence boundary, see [`Go v6.5 T3 Capability Matrix & Evidence Ledger`](reviews/2026-12-10-go-v6-t3-capability-matrix.md). The filename is historical; the evidence ledger must be read with the current `main` commit and operator runbook.
+For the pre-v6 Python AGF/AGY review and migration handoff, see [`AGF / AGY CLI: Python ACP Review and v6 T3 Capability Handoff`](reviews/2026-12-10-agf-agy-t3code-cli-review.md) (Python findings are pinned to their source commit and are not Go v6 findings). For the Go v6 T3 capability ledger, real host binary baseline, and evidence boundary, see [`Go v6.5 T3 Capability Matrix & Evidence Ledger`](reviews/2026-12-10-go-v6-t3-capability-matrix.md). The filename is historical; the evidence ledger must be read with the current `main` commit and operator runbook. The current main baseline is `f7f1cbd4` (Hub/Web v6.7.2, including the PR211 AGY refresh shutdown fix).
 
 ---
 
@@ -25,7 +25,7 @@ The current frontend adaptation and interaction plan is documented in [`docs/sup
 
 ## 2. Engine Matrix & Node Lifecycle
 
-### Published v6.7.1 Engine Adapters and Development Preview
+### Published v6.7.2 Engine Adapters and Development Preview
 
 Web users can inspect transcripts, send prompts, queue/steer messages, interrupt/stop, and approve actions across five native engines:
 
@@ -37,7 +37,7 @@ Web users can inspect transcripts, send prompts, queue/steer messages, interrupt
 | `hermes` | Native adapter | Preserve current execution and history reading; do not infer unsupported controls. |
 | `agy` | Official node-owned ACP adapter with isolated slots `1`–`10` | Interactive sessions use the persistent, per-session `agy acp` runtime, exact native session identity, selected-profile authentication, and bounded control. Login remains user initiated. See [Native Session API](native-session-api.md) and [the adaptation plan](superpowers/plans/2026-12-10-v6-backend-adaptation.md). |
 
-PR208 is the current `main` baseline for the node-owned ACP runtime. Workspace containment, exact filesystem error codes, asynchronous steer, inactivity watchdog, loopback callback forwarding, and web/terminal login controls follow the t3code contract. The runtime keeps one ACP child per session/profile and resumes the exact native ID; quota failure never authorizes replay to another account. Existing AGY history remains readable, while installed-binary compatibility and exact legacy-session resume still require user-driven macOS/Windows acceptance. The production node rollout is separate from the Hub release.
+PR210/PR211 are the current `main` baseline for the node-owned ACP runtime. Workspace containment, exact filesystem error codes, asynchronous steer, inactivity watchdog, loopback callback forwarding, and web/terminal login controls follow the t3code contract. The runtime keeps one ACP child per session/profile and resumes the exact native ID; quota failure never authorizes replay to another account. Post-turn AGY quota refreshes are drained before the daemon exits. Existing AGY history remains readable, while installed-binary compatibility and exact legacy-session resume still require user-driven macOS/Windows acceptance. The production node rollout is separate from the Hub release.
 
 ### Truthful T3 Capability Ledger, Bidirectional Control & Slot Hardening (v6.5)
 
@@ -61,11 +61,11 @@ PR208 is the current `main` baseline for the node-owned ACP runtime. Workspace c
   - **Linux (`linux`)**: Installs `~/.config/systemd/user/agf-daemon.service` (`Restart=always`, `RestartSec=5`, `WantedBy=default.target`) via `systemctl --user`.
   - **Windows (`windows`)**: Registers `AgentFleetDaemon` via `schtasks /Create ... /SC ONLOGON /RL LIMITED /F`.
   - Supports `--dry-run` across all targets for safe previewing.
-- **Signed Self-Upgrade (`agf upgrade`)**: Fetches `/api/v1/releases/agf/{target}/manifest.json` and binary from `releases_dir`, verifies Hub Ed25519 signature and SHA-256 digest before replacing the `agf` executable (`internal/node/updater`).
+- **Signed Self-Upgrade (`agf upgrade`)**: Fetches `/api/v1/releases/agf/{target}/manifest.json` and binary from `releases_dir`, verifies Hub Ed25519 signature and SHA-256 digest before replacing the `agf` executable (`internal/node/updater`). On Windows the running process copies itself to a detached `agf` helper with the hidden `__upgrade-helper` command; the helper waits for the parent to exit, performs the `.prev` backup and replacement, and removes the helper. A one-shot `agf upgrade` exits after installation; only a daemon invocation is relaunched, leaving ordinary daemon supervisors to own its lifecycle. A real installed Windows upgrade remains an operational acceptance gate.
 
 ### Explicitly Dropped from v6
 
-Legacy v5 components removed in v6: `browser-worker`, `dag_fixed_test`, `Delegation G`, and `pi_rpc`. The current v6.7.1 AGY adapter uses the official node-owned ACP runtime; old stream-json/print fallback is not part of the default interactive path.
+Legacy v5 components removed in v6: `browser-worker`, `dag_fixed_test`, `Delegation G`, and `pi_rpc`. The current v6.7.2 AGY adapter uses the official node-owned ACP runtime; old stream-json/print fallback is not part of the default interactive path.
 
 ---
 
@@ -132,7 +132,7 @@ Hub storage inside `data_dir` separates authoritative state, bounded hot cache, 
 
 Session API compatibility, safe public DTOs, bounded history cursors, durable receipts/outbox recovery, and the default node-owned AGY ACP runtime are specified in [Native Session API](native-session-api.md). The staged implementation and current acceptance gates are in the [v6 backend adaptation plan](superpowers/plans/2026-12-10-v6-backend-adaptation.md). Those documents distinguish the current `main` baseline from installed-vendor, node-package, rollback, and production release evidence.
 
-The allowlisted session DTO keeps a deprecated `work_dir` JSON alias containing only the safe project display label, so the current web client's `@file` gate continues to work without receiving the node path. A follow-up frontend change should switch to `file_search_available` and `project`, then the alias can be removed. Message refresh recovery still needs the web client to retain its operation token; the current web client creates a new token per send and does not consume directory/event cursors or expired-cursor recovery. These remain separate release gates.
+The allowlisted session DTO keeps a deprecated `work_dir` JSON alias containing only the safe project display label, so the current web client's `@file` gate continues to work without receiving the node path. A follow-up frontend change should switch to `file_search_available` and `project`, then the alias can be removed. The current web client persists pending message tokens in `sessionStorage`, consumes directory/event cursors, and handles `410 cursor_expired`; live operator validation of the alias-removal migration remains a separate release gate.
 
 The `web/` SPA (`React 19` + `TypeScript` + `awesome-ui`) organizes operator workflows into five top-level pillars:
 1. **Workspace**: Live multi-session supervision, FTS5 transcript search, cold history pagination, review comments/queueing, diff & artifact preview, and engine/worktree launcher.

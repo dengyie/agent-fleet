@@ -107,6 +107,9 @@ func TestUpdaterRejectsSHA256Mismatch(t *testing.T) {
 }
 
 func TestUpdaterApplyAndAtomicSwapWithPrevBackup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows self-upgrade is asynchronous and is covered by swap_windows_test.go")
+	}
 	hubPub, hubPriv, err := protocol.GenerateKeyPair()
 	if err != nil {
 		t.Fatalf("GenerateKeyPair: %v", err)

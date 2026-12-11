@@ -235,8 +235,12 @@ func downloadAndVerifyBinary(
 	return tmpPath, nil
 }
 
-// SwapExecutable backs up exePath to exePath+".prev" and atomically moves newBinPath into place.
-func SwapExecutable(exePath, newBinPath string) error {
+// swapExecutableFiles backs up exePath to exePath+".prev" and atomically moves newBinPath into place.
+//
+// On Windows this function is called by the detached helper process after the
+// parent agf process has exited. Keeping the file operation separate from the
+// platform entry point prevents the running agf image from being renamed.
+func swapExecutableFiles(exePath, newBinPath string) error {
 	if strings.TrimSpace(exePath) == "" {
 		return errors.New("executable path is required")
 	}
@@ -294,6 +298,22 @@ func SwapExecutable(exePath, newBinPath string) error {
 		_ = os.Remove(absNew)
 	}
 	return nil
+}
+
+// windowsUpgradeHelperArgs is shared by the Windows launcher and its parser so
+// the helper process has an explicit, testable lifecycle contract.
+func windowsUpgradeHelperArgs(parentPID int, exePath, newBinPath, helperPath string, restartArgs []string) []string {
+	args := []string{
+		"__upgrade-helper",
+		"--parent-pid", fmt.Sprintf("%d", parentPID),
+		"--exe", exePath,
+		"--new", newBinPath,
+		"--helper", helperPath,
+	}
+	for _, arg := range restartArgs {
+		args = append(args, "--restart-arg", arg)
+	}
+	return args
 }
 
 func stageInDir(dir, baseName, srcPath string) (string, error) {

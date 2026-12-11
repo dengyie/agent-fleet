@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -676,5 +677,72 @@ func TestSyncerWaitsForPostTurnQuotaRefreshOnShutdown(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if got := refreshCalls.Load(); got != 1 {
 		t.Fatalf("post-turn trigger after Syncer shutdown started a new refresh: calls=%d", got)
+	}
+}
+
+func TestSyncerRejectsConcurrentRunWithoutResettingLifecycle(t *testing.T) {
+	syncer := NewSyncer(nil, "node-sync-concurrent-run", nil)
+	syncer.SetInterval(time.Hour)
+
+	firstCtx, cancelFirst := context.WithCancel(context.Background())
+	defer cancelFirst()
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- syncer.Run(firstCtx) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		syncer.mu.Lock()
+		firstRunning := syncer.runCtx == firstCtx
+		syncer.mu.Unlock()
+		if firstRunning || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	syncer.mu.Lock()
+	firstRunning := syncer.runCtx == firstCtx
+	syncer.mu.Unlock()
+	if !firstRunning {
+		t.Fatal("first Syncer.Run did not become active")
+	}
+
+	secondCtx, cancelSecond := context.WithCancel(context.Background())
+	defer cancelSecond()
+	if err := syncer.Run(secondCtx); !errors.Is(err, ErrSyncerAlreadyRunning) {
+		t.Fatalf("concurrent Syncer.Run error = %v, want %v", err, ErrSyncerAlreadyRunning)
+	}
+
+	// The rejected call must not replace the first run's context or close its
+	// post-turn admission gate. A trigger remains accepted while the first run
+	// is active and is drained when that run shuts down.
+	var refreshCalls atomic.Int32
+	syncer.agyAvailableFn = func() bool { return true }
+	syncer.refreshAGYQuotaFn = func(context.Context, int) ([]protocol.AGYSlotSummary, error) {
+		refreshCalls.Add(1)
+		return nil, nil
+	}
+	syncer.TriggerPostTurnAGYQuotaRefresh(1)
+	deadline = time.Now().Add(2 * time.Second)
+	for refreshCalls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if refreshCalls.Load() != 1 {
+		t.Fatalf("post-turn refresh calls = %d, want 1", refreshCalls.Load())
+	}
+
+	cancelFirst()
+	select {
+	case err := <-firstDone:
+		if err != nil {
+			t.Fatalf("first Syncer.Run returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("first Syncer.Run did not stop")
+	}
+
+	syncer.TriggerPostTurnAGYQuotaRefresh(1)
+	time.Sleep(25 * time.Millisecond)
+	if got := refreshCalls.Load(); got != 1 {
+		t.Fatalf("post-turn trigger after shutdown started a refresh: calls=%d", got)
 	}
 }
