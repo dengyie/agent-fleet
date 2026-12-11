@@ -2,12 +2,14 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -47,6 +49,8 @@ func runCLIHelperProcess() {
 			case "session/new", "session/resume":
 				result = `{"sessionId":"cli-chat-native-1"}`
 			case "session/prompt":
+				_, _ = os.Stdout.WriteString(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cli-chat-native-1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Run update_steps","status":"completed","rawInput":{"steps":[{"title":"Step 1","status":"done"}]}}}}` + "\n")
+				_, _ = os.Stdout.WriteString(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cli-chat-native-1","update":{"sessionUpdate":"tool_call","toolCallId":"t2","kind":"execute","title":"Run go test","status":"completed","rawInput":{"CommandLine":"go test ./..."},"rawOutput":{"exitCode":0}}}}` + "\n")
 				_, _ = os.Stdout.WriteString(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cli-chat-native-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"cli-acp-ok"}}}}` + "\n")
 				result = `{"stopReason":"end_turn"}`
 			}
@@ -716,5 +720,188 @@ func TestAgyACPSubcommandHeadlessLoginAndChat(t *testing.T) {
 	}
 	if implicitRes.AccountSlot != 1 {
 		t.Fatalf("omitted --slot changed new-session default: %+v", implicitRes)
+	}
+}
+
+func TestAgyCLIHardeningSevenFixes(t *testing.T) {
+	slotsRoot := filepath.Join(t.TempDir(), "agy-slots")
+	defaultHome := t.TempDir()
+	t.Setenv("AGF_AGY_SLOTS_DIR", slotsRoot)
+	t.Setenv("AGF_AGY_DEFAULT_HOME", defaultHome)
+	t.Setenv("GO_WANT_CLI_HELPER_PROCESS", "1")
+	t.Setenv("AGF_AGY_BIN", os.Args[0])
+	t.Setenv("AGF_CLI_TEST_NAME", "agy")
+
+	// Fix 1: newTerminalQuestionPrompter handles sequential questions + cancel cleanly without racing bufio.Reader.
+	pr, pw := io.Pipe()
+	var promptOut bytes.Buffer
+	prompter := newTerminalQuestionPrompter(pr, &promptOut)
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	ansCancel, err := prompter(cancelCtx, protocol.QuestionRequestPayload{
+		SessionID: "s1", RequestID: "r0", Header: "Approval", Prompt: "Run?",
+		Options: []protocol.QuestionOption{{ID: "a", Label: "Allow"}},
+	})
+	if err == nil || !ansCancel.Dismissed {
+		t.Fatalf("expected canceled prompt to dismiss with error, got ans=%+v err=%v", ansCancel, err)
+	}
+
+	go func() {
+		_, _ = io.WriteString(pw, "1\ncustom answer\n")
+		_ = pw.Close()
+	}()
+	ans1, err := prompter(context.Background(), protocol.QuestionRequestPayload{
+		SessionID: "s1", RequestID: "r1", Header: "Approval", Prompt: "Read file?",
+		Options: []protocol.QuestionOption{{ID: "opt1", Label: "Allow once", Description: "Safe"}},
+	})
+	if err != nil || len(ans1.SelectedOptionIDs) != 1 || ans1.SelectedOptionIDs[0] != "opt1" {
+		t.Fatalf("unexpected first prompt answer: %+v err=%v", ans1, err)
+	}
+	ans2, err := prompter(context.Background(), protocol.QuestionRequestPayload{
+		SessionID: "s1", RequestID: "r2", Header: "Question", Prompt: "Framework?",
+		AllowFreeform: true,
+		Options:       []protocol.QuestionOption{{ID: "go", Label: "Go"}},
+	})
+	if err != nil || ans2.Answer != "custom answer" {
+		t.Fatalf("unexpected second freeform answer: %+v err=%v", ans2, err)
+	}
+
+	// Fix 2: hasGeminiDirArg detects both --gemini_dir and --gemini-dir (and = forms).
+	for _, args := range [][]string{
+		{"--gemini_dir", "/a"},
+		{"--gemini_dir=/a"},
+		{"--gemini-dir", "/a"},
+		{"--gemini-dir=/a"},
+	} {
+		if !hasGeminiDirArg(args) {
+			t.Fatalf("expected hasGeminiDirArg(%v) == true", args)
+		}
+	}
+	var stdout, stderr bytes.Buffer
+	root := newRootCmd(BuildInfo{Version: "test"})
+	root.SetOut(&stdout)
+	root.SetErr(&stderr)
+	root.SetArgs([]string{"agy", "-2", "--gemini-dir", "/custom/hyphen"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("agy -2 --gemini-dir execute: %v", err)
+	}
+	var got struct {
+		Args []string `json:"args"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if strings.Join(got.Args, " ") != "--gemini-dir /custom/hyphen" {
+		t.Fatalf("expected --gemini-dir not duplicated, got %v", got.Args)
+	}
+
+	// Fix 3: Slot 0 works in `agf agy -0`, `agf agy acp -0`, `agf agy chat -0`, and shorthand `-2` works in `agf agy quota -2 --refresh`.
+	stdout.Reset()
+	root = newRootCmd(BuildInfo{Version: "test"})
+	root.SetOut(&stdout)
+	root.SetErr(&stderr)
+	root.SetArgs([]string{"agy", "-0"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("agy -0 execute: %v", err)
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal agy -0: %v", err)
+	}
+	wantDefaultGemini := filepath.Join(defaultHome, ".gemini")
+	if len(got.Args) != 2 || got.Args[0] != "--gemini_dir" || got.Args[1] != wantDefaultGemini {
+		t.Fatalf("expected default gemini dir for -0, got %v", got.Args)
+	}
+
+	stdout.Reset()
+	root = newRootCmd(BuildInfo{Version: "test"})
+	root.SetOut(&stdout)
+	root.SetErr(&stderr)
+	root.SetArgs([]string{"agy", "acp", "-0"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("agy acp -0 execute: %v", err)
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal agy acp -0: %v", err)
+	}
+	if len(got.Args) < 5 || got.Args[0] != "acp" || got.Args[2] != wantDefaultGemini {
+		t.Fatalf("unexpected agy acp -0 args: %v", got.Args)
+	}
+
+	stdout.Reset()
+	root = newRootCmd(BuildInfo{Version: "test"})
+	root.SetOut(&stdout)
+	root.SetErr(&stderr)
+	root.SetArgs([]string{"agy", "quota", "-2", "--refresh", "--json"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("agy quota -2 --refresh --json: %v", err)
+	}
+	var qSlots []protocol.AGYSlotSummary
+	if err := json.Unmarshal(stdout.Bytes(), &qSlots); err != nil || len(qSlots) != 1 || qSlots[0].Slot != 2 {
+		t.Fatalf("expected single slot 2 from agy quota -2, got %+v err=%v", qSlots, err)
+	}
+
+	// Fix 4: `agf agy chat -2 "hello"` shorthand + human-mode stderr tool/plan/session output + clean stdout; plus `-0` explicit default slot.
+	acpDir2, _ := agents.AGYSlotACPDir(2)
+	_ = os.MkdirAll(acpDir2, 0o700)
+	_ = os.WriteFile(filepath.Join(acpDir2, "antigravity-oauth-token"), []byte(`{"id_token_email":"chat2@example.com"}`), 0o600)
+	t.Setenv("AGF_CLI_TEST_NAME", "agy_acp_chat")
+	stdout.Reset()
+	stderr.Reset()
+	root = newRootCmd(BuildInfo{Version: "test"})
+	root.SetOut(&stdout)
+	root.SetErr(&stderr)
+	root.SetArgs([]string{"agy", "chat", "-2", "hello"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("agy chat -2 execute: %v", err)
+	}
+	if strings.TrimSpace(stdout.String()) != "cli-acp-ok" {
+		t.Fatalf("expected pure assistant stdout 'cli-acp-ok', got %q", stdout.String())
+	}
+	errOut := stderr.String()
+	if !strings.Contains(errOut, "[plan] 1/1 completed") ||
+		!strings.Contains(errOut, "[tool] Run go test") ||
+		!strings.Contains(errOut, "[session: cli-chat-native-1 | slot: 2]") {
+		t.Fatalf("expected plan/tool/session diagnostics on stderr, got %q", errOut)
+	}
+
+	stdout.Reset()
+	root = newRootCmd(BuildInfo{Version: "test"})
+	root.SetOut(&stdout)
+	root.SetErr(&stderr)
+	root.SetArgs([]string{"agy", "chat", "-0", "--json", "hello"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("agy chat -0 execute: %v", err)
+	}
+	var chat0Res agents.RunResult
+	if err := json.Unmarshal(stdout.Bytes(), &chat0Res); err != nil || chat0Res.AccountSlot != 0 {
+		t.Fatalf("expected explicit -0 to stay on slot 0, got %+v err=%v", chat0Res, err)
+	}
+
+	// Fix 6: `agf agy logout -1 unexpected` rejects trailing arguments.
+	root = newRootCmd(BuildInfo{Version: "test"})
+	root.SetOut(&stdout)
+	root.SetErr(&stderr)
+	root.SetArgs([]string{"agy", "logout", "-1", "extra-arg"})
+	if err := root.Execute(); err == nil || !strings.Contains(err.Error(), "unexpected arguments") {
+		t.Fatalf("expected unexpected arguments error on agy logout, got %v", err)
+	}
+
+	// Fix 7: Interactive menu accepts slot 0 cleanly.
+	t.Setenv("AGF_CLI_TEST_NAME", "agy")
+	stdout.Reset()
+	var menuOut bytes.Buffer
+	menuCmd := newRootCmd(BuildInfo{Version: "test"})
+	menuCmd.SetIn(strings.NewReader("1\n0\n"))
+	menuCmd.SetOut(&stdout)
+	menuCmd.SetErr(&stderr)
+	if err := runInteractiveMenu(menuCmd, strings.NewReader("1\n0\n"), &menuOut, filepath.Join(t.TempDir(), "node.yaml"), filepath.Join(t.TempDir(), "auth.json"), "auto", BuildInfo{Version: "test"}); err != nil {
+		t.Fatalf("runInteractiveMenu slot 0 failed: %v", err)
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal menu slot 0 output %q: %v", stdout.String(), err)
+	}
+	if len(got.Args) != 2 || got.Args[0] != "--gemini_dir" || got.Args[1] != wantDefaultGemini {
+		t.Fatalf("expected menu slot 0 to launch default gemini dir %q, got %v", wantDefaultGemini, got.Args)
 	}
 }
