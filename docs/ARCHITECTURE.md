@@ -2,7 +2,7 @@
 
 This document is the canonical architectural reference for **AgentFleet v6** (`github.com/dengyie/agent-fleet`). It covers the technology stack, engine matrix, zero-trust node security, storage layout, Hub subsystems, and Shadow Instance v5-to-v6 cutover SOP.
 
-For the pre-v6 Python AGF/AGY review and migration handoff, see [`AGF / AGY CLI: Python ACP Review and v6 T3 Capability Handoff`](reviews/2026-12-10-agf-agy-t3code-cli-review.md) (Python findings are pinned to their source commit and are not Go v6 findings). For the Go v6 T3 capability ledger, real host binary baseline, and evidence boundary, see [`Go v6.5 T3 Capability Matrix & Evidence Ledger`](reviews/2026-12-10-go-v6-t3-capability-matrix.md). The filename is historical; the evidence ledger must be read with the current `main` commit and operator runbook. The current main baseline is `f7f1cbd4` (Hub/Web v6.7.2, including the PR211 AGY refresh shutdown fix).
+For the pre-v6 Python AGF/AGY review and migration handoff, see [`AGF / AGY CLI: Python ACP Review and v6 T3 Capability Handoff`](reviews/2026-12-10-agf-agy-t3code-cli-review.md) (Python findings are pinned to their source commit and are not Go v6 findings). For the Go v6 T3 capability ledger, real host binary baseline, and evidence boundary, see [`Go v6.5 T3 Capability Matrix & Evidence Ledger`](reviews/2026-12-10-go-v6-t3-capability-matrix.md). The filename is historical; the evidence ledger must be read with the current `main` commit and operator runbook. The current main baseline is `90a7c9d9` (Hub/Web v6.7.3, including the PR212 AGY syncer and Windows self-upgrade lifecycle fixes).
 
 ---
 
@@ -25,7 +25,7 @@ The current frontend adaptation and interaction plan is documented in [`docs/sup
 
 ## 2. Engine Matrix & Node Lifecycle
 
-### Published v6.7.2 Engine Adapters and Development Preview
+### Published v6.7.3 Engine Adapters and Development Preview
 
 Web users can inspect transcripts, send prompts, queue/steer messages, interrupt/stop, and approve actions across five native engines:
 
@@ -37,7 +37,7 @@ Web users can inspect transcripts, send prompts, queue/steer messages, interrupt
 | `hermes` | Native adapter | Preserve current execution and history reading; do not infer unsupported controls. |
 | `agy` | Official node-owned ACP adapter with isolated slots `1`–`10` | Interactive sessions use the persistent, per-session `agy acp` runtime, exact native session identity, selected-profile authentication, and bounded control. Login remains user initiated. See [Native Session API](native-session-api.md) and [the adaptation plan](superpowers/plans/2026-12-10-v6-backend-adaptation.md). |
 
-PR210/PR211 are the current `main` baseline for the node-owned ACP runtime. Workspace containment, exact filesystem error codes, asynchronous steer, inactivity watchdog, loopback callback forwarding, and web/terminal login controls follow the t3code contract. The runtime keeps one ACP child per session/profile and resumes the exact native ID; quota failure never authorizes replay to another account. Post-turn AGY quota refreshes are drained before the daemon exits. Existing AGY history remains readable, while installed-binary compatibility and exact legacy-session resume still require user-driven macOS/Windows acceptance. The production node rollout is separate from the Hub release.
+PR212 is the current `main` baseline for the node-owned ACP runtime. Workspace containment, exact filesystem error codes, asynchronous steer, inactivity watchdog, loopback callback forwarding, and web/terminal login controls follow the t3code contract. The runtime keeps one ACP child per session/profile and resumes the exact native ID; quota failure never authorizes replay to another account. Post-turn AGY quota refreshes are drained before the daemon exits. Existing AGY history remains readable, while installed-binary compatibility and exact legacy-session resume still require user-driven macOS/Windows acceptance. The production node rollout is separate from the Hub release.
 
 ### Truthful T3 Capability Ledger, Bidirectional Control & Slot Hardening (v6.5)
 
@@ -65,7 +65,7 @@ PR210/PR211 are the current `main` baseline for the node-owned ACP runtime. Work
 
 ### Explicitly Dropped from v6
 
-Legacy v5 components removed in v6: `browser-worker`, `dag_fixed_test`, `Delegation G`, and `pi_rpc`. The current v6.7.2 AGY adapter uses the official node-owned ACP runtime; old stream-json/print fallback is not part of the default interactive path.
+Legacy v5 components removed in v6: `browser-worker`, `dag_fixed_test`, `Delegation G`, and `pi_rpc`. The current v6.7.3 AGY adapter uses the official node-owned ACP runtime; old stream-json/print fallback is not part of the default interactive path.
 
 ---
 
