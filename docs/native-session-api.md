@@ -1,6 +1,6 @@
 # Native Session API and Backend Evolution Contract
 
-Status: current development contract on `origin/main` `f7f1cbd4` / v6.7.2 (2026-12-11). PR210 added durable turn receipt and pending-question recovery, public turn projection, SSE cursor recovery, and Claude/Windows hardening on top of the t3code-aligned AGY ACP runtime; PR211 also drains accepted post-turn AGY quota refreshes before daemon shutdown. Hub/Web v6.7.2 and signed AGF packages are published, while separately distributed node installation and installed-vendor acceptance remain separate evidence gates. The original v6.4.2 review and PR198/205 checkpoints below are historical.
+Status: current development contract on `origin/main` `90a7c9d9` / v6.7.3 (2026-12-11). PR212 added durable turn receipt and pending-question recovery, public turn projection, SSE cursor recovery, and Claude/Windows hardening on top of the t3code-aligned AGY ACP runtime; PR211 also drains accepted post-turn AGY quota refreshes before daemon shutdown. Hub/Web v6.7.3 and signed AGF packages are published, while separately distributed node installation and installed-vendor acceptance remain separate evidence gates. The original v6.4.2 review and PR198/205 checkpoints below are historical.
 
 Implementation sequence and acceptance gates: [v6 backend adaptation plan](superpowers/plans/2026-12-10-v6-backend-adaptation.md). Current architecture and deployment baseline: [Architecture](ARCHITECTURE.md) and the operator-maintained deployment runbook.
 
