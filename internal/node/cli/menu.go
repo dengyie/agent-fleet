@@ -9,6 +9,7 @@ import (
 
 	"github.com/dengyie/agent-fleet/internal/node/agents"
 	"github.com/dengyie/agent-fleet/internal/node/config"
+	"github.com/dengyie/agent-fleet/internal/protocol"
 	"github.com/spf13/cobra"
 )
 
@@ -47,7 +48,7 @@ func runInteractiveMenu(
 
 	for {
 		fmt.Fprintf(out, "\n=== Agent Fleet 控制台 (agf %s) ===\n", info.Version)
-		fmt.Fprintln(out, "  1. 启动 Native AGY (槽位 1-10)")
+		fmt.Fprintln(out, "  1. AGY 账号与启动 (槽位 0-10 / login / logout / quota / auto)")
 		fmt.Fprintln(out, "  2. 启动 Claude Code")
 		fmt.Fprintln(out, "  3. 启动 Codex")
 		fmt.Fprintln(out, "  4. 启动 ZCode")
@@ -69,8 +70,10 @@ func runInteractiveMenu(
 
 		case "1":
 			slots := agents.ListAGYSlots()
+			slotByNum := make(map[int]protocol.AGYSlotSummary, len(slots))
 			fmt.Fprintln(out, "\nAGY 账号槽位状态:")
 			for _, s := range slots {
+				slotByNum[s.Slot] = s
 				state := "未登录"
 				if s.LoggedIn {
 					if s.AccountHint != "" {
@@ -79,20 +82,90 @@ func runInteractiveMenu(
 						state = "已登录"
 					}
 				}
-				fmt.Fprintf(out, "  [%d] %s\n", s.Slot, state)
+				extra := ""
+				if s.RotationGroup != "" {
+					extra += " [组:" + s.RotationGroup + "]"
+				}
+				if s.Quota != nil && (s.Quota.Gemini5h != nil || s.Quota.Claude5h != nil) {
+					extra += fmt.Sprintf(" Gemini:%s Claude:%s", formatQuotaPair(s.Quota.Gemini5h, s.Quota.GeminiWeekly), formatQuotaPair(s.Quota.Claude5h, s.Quota.ClaudeWeekly))
+				}
+				fmt.Fprintf(out, "  [%s] %s%s\n", formatAGYSlotLabel(s.Slot), state, extra)
 			}
-			slotInput, ok := prompt("请输入 AGY 槽位 [1-10, 默认 1]: ")
+			slotInput, ok := prompt("输入槽位 [0-10, 默认 1] 或指令 (auto / login N / logout N / refresh): ")
 			if !ok {
 				return nil
 			}
+			lower := strings.ToLower(strings.TrimSpace(slotInput))
+			switch {
+			case lower == "refresh":
+				refreshed, err := agents.RefreshAGYQuota(cmd.Context(), 0)
+				if err != nil {
+					fmt.Fprintf(out, "刷新额度失败: %v\n", err)
+					continue
+				}
+				_ = printAGYQuotas(out, refreshed, false)
+				continue
+			case lower == "auto":
+				best, err := agents.SelectBestAGYSlot(agents.DefaultAGYRotationGroup, "")
+				if err != nil {
+					fmt.Fprintf(out, "自动选号失败: %v\n", err)
+					continue
+				}
+				return launchNativeAGY(cmd.Context(), best, nil, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr())
+			case strings.HasPrefix(lower, "login"):
+				fields := strings.Fields(lower)
+				targetSlot := 1
+				if len(fields) >= 2 {
+					parsed, err := parseSlotNumber(fields[1])
+					if err != nil {
+						fmt.Fprintf(out, "错误: %v\n", err)
+						continue
+					}
+					targetSlot = parsed
+				}
+				if err := runAGYLoginInteractive(cmd.Context(), targetSlot, false, nil, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr()); err != nil {
+					fmt.Fprintf(out, "登录失败: %v\n", err)
+				}
+				continue
+			case strings.HasPrefix(lower, "logout"):
+				fields := strings.Fields(lower)
+				if len(fields) < 2 {
+					fmt.Fprintln(out, "用法: logout <1-10>")
+					continue
+				}
+				targetSlot, err := parseSlotNumber(fields[1])
+				if err != nil {
+					fmt.Fprintf(out, "错误: %v\n", err)
+					continue
+				}
+				if err := agents.NewAGYLoginManager().Logout(cmd.Context(), targetSlot); err != nil {
+					fmt.Fprintf(out, "登出失败: %v\n", err)
+				} else {
+					fmt.Fprintf(out, "已登出 AGY 槽位 %d\n", targetSlot)
+				}
+				continue
+			}
+
 			slot := 1
 			if slotInput != "" {
-				parsed, err := parseSlotNumber(slotInput)
+				parsed, err := parseSlotNumberAllowZero(slotInput)
 				if err != nil {
 					fmt.Fprintf(out, "错误: %v\n", err)
 					continue
 				}
 				slot = parsed
+			}
+			if slot >= 1 && !slotByNum[slot].LoggedIn {
+				yn, ok := prompt(fmt.Sprintf("槽位 %d 尚未登录，是否先执行 `agy acp --login`? [Y/n]: ", slot))
+				if !ok {
+					return nil
+				}
+				if yn == "" || strings.EqualFold(yn, "y") || strings.EqualFold(yn, "yes") {
+					if err := runAGYLoginInteractive(cmd.Context(), slot, false, nil, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr()); err != nil {
+						fmt.Fprintf(out, "登录失败: %v\n", err)
+						continue
+					}
+				}
 			}
 			return launchNativeAGY(cmd.Context(), slot, nil, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr())
 

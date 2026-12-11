@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"text/tabwriter"
 
@@ -22,11 +23,11 @@ import (
 
 func newAgyCmd() *cobra.Command {
 	agyCmd := &cobra.Command{
-		Use:                "agy [-1..-10] [args...]",
-		Short:              "Launch native AGY TUI or manage isolated account slots 1-10",
+		Use:                "agy [-0..-10] [args...]",
+		Short:              "Launch native AGY TUI or manage isolated account slots 0-10",
 		DisableFlagParsing: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			slot, passthrough, showHelp, err := parseAGYSlotArgs(args)
+			slot, passthrough, showHelp, err := parseAGYSlotArgsAllowZero(args)
 			if err != nil {
 				return err
 			}
@@ -73,38 +74,63 @@ func newAgyLoginCmd() *cobra.Command {
 				}
 				passthrough = append(passthrough, a)
 			}
-			profile, env, err := agents.PrepareAGYInteractiveEnv(slot)
-			if err != nil {
-				return err
-			}
-			if headless {
-				filtered := make([]string, 0, len(env))
-				for _, kv := range env {
-					k, _, _ := strings.Cut(kv, "=")
-					if strings.EqualFold(k, "DISPLAY") || strings.EqualFold(k, "WAYLAND_DISPLAY") {
-						continue
-					}
-					filtered = append(filtered, kv)
-				}
-				env = filtered
-			}
-			launchArgs := append(agents.BuildAGYACPSpawnArgs(profile.GeminiHome, ""), "--login")
-			launchArgs = append(launchArgs, passthrough...)
-			bin := agents.ResolveAGYBinary()
-			runErr := runInteractiveCommand(cmd.Context(), bin, launchArgs, env, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr())
-			agents.SyncAGYSlotTokens(slot)
-			return runErr
+			return runAGYLoginInteractive(cmd.Context(), slot, headless, passthrough, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr())
 		},
 	}
 }
 
+func runAGYLoginInteractive(
+	ctx context.Context,
+	slot int,
+	headless bool,
+	passthrough []string,
+	stdin io.Reader,
+	stdout io.Writer,
+	stderr io.Writer,
+) error {
+	profile, env, err := agents.PrepareAGYInteractiveEnv(slot)
+	if err != nil {
+		return err
+	}
+	if headless {
+		filtered := make([]string, 0, len(env))
+		for _, kv := range env {
+			k, _, _ := strings.Cut(kv, "=")
+			if strings.EqualFold(k, "DISPLAY") || strings.EqualFold(k, "WAYLAND_DISPLAY") {
+				continue
+			}
+			filtered = append(filtered, kv)
+		}
+		env = filtered
+	}
+	launchArgs := append(agents.BuildAGYACPSpawnArgs(profile.GeminiHome, ""), "--login")
+	launchArgs = append(launchArgs, passthrough...)
+	bin := agents.ResolveAGYBinary()
+	runErr := runInteractiveCommand(ctx, bin, launchArgs, env, stdin, stdout, stderr)
+	if runErr != nil {
+		return runErr
+	}
+	agents.SyncAGYSlotTokens(slot)
+	for _, s := range agents.ListAGYSlots() {
+		if s.Slot == slot && s.LoggedIn {
+			if s.AccountHint != "" {
+				fmt.Fprintf(stderr, "AGY slot %d authenticated (%s)\n", slot, s.AccountHint)
+			} else {
+				fmt.Fprintf(stderr, "AGY slot %d authenticated\n", slot)
+			}
+			break
+		}
+	}
+	return nil
+}
+
 func newAgyAcpCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:                "acp [-1..-10] [args...]",
-		Short:              "Run isolated `agy acp` stdio server for slot 1-10 (t3code profile layout)",
+		Use:                "acp [-0..-10] [args...]",
+		Short:              "Run isolated `agy acp` stdio server for slot 0-10 (t3code profile layout)",
 		DisableFlagParsing: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			slot, passthrough, showHelp, err := parseAGYSlotArgs(args)
+			slot, passthrough, showHelp, err := parseAGYSlotArgsAllowZero(args)
 			if err != nil {
 				return err
 			}
@@ -122,82 +148,280 @@ func newAgyAcpCmd() *cobra.Command {
 	}
 }
 
-func newAgyChatCmd() *cobra.Command {
-	var slot int
-	var resumeID string
-	var model string
-	var mode string
-	var effort string
-	var asJSON bool
+type agyChatCLIOpts struct {
+	slot     int
+	hasSlot  bool
+	resumeID string
+	model    string
+	mode     string
+	effort   string
+	asJSON   bool
+	prompt   string
+	showHelp bool
+}
 
-	cmd := &cobra.Command{
-		Use:   "chat [--slot N] [--resume ID] [--model M] [--mode M] [--effort E] [--json] <prompt>",
-		Short: "Send a prompt to an isolated AGY slot via the t3code-mode ACP runtime",
-		Args:  cobra.MinimumNArgs(1),
+func parseAGYChatArgs(args []string) (agyChatCLIOpts, error) {
+	opts := agyChatCLIOpts{
+		slot: 1,
+		mode: "approval-required",
+	}
+	var promptParts []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			promptParts = append(promptParts, args[i+1:]...)
+			break
+		}
+		if (arg == "-h" || arg == "--help") && len(promptParts) == 0 {
+			opts.showHelp = true
+			return opts, nil
+		}
+		if parsed, ok, ferr := parseNumericSlotFlagAllowZero(arg); ferr != nil {
+			return opts, ferr
+		} else if ok {
+			opts.slot = parsed
+			opts.hasSlot = true
+			continue
+		}
+		switch {
+		case arg == "--slot":
+			if i+1 >= len(args) {
+				return opts, errors.New("--slot requires a value in [0, 10]")
+			}
+			i++
+			n, err := parseSlotNumberAllowZero(args[i])
+			if err != nil {
+				return opts, err
+			}
+			opts.slot = n
+			opts.hasSlot = true
+		case strings.HasPrefix(arg, "--slot="):
+			n, err := parseSlotNumberAllowZero(strings.TrimPrefix(arg, "--slot="))
+			if err != nil {
+				return opts, err
+			}
+			opts.slot = n
+			opts.hasSlot = true
+		case arg == "--resume" || arg == "-r":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("%s requires a session ID", arg)
+			}
+			i++
+			opts.resumeID = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--resume="):
+			opts.resumeID = strings.TrimSpace(strings.TrimPrefix(arg, "--resume="))
+		case arg == "--model":
+			if i+1 >= len(args) {
+				return opts, errors.New("--model requires a value")
+			}
+			i++
+			opts.model = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--model="):
+			opts.model = strings.TrimSpace(strings.TrimPrefix(arg, "--model="))
+		case arg == "--mode":
+			if i+1 >= len(args) {
+				return opts, errors.New("--mode requires a value")
+			}
+			i++
+			opts.mode = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--mode="):
+			opts.mode = strings.TrimSpace(strings.TrimPrefix(arg, "--mode="))
+		case arg == "--effort":
+			if i+1 >= len(args) {
+				return opts, errors.New("--effort requires a value")
+			}
+			i++
+			opts.effort = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--effort="):
+			opts.effort = strings.TrimSpace(strings.TrimPrefix(arg, "--effort="))
+		case arg == "--json":
+			opts.asJSON = true
+		case strings.HasPrefix(arg, "-"):
+			return opts, fmt.Errorf("unknown flag %q for agy chat", arg)
+		default:
+			promptParts = append(promptParts, arg)
+		}
+	}
+	opts.prompt = strings.TrimSpace(strings.Join(promptParts, " "))
+	if opts.prompt == "" {
+		return opts, errors.New("prompt is required (usage: agf agy chat [-0..-10] [--resume ID] [--model M] [--mode M] [--effort E] [--json] <prompt>)")
+	}
+	return opts, nil
+}
+
+func newAgyChatCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:                "chat [-0..-10] [--slot N] [--resume ID] [--model M] [--mode M] [--effort E] [--json] <prompt>",
+		Short:              "Send a prompt to an AGY slot via the t3code-mode ACP runtime",
+		DisableFlagParsing: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if slot < 0 || slot > 10 {
-				return fmt.Errorf("agy account slot %d out of range [0, 10]", slot)
+			opts, err := parseAGYChatArgs(args)
+			if err != nil {
+				return err
+			}
+			if opts.showHelp {
+				return cmd.Help()
 			}
 			wd, _ := os.Getwd()
-			prompt := strings.Join(args, " ")
 			adapter := agents.NewAGYAdapter()
 			defer adapter.Close()
 
 			var reqQuestion func(ctx context.Context, req protocol.QuestionRequestPayload) (protocol.QuestionAnswerArgs, error)
-			if !asJSON && isInteractiveTTY(os.Stdin, os.Stderr) {
-				reqQuestion = promptTerminalQuestion(cmd.InOrStdin(), cmd.ErrOrStderr())
+			if !opts.asJSON && isInteractiveTTY(os.Stdin, os.Stderr) {
+				reqQuestion = newTerminalQuestionPrompter(cmd.InOrStdin(), cmd.ErrOrStderr())
+			}
+
+			var streamedAssistant bool
+			var lastEndedWithNL bool
+			ensureStderrBreak := func() {
+				if streamedAssistant && !lastEndedWithNL {
+					_, _ = io.WriteString(cmd.OutOrStdout(), "\n")
+					lastEndedWithNL = true
+				}
 			}
 
 			res, err := adapter.StartOrSend(cmd.Context(), agents.RunOptions{
 				SessionID:           "cli-agy-chat",
-				NativeID:            strings.TrimSpace(resumeID),
+				NativeID:            opts.resumeID,
 				WorkDir:             wd,
-				Prompt:              prompt,
-				AccountSlot:         slot,
-				AccountSlotExplicit: cmd.Flags().Changed("slot"),
-				Model:               strings.TrimSpace(model),
-				Mode:                strings.TrimSpace(mode),
-				Effort:              strings.TrimSpace(effort),
+				Prompt:              opts.prompt,
+				AccountSlot:         opts.slot,
+				AccountSlotExplicit: opts.hasSlot,
+				Model:               opts.model,
+				Mode:                opts.mode,
+				Effort:              opts.effort,
 				RequestQuestion:     reqQuestion,
 			}, func(ev protocol.TranscriptEvent) {
-				if asJSON {
+				if opts.asJSON {
 					return
 				}
-				if ev.Kind == "assistant_delta" {
+				switch ev.Kind {
+				case "assistant_delta":
 					var p struct {
 						Text string `json:"text"`
 					}
 					if json.Unmarshal(ev.Payload, &p) == nil && p.Text != "" {
+						streamedAssistant = true
+						lastEndedWithNL = strings.HasSuffix(p.Text, "\n")
 						_, _ = io.WriteString(cmd.OutOrStdout(), p.Text)
+					}
+				case "tool_call", "tool_result":
+					var p struct {
+						ToolName string `json:"tool_name"`
+						Status   string `json:"status"`
+						Command  string `json:"command"`
+						ExitCode *int   `json:"exit_code"`
+					}
+					if json.Unmarshal(ev.Payload, &p) == nil {
+						ensureStderrBreak()
+						label := strings.TrimSpace(p.ToolName)
+						if label == "" {
+							label = strings.TrimSpace(p.Command)
+						}
+						if label == "" {
+							label = "tool"
+						}
+						if p.ExitCode != nil {
+							fmt.Fprintf(cmd.ErrOrStderr(), "[tool] %s (%s, exit=%d)\n", label, p.Status, *p.ExitCode)
+						} else if p.Status != "" {
+							fmt.Fprintf(cmd.ErrOrStderr(), "[tool] %s (%s)\n", label, p.Status)
+						} else {
+							fmt.Fprintf(cmd.ErrOrStderr(), "[tool] %s\n", label)
+						}
+					}
+				case "plan_update":
+					var p struct {
+						Plan []struct {
+							Content string `json:"content"`
+							Status  string `json:"status"`
+						} `json:"plan"`
+					}
+					if json.Unmarshal(ev.Payload, &p) == nil && len(p.Plan) > 0 {
+						ensureStderrBreak()
+						done := 0
+						for _, step := range p.Plan {
+							if step.Status == "completed" {
+								done++
+							}
+						}
+						fmt.Fprintf(cmd.ErrOrStderr(), "[plan] %d/%d completed\n", done, len(p.Plan))
+					}
+				case "error":
+					var p struct {
+						Code            string `json:"code"`
+						Message         string `json:"message"`
+						ResetAt         string `json:"reset_at"`
+						VerificationURL string `json:"verification_url"`
+					}
+					if json.Unmarshal(ev.Payload, &p) == nil && (p.Message != "" || p.Code != "") {
+						ensureStderrBreak()
+						if p.Code != "" {
+							fmt.Fprintf(cmd.ErrOrStderr(), "[error] (%s) %s\n", p.Code, p.Message)
+						} else {
+							fmt.Fprintf(cmd.ErrOrStderr(), "[error] %s\n", p.Message)
+						}
+						if p.ResetAt != "" {
+							fmt.Fprintf(cmd.ErrOrStderr(), "[error] resets at: %s\n", p.ResetAt)
+						}
+						if p.VerificationURL != "" {
+							fmt.Fprintf(cmd.ErrOrStderr(), "[error] verify: %s\n", p.VerificationURL)
+						}
 					}
 				}
 			})
 			if err != nil {
 				return err
 			}
-			if asJSON {
+			if opts.asJSON {
 				enc := json.NewEncoder(cmd.OutOrStdout())
 				enc.SetIndent("", "  ")
 				return enc.Encode(res)
 			}
-			if res.Summary != "" && !strings.HasSuffix(res.Summary, "\n") {
+			if streamedAssistant && !lastEndedWithNL {
 				_, _ = io.WriteString(cmd.OutOrStdout(), "\n")
+			}
+			if res.NativeID != "" {
+				if res.Model != "" {
+					fmt.Fprintf(cmd.ErrOrStderr(), "[session: %s | model: %s | slot: %d]\n", res.NativeID, res.Model, res.AccountSlot)
+				} else {
+					fmt.Fprintf(cmd.ErrOrStderr(), "[session: %s | slot: %d]\n", res.NativeID, res.AccountSlot)
+				}
 			}
 			return nil
 		},
 	}
-	cmd.Flags().IntVar(&slot, "slot", 1, "isolated AGY account slot (0=default, 1-10=isolated)")
-	cmd.Flags().StringVar(&resumeID, "resume", "", "exact native AGY session ID to resume")
-	cmd.Flags().StringVar(&model, "model", "", "model ID to select")
-	cmd.Flags().StringVar(&mode, "mode", "approval-required", "permission mode (approval-required|auto-accept-edits|auto|full-access|plan)")
-	cmd.Flags().StringVar(&effort, "effort", "", "reasoning effort / thought_level")
-	cmd.Flags().BoolVar(&asJSON, "json", false, "output structured RunResult JSON")
-	return cmd
 }
 
-func promptTerminalQuestion(in io.Reader, out io.Writer) func(ctx context.Context, req protocol.QuestionRequestPayload) (protocol.QuestionAnswerArgs, error) {
-	reader := bufio.NewReader(in)
+// newTerminalQuestionPrompter uses a single serialized reader goroutine so concurrent or
+// sequential prompts never race on bufio.Reader and canceled waits never leak unbounded goroutines.
+func newTerminalQuestionPrompter(in io.Reader, out io.Writer) func(ctx context.Context, req protocol.QuestionRequestPayload) (protocol.QuestionAnswerArgs, error) {
+	lines := make(chan string, 1)
+	var startOnce sync.Once
+	var promptMu sync.Mutex
+
+	startReader := func() {
+		startOnce.Do(func() {
+			go func() {
+				defer close(lines)
+				reader := bufio.NewReader(in)
+				for {
+					line, err := reader.ReadString('\n')
+					if len(line) > 0 {
+						lines <- strings.TrimSpace(line)
+					}
+					if err != nil {
+						return
+					}
+				}
+			}()
+		})
+	}
+
 	return func(ctx context.Context, req protocol.QuestionRequestPayload) (protocol.QuestionAnswerArgs, error) {
+		promptMu.Lock()
+		defer promptMu.Unlock()
+		startReader()
+
 		fmt.Fprintf(out, "\n[%s] %s\n", req.Header, req.Prompt)
 		for i, opt := range req.Options {
 			if opt.Description != "" {
@@ -211,16 +435,11 @@ func promptTerminalQuestion(in io.Reader, out io.Writer) func(ctx context.Contex
 		} else {
 			fmt.Fprint(out, "Choose option number (empty to cancel): ")
 		}
-		lineCh := make(chan string, 1)
-		go func() {
-			line, _ := reader.ReadString('\n')
-			lineCh <- strings.TrimSpace(line)
-		}()
 		select {
 		case <-ctx.Done():
 			return protocol.QuestionAnswerArgs{SessionID: req.SessionID, RequestID: req.RequestID, CommandID: req.CommandID, Dismissed: true}, ctx.Err()
-		case ans := <-lineCh:
-			if ans == "" {
+		case ans, ok := <-lines:
+			if !ok || ans == "" {
 				return protocol.QuestionAnswerArgs{SessionID: req.SessionID, RequestID: req.RequestID, CommandID: req.CommandID, Dismissed: true}, nil
 			}
 			if idx, err := strconv.Atoi(ans); err == nil && idx >= 1 && idx <= len(req.Options) {
@@ -252,12 +471,15 @@ func newAgyLogoutCmd() *cobra.Command {
 		Short:              "Sign out an isolated AGY account slot (1-10) via ACP logout",
 		DisableFlagParsing: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			slot, _, showHelp, err := parseAGYSlotArgs(args)
+			slot, passthrough, showHelp, err := parseAGYSlotArgs(args)
 			if err != nil {
 				return err
 			}
 			if showHelp {
 				return cmd.Help()
+			}
+			if len(passthrough) > 0 {
+				return fmt.Errorf("unexpected arguments for agy logout: %s", strings.Join(passthrough, " "))
 			}
 			mgr := agents.NewAGYLoginManager()
 			if err := mgr.Logout(cmd.Context(), slot); err != nil {
@@ -273,7 +495,7 @@ func newAgyAccountsCmd() *cobra.Command {
 	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "accounts",
-		Short: "List isolated AGY account slots (1-10) and login status",
+		Short: "List isolated AGY account slots (0-10) and login status",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			slots := agents.ListAGYSlots()
 			return printAGYSlots(cmd.OutOrStdout(), slots, asJSON)
@@ -283,21 +505,75 @@ func newAgyAccountsCmd() *cobra.Command {
 	return cmd
 }
 
-func newAgyQuotaCmd() *cobra.Command {
-	var refresh bool
-	var slot int
-	var asJSON bool
+type agyQuotaCLIOpts struct {
+	refresh  bool
+	slot     int
+	hasSlot  bool
+	asJSON   bool
+	showHelp bool
+}
 
-	cmd := &cobra.Command{
-		Use:   "quota [--refresh] [--slot N] [--json]",
-		Short: "Show or refresh quota for isolated AGY account slots",
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			if slot != 0 && (slot < 1 || slot > 10) {
-				return fmt.Errorf("agy account slot %d out of range [1, 10]", slot)
+func parseAGYQuotaArgs(args []string) (agyQuotaCLIOpts, error) {
+	var opts agyQuotaCLIOpts
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "-h" || arg == "--help" {
+			opts.showHelp = true
+			return opts, nil
+		}
+		if parsed, ok, ferr := parseNumericSlotFlagAllowZero(arg); ferr != nil {
+			return opts, ferr
+		} else if ok {
+			opts.slot = parsed
+			opts.hasSlot = true
+			continue
+		}
+		switch {
+		case arg == "--refresh":
+			opts.refresh = true
+		case arg == "--json":
+			opts.asJSON = true
+		case arg == "--slot":
+			if i+1 >= len(args) {
+				return opts, errors.New("--slot requires a value in [0, 10]")
+			}
+			i++
+			n, err := parseSlotNumberAllowZero(args[i])
+			if err != nil {
+				return opts, err
+			}
+			opts.slot = n
+			opts.hasSlot = true
+		case strings.HasPrefix(arg, "--slot="):
+			n, err := parseSlotNumberAllowZero(strings.TrimPrefix(arg, "--slot="))
+			if err != nil {
+				return opts, err
+			}
+			opts.slot = n
+			opts.hasSlot = true
+		default:
+			return opts, fmt.Errorf("unknown argument %q for agy quota", arg)
+		}
+	}
+	return opts, nil
+}
+
+func newAgyQuotaCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:                "quota [-0..-10] [--refresh] [--slot N] [--json]",
+		Short:              "Show or refresh quota for AGY account slots",
+		DisableFlagParsing: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			opts, err := parseAGYQuotaArgs(args)
+			if err != nil {
+				return err
+			}
+			if opts.showHelp {
+				return cmd.Help()
 			}
 			var slots []protocol.AGYSlotSummary
-			if refresh {
-				refreshed, err := agents.RefreshAGYQuota(cmd.Context(), slot)
+			if opts.refresh {
+				refreshed, err := agents.RefreshAGYQuota(cmd.Context(), opts.slot)
 				if err != nil {
 					return err
 				}
@@ -306,22 +582,18 @@ func newAgyQuotaCmd() *cobra.Command {
 				slots = agents.ListAGYSlots()
 			}
 
-			if slot > 0 {
+			if opts.hasSlot && opts.slot > 0 {
 				filtered := make([]protocol.AGYSlotSummary, 0, 1)
 				for _, s := range slots {
-					if s.Slot == slot {
+					if s.Slot == opts.slot {
 						filtered = append(filtered, s)
 					}
 				}
 				slots = filtered
 			}
-			return printAGYQuotas(cmd.OutOrStdout(), slots, asJSON)
+			return printAGYQuotas(cmd.OutOrStdout(), slots, opts.asJSON)
 		},
 	}
-	cmd.Flags().BoolVar(&refresh, "refresh", false, "probe live quota via agy usage --json")
-	cmd.Flags().IntVar(&slot, "slot", 0, "target specific slot (1-10)")
-	cmd.Flags().BoolVar(&asJSON, "json", false, "output AGY slot quotas as JSON")
-	return cmd
 }
 
 func newAgyGroupsCmd() *cobra.Command {
@@ -455,7 +727,23 @@ func parseAGYAutoArgs(args []string) (group, model string, passthrough []string,
 }
 
 func parseAGYSlotArgs(args []string) (slot int, passthrough []string, showHelp bool, err error) {
+	return parseAGYSlotArgsMode(args, false)
+}
+
+func parseAGYSlotArgsAllowZero(args []string) (slot int, passthrough []string, showHelp bool, err error) {
+	return parseAGYSlotArgsMode(args, true)
+}
+
+func parseAGYSlotArgsMode(args []string, allowZero bool) (slot int, passthrough []string, showHelp bool, err error) {
 	slot = 1
+	parseNum := parseSlotNumber
+	parseFlag := parseNumericSlotFlag
+	rangeHint := "[1, 10]"
+	if allowZero {
+		parseNum = parseSlotNumberAllowZero
+		parseFlag = parseNumericSlotFlagAllowZero
+		rangeHint = "[0, 10]"
+	}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
@@ -465,7 +753,7 @@ func parseAGYSlotArgs(args []string) (slot int, passthrough []string, showHelp b
 		if (arg == "-h" || arg == "--help") && len(passthrough) == 0 {
 			return slot, nil, true, nil
 		}
-		if parsed, ok, ferr := parseNumericSlotFlag(arg); ferr != nil {
+		if parsed, ok, ferr := parseFlag(arg); ferr != nil {
 			return 0, nil, false, ferr
 		} else if ok {
 			slot = parsed
@@ -473,10 +761,10 @@ func parseAGYSlotArgs(args []string) (slot int, passthrough []string, showHelp b
 		}
 		if arg == "--slot" {
 			if i+1 >= len(args) {
-				return 0, nil, false, errors.New("--slot requires a value in [1, 10]")
+				return 0, nil, false, fmt.Errorf("--slot requires a value in %s", rangeHint)
 			}
 			i++
-			parsed, cerr := parseSlotNumber(args[i])
+			parsed, cerr := parseNum(args[i])
 			if cerr != nil {
 				return 0, nil, false, cerr
 			}
@@ -484,7 +772,7 @@ func parseAGYSlotArgs(args []string) (slot int, passthrough []string, showHelp b
 			continue
 		}
 		if strings.HasPrefix(arg, "--slot=") {
-			parsed, cerr := parseSlotNumber(strings.TrimPrefix(arg, "--slot="))
+			parsed, cerr := parseNum(strings.TrimPrefix(arg, "--slot="))
 			if cerr != nil {
 				return 0, nil, false, cerr
 			}
@@ -497,6 +785,14 @@ func parseAGYSlotArgs(args []string) (slot int, passthrough []string, showHelp b
 }
 
 func parseNumericSlotFlag(arg string) (int, bool, error) {
+	return parseNumericSlotFlagMode(arg, false)
+}
+
+func parseNumericSlotFlagAllowZero(arg string) (int, bool, error) {
+	return parseNumericSlotFlagMode(arg, true)
+}
+
+func parseNumericSlotFlagMode(arg string, allowZero bool) (int, bool, error) {
 	if len(arg) < 2 || arg[0] != '-' || arg[1] == '-' {
 		return 0, false, nil
 	}
@@ -506,7 +802,15 @@ func parseNumericSlotFlag(arg string) (int, bool, error) {
 			return 0, false, nil
 		}
 	}
-	n, err := parseSlotNumber(rest)
+	var (
+		n   int
+		err error
+	)
+	if allowZero {
+		n, err = parseSlotNumberAllowZero(rest)
+	} else {
+		n, err = parseSlotNumber(rest)
+	}
 	if err != nil {
 		return 0, false, err
 	}
@@ -521,9 +825,18 @@ func parseSlotNumber(raw string) (int, error) {
 	return n, nil
 }
 
+func parseSlotNumberAllowZero(raw string) (int, error) {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n < 0 || n > 10 {
+		return 0, fmt.Errorf("agy account slot %q out of range [0, 10]", raw)
+	}
+	return n, nil
+}
+
 func hasGeminiDirArg(args []string) bool {
 	for _, a := range args {
-		if a == "--gemini_dir" || strings.HasPrefix(a, "--gemini_dir=") {
+		if a == "--gemini_dir" || strings.HasPrefix(a, "--gemini_dir=") ||
+			a == "--gemini-dir" || strings.HasPrefix(a, "--gemini-dir=") {
 			return true
 		}
 	}
@@ -552,7 +865,9 @@ func launchNativeAGY(
 
 	bin := agents.ResolveAGYBinary()
 	runErr := runInteractiveCommand(parentCtx, bin, launchArgs, env, stdin, stdout, stderr)
-	agents.SyncAGYSlotTokens(slot)
+	if slot > 0 {
+		agents.SyncAGYSlotTokens(slot)
+	}
 	return runErr
 }
 
