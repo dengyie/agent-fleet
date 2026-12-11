@@ -703,6 +703,7 @@ export interface AGYLoginEvent {
   slot: number;
   session_token: string;
   event: "url" | "completed" | "error" | "cancelled" | string;
+  mode?: "code" | "loopback" | string;
   url?: string;
   email?: string;
   expires_in?: number;

@@ -224,6 +224,16 @@ export const api = {
       body: JSON.stringify({ slot }),
     }),
 
+  respondAGYLogin: (nodeId: string, slot: number, sessionToken: string, response: string) =>
+    apiFetch<{
+      command_id: string;
+      status: string;
+      session_token: string;
+    }>(`/api/v1/nodes/${encodeURIComponent(nodeId)}/agy/login/respond`, {
+      method: "POST",
+      body: JSON.stringify({ slot, session_token: sessionToken, response }),
+    }),
+
   cancelAGYLogin: (nodeId: string, slot: number, sessionToken: string) =>
     apiFetch<{
       command_id: string;
@@ -232,6 +242,15 @@ export const api = {
     }>(`/api/v1/nodes/${encodeURIComponent(nodeId)}/agy/login/cancel`, {
       method: "POST",
       body: JSON.stringify({ slot, session_token: sessionToken }),
+    }),
+
+  logoutAGY: (nodeId: string, slot: number) =>
+    apiFetch<{
+      command_id: string;
+      status: string;
+    }>(`/api/v1/nodes/${encodeURIComponent(nodeId)}/agy/logout`, {
+      method: "POST",
+      body: JSON.stringify({ slot }),
     }),
 
   getCommand: (id: string) =>

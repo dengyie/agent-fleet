@@ -225,8 +225,10 @@ func antigravitySessionMode(requestedMode string, availableModes []string) (sess
 }
 
 // antigravityPermissionDisposition decides whether a permission request should be auto-allowed
-// or forwarded to the human operator, mirroring t3code's antigravityPermissionDisposition().
-func antigravityPermissionDisposition(runtimeMode string, req acpRequestPermissionParams) string {
+// or forwarded to the human operator, mirroring t3code's clientPolicy.ts + AntigravityAcpSupport.ts.
+// In `auto-accept-edits` mode, edits are ONLY auto-allowed when every changed path is verified
+// strictly inside `cwd` after symlink canonicalization (unknown or outside-workspace edits fall back to "ask").
+func antigravityPermissionDisposition(runtimeMode, cwd string, req acpRequestPermissionParams) string {
 	if isAntigravityUserInputRequest(req) {
 		return "ask"
 	}
@@ -235,8 +237,14 @@ func antigravityPermissionDisposition(runtimeMode string, req acpRequestPermissi
 		return "allow"
 	case "auto-accept-edits":
 		kind := strings.ToLower(strings.TrimSpace(req.ToolCall.Kind))
-		if kind == "edit" || kind == "read" || kind == "search" {
+		if kind == "read" || kind == "search" {
 			return "allow"
+		}
+		if kind == "edit" {
+			if agyToolCallPathsWithinRoot(req.ToolCall, cwd) {
+				return "allow"
+			}
+			return "ask"
 		}
 		return "ask"
 	case "auto":
@@ -244,6 +252,246 @@ func antigravityPermissionDisposition(runtimeMode string, req acpRequestPermissi
 		return "ask"
 	default:
 		return "ask"
+	}
+}
+
+// agyToolCallPathsWithinRoot mirrors t3code's acpChangedPathsOfToolCall + acpCanonicalPathForContainment:
+// returns true ONLY if at least one checkable path is named and EVERY changed path resolves inside cwd.
+func agyToolCallPathsWithinRoot(tc acpPermissionToolCall, cwd string) bool {
+	if strings.TrimSpace(cwd) == "" {
+		return false
+	}
+	realRoot, ok := agyCanonicalPathForContainment(cwd)
+	if !ok {
+		return false
+	}
+
+	paths := make([]string, 0, len(tc.Locations)+2)
+	seen := make(map[string]bool)
+	addPath := func(raw string) bool {
+		if !agyIsCheckablePath(raw) {
+			return false
+		}
+		if !seen[raw] {
+			seen[raw] = true
+			paths = append(paths, raw)
+		}
+		return true
+	}
+
+	for _, loc := range tc.Locations {
+		if !addPath(loc.Path) {
+			return false
+		}
+	}
+	if len(tc.RawInput) > 0 {
+		var m map[string]any
+		if json.Unmarshal(tc.RawInput, &m) == nil {
+			for _, key := range []string{"path", "filePath", "file_path", "TargetFile", "target_file", "AbsolutePath", "absolute_path", "Path"} {
+				if val, exists := m[key]; exists && val != nil {
+					s, isStr := val.(string)
+					if !isStr || !addPath(s) {
+						return false
+					}
+				}
+			}
+		}
+	}
+	if len(paths) == 0 || len(paths) > 256 {
+		return false
+	}
+
+	for _, p := range paths {
+		candidate := p
+		if !filepath.IsAbs(candidate) {
+			candidate = filepath.Join(cwd, candidate)
+		}
+		resolved, ok := agyCanonicalPathForContainment(candidate)
+		if !ok || !isSubpathOrEqual(realRoot, resolved) {
+			return false
+		}
+	}
+	return true
+}
+
+func agyIsCheckablePath(value string) bool {
+	if strings.TrimSpace(value) == "" || strings.ContainsRune(value, 0) {
+		return false
+	}
+	if filepath.IsAbs(value) {
+		return true
+	}
+	if strings.HasPrefix(value, "~") {
+		return false
+	}
+	// Reject URL schemes or drive-relative prefixes when not recognized as absolute.
+	if idx := strings.IndexByte(value, ':'); idx > 0 {
+		return false
+	}
+	if filepath.Separator == '/' && strings.ContainsRune(value, '\\') {
+		return false
+	}
+	return true
+}
+
+// agyCanonicalPathForContainment mirrors t3code's acpCanonicalPathForContainment():
+// canonicalizes the deepest existing ancestor (walking up ONLY past ENOENT, never past dangling
+// symlinks or permission errors) so symlinks above non-existent paths cannot escape containment.
+func agyCanonicalPathForContainment(target string) (string, bool) {
+	if strings.TrimSpace(target) == "" || strings.ContainsRune(target, 0) {
+		return "", false
+	}
+	candidate := filepath.Clean(target)
+	var missingSuffix []string
+	for {
+		real, err := filepath.EvalSymlinks(candidate)
+		if err == nil {
+			parts := append([]string{filepath.Clean(real)}, missingSuffix...)
+			return filepath.Clean(filepath.Join(parts...)), true
+		}
+		if !os.IsNotExist(err) {
+			return "", false
+		}
+		// Reject dangling symlinks (Lstat succeeds on a dangling symlink whereas EvalSymlinks returns ENOENT).
+		if _, lErr := os.Lstat(candidate); lErr == nil || !os.IsNotExist(lErr) {
+			return "", false
+		}
+		parent := filepath.Dir(candidate)
+		if parent == candidate {
+			return "", false
+		}
+		missingSuffix = append([]string{filepath.Base(candidate)}, missingSuffix...)
+		candidate = parent
+	}
+}
+
+// safeAGYErrorMessage mirrors t3code's AntigravityAuth.safeAuthFailure & refreshFailureDetail:
+// classifies known upstream ACP errors into clean, user-safe messages without leaking raw frames.
+func safeAGYErrorMessage(err error) string {
+	if err == nil {
+		return ""
+	}
+	if isAntigravitySignInRequiredError(err) {
+		return AntigravitySignInRequiredMessage
+	}
+	var rpcErr *acpRPCError
+	if errors.As(err, &rpcErr) {
+		if strings.Contains(rpcErr.Message, "SUBSCRIPTION_REQUIRED") {
+			return "Google requires an eligible Antigravity subscription for this account."
+		}
+		lower := strings.ToLower(rpcErr.Message)
+		if strings.Contains(lower, "access_denied") || strings.Contains(lower, "denied access") || strings.Contains(lower, "cancelled") {
+			return "Google sign-in was not approved. Start sign-in again."
+		}
+		if rpcErr.Method == "session/new" && rpcErr.Code == -32603 {
+			return "Antigravity authenticated, but could not initialize a session or load models."
+		}
+		if strings.Contains(string(rpcErr.Data), "python-socks is required to use a SOCKS proxy") {
+			return "Antigravity reported: python-socks is required to use a SOCKS proxy."
+		}
+	}
+	return ""
+}
+
+// antigravityToolOutlivesPrompt mirrors t3code's AntigravityProtocol.ts:
+// non-daemon execute commands and `schedule` tools continue running after session/prompt returns.
+func antigravityToolOutlivesPrompt(kind, title string, rawInput json.RawMessage) bool {
+	if agyScheduleTitles[strings.TrimSpace(title)] {
+		return true
+	}
+	if strings.ToLower(strings.TrimSpace(kind)) != "execute" {
+		return false
+	}
+	if len(rawInput) > 0 {
+		var m map[string]any
+		if json.Unmarshal(rawInput, &m) == nil {
+			if isDaemon, _ := m["IsDaemon"].(bool); isDaemon {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// sanitizeAGYToolPayload mirrors t3code's sanitizeAntigravityToolPayload():
+// recursively bounds nodes (512), text (64 KiB), drops inline data:image/* URIs, and strips toolSummary.
+func sanitizeAGYToolPayload(raw json.RawMessage) any {
+	if len(raw) == 0 {
+		return nil
+	}
+	clean := protocol.RedactJSON(raw)
+	var v any
+	if json.Unmarshal(clean, &v) != nil {
+		return nil
+	}
+	budget := agyToolSanitizeBudget{nodes: 512, text: 64_000}
+	return sanitizeAGYValue(v, &budget, 0, "")
+}
+
+type agyToolSanitizeBudget struct {
+	nodes int
+	text  int
+}
+
+func sanitizeAGYValue(v any, b *agyToolSanitizeBudget, depth int, field string) any {
+	if depth > 12 || b.nodes <= 0 {
+		return nil
+	}
+	b.nodes--
+	switch val := v.(type) {
+	case string:
+		if strings.HasPrefix(strings.ToLower(val), "data:image/") || b.text <= 0 {
+			return nil
+		}
+		lim := min(agyToolTextLimit, b.text)
+		var out string
+		switch field {
+		case "CommandLine", "command_line", "commandLine", "command":
+			if len(val) > lim {
+				out = acpBoundText(val, lim) + "\n\n[Command truncated]"
+			} else {
+				out = val
+			}
+		case "aggregatedOutput", "combinedOutput", "combined_output", "output", "text":
+			out = boundToolTail(val, lim)
+		default:
+			out = boundToolTail(val, lim)
+		}
+		b.text -= len(out)
+		return out
+	case []any:
+		res := make([]any, 0, len(val))
+		for _, elem := range val {
+			if b.nodes <= 0 {
+				break
+			}
+			if s := sanitizeAGYValue(elem, b, depth+1, ""); s != nil {
+				res = append(res, s)
+			}
+		}
+		return res
+	case map[string]any:
+		res := make(map[string]any, len(val))
+		for k, elem := range val {
+			if b.nodes <= 0 {
+				break
+			}
+			if k == "toolSummary" {
+				continue
+			}
+			if val["type"] == "image" && (k == "data" || k == "blob") {
+				continue
+			}
+			if (k == "formatted_output" || k == "formattedOutput") && (elem == val["combinedOutput"] || elem == val["combined_output"]) {
+				continue
+			}
+			if s := sanitizeAGYValue(elem, b, depth+1, k); s != nil {
+				res[k] = s
+			}
+		}
+		return res
+	default:
+		return v
 	}
 }
 
@@ -598,6 +846,9 @@ func normalizeAntigravityToolCall(u acpSessionUpdate) normalizedAGYToolCall {
 		out.Status = "failed"
 	}
 
+	// Format native swarm tool titles cleanly (mirrors t3code normalizeAntigravitySwarmToolPresentation).
+	formatAGYSwarmTitle(&out, inMap)
+
 	// Classify native subagent / swarm add launches.
 	if classifyAGYSubagent(u, inMap, outMap) {
 		out.IsSubagent = true
@@ -631,6 +882,80 @@ func normalizeAntigravityToolCall(u acpSessionUpdate) normalizedAGYToolCall {
 	}
 
 	return out
+}
+
+func formatAGYSwarmTitle(out *normalizedAGYToolCall, inMap map[string]any) {
+	t := strings.TrimSpace(out.Title)
+	cleanHandle := func(k string) string {
+		if inMap == nil {
+			return ""
+		}
+		return strings.TrimPrefix(strings.TrimSpace(extractString(inMap, k)), "@")
+	}
+	cleanChan := func(k string) string {
+		if inMap == nil {
+			return ""
+		}
+		return strings.TrimPrefix(strings.TrimSpace(extractString(inMap, k)), "#")
+	}
+	switch t {
+	case "Running swarm", "Run swarm?", "Run swarm":
+		action := strings.ToLower(strings.TrimSpace(extractString(inMap, "action")))
+		name := cleanHandle("name")
+		switch action {
+		case "add":
+			if name != "" {
+				out.Title = "Add swarm worker @" + name
+			} else {
+				out.Title = "Add swarm worker"
+			}
+		case "kill":
+			if name != "" {
+				out.Title = "Stop swarm worker @" + name
+			} else {
+				out.Title = "Stop swarm worker"
+			}
+		case "status":
+			out.Title = "Check swarm status"
+		case "models":
+			out.Title = "List swarm models"
+		case "model":
+			model := strings.TrimSpace(extractString(inMap, "model"))
+			if name != "" && model != "" {
+				out.Title = fmt.Sprintf("Switch @%s model to %s", name, model)
+			} else {
+				out.Title = "Switch swarm model"
+			}
+		case "title":
+			title := strings.TrimSpace(extractString(inMap, "title"))
+			if title != "" {
+				out.Title = fmt.Sprintf(`Set swarm title "%s"`, title)
+			} else {
+				out.Title = "Set swarm title"
+			}
+		case "join":
+			if sw := strings.TrimSpace(extractString(inMap, "swarm")); sw != "" {
+				out.Title = "Join swarm " + sw
+			} else {
+				out.Title = "Join swarm"
+			}
+		}
+	case "Running post_message", "Run post_message?", "Run post_message":
+		if ch := cleanChan("channel"); ch != "" && ch != "main" {
+			out.Title = "Post to #" + ch
+		} else {
+			out.Title = "Post to swarm board"
+		}
+	case "Running read_board", "Run read_board?", "Run read_board":
+		if ch := cleanChan("channel"); ch != "" && ch != "main" && ch != "*" {
+			out.Title = "Read #" + ch
+		} else {
+			out.Title = "Read swarm board"
+		}
+	case "Running swarm_wait", "Run swarm_wait?", "Run swarm_wait":
+		out.Kind = "think"
+		out.Title = "Wait for swarm board"
+	}
 }
 
 func classifyAGYSubagent(u acpSessionUpdate, inMap, _ map[string]any) bool {
@@ -844,7 +1169,7 @@ func readAntigravityClientTextFile(cwd string, allowedRoots []string, req acpRea
 func resolveClientFilePath(cwd string, allowedRoots []string, requestPath string) (string, error) {
 	outside := &acpRPCError{Code: -32602, Message: fmt.Sprintf("Path '%s' is outside the session workspace.", requestPath)}
 	reqPath := strings.TrimSpace(requestPath)
-	if reqPath == "" {
+	if reqPath == "" || strings.ContainsRune(reqPath, 0) {
 		return "", outside
 	}
 	var candidate string
@@ -856,19 +1181,18 @@ func resolveClientFilePath(cwd string, allowedRoots []string, requestPath string
 		return "", outside
 	}
 
-	real, err := filepath.EvalSymlinks(candidate)
-	if err != nil {
+	real, ok := agyCanonicalPathForContainment(candidate)
+	if !ok {
 		return "", outside
 	}
-	real = filepath.Clean(real)
 
 	for _, root := range allowedRoots {
 		if strings.TrimSpace(root) == "" {
 			continue
 		}
-		realRoot, rErr := filepath.EvalSymlinks(root)
-		if rErr != nil {
-			realRoot = filepath.Clean(root)
+		realRoot, rOk := agyCanonicalPathForContainment(root)
+		if !rOk {
+			continue
 		}
 		if isSubpathOrEqual(realRoot, real) {
 			return real, nil

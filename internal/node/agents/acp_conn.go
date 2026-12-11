@@ -184,6 +184,42 @@ func (c *acpConn) Notify(ctx context.Context, method string, params any) error {
 	})
 }
 
+// CallAsync sends a JSON-RPC 2.0 request and immediately returns a channel for its correlated
+// response once the wire frame has been written to stdio. Used by mid-turn ACP prompt steering
+// so the Steer RPC proves delivery without blocking on the steered turn's full completion.
+func (c *acpConn) CallAsync(method string, params any) (<-chan acpCallReply, error) {
+	numID := c.nextID.Add(1)
+	idKey := strconv.FormatUint(numID, 10)
+	replyCh := make(chan acpCallReply, 1)
+
+	c.pendingMu.Lock()
+	select {
+	case <-c.done:
+		c.pendingMu.Unlock()
+		return nil, c.CloseError()
+	default:
+	}
+	if len(c.pending) >= acpMaxPendingCalls {
+		c.pendingMu.Unlock()
+		return nil, acpError("pending_limit")
+	}
+	c.pending[idKey] = replyCh
+	c.pendingMu.Unlock()
+
+	if err := c.sendRaw(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      numID,
+		"method":  method,
+		"params":  params,
+	}); err != nil {
+		c.pendingMu.Lock()
+		delete(c.pending, idKey)
+		c.pendingMu.Unlock()
+		return nil, err
+	}
+	return replyCh, nil
+}
+
 // Call sends a JSON-RPC 2.0 request and awaits its correlated response.
 // Multiple concurrent Calls (e.g., mid-turn prompt steer, set_model, cancel) are supported safely.
 func (c *acpConn) Call(ctx context.Context, method string, params any) (json.RawMessage, error) {
