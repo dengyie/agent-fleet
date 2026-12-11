@@ -61,7 +61,7 @@ PR210/PR211 are the current `main` baseline for the node-owned ACP runtime. Work
   - **Linux (`linux`)**: Installs `~/.config/systemd/user/agf-daemon.service` (`Restart=always`, `RestartSec=5`, `WantedBy=default.target`) via `systemctl --user`.
   - **Windows (`windows`)**: Registers `AgentFleetDaemon` via `schtasks /Create ... /SC ONLOGON /RL LIMITED /F`.
   - Supports `--dry-run` across all targets for safe previewing.
-- **Signed Self-Upgrade (`agf upgrade`)**: Fetches `/api/v1/releases/agf/{target}/manifest.json` and binary from `releases_dir`, verifies Hub Ed25519 signature and SHA-256 digest before replacing the `agf` executable (`internal/node/updater`). On Windows the running process copies itself to a detached `agf` helper with the hidden `__upgrade-helper` command; the helper waits for the parent to exit, performs the `.prev` backup and replacement, then restarts the original command line. A real installed Windows upgrade remains an operational acceptance gate.
+- **Signed Self-Upgrade (`agf upgrade`)**: Fetches `/api/v1/releases/agf/{target}/manifest.json` and binary from `releases_dir`, verifies Hub Ed25519 signature and SHA-256 digest before replacing the `agf` executable (`internal/node/updater`). On Windows the running process copies itself to a detached `agf` helper with the hidden `__upgrade-helper` command; the helper waits for the parent to exit, performs the `.prev` backup and replacement, and removes the helper. A one-shot `agf upgrade` exits after installation; only a daemon invocation is relaunched, leaving ordinary daemon supervisors to own its lifecycle. A real installed Windows upgrade remains an operational acceptance gate.
 
 ### Explicitly Dropped from v6
 
