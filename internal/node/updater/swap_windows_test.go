@@ -30,3 +30,23 @@ func TestParseWindowsUpgradeHelperArgsRejectsIncompleteInput(t *testing.T) {
 		t.Fatal("expected missing restart argument value to fail")
 	}
 }
+
+func TestRestartArgsForProcessOnlyRestartsDaemon(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{name: "upgrade", args: []string{"upgrade", "--hub", "https://fleet.example"}},
+		{name: "upgrade config value daemon", args: []string{"--config", "daemon", "upgrade"}},
+		{name: "daemon", args: []string{"daemon", "--config", `C:\Users\mango\node.yaml`}, want: []string{"daemon", "--config", `C:\Users\mango\node.yaml`}},
+		{name: "global flags before daemon", args: []string{"--config", `C:\Users\mango\node.yaml`, "daemon"}, want: []string{"--config", `C:\Users\mango\node.yaml`, "daemon"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := restartArgsForProcess(tc.args)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("restart args = %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+}

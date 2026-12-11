@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/windows"
 )
 
 const createNoWindow = 0x08000000
@@ -43,12 +45,46 @@ func SwapExecutable(exePath, newBinPath string) error {
 	if err != nil {
 		return err
 	}
-	args := windowsUpgradeHelperArgs(os.Getpid(), absExe, absNew, helperPath, os.Args[1:])
+	args := windowsUpgradeHelperArgs(os.Getpid(), absExe, absNew, helperPath, restartArgsForProcess(os.Args[1:]))
 	cmd := exec.Command(helperPath, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
 	if err := cmd.Start(); err != nil {
 		_ = os.Remove(helperPath)
 		return fmt.Errorf("start upgrade helper: %w", err)
+	}
+	return nil
+}
+
+// restartArgsForProcess returns the original command line only for a daemon
+// upgrade. A one-shot `agf upgrade` must exit after installing the new binary;
+// restarting it would immediately re-enter the upgrade command and can rotate
+// the .prev backup a second time. The daemon's supervisor owns its lifecycle,
+// so it is the only command that needs to be relaunched here.
+func restartArgsForProcess(args []string) []string {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			if i+1 < len(args) && args[i+1] == "daemon" {
+				return append([]string(nil), args...)
+			}
+			return nil
+		}
+		if strings.HasPrefix(arg, "--") {
+			if strings.Contains(arg, "=") {
+				continue
+			}
+			// These persistent flags consume the following token. Do not
+			// mistake a value equal to "daemon" for the subcommand.
+			switch arg {
+			case "--config", "--auth-file", "--proxy-mode":
+				i++
+			}
+			continue
+		}
+		if arg == "daemon" {
+			return append([]string(nil), args...)
+		}
+		return nil
 	}
 	return nil
 }
@@ -133,21 +169,57 @@ func RunUpgradeHelper(args []string) error {
 	if err != nil {
 		return err
 	}
-	parent, err := os.FindProcess(cfg.parentPID)
-	if err != nil {
-		return fmt.Errorf("open parent process %d: %w", cfg.parentPID, err)
-	}
-	if _, err := parent.Wait(); err != nil {
-		return fmt.Errorf("wait for parent process %d: %w", cfg.parentPID, err)
+	if err := waitForParentExit(cfg.parentPID); err != nil {
+		return err
 	}
 	if err := swapExecutableFiles(cfg.exePath, cfg.newBinPath); err != nil {
 		return err
 	}
-	cmd := exec.Command(cfg.exePath, cfg.restart...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("restart upgraded executable: %w", err)
+	if len(cfg.restart) > 0 {
+		cmd := exec.Command(cfg.exePath, cfg.restart...)
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		if err := cmd.Start(); err != nil {
+			return fmt.Errorf("restart upgraded executable: %w", err)
+		}
 	}
-	_ = os.Remove(cfg.helperPath)
+	cleanupUpgradeHelper(cfg.helperPath)
 	return nil
+}
+
+func waitForParentExit(pid int) error {
+	h, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
+	if err != nil {
+		// The parent can exit between CreateProcess and this OpenProcess call.
+		// ERROR_INVALID_PARAMETER/ERROR_NOT_FOUND means there is no process left
+		// to wait for, which is the desired state for the replacement.
+		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) || errors.Is(err, windows.ERROR_NOT_FOUND) {
+			return nil
+		}
+		return fmt.Errorf("open parent process %d: %w", pid, err)
+	}
+	defer windows.CloseHandle(h)
+	result, err := windows.WaitForSingleObject(h, windows.INFINITE)
+	if err != nil {
+		return fmt.Errorf("wait for parent process %d: %w", pid, err)
+	}
+	if result != windows.WAIT_OBJECT_0 {
+		return fmt.Errorf("wait for parent process %d returned status %#x", pid, result)
+	}
+	return nil
+}
+
+func cleanupUpgradeHelper(path string) {
+	if strings.TrimSpace(path) == "" {
+		return
+	}
+	if err := os.Remove(path); err == nil {
+		return
+	}
+	// Windows cannot unlink the helper image while it is running. Schedule the
+	// leftover for deletion at reboot rather than treating cleanup failure as a
+	// failed upgrade. A future helper launch will use a fresh temp filename.
+	from, err := windows.UTF16PtrFromString(path)
+	if err == nil {
+		_ = windows.MoveFileEx(from, nil, windows.MOVEFILE_DELAY_UNTIL_REBOOT)
+	}
 }
