@@ -1,6 +1,6 @@
 # AgentFleet Testing Entry Points
 
-This is the test command index for the Go v6 repository. Native-session backend adaptation merged in PR198/199; selected-directory forwarding merged in PR201 and was deployed with Hub v6.6.3 from runtime source `ecd2a393`. Frontend receipt/cursor/history changes are merged and deployed through PR202. At the PR204 review base, documentation-only PR203 had advanced `main` to `a6363864`; the production Hub remained the verified v6.6.3 binary from `ecd2a393`, with no runtime changes since that release. CI `48587412197` passed Linux race/cross-build, Windows Go tests, frontend build, and Playwright E2E for the runtime source SHA. PR204 changes only a test fixture and documentation, so it does not require a runtime deployment. Match validation to the exact code commit; a prior release's green CI does not verify later runtime changes.
+This is the test command index for the Go v6 repository. Native-session backend adaptation merged through PR198/199; selected-directory forwarding merged in PR201 and was deployed with Hub v6.6.3 from runtime source `ecd2a393`. Frontend receipt/cursor/history recovery merged through PR202. PR205 merged the default T3-style node-owned AGY ACP runtime at `cdf5b5fa`; CI `48620655559` passed Linux race/cross-build, Windows Go tests, frontend build/E2E, and GitGuardian. PR205 has not been deployed to production nodes: production remains on the previously verified v6.6.3 runtime, and installed AGY acceptance remains pending. Match local/CI validation to the exact code commit; a prior release's green CI does not verify later runtime changes.
 
 ## Current baseline checks
 
@@ -125,16 +125,16 @@ Keep these checks visible in the release report as separate gates: backend API +
 
 Report the exact command, platform, Go version, exit result, and skipped tests. Keep CI, local fixture, installed Agent binary, user-driven login, external model, staging deployment, and production deployment as separate evidence levels. Do not infer a higher level from a lower one.
 
-## ACP preview, metadata and migration recovery
+## ACP runtime, metadata and migration recovery
 
 ```bash
-go test ./internal/node/agents -run 'TestACP|TestAGYACP|TestNativeMetadata|TestObservationSync' -count=1
+go test ./internal/node/agents -run 'TestACP|TestAGYACP|TestAGYAdapterPinsSelectedAccountWithoutPromptFailover|TestNativeMetadata|TestObservationSync' -count=1
 go test ./internal/node/daemon -run TestDaemonAGYACP -count=1
 go test ./internal/hub/api -run 'TestNativeObservation|TestNodeQuestionRequires|TestNativeSessionPublicBoundaries|TestTranscriptProjection' -count=1
 go test ./internal/hub/store -run 'TestDiscoveredObservation|TestObservationMigration|TestMigrationRollbackAtEveryDDLAndCopyBoundary' -count=1
 ```
 
-The ACP helper peer validates independent literal JSON-RPC over pipes and a real owned helper child. It covers frame/pending/write bounds, UTF-8, partial EOF, strict IDs, exact resume/no sibling, negotiated model/mode, saturated stderr, command-bound permission choice, stale incarnation/replay, cancellation, account exclusion and no print fallback. The daemon fixture uses signed WSS turn/answer commands. No fixture runs an installed Agent, login or model. Preview configuration is node-only `AGF_AGY_ACP_PREVIEW=1`; it is not a production acceptance claim.
+The ACP helper peer validates independent literal JSON-RPC over pipes and a real owned helper child. It covers frame/pending/write bounds, UTF-8, partial EOF, strict IDs, exact resume/no sibling, negotiated model/mode, saturated stderr, command-bound permission choice, stale incarnation/replay, cancellation, account exclusion, and no print fallback. `TestAGYAdapterPinsSelectedAccountWithoutPromptFailover` proves a new session may resolve a selected group once, but a quota refusal cannot replay its prompt on another slot; an unbound existing native ID fails before any profile is selected. The daemon fixture uses signed WSS turn/answer commands. No fixture runs an installed Agent, login, or model. These tests do not prove vendor compatibility or production deployment.
 
 Metadata tests cover all five JSONL parsers, observed timestamps/evidence, unknown preservation, DTO privacy and native-duration computation. Migration tests use the production transaction runner with injected faults at each checked-in SQL boundary for core 7/8/9 and cache 2; original schema/version/FTS and later normal upgrade are checked.
 

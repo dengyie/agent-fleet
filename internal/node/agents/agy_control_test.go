@@ -734,7 +734,7 @@ func TestAGYDefaultRotationGroupAndPersistentOptOut(t *testing.T) {
 	}
 }
 
-func TestAGYAdapterFailoverAndPinnedNoRotate(t *testing.T) {
+func TestAGYAdapterPinsSelectedAccountWithoutPromptFailover(t *testing.T) {
 	slotsRoot := filepath.Join(t.TempDir(), "agy-slots")
 	t.Setenv("AGF_AGY_SLOTS_DIR", slotsRoot)
 	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
@@ -764,10 +764,11 @@ func TestAGYAdapterFailoverAndPinnedNoRotate(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Slots 1 and 2 fail with RESOURCE_EXHAUSTED; slot 3 succeeds (2 failovers).
+	// A new ACP session may resolve the selected group once to slot 1, but a
+	// quota failure must not replay the prompt against another account.
 	traceFile := filepath.Join(t.TempDir(), "trace.log")
 	t.Setenv("AGF_TEST_TRACE_FILE", traceFile)
-	t.Setenv("AGF_TEST_FAIL_SLOTS", "1,2")
+	t.Setenv("AGF_TEST_FAIL_SLOTS", "1,2,3,4")
 
 	adapter := NewAGYAdapter()
 	defer adapter.Close()
@@ -780,65 +781,46 @@ func TestAGYAdapterFailoverAndPinnedNoRotate(t *testing.T) {
 	}, func(ev protocol.TranscriptEvent) {
 		events = append(events, ev)
 	})
-	if err != nil {
-		t.Fatalf("expected failover to slot 3 to succeed, got err=%v", err)
+	if err == nil {
+		t.Fatalf("expected quota failure on the selected account, got result=%+v", res)
 	}
-	if res.NativeID != "agy-sess-ok-3" || res.AccountSlot != 3 {
-		t.Fatalf("expected agy-sess-ok-3 with AccountSlot=3, got %+v", res)
+	if res.AccountSlot != 1 {
+		t.Fatalf("expected the selected account slot 1 to remain pinned, got %+v", res)
 	}
 
 	traceBytes, _ := os.ReadFile(traceFile)
 	trace := string(traceBytes)
-	if !strings.Contains(trace, "slot=1 ") || !strings.Contains(trace, "slot=2 ") || !strings.Contains(trace, "slot=3 ") {
-		t.Fatalf("unexpected failover trace:\n%s", trace)
-	}
-	if !strings.Contains(trace, "slot=2 args=acp --gemini-dir ") || strings.Contains(trace, "--resume agy-sess-1") {
-		t.Fatalf("expected t3code ACP args without --resume agy-sess-1 on failover, trace:\n%s", trace)
-	}
-	if !strings.Contains(trace, "switched to slot 2") {
-		t.Fatalf("expected handoff context line in failover prompt, trace:\n%s", trace)
+	if strings.Count(trace, "slot=") != 1 || !strings.Contains(trace, "slot=1 ") || strings.Contains(trace, "slot=2 ") || strings.Contains(trace, "slot=3 ") || strings.Contains(trace, "slot=4 ") {
+		t.Fatalf("quota failure replayed the prompt against another account:\n%s", trace)
 	}
 
-	// Verify rotating info events emitted (never status="rotating") and slots 1 & 2 marked exhausted (pct=0).
-	rotEvents := 0
+	// A single attempt must not publish rotation events or mutate other slots' quota state.
 	for _, ev := range events {
-		if ev.Kind == "status" {
-			var p map[string]any
-			if json.Unmarshal(ev.Payload, &p) == nil && p["status"] == "rotating" {
-				t.Fatalf("unexpected kind=status with rotating payload: %s", string(ev.Payload))
-			}
+		var p map[string]any
+		if ev.Kind == "info" && json.Unmarshal(ev.Payload, &p) == nil && p["status"] == "rotating" {
+			t.Fatalf("unexpected account rotation event: %s", string(ev.Payload))
 		}
-		if ev.Kind == "info" {
-			var p map[string]any
-			if json.Unmarshal(ev.Payload, &p) == nil && p["status"] == "rotating" {
-				rotEvents++
-			}
-		}
-	}
-	if rotEvents != 2 {
-		t.Fatalf("expected 2 rotating info events, got %d", rotEvents)
 	}
 	cache := LoadQuotaCache()
-	if cache[1].Gemini5h.Pct != 0 || cache[2].Gemini5h.Pct != 0 {
-		t.Fatalf("expected failed slots 1 and 2 marked pct=0, got slot1=%+v slot2=%+v", cache[1].Gemini5h, cache[2].Gemini5h)
+	if cache[1].Gemini5h.Pct != 0 || cache[2].Gemini5h.Pct == 0 || cache[3].Gemini5h.Pct == 0 {
+		t.Fatalf("expected only selected slot 1 marked exhausted, got slot1=%+v slot2=%+v slot3=%+v", cache[1].Gemini5h, cache[2].Gemini5h, cache[3].Gemini5h)
 	}
 
-	// Verify failover cap at 2 attempts (if slots 1,2,3 all fail, slot 4 is NOT tried -> returns error).
-	// Reset cache first.
-	_ = SaveQuotaCache(map[int]*protocol.AGYSlotQuota{
-		1: {Status: "ok", Gemini5h: &protocol.AGYQuotaBucket{Pct: 90}},
-		2: {Status: "ok", Gemini5h: &protocol.AGYQuotaBucket{Pct: 80}},
-		3: {Status: "ok", Gemini5h: &protocol.AGYQuotaBucket{Pct: 70}},
-		4: {Status: "ok", Gemini5h: &protocol.AGYQuotaBucket{Pct: 60}},
-	})
-	t.Setenv("AGF_TEST_FAIL_SLOTS", "1,2,3")
+	// A legacy native ID with no persisted slot cannot be rebound by guessing a
+	// member of its former rotation group.
+	resumeTrace := filepath.Join(t.TempDir(), "resume-trace.log")
+	t.Setenv("AGF_TEST_TRACE_FILE", resumeTrace)
 	_, err = adapter.StartOrSend(context.Background(), RunOptions{
-		SessionID:     "sess-cap",
+		SessionID:     "sess-unbound-resume",
+		NativeID:      "agy-sess-legacy",
 		RotationGroup: "rot-grp",
-		Prompt:        "cap test",
+		Prompt:        "resume this exact session",
 	}, nil)
-	if err == nil {
-		t.Fatal("expected error when >2 failovers would be needed")
+	if err == nil || !strings.Contains(err.Error(), "account_binding_required") {
+		t.Fatalf("expected an unbound native session to fail closed, got err=%v", err)
+	}
+	if traceBytes, readErr := os.ReadFile(resumeTrace); readErr == nil && len(traceBytes) > 0 {
+		t.Fatalf("unbound native resume reached an ACP account: %s", traceBytes)
 	}
 
 	// Verify pinned AccountSlot NEVER rotates even when RotationGroup is set.

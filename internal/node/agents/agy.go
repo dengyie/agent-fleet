@@ -384,13 +384,17 @@ func (a *AGYAdapter) Available() bool {
 }
 
 func (a *AGYAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit EventEmitter) (RunResult, error) {
-	const maxFailoverAttempts = 2
-	canRotate := opts.AccountSlot == 0 && strings.TrimSpace(opts.RotationGroup) != ""
-	resumingSlot0 := opts.AccountSlot == 0 && strings.TrimSpace(opts.RotationGroup) == "" && strings.TrimSpace(opts.NativeID) != ""
+	rotationGroup := strings.TrimSpace(opts.RotationGroup)
+	resumingSlot0 := opts.AccountSlot == 0 && rotationGroup == "" && strings.TrimSpace(opts.NativeID) != ""
 
 	slot := opts.AccountSlot
-	if canRotate {
-		selected, err := SelectBestAGYSlot(opts.RotationGroup, opts.Model)
+	if opts.AccountSlot == 0 && rotationGroup != "" {
+		if strings.TrimSpace(opts.NativeID) != "" {
+			// A rotation group can select a profile for a new session, but cannot
+			// recover the profile of an existing native session. Never guess it.
+			return RunResult{NativeID: opts.NativeID, WorkDir: opts.WorkDir}, acpError("account_binding_required")
+		}
+		selected, err := SelectBestAGYSlot(rotationGroup, opts.Model)
 		if err != nil {
 			return RunResult{}, err
 		}
@@ -400,71 +404,22 @@ func (a *AGYAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit Even
 		slot = 1
 	}
 
-	seq := opts.StartSeq
-	nextSeq := func() int64 {
-		seq++
-		return seq
-	}
-
 	currentOpts := opts
-	var excluded []int
-	failovers := 0
-
-	for {
-		res, failure, runErr := runAGYACPWithPool(ctx, a.pool, slot, currentOpts, emit)
-		res.AccountSlot = slot
-		if runErr == nil {
-			return res, nil
+	// Persist the resolved profile into the turn options. The rotation group is
+	// only an initial selector; it must never be consulted after this ACP turn
+	// begins or cause an uncertain user prompt to be replayed on another account.
+	currentOpts.AccountSlot = slot
+	currentOpts.RotationGroup = ""
+	res, failure, runErr := runAGYACPWithPool(ctx, a.pool, slot, currentOpts, emit)
+	res.AccountSlot = slot
+	if (failure != nil && failure.Class == "usage_limit") || isAGYQuotaExhaustedError(runErr, "") {
+		resetAt := ""
+		if failure != nil {
+			resetAt = failure.ResetAt
 		}
-
-		isQuota := (failure != nil && failure.Class == "usage_limit") || isAGYQuotaExhaustedError(runErr, "")
-		if isQuota {
-			resetAt := ""
-			if failure != nil {
-				resetAt = failure.ResetAt
-			}
-			markAGYSlotExhaustedWithReset(slot, opts.Model, resetAt)
-		}
-
-		if !canRotate || ctx.Err() != nil || failovers >= maxFailoverAttempts || !isQuota {
-			return res, runErr
-		}
-
-		failovers++
-		excluded = append(excluded, slot)
-
-		nextSlot, selErr := SelectBestAGYSlot(opts.RotationGroup, opts.Model, excluded...)
-		if selErr != nil {
-			return res, runErr
-		}
-
-		if emit != nil {
-			emit(newTranscriptEvent(opts.SessionID, nextSeq(), "info", map[string]any{
-				"event":          "slot_rotated",
-				"status":         "rotating",
-				"from_slot":      slot,
-				"to_slot":        nextSlot,
-				"rotation_group": opts.RotationGroup,
-				"reason":         "quota_exhausted",
-			}, time.Now().UTC()))
-		}
-
-		prevSlot := slot
-		prevNativeID := strings.TrimSpace(res.NativeID)
-		if prevNativeID == "" {
-			prevNativeID = strings.TrimSpace(currentOpts.NativeID)
-		}
-		slot = nextSlot
-		currentOpts.NativeID = ""
-		if prevNativeID != "" || failovers > 0 {
-			currentOpts.Prompt = fmt.Sprintf(
-				"[Context handoff: continuing conversation after AGY slot %d quota exhaustion -> switched to slot %d]\n\n%s",
-				prevSlot,
-				nextSlot,
-				opts.Prompt,
-			)
-		}
+		markAGYSlotExhaustedWithReset(slot, opts.Model, resetAt)
 	}
+	return res, runErr
 }
 
 func isAGYQuotaExhaustedError(runErr error, detail string) bool {
