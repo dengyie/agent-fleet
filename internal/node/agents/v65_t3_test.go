@@ -784,6 +784,7 @@ func TestV65AGYIsolationHardeningAndConcurrentSlots(t *testing.T) {
 	t.Setenv("V65_MOCK_MODE", "agy_slot_report")
 
 	adapter := NewAGYAdapter()
+	defer adapter.Close()
 	type slotReport struct {
 		Home        string `json:"home"`
 		UserProfile string `json:"userprofile"`
