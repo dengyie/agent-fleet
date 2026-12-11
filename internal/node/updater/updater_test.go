@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,8 +23,14 @@ import (
 	"github.com/dengyie/agent-fleet/internal/protocol"
 )
 
-func signManifest(priv ed25519.PrivateKey, version, target, shaHex string, size int64) string {
+func signManifest(priv ed25519.PrivateKey, version, target, shaHex string, size int64, downloadURL string) string {
 	canonical := fmt.Sprintf("%s|%s|%s|%d", version, target, shaHex, size)
+	sig := ed25519.Sign(priv, []byte(canonical))
+	return base64.StdEncoding.EncodeToString(sig)
+}
+
+func signManifestV2(priv ed25519.PrivateKey, version, target, shaHex string, size int64, downloadURL string) string {
+	canonical := fmt.Sprintf("%s|%s|%s|%d|%s", version, target, shaHex, size, downloadURL)
 	sig := ed25519.Sign(priv, []byte(canonical))
 	return base64.StdEncoding.EncodeToString(sig)
 }
@@ -46,7 +53,7 @@ func TestUpdaterRejectsTamperedManifestSignature(t *testing.T) {
 			SHA256:      shaHex,
 			DownloadURL: "/api/v1/releases/agf/" + target + "/binary",
 			// Tamper version after signing!
-			Signature:   signManifest(hubPriv, "1.2.2", target, shaHex, int64(len(payload))),
+			Signature:   signManifest(hubPriv, "1.2.2", target, shaHex, int64(len(payload)), "/api/v1/releases/agf/"+target+"/binary"),
 			SizeBytes:   int64(len(payload)),
 			PublishedAt: time.Now().UTC(),
 		}
@@ -60,6 +67,91 @@ func TestUpdaterRejectsTamperedManifestSignature(t *testing.T) {
 	}
 	if tmpPath != "" {
 		t.Fatalf("expected empty tmpPath on failure, got %q", tmpPath)
+	}
+}
+
+func TestUpdaterRejectsTamperedManifestDownloadURL(t *testing.T) {
+	hubPub, hubPriv, err := protocol.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair: %v", err)
+	}
+	payload := []byte("valid-binary-bytes")
+	sum := sha256.Sum256(payload)
+	shaHex := hex.EncodeToString(sum[:])
+	target := updater.DefaultTarget()
+	claimedURL := "/api/v1/releases/agf/" + target + "/binary"
+	tamperedURL := "/attacker/" + target + "/binary"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		manifest := protocol.ReleaseManifest{
+			Version:     "1.2.3",
+			Target:      target,
+			SHA256:      shaHex,
+			DownloadURL: tamperedURL,
+			Signature:   signManifest(hubPriv, "1.2.3", target, shaHex, int64(len(payload)), claimedURL),
+			SignatureV2: signManifestV2(hubPriv, "1.2.3", target, shaHex, int64(len(payload)), claimedURL),
+			SizeBytes:   int64(len(payload)),
+			PublishedAt: time.Now().UTC(),
+		}
+		_ = json.NewEncoder(w).Encode(manifest)
+	}))
+	defer srv.Close()
+
+	_, tmpPath, err := updater.VerifyAndDownload(context.Background(), srv.Client(), srv.URL, hubPub, target)
+	if !errors.Is(err, protocol.ErrInvalidSignature) {
+		t.Fatalf("expected ErrInvalidSignature for tampered download_url, got err=%v tmpPath=%q", err, tmpPath)
+	}
+	if tmpPath != "" {
+		t.Fatalf("expected empty tmpPath on failure, got %q", tmpPath)
+	}
+}
+
+func TestManifestSignatureRolloutCompatibility(t *testing.T) {
+	pub, priv, err := protocol.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := updater.DefaultTarget()
+	binaryPath := "/api/v1/releases/agf/" + target + "/binary"
+	for _, tc := range []struct {
+		name    string
+		url     string
+		v2      bool
+		corrupt bool
+		wantErr bool
+	}{
+		{"legacy-relative", binaryPath, false, false, false},
+		{"legacy-absolute", "HUB" + binaryPath, false, false, false},
+		{"legacy-empty", "", false, false, false},
+		{"legacy-other-origin", "https://untrusted.invalid" + binaryPath, false, false, true},
+		{"legacy-other-path", "/untrusted/binary", false, false, true},
+		{"legacy-query", binaryPath + "?redirect=untrusted", false, false, true},
+		{"v2-signed-alternate", "https://signed.invalid/binary", true, false, false},
+		{"invalid-v2-no-legacy-fallback", binaryPath, true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var srv *httptest.Server
+			srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/v1/releases/agf/"+target+"/manifest.json" {
+					t.Errorf("unexpected download before verification: %s", r.URL)
+					http.NotFound(w, r)
+					return
+				}
+				manifest := protocol.ReleaseManifest{Version: "1.2.3", Target: target, SHA256: "digest", SizeBytes: 10, DownloadURL: strings.ReplaceAll(tc.url, "HUB", srv.URL)}
+				manifest.Signature = signManifest(priv, manifest.Version, target, manifest.SHA256, manifest.SizeBytes, manifest.DownloadURL)
+				if tc.v2 {
+					manifest.SignatureV2 = signManifestV2(priv, manifest.Version, target, manifest.SHA256, manifest.SizeBytes, manifest.DownloadURL)
+				}
+				if tc.corrupt {
+					manifest.SignatureV2 = "invalid"
+				}
+				_ = json.NewEncoder(w).Encode(manifest)
+			}))
+			defer srv.Close()
+			_, err := updater.FetchManifest(context.Background(), srv.Client(), srv.URL, pub, target)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("FetchManifest error=%v, want error=%v", err, tc.wantErr)
+			}
+		})
 	}
 }
 
@@ -84,7 +176,7 @@ func TestUpdaterRejectsSHA256Mismatch(t *testing.T) {
 				Target:      target,
 				SHA256:      claimedHex,
 				DownloadURL: srv.URL + "/api/v1/releases/agf/" + target + "/binary",
-				Signature:   signManifest(hubPriv, "1.2.4", target, claimedHex, int64(len(claimed))),
+				Signature:   signManifest(hubPriv, "1.2.4", target, claimedHex, int64(len(claimed)), srv.URL+"/api/v1/releases/agf/"+target+"/binary"),
 				SizeBytes:   int64(len(claimed)),
 				PublishedAt: time.Now().UTC(),
 			}
@@ -136,7 +228,7 @@ func TestUpdaterApplyAndAtomicSwapWithPrevBackup(t *testing.T) {
 				Target:      target,
 				SHA256:      shaHex,
 				DownloadURL: "/api/v1/releases/agf/" + target + "/binary",
-				Signature:   signManifest(hubPriv, "1.1.0", target, shaHex, int64(len(newBytes))),
+				Signature:   signManifest(hubPriv, "1.1.0", target, shaHex, int64(len(newBytes)), "/api/v1/releases/agf/"+target+"/binary"),
 				SizeBytes:   int64(len(newBytes)),
 				PublishedAt: time.Now().UTC(),
 			}

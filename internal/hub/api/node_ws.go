@@ -137,8 +137,6 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	nc := s.nodeHub.Register(node.ID, conn, cancel)
-	go s.dispatchQueuedSessionMessages(node.ID)
-	go s.dispatchQueuedSessionAnswers(node.ID)
 
 	if err := s.store.SetNodeStatus(context.Background(), node.ID, "online"); err != nil {
 		s.logger.Warn("failed to mark node online", "node_id", node.ID, "err", err)
@@ -183,10 +181,15 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) dispatchQueuedSessionMessages(nodeID string) {
+func (s *Server) dispatchQueuedSessionMessages(nodeID string, expected *realtime.NodeConn) {
 	for batch := 0; batch < 5; batch++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		commands, err := s.store.ListQueuedSessionMessageCommands(ctx, nodeID, 100)
+		dispatchCtx := withExpectedNodeConn(ctx, expected)
+		if !s.nodeHub.IsCurrent(nodeID, expected) {
+			cancel()
+			return
+		}
+		commands, err := s.store.ListQueuedSessionMessageCommands(dispatchCtx, nodeID, 100)
 		if err != nil {
 			cancel()
 			s.logger.Warn("failed to list queued session messages on reconnect", "node_id", nodeID, "err", err)
@@ -197,12 +200,25 @@ func (s *Server) dispatchQueuedSessionMessages(nodeID string) {
 			return
 		}
 		for _, command := range commands {
-			if !s.nodeHub.IsOnline(nodeID) {
+			if !s.nodeHub.IsCurrent(nodeID, expected) {
 				cancel()
 				return
 			}
-			dispatched, dispatchErr := s.tryDispatchCommandDetailed(ctx, command)
+			// Reconnect replay shares the same lifecycle boundary as an HTTP
+			// dispatch: once the command is accepted by the current socket, the
+			// owning session must become running unless a fast terminal receipt
+			// already projected its final state. Calling the application adapter
+			// here keeps that state transition atomic with the durable dispatch
+			// claim and avoids an idle session racing a subsequent /steer call.
+			dispatched, dispatchErr := s.DispatchSessionCommand(dispatchCtx, command)
 			if dispatchErr != nil || !dispatched {
+				// A deterministic capability rejection is terminal for this
+				// command, while a false dispatch means another caller won the
+				// durable claim. Neither outcome invalidates this connection or
+				// the later queue entries, so continue replaying the batch.
+				if errors.Is(dispatchErr, realtime.ErrProtocolCapabilityRequired) || (dispatchErr == nil && !dispatched) {
+					continue
+				}
 				if dispatchErr != nil {
 					s.logger.Warn("queued session message dispatch outcome is unknown", "node_id", nodeID, "command_id", command.ID, "err", dispatchErr)
 				}
@@ -217,10 +233,15 @@ func (s *Server) dispatchQueuedSessionMessages(nodeID string) {
 // dispatchQueuedSessionAnswers recovers committed answers after a node
 // reconnect. The durable claim makes the pending-only queue safe to race with
 // a client-token replay and other Hub dispatch attempts.
-func (s *Server) dispatchQueuedSessionAnswers(nodeID string) {
+func (s *Server) dispatchQueuedSessionAnswers(nodeID string, expected *realtime.NodeConn) {
 	for batch := 0; batch < 5; batch++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		commands, err := s.store.ListQueuedSessionAnswerCommands(ctx, nodeID, 100)
+		dispatchCtx := withExpectedNodeConn(ctx, expected)
+		if !s.nodeHub.IsCurrent(nodeID, expected) {
+			cancel()
+			return
+		}
+		commands, err := s.store.ListQueuedSessionAnswerCommands(dispatchCtx, nodeID, 100)
 		if err != nil {
 			cancel()
 			s.logger.Warn("failed to list queued session answers on reconnect", "node_id", nodeID, "err", err)
@@ -231,16 +252,16 @@ func (s *Server) dispatchQueuedSessionAnswers(nodeID string) {
 			return
 		}
 		for _, command := range commands {
-			if !s.nodeHub.IsOnline(nodeID) {
+			if !s.nodeHub.IsCurrent(nodeID, expected) {
 				cancel()
 				return
 			}
-			claimed, claimErr := s.store.ClaimPendingSessionAnswerDispatch(ctx, command.ID)
+			claimed, claimErr := s.store.ClaimPendingSessionAnswerDispatch(dispatchCtx, command.ID)
 			if claimErr != nil || !claimed {
 				continue
 			}
 			command.Status = "dispatch_unknown"
-			if _, dispatchErr := s.tryDispatchCommandDetailed(ctx, command); dispatchErr != nil {
+			if _, dispatchErr := s.tryDispatchCommandDetailed(dispatchCtx, command); dispatchErr != nil {
 				s.logger.Warn("queued session answer dispatch outcome is unknown", "node_id", nodeID, "command_id", command.ID, "err", dispatchErr)
 			}
 		}
@@ -256,10 +277,27 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			s.logger.Warn("invalid hello frame", "node_id", nodeID, "err", err)
 			return
 		}
+		// A replaced handler may still have one frame buffered in its read
+		// loop. Do not let that stale Hello mutate telemetry or negotiate
+		// capabilities for a newer connection generation.
+		if !s.nodeHub.IsCurrent(nodeID, nc) {
+			return
+		}
 		if err := s.store.UpdateNodeHeartbeat(ctx, nodeID, "online", hello.Telemetry, time.Now().UTC()); err != nil {
 			s.logger.Warn("failed to persist hello telemetry", "node_id", nodeID, "err", err)
 			return
 		}
+		if !s.nodeHub.IsCurrent(nodeID, nc) {
+			return
+		}
+		if !nc.SetHelloCapabilities(hello.ProtocolCapabilities) {
+			s.logger.Warn("node hello arrived after connection was closed or initialized", "node_id", nodeID)
+			return
+		}
+		// Queue replay starts only after this connection's Hello. Missing
+		// protocol capabilities therefore fail closed for explicit slot zero.
+		go s.dispatchQueuedSessionMessages(nodeID, nc)
+		go s.dispatchQueuedSessionAnswers(nodeID, nc)
 		s.publishNodeUpdated(nodeID)
 
 	case protocol.FrameHeartbeat:

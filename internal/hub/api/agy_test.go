@@ -104,6 +104,206 @@ func TestCreateSessionForwardsRotationGroupInSignedStartCommand(t *testing.T) {
 	}
 }
 
+func TestSessionAccountSlotPresenceSurvivesHubCommands(t *testing.T) {
+	env := newTestEnv(t)
+	nodeID, wsConn, sendFrame, events := setupAdminAndNodeWSWithCapabilities(t, env, map[string]protocol.CapabilityEvidence{
+		protocol.CapabilitySessionAccountSlotPresence: {Status: protocol.CapSupported, Source: "protocol_contract"},
+	})
+	waitForSSE(t, events, "node.updated", "v6-test")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	commands := make(chan protocol.SignedCommand, 4)
+	nonceCache := protocol.NewNonceCache(protocol.DefaultNonceTTL, protocol.DefaultMaxNonces)
+	go func() {
+		for {
+			_, raw, err := wsConn.Read(ctx)
+			if err != nil {
+				return
+			}
+			frame, err := protocol.DecodeFrame(raw)
+			if err != nil || frame.Type != protocol.FrameCommand {
+				continue
+			}
+			sc, err := protocol.DecodePayload[protocol.SignedCommand](frame)
+			if err != nil || protocol.VerifyCommand(env.hubPubKey, sc, time.Now().UTC(), nonceCache) != nil {
+				continue
+			}
+			commands <- sc
+		}
+	}()
+
+	// Explicit slot zero is the shared/default AGY profile and must remain
+	// present on the wire even though zero is the Go value's zero value.
+	resp, data := doJSONReq(t, env.client, http.MethodPost, env.srv.URL+"/api/v1/sessions", map[string]any{
+		"node_id": nodeID, "engine": "agy", "project": "fleet", "account_slot": 0, "prompt": "explicit default",
+	}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("create explicit slot zero failed: %d %s", resp.StatusCode, data)
+	}
+	var created struct {
+		Session store.SessionRecord `json:"session"`
+	}
+	if err := json.Unmarshal(data, &created); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case sc := <-commands:
+		var args protocol.SessionStartArgs
+		if err := json.Unmarshal(sc.Payload.Args, &args); err != nil {
+			t.Fatal(err)
+		}
+		if args.AccountSlot != 0 || !args.AccountSlotExplicit {
+			t.Fatalf("explicit slot zero was not preserved: %+v", args)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for explicit slot-zero session.start")
+	}
+
+	// An omitted slot remains the legacy default and must not acquire the
+	// explicit marker.
+	resp, data = doJSONReq(t, env.client, http.MethodPost, env.srv.URL+"/api/v1/sessions", map[string]any{
+		"node_id": nodeID, "engine": "agy", "project": "fleet", "prompt": "implicit default",
+	}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("create implicit slot failed: %d %s", resp.StatusCode, data)
+	}
+	select {
+	case sc := <-commands:
+		var args protocol.SessionStartArgs
+		if err := json.Unmarshal(sc.Payload.Args, &args); err != nil {
+			t.Fatal(err)
+		}
+		if args.AccountSlotExplicit {
+			t.Fatalf("omitted slot unexpectedly marked explicit: %+v", args)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for implicit session.start")
+	}
+
+	// Create an idle explicit-slot session so a direct message exercises the
+	// command acceptance path rather than the running-session queue path.
+	resp, data = doJSONReq(t, env.client, http.MethodPost, env.srv.URL+"/api/v1/sessions", map[string]any{
+		"node_id": nodeID, "engine": "agy", "project": "fleet", "account_slot": 0,
+	}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("create idle explicit slot zero failed: %d %s", resp.StatusCode, data)
+	}
+	var idleExplicit struct {
+		Session store.SessionRecord `json:"session"`
+	}
+	if err := json.Unmarshal(data, &idleExplicit); err != nil {
+		t.Fatal(err)
+	}
+
+	// The persisted slot choice must survive when a later message omits it.
+	resp, data = doJSONReq(t, env.client, http.MethodPost, env.srv.URL+"/api/v1/sessions/"+idleExplicit.Session.ID+"/messages", map[string]any{
+		"text": "explicit follow-up", "client_token": "explicit-slot-zero-message",
+	}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("send explicit slot zero failed: %d %s", resp.StatusCode, data)
+	}
+	select {
+	case sc := <-commands:
+		var args protocol.SessionSendArgs
+		if err := json.Unmarshal(sc.Payload.Args, &args); err != nil {
+			t.Fatal(err)
+		}
+		if args.AccountSlot != 0 || !args.AccountSlotExplicit {
+			t.Fatalf("explicit slot zero send was not preserved: %+v", args)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for explicit slot-zero session.send")
+	}
+
+	// The first send marks this session running. A later omitted-slot send is
+	// accepted into the durable queue, then drained with its frozen slot choice.
+	resp, data = doJSONReq(t, env.client, http.MethodPost, env.srv.URL+"/api/v1/sessions/"+idleExplicit.Session.ID+"/messages", map[string]any{
+		"text": "omitted queued follow-up", "client_token": "omitted-slot-zero-queue",
+	}, nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(data), `"queued"`) {
+		t.Fatalf("queue omitted slot failed: %d %s", resp.StatusCode, data)
+	}
+	sendFrame(protocol.FrameStreamEvent, "slot-zero-idle", protocol.TranscriptEvent{
+		EventID: "slot-zero-idle", SessionID: idleExplicit.Session.ID, Seq: 20,
+		Kind: "status", Payload: json.RawMessage(`{"status":"idle"}`), EmittedAt: time.Now().UTC(),
+	})
+	select {
+	case sc := <-commands:
+		var args protocol.SessionSendArgs
+		if err := json.Unmarshal(sc.Payload.Args, &args); err != nil {
+			t.Fatal(err)
+		}
+		if args.AccountSlot != 0 || !args.AccountSlotExplicit || args.Text != "omitted queued follow-up" || !args.EnableBidirectionalControl {
+			t.Fatalf("queue drain lost default profile: %+v", args)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for omitted-slot queue drain")
+	}
+
+	// Assistant dispatch has its own direct and legacy-queue construction
+	// paths. Both must read the persisted choice rather than re-infer from zero.
+	if err := env.app.Store().UpdateSessionStatus(ctx, idleExplicit.Session.ID, protocol.StatusIdle, 20); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.app.Server().DispatchSessionMessage(ctx, idleExplicit.Session.ID, "assistant direct"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case sc := <-commands:
+		var args protocol.SessionSendArgs
+		if err := json.Unmarshal(sc.Payload.Args, &args); err != nil || args.AccountSlot != 0 || !args.AccountSlotExplicit || !args.EnableBidirectionalControl || args.Text != "assistant direct" {
+			t.Fatalf("assistant dispatch lost runtime fields: %+v err=%v", args, err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for assistant direct command")
+	}
+	if _, err := env.app.Server().DispatchSessionMessage(ctx, idleExplicit.Session.ID, "assistant queued"); err != nil {
+		t.Fatal(err)
+	}
+	sendFrame(protocol.FrameStreamEvent, "slot-zero-idle-2", protocol.TranscriptEvent{
+		EventID: "slot-zero-idle-2", SessionID: idleExplicit.Session.ID, Seq: 30,
+		Kind: "status", Payload: json.RawMessage(`{"status":"idle"}`), EmittedAt: time.Now().UTC(),
+	})
+	select {
+	case sc := <-commands:
+		var args protocol.SessionSendArgs
+		if err := json.Unmarshal(sc.Payload.Args, &args); err != nil || args.AccountSlot != 0 || !args.AccountSlotExplicit || !args.EnableBidirectionalControl || args.Text != "assistant queued" {
+			t.Fatalf("assistant queue drain lost runtime fields: %+v err=%v", args, err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for assistant queued command")
+	}
+}
+
+func TestSessionMessageReplayRejectsImplicitToExplicitZero(t *testing.T) {
+	env := newTestEnv(t)
+	nodeID, _, _, _ := setupAdminAndNodeWS(t, env)
+	resp, data := doJSONReq(t, env.client, http.MethodPost, env.srv.URL+"/api/v1/sessions", map[string]any{
+		"node_id": nodeID, "engine": "agy", "project": "fleet",
+	}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("create failed: %d %s", resp.StatusCode, data)
+	}
+	var created struct {
+		Session store.SessionRecord `json:"session"`
+	}
+	if err := json.Unmarshal(data, &created); err != nil {
+		t.Fatal(err)
+	}
+	url := env.srv.URL + "/api/v1/sessions/" + created.Session.ID + "/messages"
+	body := map[string]any{"text": "same prompt", "client_token": "slot-presence-http-conflict"}
+	resp, data = doJSONReq(t, env.client, http.MethodPost, url, body, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("implicit send failed: %d %s", resp.StatusCode, data)
+	}
+	body["account_slot"] = 0
+	resp, data = doJSONReq(t, env.client, http.MethodPost, url, body, nil)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("changed slot intent reused previous receipt: %d %s", resp.StatusCode, data)
+	}
+}
+
 func TestAGYRefreshQuotaAndSetGroupLifecycle(t *testing.T) {
 	env := newTestEnv(t)
 	nodeID, wsConn, _, sseEvents := setupAdminAndNodeWS(t, env)

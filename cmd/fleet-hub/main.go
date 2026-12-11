@@ -226,10 +226,10 @@ func newSnapshotCmd(configPath *string) *cobra.Command {
 
 func newMigrateV5Cmd(configPath *string) *cobra.Command {
 	var (
-		v5Dir    string
-		dataDir  string
-		dryRun   bool
-		jsonOut  bool
+		v5Dir   string
+		dataDir string
+		dryRun  bool
+		jsonOut bool
 	)
 
 	cmd := &cobra.Command{

@@ -32,6 +32,7 @@ type SessionDTO struct {
 	Mode                string                       `json:"mode,omitempty"`
 	Effort              string                       `json:"effort,omitempty"`
 	AccountSlot         int                          `json:"account_slot,omitempty"`
+	AccountSlotExplicit bool                         `json:"account_slot_explicit,omitempty"`
 	RotationGroup       string                       `json:"rotation_group,omitempty"`
 	Capabilities        protocol.SessionCapabilities `json:"capabilities"`
 	FileSearchAvailable bool                         `json:"file_search_available"`
@@ -67,6 +68,7 @@ func toSessionDTO(sess store.SessionRecord) SessionDTO {
 		Mode:                sanitizePublicText(sess.Mode, sess.WorkDir),
 		Effort:              sanitizePublicText(sess.Effort, sess.WorkDir),
 		AccountSlot:         sess.AccountSlot,
+		AccountSlotExplicit: sess.AccountSlotExplicit,
 		RotationGroup:       sanitizePublicText(sess.RotationGroup, sess.WorkDir),
 		Capabilities:        sess.Capabilities,
 		FileSearchAvailable: strings.TrimSpace(sess.NodeID) != "" && strings.TrimSpace(sess.WorkDir) != "",

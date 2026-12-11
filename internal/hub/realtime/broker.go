@@ -24,9 +24,11 @@ const (
 )
 
 var (
-	ErrNodeOffline = errors.New("node is offline")
-	ErrRPCTimeout  = errors.New("node rpc timed out")
-	ErrNodeClosed  = errors.New("node connection closed")
+	ErrNodeOffline                = errors.New("node is offline")
+	ErrRPCTimeout                 = errors.New("node rpc timed out")
+	ErrNodeClosed                 = errors.New("node connection closed")
+	ErrNodeConnectionReplaced     = errors.New("node connection replaced")
+	ErrProtocolCapabilityRequired = errors.New("node protocol capability required")
 )
 
 // Event represents a server-sent event broadcast to connected operator UIs.
@@ -374,9 +376,11 @@ type NodeConn struct {
 
 	writeMu sync.Mutex
 
-	rpcMu      sync.Mutex
-	pendingRPC map[string]chan protocol.RPCResponse
-	closed     bool
+	rpcMu                sync.Mutex
+	pendingRPC           map[string]chan protocol.RPCResponse
+	closed               bool
+	helloReady           bool
+	protocolCapabilities map[string]protocol.CapabilityEvidence
 }
 
 // SendFrame serializes and writes a protocol frame to the node connection.
@@ -394,7 +398,48 @@ func (nc *NodeConn) SendFrame(ctx context.Context, frame protocol.Frame) error {
 
 	nc.writeMu.Lock()
 	defer nc.writeMu.Unlock()
+	nc.rpcMu.Lock()
+	closed := nc.closed
+	nc.rpcMu.Unlock()
+	if closed {
+		return ErrNodeClosed
+	}
 	return nc.conn.Write(writeCtx, websocket.MessageText, data)
+}
+
+func (nc *NodeConn) SetHelloCapabilities(caps map[string]protocol.CapabilityEvidence) bool {
+	if nc == nil {
+		return false
+	}
+	nc.rpcMu.Lock()
+	defer nc.rpcMu.Unlock()
+	if nc.closed || nc.helloReady {
+		return false
+	}
+	nc.protocolCapabilities = cloneProtocolCapabilities(caps)
+	nc.helloReady = true
+	return true
+}
+
+func (nc *NodeConn) supportsProtocolCapability(name string) bool {
+	if nc == nil {
+		return false
+	}
+	nc.rpcMu.Lock()
+	defer nc.rpcMu.Unlock()
+	entry, ok := nc.protocolCapabilities[name]
+	return nc.helloReady && ok && entry.Status == protocol.CapSupported
+}
+
+func cloneProtocolCapabilities(src map[string]protocol.CapabilityEvidence) map[string]protocol.CapabilityEvidence {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]protocol.CapabilityEvidence, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
 }
 
 // ResolveRPC delivers an RPC response to the caller waiting on frameID.
@@ -551,11 +596,73 @@ func (h *NodeHub) SendFrame(ctx context.Context, nodeID string, frame protocol.F
 
 // SendCommand transmits a signed command frame to an online node.
 func (h *NodeHub) SendCommand(ctx context.Context, nodeID string, cmd protocol.SignedCommand) error {
+	nc := h.get(nodeID)
+	if nc == nil {
+		return ErrNodeOffline
+	}
+	return h.sendCommandOnConnection(ctx, nodeID, nc, cmd)
+}
+
+// SendCommandOnConnection sends only when expected is still the registered
+// connection for nodeID. Reconnect replay uses this to prevent a stale Hello
+// goroutine from sending through a newer connection that has not completed its
+// own Hello capability negotiation.
+func (h *NodeHub) SendCommandOnConnection(ctx context.Context, nodeID string, expected *NodeConn, cmd protocol.SignedCommand) error {
+	if h == nil || expected == nil {
+		return ErrNodeOffline
+	}
+	h.mu.RLock()
+	current := h.conns[nodeID]
+	h.mu.RUnlock()
+	if current != expected {
+		return ErrNodeConnectionReplaced
+	}
+	return h.sendCommandOnConnection(ctx, nodeID, expected, cmd)
+}
+
+func (h *NodeHub) sendCommandOnConnection(ctx context.Context, nodeID string, nc *NodeConn, cmd protocol.SignedCommand) error {
+	if commandRequiresSessionAccountSlotPresence(cmd) && !nc.supportsProtocolCapability(protocol.CapabilitySessionAccountSlotPresence) {
+		return ErrProtocolCapabilityRequired
+	}
 	frame, err := protocol.NewFrame(protocol.FrameCommand, cmd.Payload.CommandID, cmd)
 	if err != nil {
 		return fmt.Errorf("build command frame: %w", err)
 	}
-	return h.SendFrame(ctx, nodeID, frame)
+	return nc.SendFrame(ctx, frame)
+}
+
+// IsCurrent reports whether nc is still the active connection for nodeID.
+func (h *NodeHub) IsCurrent(nodeID string, nc *NodeConn) bool {
+	if h == nil || nc == nil || nodeID == "" {
+		return false
+	}
+	h.mu.RLock()
+	current := h.conns[nodeID]
+	h.mu.RUnlock()
+	return current == nc
+}
+
+// SupportsProtocolCapability reports capability state from the current
+// connection's Hello. It is used for pre-send queue admission; callers must
+// still handle a send-time rejection if the connection is replaced meanwhile.
+func (h *NodeHub) SupportsProtocolCapability(nodeID, name string) bool {
+	nc := h.get(nodeID)
+	return nc != nil && nc.supportsProtocolCapability(name)
+}
+
+func commandRequiresSessionAccountSlotPresence(cmd protocol.SignedCommand) bool {
+	if cmd.Payload.Action != "session.start" && cmd.Payload.Action != "session.send" {
+		return false
+	}
+	var args struct {
+		Engine              protocol.Engine `json:"engine"`
+		AccountSlot         int             `json:"account_slot"`
+		AccountSlotExplicit bool            `json:"account_slot_explicit"`
+	}
+	if err := json.Unmarshal(cmd.Payload.Args, &args); err != nil {
+		return false
+	}
+	return args.Engine == protocol.EngineAGY && args.AccountSlot == 0 && args.AccountSlotExplicit
 }
 
 // CallNode issues a synchronous RPC request over the node's WebSocket and waits for the matching response.

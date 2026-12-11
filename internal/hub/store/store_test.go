@@ -85,8 +85,8 @@ func TestPragmasAndSchema(t *testing.T) {
 	if err := s.cacheDB.QueryRowContext(ctx, "PRAGMA user_version").Scan(&cacheVer); err != nil {
 		t.Fatalf("cache user_version: %v", err)
 	}
-	if coreVer != 10 || cacheVer != 2 {
-		t.Fatalf("expected user_version 10/2, got %d/%d", coreVer, cacheVer)
+	if coreVer != 11 || cacheVer != 2 {
+		t.Fatalf("expected user_version 11/2, got %d/%d", coreVer, cacheVer)
 	}
 
 	// Reopening existing DB directory must be idempotent.

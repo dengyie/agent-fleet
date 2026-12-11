@@ -923,6 +923,30 @@ func TestV65UpdateSessionRuntime(t *testing.T) {
 		t.Fatalf("unexpected updated runtime session: %+v", rtOut.Session)
 	}
 	waitForSSE(t, sseEvents, "session.updated", `"team-alpha"`)
+
+	// A non-native session may explicitly select the shared/default slot zero.
+	assistantSess, err := env.app.Store().UpsertSession(context.Background(), store.SessionRecord{
+		ID: "assistant-runtime-slot-zero", Source: protocol.SourceAssistant, Engine: protocol.EngineGeneric,
+		AccountSlot: 2, Status: protocol.StatusIdle, Title: "Assistant runtime",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, data = doJSONReq(t, env.client, http.MethodPatch, env.srv.URL+"/api/v1/sessions/"+assistantSess.ID+"/runtime", map[string]any{
+		"account_slot": 0,
+	}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("explicit slot-zero runtime update failed: %d %s", resp.StatusCode, data)
+	}
+	var zeroOut struct {
+		Session store.SessionRecord `json:"session"`
+	}
+	if err := json.Unmarshal(data, &zeroOut); err != nil {
+		t.Fatal(err)
+	}
+	if zeroOut.Session.AccountSlot != 0 {
+		t.Fatalf("explicit slot-zero runtime update was ignored: %+v", zeroOut.Session)
+	}
 }
 
 func TestV65TurnResultFieldsImmutabilityAndSync(t *testing.T) {

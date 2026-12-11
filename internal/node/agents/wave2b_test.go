@@ -460,6 +460,18 @@ func TestAGYSlot0DetectionProbeRefreshAndResume(t *testing.T) {
 	if !strings.Contains(res.Summary, "force_file= args=acp --gemini-dir "+filepath.Join(defaultHome, ".gemini")+" --app-data-dir antigravity-acp") {
 		t.Fatalf("expected Slot 0 env without AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 and t3code default ACP args, got %q", res.Summary)
 	}
+	// A persisted explicit default profile takes priority over an earlier group
+	// selection, including on resume. It must never consult the group's slots.
+	for _, nativeID := range []string{"", "slot0-native"} {
+		res, err := slot0Adapter.StartOrSend(context.Background(), RunOptions{
+			SessionID: "sess-explicit-slot0-" + nativeID, NativeID: nativeID,
+			AccountSlot: 0, AccountSlotExplicit: true, RotationGroup: "missing-group",
+			Prompt: "keep default profile",
+		}, nil)
+		if err != nil || res.AccountSlot != 0 {
+			t.Fatalf("explicit default profile was overridden by rotation group: result=%+v err=%v", res, err)
+		}
+	}
 }
 
 func TestAGYLoginManagerStartCompleteAndCancel(t *testing.T) {

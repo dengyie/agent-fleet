@@ -438,7 +438,7 @@ func (s *Store) PersistTurnReceipt(ctx context.Context, rec TurnResultRecord, no
 	}
 	if rec.AccountSlot > 0 {
 		res, err := tx.ExecContext(ctx,
-			`UPDATE sessions SET account_slot=?, updated_at=? WHERE id=? AND node_id=?`,
+			`UPDATE sessions SET account_slot=?, account_slot_explicit=1, updated_at=? WHERE id=? AND node_id=?`,
 			rec.AccountSlot, formatTime(time.Now().UTC()), rec.SessionID, nodeID,
 		)
 		if err != nil {

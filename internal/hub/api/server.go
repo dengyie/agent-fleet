@@ -527,21 +527,20 @@ func (s *Server) DispatchSessionMessage(ctx context.Context, sessionID, text str
 		lastSeq = sess.LastSeq
 	}
 
-	argsBytes, err := json.Marshal(hubSessionSendArgs{
-		SessionSendArgs: protocol.SessionSendArgs{
-			SessionID:     sess.ID,
-			NativeID:      sess.NativeID,
-			Engine:        sess.Engine,
-			Project:       sess.Project,
-			Text:          text,
-			AccountSlot:   sess.AccountSlot,
-			RotationGroup: sess.RotationGroup,
-			Model:         sess.Model,
-			Effort:        sess.Effort,
-			Mode:          sess.Mode,
-			WorkDir:       sess.WorkDir,
-			StartSeq:      lastSeq,
-		},
+	argsBytes, err := json.Marshal(protocol.SessionSendArgs{
+		SessionID:                  sess.ID,
+		NativeID:                   sess.NativeID,
+		Engine:                     sess.Engine,
+		Project:                    sess.Project,
+		Text:                       text,
+		AccountSlot:                sess.AccountSlot,
+		AccountSlotExplicit:        sess.AccountSlotExplicit,
+		RotationGroup:              sess.RotationGroup,
+		Model:                      sess.Model,
+		Effort:                     sess.Effort,
+		Mode:                       sess.Mode,
+		WorkDir:                    sess.WorkDir,
+		StartSeq:                   lastSeq,
 		EnableBidirectionalControl: true,
 	})
 	if err != nil {

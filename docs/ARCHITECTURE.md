@@ -2,7 +2,9 @@
 
 This document is the canonical architectural reference for **AgentFleet v6** (`github.com/dengyie/agent-fleet`). It covers the technology stack, engine matrix, zero-trust node security, storage layout, Hub subsystems, and Shadow Instance v5-to-v6 cutover SOP.
 
-For the pre-v6 Python AGF/AGY review and migration handoff, see [`AGF / AGY CLI: Python ACP Review and v6 T3 Capability Handoff`](reviews/2026-12-10-agf-agy-t3code-cli-review.md) (Python findings are pinned to their source commit and are not Go v6 findings). For the Go v6 T3 capability ledger, real host binary baseline, and evidence boundary, see [`Go v6.5 T3 Capability Matrix & Evidence Ledger`](reviews/2026-12-10-go-v6-t3-capability-matrix.md). The filename is historical; the evidence ledger must be read with the current `main` commit and operator runbook. The current main/release baseline is `8b13ae78` (v6.7.3 release documentation); the PR212 runtime implementation checkpoint is `90a7c9d9` (Hub/Web v6.7.3, including the AGY syncer and Windows self-upgrade lifecycle fixes).
+For the pre-v6 Python AGF/AGY review and migration handoff, see [`AGF / AGY CLI: Python ACP Review and v6 T3 Capability Handoff`](reviews/2026-12-10-agf-agy-t3code-cli-review.md). Its findings are pinned to historical commits. The current adapter contract is in [`Go v6.5 T3 Capability Matrix & Evidence Ledger`](reviews/2026-12-10-go-v6-t3-capability-matrix.md); its filename records the ledger's origin, not the current release.
+
+As of 2026-12-12, the recorded production/main baseline is `1740bbe7` / **v6.7.4** (PR214), with **core schema 10 and cache schema 2**. PR212 `90a7c9d9` is an earlier runtime checkpoint for the node-owned ACP foundation. The current review is rebased onto PR214 and targets **v6.7.5**; its candidate changes are committed on this branch but not deployed. Migration 011, end-to-end account-slot presence and the daemon compatibility gate, additive release URL signing, SSE reconnect recovery, and native-history routing belong to that candidate. Fresh local verification is recorded in [Testing](testing/README.md); matching-head CI, package publication and release/deployment acceptance remain pending, and prior release evidence cannot close those gates.
 
 ---
 
@@ -25,33 +27,39 @@ The current frontend adaptation and interaction plan is documented in [`docs/sup
 
 ## 2. Engine Matrix & Node Lifecycle
 
-### Published v6.7.3 Engine Adapters and Development Preview
+### Published v6.7.4 Engine Adapters and T3code Alignment
 
 Web users can inspect transcripts, send prompts, queue/steer messages, interrupt/stop, and approve actions across five native engines:
 
-| Engine ID | Published v6.5 mode | Planned backend adaptation |
+| Engine ID | Published v6.7.4 mode | Contract and boundary |
 | --- | --- | --- |
 | `claude_code` | Native CLI + rollout discovery | Preserve the current adapter; harden Hub ownership checks, safe DTOs and durable event/message receipts without moving execution off-node. |
 | `codex` | Native CLI + rollout discovery | Preserve the current adapter; app-server protocol changes require a separate provider contract and acceptance. |
 | `zcode` | CLI + `integrations/zcode` desktop bridge | Preserve CLI and desktop bridge; report capability and capture evidence per source. |
 | `hermes` | Native adapter | Preserve current execution and history reading; do not infer unsupported controls. |
-| `agy` | Official node-owned ACP adapter with isolated slots `1`–`10` | Interactive sessions use the persistent, per-session `agy acp` runtime, exact native session identity, selected-profile authentication, and bounded control. Login remains user initiated. See [Native Session API](native-session-api.md) and [the adaptation plan](superpowers/plans/2026-12-10-v6-backend-adaptation.md). |
+| `agy` | Official node-owned ACP adapter; shared native profile `0`, isolated profiles `1`–`10` | Interactive sessions use the persistent, per-session `agy acp` runtime, exact native session identity, selected-profile authentication, and bounded control. Login remains user initiated. See [Native Session API](native-session-api.md) and [the adaptation plan](superpowers/plans/2026-12-10-v6-backend-adaptation.md). |
 
-PR212 is the current `main` baseline for the node-owned ACP runtime. Workspace containment, exact filesystem error codes, asynchronous steer, inactivity watchdog, loopback callback forwarding, and web/terminal login controls follow the t3code contract. The runtime keeps one ACP child per session/profile and resumes the exact native ID; quota failure never authorizes replay to another account. Post-turn AGY quota refreshes are drained before the daemon exits. Existing AGY history remains readable, while installed-binary compatibility and exact legacy-session resume still require user-driven macOS/Windows acceptance. The production node rollout is separate from the Hub release.
+PR214 preserves the node-owned ACP runtime developed through PR210–PR212. Workspace containment, exact filesystem error codes, asynchronous steer, inactivity watchdog, loopback callback forwarding, and web/terminal login controls follow the t3code contract. The runtime keeps one ACP child per session/profile and resumes the exact native ID only when ACP resume is negotiated; quota failure never authorizes replay to another account. Post-turn AGY quota refreshes are drained before the daemon exits. Existing AGY history remains readable, while installed-binary compatibility and exact legacy-session resume still require user-driven macOS/Windows acceptance. The production node rollout is separate from the Hub release.
 
-### Truthful T3 Capability Ledger, Bidirectional Control & Slot Hardening (v6.5)
+PR214 also preserves the low-intrusion local CLI split: `agf agy` launches the native TUI through the existing passthrough path, while controlled chat uses the official T3-style ACP path. Fleet does not inject remote control into the native TUI. Profile `0` shares the user's native AGY state; only profiles `1`–`10` receive Fleet isolation.
+
+The v6.7.5 candidate preserves explicit `account_slot: 0` across create/send/runtime updates, durable queues and replay, restart and assistant dispatch. Its compatibility contract uses `HelloPayload.ProtocolCapabilities["session_account_slot_presence"]` from the authenticated daemon connection. An explicit-zero command must be rejected before sending when that connection has not advertised support; AGY vendor version strings are not a substitute. Local capability, reconnect and old-daemon regressions pass; matching-head CI and release acceptance remain open.
+
+### Truthful T3 Capability Ledger, Bidirectional Control & Slot Hardening (introduced in v6.5)
 
 - **17-Dimension Truthful Capability Ledger**: `internal/node/agents/capabilities.go` probes real CLI binaries (`ProbeEngineVersion` with a `2s` timeout and path/secret sanitization) and populates `NodeTelemetry.EngineCapabilities` via `BuildEngineCapabilityEntry`. The Hub exposes the per-node ledger at `GET /api/v1/nodes/{id}/capabilities` with explicit `supported` / `partial` / `unsupported` / `unknown` evidence per dimension; `terminal_broker` remains explicitly `unsupported`; AGY `file_broker` is `partial` for workspace-contained read-only ACP file reads, while the general managed broker remains disabled.
 - **Generic User Questions & Active Steer**:
   - Nodes emit `FrameQuestionRequest` frames (`internal/protocol/envelope.go`), transitioning sessions to `StatusWaitingInput` (`waiting_input`), surfaced via `GET /api/v1/sessions/{id}/questions` and answered via `POST /api/v1/sessions/{id}/answer` with `client_token` idempotency and secret redaction.
   - `POST /api/v1/sessions/{id}/steer` truthfully distinguishes live ACP prompt/session steering for AGY and `live_stdin` (`dispatched` mid-turn injection on other bidirectional provider sessions) from `queue_fallback` (`queued_priority` priority queue insertion when offline, non-interactive, or explicitly requested).
   - `PATCH /api/v1/sessions/{id}/runtime` updates session `account_slot`, `rotation_group`, `model`, `effort`, and `mode`.
-- **Windows Native AGY Slot Hardening**: `agy_isolation_windows.go` and `agy_isolation_unix.go` walk every path component to reject symlinks and Windows reparse points (`FILE_ATTRIBUTE_REPARSE_POINT`), and enforce owner-only NTFS ACLs (`icacls /inheritance:r /grant:r *<SID>:(OI)(CI)F` with `.acl-owner-v1` owner verification) on Windows or `0700` permissions on Unix.
+- **Windows Native AGY Numbered-Slot Hardening (`1`–`10`)**: `agy_isolation_windows.go` and `agy_isolation_unix.go` walk every path component to reject symlinks and Windows reparse points (`FILE_ATTRIBUTE_REPARSE_POINT`), and enforce owner-only NTFS ACLs (`icacls /inheritance:r /grant:r *<SID>:(OI)(CI)F` with `.acl-owner-v1` owner verification) on Windows or `0700` permissions on Unix.
 
 ### Working Directory Policy & Lean Process Sandbox
 
 - **Default Working Directory**: Sessions execute directly in the **original project directory** (`ProjectRef.Path`) so existing toolchains, caches, and dirty trees work naturally, with optional `git worktree` isolation (`use_worktree: true`). AGY ACP filesystem tools additionally enforce canonical workspace containment and reject symlink/reparse escapes.
 - **Lean Sandbox (`internal/node/sandbox`)**: Executes bounded node commands with workdir validation, configurable `Timeout` (default `5m`), `MaxOutputBytes` caps (default `256 KiB`), secret redaction on captured output, and OS-level process isolation (`sandbox_linux.go` / `sandbox_windows.go`).
+
+The candidate native-history fix treats the `agy-native` discovery marker plus an exact native ID as a route to the owning node's native history reader. It clears the supplied workspace for that read. The marker is not a project allowlist entry or workspace authorization; file search, new execution and ACP filesystem access keep their existing workspace checks. Local routing regressions pass; installed-vendor acceptance remains separate.
 
 ### Node CLI, OS Service Installer & Signed Upgrade
 
@@ -63,9 +71,11 @@ PR212 is the current `main` baseline for the node-owned ACP runtime. Workspace c
   - Supports `--dry-run` across all targets for safe previewing.
 - **Signed Self-Upgrade (`agf upgrade`)**: Fetches `/api/v1/releases/agf/{target}/manifest.json` and binary from `releases_dir`, verifies Hub Ed25519 signature and SHA-256 digest before replacing the `agf` executable (`internal/node/updater`). On Windows the running process copies itself to a detached `agf` helper with the hidden `__upgrade-helper` command; the helper waits for the parent to exit, performs the `.prev` backup and replacement, and removes the helper. A one-shot `agf upgrade` exits after installation; only a daemon invocation is relaunched, leaving ordinary daemon supervisors to own its lifecycle. A real installed Windows upgrade remains an operational acceptance gate.
 
+The v6.7.5 candidate adds `signature_v2`, which binds `download_url`, while retaining the existing `signature` and its canonical bytes so installed older AGF nodes can upgrade. New verification must use v2 when present and must not fall back after v2 failure. A manifest with only the legacy signature can download only from the configured Hub's binary endpoint. Local manifest compatibility and authority tests pass; package publication and release verification remain open.
+
 ### Explicitly Dropped from v6
 
-Legacy v5 components removed in v6: `browser-worker`, `dag_fixed_test`, `Delegation G`, and `pi_rpc`. The current v6.7.3 AGY adapter uses the official node-owned ACP runtime; old stream-json/print fallback is not part of the default interactive path.
+Legacy v5 components removed in v6: `browser-worker`, `dag_fixed_test`, `Delegation G`, and `pi_rpc`. The current v6.7.4 AGY adapter uses the official node-owned ACP runtime; old stream-json/print fallback is not part of the default interactive path.
 
 ---
 
@@ -91,6 +101,8 @@ Hub storage inside `data_dir` separates authoritative state, bounded hot cache, 
 └── artifacts/             # Optional artifacts_dir: content-addressed <sha256> immutable blobs
 ```
 
+- **Schema baseline and candidate**: Published v6.7.4 uses core 10/cache 2. Candidate migration `011_session_account_slot_presence.sql` adds durable `sessions.account_slot_explicit`; existing non-zero slots are explicit, while historical zero retains the legacy unspecified meaning. Cache remains 2. This migration has not been deployed.
+- **Schema-11 rollback boundary**: The schema-10 binary rejects schema 11. A rollback must stop writes, preserve the migrated database and any later writes, and restore a verified, controlled pre-upgrade snapshot only after those later writes have a safe recovery/reconciliation path. Do not run the old binary on schema 11, lower `user_version`, or discard post-snapshot writes. Snapshot, shadow and rollback rehearsal are pending for this candidate.
 - **Bounded `transcript_cache.db`**: Defaults to `cache_retention_days: 3`, `cache_max_events_per_session: 100`, `cache_max_bytes: 268435456` (256 MiB), with SQLite `FTS5` search.
 - **Schema v6 Immutable Per-Turn Timeline (`006_v65_t3_turn_timeline.sql`)**: `turn_results` enforces `(session_id, command_id)` uniqueness (`idx_turn_results_session_command`, returning the existing immutable row on duplicate uploads) and stores `native_turn_id`, `model`, `account_slot`, `capture_state`, `plan_json`, `test_summary_json`, and `subagents_json`.
 - **Cold History RPC**: Full transcripts remain on the originating node; scrolling past cached events triggers `ReadHistoryRequest` / `ReadHistoryResponse` over WSS.
@@ -134,6 +146,8 @@ Session API compatibility, safe public DTOs, bounded history cursors, durable re
 
 The allowlisted session DTO keeps a deprecated `work_dir` JSON alias containing only the safe project display label, so the current web client's `@file` gate continues to work without receiving the node path. A follow-up frontend change should switch to `file_search_available` and `project`, then the alias can be removed. The current web client persists pending message tokens in `sessionStorage`, consumes directory/event cursors, and handles `410 cursor_expired`; live operator validation of the alias-removal migration remains a separate release gate.
 
+The current review's only product change under `web/` is the authorized SSE reconnect repair: invalidate questions, approvals and queue snapshots along with existing session/turn/history refreshes so REST restores state missed outside the replay ring. The reconnect E2E passes locally; matching-head CI and live acceptance remain separate, and no broader frontend redesign is part of this continuation.
+
 The `web/` SPA (`React 19` + `TypeScript` + `awesome-ui`) organizes operator workflows into five top-level pillars:
 1. **Workspace**: Live multi-session supervision, FTS5 transcript search, cold history pagination, review comments/queueing, diff & artifact preview, and engine/worktree launcher.
 2. **Workflows**: Task, preset, and DAG pipeline creation, step progress tracking, and accept/reject/retry controls.
@@ -141,7 +155,9 @@ The `web/` SPA (`React 19` + `TypeScript` + `awesome-ui`) organizes operator wor
 4. **Muse**: Go-native Noise XX Muse supervision, approvals, and Hub Assistant chat/memories/schedules.
 5. **Settings**: Enrollment tokens, Ed25519 key info, LLM model profiles, notification channels, Komari, and MCP connectors.
 
-### Shadow Instance Cutover (`deploy/shadow-cutover.sh` & `deploy/rollback.sh`)
+### Historical v5-to-v6 Shadow Cutover (`deploy/shadow-cutover.sh` & `deploy/rollback.sh`)
+
+This describes the original v5-to-v6 transition. It is not a schema-11 downgrade procedure; use the candidate rollback boundary above and the operator runbook for a future v6.7.5 release.
 
 1. **Stage & Migrate**: `deploy/shadow-cutover.sh` stages `/opt/agent-fleet-v6`, runs `fleet-hub migrate-v5 --dry-run` followed by live import from the v5 database.
 2. **Shadow Bring-Up**: Deploys `fleet-hub-v6.service` (`MemoryMax=512M`) on `127.0.0.1:8791` alongside legacy v5 (`:8790`) and verifies `/healthz`, SPA `/`, and process RSS.

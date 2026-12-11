@@ -156,6 +156,11 @@ func TestQueuedSessionMessageDispatchesOnceAfterOwningNodeReconnects(t *testing.
 		t.Fatalf("reconnect websocket: %v", err)
 	}
 	t.Cleanup(func() { _ = conn.CloseNow() })
+	hello, _ := protocol.NewFrame(protocol.FrameHello, "reconnect-hello", protocol.HelloPayload{NodeID: nodeID})
+	helloJSON, _ := protocol.EncodeFrame(hello)
+	if err := conn.Write(ctx, websocket.MessageText, helloJSON); err != nil {
+		t.Fatalf("send reconnect hello: %v", err)
+	}
 	_, raw, err := conn.Read(ctx)
 	if err != nil {
 		t.Fatalf("read reconnect command: %v", err)
@@ -185,7 +190,8 @@ func TestQueuedSessionMessageDispatchesOnceAfterOwningNodeReconnects(t *testing.
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		command, err := env.app.Store().GetCommand(context.Background(), receipt.CommandID)
-		if err == nil && command.Status == "running" {
+		current, sessionErr := env.app.Store().GetSession(context.Background(), sess.ID)
+		if err == nil && command.Status == "running" && sessionErr == nil && current.Status == protocol.StatusRunning {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)

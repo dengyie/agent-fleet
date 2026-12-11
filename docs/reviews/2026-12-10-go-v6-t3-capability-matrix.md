@@ -4,7 +4,7 @@
 - **Scope**: Go v6.5 T3 capability ledger, bidirectional control, immutable turn timeline, P0 node ownership guards, and Windows AGY slot hardening
 - **Supersedes (for Go v6)**: Pre-v6 Python review findings in [`2026-12-10-agf-agy-t3code-cli-review.md`](2026-12-10-agf-agy-t3code-cli-review.md) remain pinned to Python commit `a3418517f2b44c83bc52bf8463797466afa45441` and do not apply to the Go v6 mainline.
 
-> **Current status (2026-12-12)**: The PR212 runtime implementation is `90a7c9d9`; the subsequent `origin/main=8b13ae78` commit records the v6.7.3 production release and documentation/acceptance evidence. Read the two hashes together: `8b13ae78` is the current main/release baseline and `90a7c9d9` is the runtime implementation checkpoint. The matrix remains a contract/evidence ledger; signed AGF v6.7.3 packages are published, while per-node installation and installed-vendor acceptance remain pending. The historical title and v6.5 scope describe the origin of this ledger, not the current production version.
+> **Current status (2026-12-12)**: Recorded production/main is `1740bbe7` / **v6.7.4** (PR214), **core 10/cache 2**. PR212 `90a7c9d9` is the earlier ACP runtime checkpoint. This ledger describes adapter contracts, not proof of installed-vendor acceptance. The current committed candidate targets **v6.7.5/core 11/cache 2** and has not been deployed; local slot-presence/daemon compatibility, additive manifest signing, reconnect recovery and native-history tests pass, while matching-head CI, package publication and release gates remain open. See [Native Session API](../native-session-api.md) for candidate contracts and [Testing](../testing/README.md) for dated evidence. The v6.5 title records the ledger's origin.
 
 ---
 
@@ -21,12 +21,14 @@
 
 ---
 
-## 2. Real Host Binary Facts
+## 2. Historical Host Observations and Isolation Contract (2026-12-11)
 
-| Host ID | Platform | Native `agy` Binary Version | Slot Isolation Enforcement |
+The versions below are dated observations, not a fresh installed-version inventory. Isolation entries describe the numbered-slot adapter contract; slot 0 shares native state and is not isolated. A daemon's support for explicit-zero wire semantics is negotiated by `HelloPayload.ProtocolCapabilities["session_account_slot_presence"]`, independently of these vendor versions.
+
+| Host ID | Platform | Native `agy` Binary Version | Numbered-Slot Isolation Contract |
 | --- | --- | --- | --- |
 | `win-local` | Windows `amd64` | `1.5.27` *(historical read-only initialize handshake; not current installed telemetry)* | Reparse point / symlink rejection (`FILE_ATTRIBUTE_REPARSE_POINT`) + owner-only NTFS ACL (`icacls /inheritance:r /grant:r *<SID>:(OI)(CI)F`, `.acl-owner-v1` marker) |
-| `mac-local` | macOS `arm64` | `1.5.25` | Symlink rejection across path components + `0700` private slot home |
+| `mac-local` | macOS `arm64` | `1.5.25` *(2026-12-11 telemetry; current installation requires a fresh observation)* | Symlink rejection across path components + `0700` private slot home |
 
 > Note: When a CLI binary is absent on a given host (`ProbeEngineVersion` returns `installed = false`), `BuildEngineCapabilityEntry` marks `file_broker` and `terminal_broker` as `unsupported` (`source: adapter_contract`) and all remaining 15 dimensions as `unsupported` (`source: binary_probe`, reason: `"CLI binary not detected on node"`). When Hub telemetry predates v6.5 capability reporting, `GET /api/v1/nodes/{id}/capabilities` returns `unknown` (`source: hub_fallback`).
 
@@ -65,15 +67,15 @@ All implemented dimension statuses below originate from `source: adapter_contrac
 | Dimension | Truthful Contract & Boundary |
 | --- | --- |
 | `native_terminal` | `supported` for `agy`, `claude_code`, `codex`, `zcode`, `hermes` (interactive CLI launch available); `partial` for `pi` (CLI binary detected, no headless Go adapter registered in node manager). |
-| `slot_isolation` | `supported` only for `agy` (Windows owner-only NTFS ACL + `FILE_ATTRIBUTE_REPARSE_POINT` check; Unix `0700` private `HOME` + symlink check across slots `1`–`10`); `unsupported` for `claude_code`, `codex`, `zcode`, `hermes`, `pi`. |
-| `exact_resume` | `supported` for `agy` (`--resume` native AGY session/cascade ID), `claude_code` (`--resume` native session ID), `codex` (`codex exec resume <thread_id> --json`), `zcode` / `hermes` (`--resume`); `unsupported` for `pi`. |
+| `slot_isolation` | `supported` only for `agy` (Windows owner-only NTFS ACL + `FILE_ATTRIBUTE_REPARSE_POINT` check; Unix `0700` private `HOME` + symlink check across slots `1`–`10`; slot 0 is shared native state, not isolated); `unsupported` for `claude_code`, `codex`, `zcode`, `hermes`, `pi`. |
+| `exact_resume` | `supported` for `agy` through negotiated ACP exact native-session resume; missing capability or resume failure is a bounded failure without a new-session fallback, `claude_code` (`--resume` native session ID), `codex` (`codex exec resume <thread_id> --json`), `zcode` / `hermes` (`--resume`); `unsupported` for `pi`. |
 | `streaming_text` | `supported` for `agy` (ACP message/thought chunks) and `claude_code` (stream-json deltas), `codex` (`item.updated` / `item.completed` JSONL), `zcode` / `hermes` (CLI JSON events); `unsupported` for `pi`. |
 | `tool_timeline` | `supported` for `agy`, `claude_code`, `codex` (`command_execution`, `mcp_tool_call`, `file_change`), `zcode`, `hermes`; `unsupported` for `pi`. |
 | `permission_approval` | `partial` for `agy` (manager confirm-mode and ACP permission handling are implemented, but installed-vendor wire acceptance remains separate); `supported` for `claude_code` (confirm-mode pre-approval + SDK permission requests); `partial` for `codex` (`codex exec --json` is non-interactive by default), `zcode`, `hermes`; `unsupported` for `pi`. |
 | `generic_question` | `partial` for `agy` (ACP interaction questions and elicitation forms are mapped to the Hub question flow, but installed-vendor wire acceptance remains separate); `partial` for `claude_code` (single-question SDK `AskUserQuestionPermissionDialog`; other dialog kinds and multi-question requests are cancelled); `partial` for `codex`, `zcode`, `hermes` (hooked when emitted, rare on non-interactive runs); `unsupported` for `pi`. |
 | `active_steer` | `supported` for `agy` through concurrent ACP prompt/session steering with queue fallback; `partial` for `claude_code`, `codex`, `zcode`, and `hermes` (active sessions can use live steering when the provider transport permits it; one-shot/offline turns fall back honestly to the `queue_fallback` priority queue); `unsupported` for `pi`. |
 | `cancel_interrupt` | `supported` for `agy`, `claude_code`, `codex`, `zcode`, `hermes` (context cancellation + `session.stop` interruption); `unsupported` for `pi`. |
-| `model_mode_control` | `supported` for `agy` (`--model`, `--effort`, `--mode`) and `claude_code` (`--model` + manager confirm/ask mode controls); `partial` for `codex`, `zcode`, `hermes` (`--model` flag; effort/mode rely on manager/CLI defaults); `unsupported` for `pi`. |
+| `model_mode_control` | `supported` for `agy` through ACP-advertised model/mode/configuration controls; requested settings are gated by the negotiated session contract and `claude_code` (`--model` + manager confirm/ask mode controls); `partial` for `codex`, `zcode`, `hermes` (`--model` flag; effort/mode rely on manager/CLI defaults); `unsupported` for `pi`. |
 | `usage_cost` | `supported` for `agy`, `claude_code` (includes cache tokens + `total_cost_usd`), `zcode`, `hermes`; `partial` for `codex` (tokens on `turn.completed`; `cost_usd` depends on CLI output); `unsupported` for `pi`. |
 | `plan_checkpoint` | `supported` for `agy`, `claude_code` (`plan_update` / `todo` / `checkpoint` collected into `turn_results.plan_json`); `partial` for `codex`, `zcode`, `hermes` (normalized when emitted by CLI); `unsupported` for `pi`. |
 | `subagent_background` | `supported` for `agy`, `claude_code` (`subagent_event` / `background_task` collected into `turn_results.subagents_json`); `partial` for `codex`, `zcode`, `hermes` (normalized when emitted by CLI); `unsupported` for `pi`. |
@@ -86,9 +88,9 @@ All implemented dimension statuses below originate from `source: adapter_contrac
 
 ## 4. Evidence Boundary
 
-### 4.1 Verified Local & Automated Evidence
+### 4.1 Historical Coverage and Current Verification Entry Points
 
-The following checks verify the Go v6.5 codebase and Web SPA through automated unit, integration, subprocess, and browser suites:
+The following suites originated with the Go v6.5 work and remain verification entry points. Their presence and historical results do not establish a fresh pass for the v6.7.5 candidate; dated fresh commands/results and matching-head CI are tracked in [Testing](../testing/README.md):
 
 - **Go Static & Unit Suites (`internal/protocol`, `internal/hub/store`, `internal/node/agents`, `internal/node/daemon`, `internal/node/cli`, `internal/hub/api`)**:
   - `go vet ./...` and `go test -count=1 ./...` across the full Go module (`CGO_ENABLED=0` compatible).
@@ -105,8 +107,8 @@ The following checks verify the Go v6.5 codebase and Web SPA through automated u
 
 ### 4.2 Pending User-Triggered Real Acceptance (Explicitly NOT Claimed by CI / Fixtures)
 
-CI suites, mock/helper subprocesses, and Playwright fixtures **do not** prove real external vendor behavior. The following remain explicitly pending user-triggered real acceptance (performed in Wave 6):
+CI suites, mock/helper subprocesses, and Playwright fixtures **do not** prove real external vendor behavior. The following remain explicitly pending direct acceptance on the relevant installed node/account:
 
 1. **Real Google OAuth Login & Logout**: Real browser/device OAuth flows against the currently installed `agy` versions on `win-local` and `mac-local` (the `win-local` `1.5.27` handshake is historical read-only evidence, not an installed-version claim) verifying default account non-contamination.
-2. **Real Google Model Streaming & Multi-Account Quota Exhaustion**: Real upstream model streaming, long-context `steer`/`question`/`cancel`, and quota exhaustion failover across live Google accounts.
+2. **Real Google Model Streaming & Multi-Account Quota Exhaustion**: Real upstream model streaming, long-context `steer`/`question`/`cancel`, and quota/account binding across live Google accounts. A quota failure must not replay the prompt on another account.
 3. **Live Production Post-Upgrade Rollout Verification**: Post-cutover health, signed `agf upgrade`, live node capability telemetry from `win-local` and `mac-local`, and real end-to-end operator session verification on production Hub.

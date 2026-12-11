@@ -8,6 +8,8 @@ import (
 
 type FrameType string
 
+const CapabilitySessionAccountSlotPresence = "session_account_slot_presence"
+
 const (
 	FrameHello           FrameType = "hello"
 	FrameHeartbeat       FrameType = "heartbeat"
@@ -35,9 +37,10 @@ type Frame struct {
 }
 
 type HelloPayload struct {
-	NodeID    string        `json:"node_id"`
-	NodeName  string        `json:"node_name"`
-	Telemetry NodeTelemetry `json:"telemetry"`
+	NodeID               string                        `json:"node_id"`
+	NodeName             string                        `json:"node_name"`
+	Telemetry            NodeTelemetry                 `json:"telemetry"`
+	ProtocolCapabilities map[string]CapabilityEvidence `json:"protocol_capabilities,omitempty"`
 }
 
 type RPCRequest struct {

@@ -420,6 +420,7 @@ func TestNativeAGYRuntimeAndMessageRejectAccountRebinding(t *testing.T) {
 		body         map[string]any
 	}{
 		{http.MethodPatch, "/runtime", map[string]any{"account_slot": 3}},
+		{http.MethodPatch, "/runtime", map[string]any{"account_slot": 0}},
 		{http.MethodPost, "/messages", map[string]any{"account_slot": 3, "text": "private body", "client_token": "private-rebind-token"}},
 	} {
 		resp, body := doJSONReq(t, env.client, target.method, env.srv.URL+"/api/v1/sessions/"+sess.ID+target.path, target.body, nil)

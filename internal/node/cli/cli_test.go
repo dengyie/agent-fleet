@@ -276,7 +276,8 @@ func TestUpgradeCheckCommand(t *testing.T) {
 	sum := sha256.Sum256(binBytes)
 	shaHex := hex.EncodeToString(sum[:])
 	target := updater.DefaultTarget()
-	canonical := fmt.Sprintf("%s|%s|%s|%d", "2.0.0", target, shaHex, len(binBytes))
+	downloadURL := "/api/v1/releases/agf/" + target + "/binary"
+	canonical := fmt.Sprintf("%s|%s|%s|%d|%s", "2.0.0", target, shaHex, len(binBytes), downloadURL)
 	sig := base64.StdEncoding.EncodeToString(ed25519.Sign(hubPriv, []byte(canonical)))
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -289,7 +290,7 @@ func TestUpgradeCheckCommand(t *testing.T) {
 			Target:      target,
 			SHA256:      shaHex,
 			DownloadURL: "/api/v1/releases/agf/" + target + "/binary",
-			Signature:   sig,
+			SignatureV2: sig,
 			SizeBytes:   int64(len(binBytes)),
 			PublishedAt: time.Now().UTC(),
 		})

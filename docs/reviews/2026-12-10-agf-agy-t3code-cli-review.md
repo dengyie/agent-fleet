@@ -3,10 +3,17 @@
 - 维护日期：2026-12-10
 - Review 对象：Python AGF/AGY 基线 `a3418517f2b44c83bc52bf8463797466afa45441`
 - 当前主线（本文撰写时的历史快照）：Go v6 `origin/main` / `76abd917`
+- 当前主线／生产记录（2026-12-12）：Go v6 `1740bbe7` / v6.7.4（PR214），core 10/cache 2；当前 review 候选 v6.7.5/core 11 尚未部署。本轮本地测试已完成并记录，matching-head CI、包发布和生产验收仍待完成。
 
 本文记录 v6 clean-slate 迁移前 Python AGF/AGY 实现的代码 review，以及将 T3 Code 能力映射到当前 Go v6 主线时的差距和验收标准。Python findings 只针对上述固定 commit，不应直接当作 Go v6 的代码缺陷。当前主线是另一套实现；本次仅检查其 README、架构文档和 AGY 源码，没有运行 Go tests，也没有验证线上部署版本。本文不代表真实 AGY、Google OAuth 或外部模型已通过发布验收。
 
-## 结论速读
+## 当前阅读入口（2026-12-12）
+
+本文正文保留 2026-12-10 Python 审查和 `76abd917` Go 快照的证据，包括当时的 stream-json/no-ACP 建议；这些旧建议不再作为当前实现计划。当前合同以 [Native Session API](../native-session-api.md)、[能力账本](2026-12-10-go-v6-t3-capability-matrix.md) 和 [后端计划](../superpowers/plans/2026-12-10-v6-backend-adaptation.md) 为准。
+
+PR214 保留 `agf agy` 原生 TUI passthrough，并通过官方 T3-style ACP 承载受管 chat。slot 0 是共享原生 profile，只有 1–10 隔离。本轮候选补充显式 slot presence 与 daemon Hello 能力门禁、兼容旧 signature 的 URL-bound `signature_v2`、SSE 重连状态恢复和 native-history 路由，不向原生 TUI 注入新的控制层。`agy-native` 仅为历史来源标记，不等于 workspace 授权。候选改动及 schema 11 不代表已发布或真实 vendor 验收通过。
+
+## 历史结论速读（2026-12-10）
 
 被审阅的 Python 基线已经形成一套边界清楚的 **native + ACP 双路径**：
 
@@ -167,7 +174,7 @@ ACP profile 会注入禁止自动打开浏览器的 shell；native environment �
 
 ## 历史 Go v6 快照（`76abd917`）：T3 能力迁移对照
 
-本节只描述本文撰写时的 Go v6 快照 `76abd917`，不是当前主线验收。当前 Go v6 以 [`Go v6.5 T3 Capability Matrix & Evidence Ledger`](2026-12-10-go-v6-t3-capability-matrix.md) 和 [`Architecture`](../ARCHITECTURE.md) 为准：当前 main/release 基线为 `8b13ae78`，PR212 runtime implementation checkpoint 为 `90a7c9d9`，AGY interactive path 使用 node-owned official ACP。下文的旧 `no ACP`、`stream-json` 和旧能力结论仅保留为历史迁移记录。
+本节只描述本文撰写时的 Go v6 快照 `76abd917`，不是当前主线验收。当前 Go v6 以 [`Go v6.5 T3 Capability Matrix & Evidence Ledger`](2026-12-10-go-v6-t3-capability-matrix.md) 和 [`Architecture`](../ARCHITECTURE.md) 为准：当前 main/release 基线为 `1740bbe7` / v6.7.4，PR212 `90a7c9d9` 为历史 ACP 基础，AGY interactive path 使用 node-owned official ACP。下文的旧 `no ACP`、`stream-json` 和旧能力结论仅保留为历史迁移记录。
 
 当前 GitHub `main` 在本次记录时为历史快照 `76abd917a6776a5bcb1850e5e13af26475753a1f`。Python review commit 是 v6 clean-slate 迁移前的旧基线；`c61ccfa6` 转换为 Go v6 并删除了 Python AGF/AGY 和旧架构文档。以下结论按该历史快照的 README、[`docs/ARCHITECTURE.md`](https://github.com/dengyie/agent-fleet/blob/76abd917a6776a5bcb1850e5e13af26475753a1f/docs/ARCHITECTURE.md) 及 AGY 源码做只读检查。本轮没有运行 Go tests，也没有核实线上部署版本或真实 vendor acceptance。
 
@@ -226,9 +233,9 @@ Go v6 的 AGY 集成不是 ACP，但已不是只有原生终端 passthrough。�
 | Cross-device/web parity | ACP 较好，native 路径不一致 | 部分 |
 | Capability truthfulness | 已有 evidence 基础，需统一公开 matrix | 部分 |
 
-## 对开发 agent 的低侵入约束
+## 历史交接时的低侵入约束（2026-12-10）
 
-后续实现必须遵守以下边界：
+以下保留当时的交接建议；其中协议选择与当前 ACP 主线不同的部分已经被上方当前阅读入口替代：
 
 1. 保留 `agf agy` 的原生 passthrough 语义，不向 vendor 原生 TUI 注入 Fleet stdin，也不把 native history 强行转换成可控受管 session。
 2. 复用 Go v6 已有的受监督 native stream-json/session control path；不要因 T3 使用 ACP 就无条件把 ACP 移植/重建到 Go，也不要把 Hub authorization、浏览器 DTO 或 vendor protocol 细节塞进普通 native launcher。
@@ -238,7 +245,7 @@ Go v6 的 AGY 集成不是 ACP，但已不是只有原生终端 passthrough。�
 6. 真实 vendor 验收必须独立记录平台、AGY 版本、profile、模型、OAuth 状态和证据；fixture、mock 和独立 ACP peer 只能作为协议/边界证据。
 7. 保持 Go v6 当前 Hub / Node / protocol / Web 包职责；不要把 T3 的 Effect.js、Electron、React Native 或完整 provider catalog 直接引入现有 CLI。
 
-## 推荐实施路线
+## 历史推荐实施路线（2026-12-10；协议选择已被当前 ACP 方案替代）
 
 ### Phase 0：冻结线上基线
 
@@ -279,7 +286,7 @@ Go v6 已有 slot home/env 隔离代码；若产品需要 Windows 编号账号�
 
 以 Go v6 为当前开发基线。只有当能力矩阵和真实 AGY 验收证明 native stream-json 无法满足某项 T3 需求时，才单独评估 ACP；评估需包含协议维护成本、跨平台支持、账号/session identity 迁移和 Hub/Node 发布兼容性。不恢复已从 v6 删除的 Python 控制面作为并行长期实现。
 
-## 验收清单
+## 历史交接验收清单（2026-12-10）
 
 后续开发 agent 完成后，交由验收时至少提供：
 
@@ -293,7 +300,7 @@ Go v6 已有 slot home/env 隔离代码；若产品需要 Windows 编号账号�
 - 失败、取消、EOF、进程树回收、响应丢失和重复命令恢复证据；
 - 如果能力尚未实现，提供明确的 `unsupported` / `unknown` evidence，而不是从 provider family 名称推断成功。
 
-## 本轮验证记录
+## 历史 Python 验证记录（2026-12-10）
 
 以下 focused tests 在 Python 基线 `a3418517f2b44c83bc52bf8463797466afa45441` 上运行；它们不是当前 Go v6 的测试证据：
 

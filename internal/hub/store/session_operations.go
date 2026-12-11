@@ -24,11 +24,12 @@ const (
 var ErrInvalidClientToken = errors.New("invalid client token")
 
 type SessionMessageOptions struct {
-	AccountSlot   int    `json:"account_slot"`
-	RotationGroup string `json:"rotation_group"`
-	Model         string `json:"model"`
-	Effort        string `json:"effort"`
-	Mode          string `json:"mode"`
+	AccountSlot         int    `json:"account_slot"`
+	AccountSlotExplicit bool   `json:"account_slot_explicit,omitempty"`
+	RotationGroup       string `json:"rotation_group"`
+	Model               string `json:"model"`
+	Effort              string `json:"effort"`
+	Mode                string `json:"mode"`
 }
 
 type AcceptSessionMessageInput struct {
@@ -173,12 +174,13 @@ func AcceptSessionMessageOperation(ctx context.Context, st *Store, input AcceptS
 		return SessionMessageOperation{}, ErrNotFound
 	}
 
-	if err := validateNativeAccountBinding(sess, input.Options.AccountSlot, input.Options.RotationGroup); err != nil {
+	if err := validateNativeAccountBinding(sess, input.Options.AccountSlot, input.Options.AccountSlotExplicit, input.Options.RotationGroup); err != nil {
 		return SessionMessageOperation{}, err
 	}
-	if input.Options.AccountSlot > 0 || input.Options.RotationGroup != "" || input.Options.Model != "" || input.Options.Effort != "" || input.Options.Mode != "" {
-		if input.Options.AccountSlot > 0 {
+	if input.Options.AccountSlotExplicit || input.Options.AccountSlot > 0 || input.Options.RotationGroup != "" || input.Options.Model != "" || input.Options.Effort != "" || input.Options.Mode != "" {
+		if input.Options.AccountSlotExplicit || input.Options.AccountSlot > 0 {
 			sess.AccountSlot = input.Options.AccountSlot
+			sess.AccountSlotExplicit = true
 		}
 		if input.Options.RotationGroup != "" {
 			sess.RotationGroup = input.Options.RotationGroup
@@ -193,8 +195,8 @@ func AcceptSessionMessageOperation(ctx context.Context, st *Store, input AcceptS
 			sess.Mode = input.Options.Mode
 		}
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE sessions SET account_slot = ?, rotation_group = ?, model = ?, effort = ?, mode = ?, updated_at = ? WHERE id = ?`,
-			sess.AccountSlot, sess.RotationGroup, sess.Model, sess.Effort, sess.Mode, formatTime(time.Now().UTC()), sess.ID,
+			`UPDATE sessions SET account_slot = ?, account_slot_explicit = ?, rotation_group = ?, model = ?, effort = ?, mode = ?, updated_at = ? WHERE id = ?`,
+			sess.AccountSlot, boolInt(sess.AccountSlotExplicit), sess.RotationGroup, sess.Model, sess.Effort, sess.Mode, formatTime(time.Now().UTC()), sess.ID,
 		); err != nil {
 			return SessionMessageOperation{}, fmt.Errorf("apply session message runtime options: %w", err)
 		}
@@ -237,7 +239,7 @@ func AcceptSessionMessageOperation(ctx context.Context, st *Store, input AcceptS
 	} else {
 		args, err := json.Marshal(protocol.SessionSendArgs{
 			SessionID: sess.ID, NativeID: sess.NativeID, Engine: sess.Engine, Project: sess.Project,
-			Text: input.Text, AccountSlot: sess.AccountSlot, RotationGroup: sess.RotationGroup,
+			Text: input.Text, AccountSlot: sess.AccountSlot, AccountSlotExplicit: effectiveOptions.AccountSlotExplicit, RotationGroup: sess.RotationGroup,
 			Model: sess.Model, Effort: sess.Effort, Mode: sess.Mode, WorkDir: sess.WorkDir, StartSeq: sess.LastSeq, EnableBidirectionalControl: true,
 		})
 		if err != nil {
@@ -279,7 +281,7 @@ func legacySessionMessagePayload(command CommandRecord, input AcceptSessionMessa
 		if json.Unmarshal(command.Args, &args) != nil || args.Text != input.Text {
 			return nil, "", SessionMessageOptions{}, false
 		}
-		legacyOptions := SessionMessageOptions{AccountSlot: args.AccountSlot, RotationGroup: args.RotationGroup, Model: args.Model, Effort: args.Effort, Mode: args.Mode}
+		legacyOptions := SessionMessageOptions{AccountSlot: args.AccountSlot, AccountSlotExplicit: args.AccountSlotExplicit, RotationGroup: args.RotationGroup, Model: args.Model, Effort: args.Effort, Mode: args.Mode}
 		if !requestedOptionsMatch(input.Options, legacyOptions) {
 			return nil, "", SessionMessageOptions{}, false
 		}
@@ -294,11 +296,12 @@ func legacySessionMessagePayload(command CommandRecord, input AcceptSessionMessa
 }
 
 func sessionMessageOptionsFromSession(sess SessionRecord) SessionMessageOptions {
-	return SessionMessageOptions{AccountSlot: sess.AccountSlot, RotationGroup: sess.RotationGroup, Model: sess.Model, Effort: sess.Effort, Mode: sess.Mode}
+	return SessionMessageOptions{AccountSlot: sess.AccountSlot, AccountSlotExplicit: sess.AccountSlotExplicit || sess.AccountSlot > 0, RotationGroup: sess.RotationGroup, Model: sess.Model, Effort: sess.Effort, Mode: sess.Mode}
 }
 
 func requestedOptionsMatch(requested, effective SessionMessageOptions) bool {
-	return (requested.AccountSlot == 0 || requested.AccountSlot == effective.AccountSlot) &&
+	return ((!requested.AccountSlotExplicit && requested.AccountSlot == 0) ||
+		(requested.AccountSlot == effective.AccountSlot && (requested.AccountSlot > 0 || effective.AccountSlotExplicit))) &&
 		(requested.RotationGroup == "" || requested.RotationGroup == effective.RotationGroup) &&
 		(requested.Model == "" || requested.Model == effective.Model) &&
 		(requested.Effort == "" || requested.Effort == effective.Effort) &&
@@ -456,7 +459,7 @@ func createQueuedSessionMessageCommandTx(ctx context.Context, tx *sql.Tx, item P
 	}
 	options := op.ExecutionOptions
 	args, err := json.Marshal(protocol.SessionSendArgs{SessionID: sess.ID, NativeID: sess.NativeID, Engine: sess.Engine, Project: sess.Project, Text: item.Prompt,
-		AccountSlot: options.AccountSlot, RotationGroup: options.RotationGroup, Model: options.Model, Effort: options.Effort, Mode: options.Mode, WorkDir: sess.WorkDir, StartSeq: sess.LastSeq, EnableBidirectionalControl: true})
+		AccountSlot: options.AccountSlot, AccountSlotExplicit: options.AccountSlotExplicit, RotationGroup: options.RotationGroup, Model: options.Model, Effort: options.Effort, Mode: options.Mode, WorkDir: sess.WorkDir, StartSeq: sess.LastSeq, EnableBidirectionalControl: true})
 	if err != nil {
 		return CommandRecord{}, err
 	}
@@ -592,6 +595,114 @@ func (s *Store) SetSessionMessageReceiptState(ctx context.Context, operationID, 
 	return nil
 }
 
+// RejectCommandDispatch records a deterministic pre-send rejection. The command
+// and its linked operation move together so clients never observe a dispatch
+// uncertainty when the Hub deliberately withheld the socket write.
+func (s *Store) RejectCommandDispatch(ctx context.Context, commandID, errorCode, message string) error {
+	if strings.TrimSpace(commandID) == "" {
+		return errors.New("command id is required")
+	}
+	if strings.TrimSpace(errorCode) == "" {
+		return errors.New("error code is required")
+	}
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin command dispatch rejection: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := formatTime(time.Now().UTC())
+	res, err := tx.ExecContext(ctx, `UPDATE commands
+		 SET status='rejected', error_code=?, message=?, finished_at=?, updated_at=?
+		 WHERE id=? AND status IN ('pending','dispatch_unknown','queued')`,
+		errorCode, message, now, now, commandID)
+	if err != nil {
+		return fmt.Errorf("reject command dispatch: %w", err)
+	}
+	changed, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read command dispatch rejection: %w", err)
+	}
+	if changed == 0 {
+		var status string
+		if err := tx.QueryRowContext(ctx, `SELECT status FROM commands WHERE id=?`, commandID).Scan(&status); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return fmt.Errorf("load command dispatch rejection: %w", err)
+		}
+		// A terminal receipt won the race; leave it intact and make the
+		// operation projection converge to the same terminal state below.
+		if isTerminalCommandStatus(status) {
+			if err := tx.Commit(); err != nil {
+				return fmt.Errorf("commit unchanged command dispatch rejection: %w", err)
+			}
+			return nil
+		}
+		return ErrConflict
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE session_message_operations
+		 SET receipt_state='rejected', updated_at=?
+		 WHERE command_id=? AND receipt_state IN ('queued','dispatch_unknown','dispatched','running')`, now, commandID); err != nil {
+		return fmt.Errorf("reject linked session message receipt: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit command dispatch rejection: %w", err)
+	}
+	return nil
+}
+
+// RollbackSessionMessageDispatchClaim reopens a durable message command after
+// the Hub proved that a reconnect replaced the expected socket before any
+// frame could be written. The conditional updates preserve a concurrent node
+// receipt or terminal transition and therefore never create a second send.
+func (s *Store) RollbackSessionMessageDispatchClaim(ctx context.Context, commandID string) (bool, error) {
+	if strings.TrimSpace(commandID) == "" {
+		return false, errors.New("command id is required")
+	}
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("begin dispatch claim rollback: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var operationID string
+	if err := tx.QueryRowContext(ctx, `SELECT operation_id FROM session_message_operations WHERE command_id=?`, commandID).Scan(&operationID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, fmt.Errorf("lookup dispatch claim rollback: %w", err)
+	}
+	now := formatTime(time.Now().UTC())
+	res, err := tx.ExecContext(ctx, `UPDATE commands SET status='pending', updated_at=? WHERE id=? AND status='dispatch_unknown'`, now, commandID)
+	if err != nil {
+		return false, fmt.Errorf("rollback dispatch claim command: %w", err)
+	}
+	changed, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("read dispatch claim rollback: %w", err)
+	}
+	if changed != 1 {
+		if err := tx.Commit(); err != nil {
+			return false, fmt.Errorf("commit unchanged dispatch claim rollback: %w", err)
+		}
+		return false, nil
+	}
+	res, err = tx.ExecContext(ctx, `UPDATE session_message_operations SET receipt_state='queued', updated_at=? WHERE operation_id=? AND command_id=? AND receipt_state='dispatch_unknown'`, now, operationID, commandID)
+	if err != nil {
+		return false, fmt.Errorf("rollback dispatch claim receipt: %w", err)
+	}
+	receiptChanged, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("read dispatch claim receipt rollback: %w", err)
+	}
+	if receiptChanged != 1 {
+		return false, ErrConflict
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit dispatch claim rollback: %w", err)
+	}
+	return true, nil
+}
+
 // ClaimSessionMessageDispatch is the durable at-most-once send boundary. Only
 // a still-pending command may be claimed; a receipt racing ahead suppresses it.
 func (s *Store) ClaimSessionMessageDispatch(ctx context.Context, commandID string) (bool, error) {
@@ -652,6 +763,32 @@ func (s *Store) ClaimPendingSessionAnswerDispatch(ctx context.Context, commandID
 	}
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("commit session answer dispatch claim: %w", err)
+	}
+	return changed == 1, nil
+}
+
+// RollbackSessionAnswerDispatchClaim reopens an answer only when the Hub
+// proved that a reconnect replaced the expected socket before the frame could
+// be written. Ordinary write failures remain dispatch_unknown.
+func (s *Store) RollbackSessionAnswerDispatchClaim(ctx context.Context, commandID string) (bool, error) {
+	if strings.TrimSpace(commandID) == "" {
+		return false, errors.New("command id is required")
+	}
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("begin session answer claim rollback: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `UPDATE commands SET status='pending',updated_at=? WHERE id=? AND action='session.answer' AND status='dispatch_unknown'`, formatTime(time.Now().UTC()), commandID)
+	if err != nil {
+		return false, fmt.Errorf("rollback session answer claim: %w", err)
+	}
+	changed, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("read session answer claim rollback: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit session answer claim rollback: %w", err)
 	}
 	return changed == 1, nil
 }

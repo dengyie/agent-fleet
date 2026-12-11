@@ -118,6 +118,11 @@ export function useFleetSSE(enabled: boolean): StatusType {
       // Reload the durable REST snapshot after every reconnect to recover turns
       // that completed before a Hub restart or while this client was offline.
       void queryClient.invalidateQueries({ queryKey: ["session-turns"] });
+      // Pending interactions and queue changes can also fall outside the replay
+      // ring. Recover both newly pending work and decisions made elsewhere.
+      void queryClient.invalidateQueries({ queryKey: ["session-questions"] });
+      void queryClient.invalidateQueries({ queryKey: ["session-approvals"] });
+      void queryClient.invalidateQueries({ queryKey: ["session-queue"] });
     };
 
     const onError = () => {

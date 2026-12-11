@@ -85,10 +85,16 @@ func FetchManifest(
 	if err := VerifyManifest(hubPub, manifest, target); err != nil {
 		return protocol.ReleaseManifest{}, err
 	}
+	if _, err := resolveDownloadURL(base, manifest); err != nil {
+		return protocol.ReleaseManifest{}, err
+	}
 	return manifest, nil
 }
 
-// VerifyManifest validates required manifest fields and checks the Hub Ed25519 signature.
+// VerifyManifest checks manifest fields and the Hub signature, preferring v2
+// without falling back on failure. Legacy signatures do not authenticate the
+// URL; FetchManifest and downloadAndVerifyBinary also enforce the fixed Hub
+// download endpoint through resolveDownloadURL before using a legacy manifest.
 func VerifyManifest(hubPub ed25519.PublicKey, manifest protocol.ReleaseManifest, expectedTarget string) error {
 	if len(hubPub) != ed25519.PublicKeySize {
 		return protocol.ErrInvalidKey
@@ -109,12 +115,17 @@ func VerifyManifest(hubPub ed25519.PublicKey, manifest protocol.ReleaseManifest,
 		return fmt.Errorf("release manifest invalid size_bytes %d", manifest.SizeBytes)
 	}
 
-	sigBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(manifest.Signature))
+	signature := manifest.Signature
+	canonical := fmt.Sprintf("%s|%s|%s|%d", manifest.Version, manifest.Target, manifest.SHA256, manifest.SizeBytes)
+	if manifest.SignatureV2 != "" {
+		signature = manifest.SignatureV2
+		canonical += "|" + manifest.DownloadURL
+	}
+	sigBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(signature))
 	if err != nil || len(sigBytes) != ed25519.SignatureSize {
 		return protocol.ErrInvalidSignature
 	}
 
-	canonical := fmt.Sprintf("%s|%s|%s|%d", manifest.Version, manifest.Target, manifest.SHA256, manifest.SizeBytes)
 	if !ed25519.Verify(hubPub, []byte(canonical), sigBytes) {
 		return protocol.ErrInvalidSignature
 	}
@@ -421,6 +432,15 @@ func resolveDownloadURL(hubURL string, manifest protocol.ReleaseManifest) (strin
 		return "", fmt.Errorf("invalid manifest download_url %q: %w", rawDL, err)
 	}
 	resolved := baseParsed.ResolveReference(ref)
+	if manifest.SignatureV2 == "" {
+		// A legacy signature authenticates the target, digest and size only.
+		// Derive the only permitted download location from the configured Hub;
+		// stripping v2 can never turn an unsigned URL into a redirect authority.
+		expected := base + "/api/v1/releases/agf/" + url.PathEscape(manifest.Target) + "/binary"
+		if resolved.String() != expected {
+			return "", errors.New("legacy release manifest must use the configured Hub binary endpoint")
+		}
+	}
 	switch strings.ToLower(resolved.Scheme) {
 	case "http", "https":
 		return resolved.String(), nil

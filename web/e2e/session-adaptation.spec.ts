@@ -160,6 +160,55 @@ async function emit(page: Page, name: string, data: object = {}) {
   }, { name, data });
 }
 
+test("SSE reconnect recovers pending questions, approvals and queue without replayed events", async ({ page }) => {
+  const errors = await setup(page);
+  await controlledStream(page);
+  const nativeSession = { ...session(), engine: "agy", status: "running", capabilities: { ...session().capabilities, question: true } };
+  await page.route("**/api/v1/sessions?*", route => route.fulfill({ json: { sessions: [nativeSession], has_more: false, next_cursor: "" } }));
+  await page.route("**/api/v1/sessions/adapt", route => route.fulfill({ json: { session: nativeSession } }));
+  let pending = false;
+  const reads = { questions: 0, approvals: 0, queue: 0 };
+  await page.route("**/api/v1/sessions/adapt/questions", route => {
+    reads.questions++;
+    return route.fulfill({ json: { questions: pending ? [{
+      request_id: "recovered-question", session_id: "adapt", prompt: "Recovered native permission",
+      options: [{ id: "allow", label: "Allow once" }], allow_freeform: false, created_at: new Date().toISOString(),
+    }] : [] } });
+  });
+  await page.route("**/api/v1/sessions/adapt/approvals", route => {
+    reads.approvals++;
+    return route.fulfill({ json: { approvals: pending ? [{
+      request_id: "recovered-approval", session_id: "adapt", tool_name: "Recovered tool approval",
+      created_at: new Date().toISOString(),
+    }] : [] } });
+  });
+  await page.route("**/api/v1/sessions/adapt/queue", route => {
+    reads.queue++;
+    return route.fulfill({ json: { items: pending ? [{
+      id: "recovered-queue", session_id: "adapt", prompt: "Recovered queued prompt", position: 1, status: "queued",
+      created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+    }] : [] } });
+  });
+  await page.goto("/workspace?session=adapt");
+  await expect.poll(() => Object.values(reads).every(count => count > 0)).toBe(true);
+
+  // The broker ring may no longer retain the events missed during disconnect.
+  // Reopening the same transport must recover authoritative REST snapshots.
+  pending = true;
+  await emit(page, "open");
+  await expect(page.getByText("Recovered native permission", { exact: true })).toBeVisible();
+  await expect(page.getByText("Recovered tool approval", { exact: true })).toBeVisible();
+  await expect(page.getByText("Recovered queued prompt", { exact: true })).toBeVisible();
+
+  // Decisions made by another operator while disconnected must also disappear.
+  pending = false;
+  await emit(page, "open");
+  await expect(page.getByText("Recovered native permission", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("Recovered tool approval", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("Recovered queued prompt", { exact: true })).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
 test("live catchup exhausts pages, replaces cursor duplicates, and retains a concurrent cold page", async ({ page }) => {
   const errors = await setup(page);
   await controlledStream(page);

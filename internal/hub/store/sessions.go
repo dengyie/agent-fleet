@@ -22,27 +22,28 @@ type SessionRecord struct {
 	Evidence       protocol.SessionMetadataEvidence `json:"evidence"`
 	CaptureQuality string                           `json:"capture_quality"`
 
-	ID            string                       `json:"id"`
-	NodeID        string                       `json:"node_id,omitempty"`
-	Source        protocol.SessionSource       `json:"source"`
-	Engine        protocol.Engine              `json:"engine"`
-	Project       string                       `json:"project,omitempty"`
-	NativeID      string                       `json:"native_id,omitempty"`
-	WorkDir       string                       `json:"work_dir,omitempty"`
-	AccountSlot   int                          `json:"account_slot,omitempty"`
-	RotationGroup string                       `json:"rotation_group,omitempty"`
-	Model         string                       `json:"model,omitempty"`
-	Effort        string                       `json:"effort,omitempty"`
-	Mode          string                       `json:"mode,omitempty"`
-	Title         string                       `json:"title"`
-	Status        protocol.SessionStatus       `json:"status"`
-	Capabilities  protocol.SessionCapabilities `json:"capabilities"`
-	UseWorktree   bool                         `json:"use_worktree,omitempty"`
-	LastSeq       int64                        `json:"last_seq"`
-	Archived      bool                         `json:"archived,omitempty"`
-	ArchivedAt    *time.Time                   `json:"archived_at,omitempty"`
-	CreatedAt     time.Time                    `json:"created_at"`
-	UpdatedAt     time.Time                    `json:"updated_at"`
+	ID                  string                       `json:"id"`
+	NodeID              string                       `json:"node_id,omitempty"`
+	Source              protocol.SessionSource       `json:"source"`
+	Engine              protocol.Engine              `json:"engine"`
+	Project             string                       `json:"project,omitempty"`
+	NativeID            string                       `json:"native_id,omitempty"`
+	WorkDir             string                       `json:"work_dir,omitempty"`
+	AccountSlot         int                          `json:"account_slot,omitempty"`
+	AccountSlotExplicit bool                         `json:"account_slot_explicit,omitempty"`
+	RotationGroup       string                       `json:"rotation_group,omitempty"`
+	Model               string                       `json:"model,omitempty"`
+	Effort              string                       `json:"effort,omitempty"`
+	Mode                string                       `json:"mode,omitempty"`
+	Title               string                       `json:"title"`
+	Status              protocol.SessionStatus       `json:"status"`
+	Capabilities        protocol.SessionCapabilities `json:"capabilities"`
+	UseWorktree         bool                         `json:"use_worktree,omitempty"`
+	LastSeq             int64                        `json:"last_seq"`
+	Archived            bool                         `json:"archived,omitempty"`
+	ArchivedAt          *time.Time                   `json:"archived_at,omitempty"`
+	CreatedAt           time.Time                    `json:"created_at"`
+	UpdatedAt           time.Time                    `json:"updated_at"`
 }
 
 type DiscoveredSessionInput struct {
@@ -170,7 +171,7 @@ func (s *Store) ListSessionDirectoryPage(ctx context.Context, generation string,
 	return page, nil
 }
 
-const sessionSelectColumns = `id, node_id, source, engine, project, native_id, work_dir, account_slot,
+const sessionSelectColumns = `id, node_id, source, engine, project, native_id, work_dir, account_slot, account_slot_explicit,
 	rotation_group, model, effort, mode, title,
 	status, capabilities_json, use_worktree, last_seq, archived, archived_at, created_at, updated_at, client_version, native_started_at, native_ended_at, evidence_json, capture_quality`
 
@@ -218,6 +219,7 @@ type AuditEntry struct {
 
 func (s *Store) UpsertSession(ctx context.Context, sess SessionRecord) (SessionRecord, error) {
 	now := time.Now().UTC()
+	sess.AccountSlotExplicit = sess.AccountSlotExplicit || sess.AccountSlot > 0
 	if sess.ID == "" {
 		sess.ID = uuid.NewString()
 	}
@@ -246,10 +248,10 @@ func (s *Store) UpsertSession(ctx context.Context, sess SessionRecord) (SessionR
 
 	_, err = s.writer.ExecContext(ctx,
 		`INSERT INTO sessions (
-		     id, node_id, source, engine, project, native_id, work_dir, account_slot,
+		     id, node_id, source, engine, project, native_id, work_dir, account_slot, account_slot_explicit,
 		     rotation_group, model, effort, mode, title,
 		     status, capabilities_json, use_worktree, last_seq, archived, archived_at, created_at, updated_at
-		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET
 		     node_id = excluded.node_id,
 		     source = excluded.source,
@@ -258,6 +260,7 @@ func (s *Store) UpsertSession(ctx context.Context, sess SessionRecord) (SessionR
 		     native_id = excluded.native_id,
 		     work_dir = excluded.work_dir,
 		     account_slot = excluded.account_slot,
+		     account_slot_explicit = excluded.account_slot_explicit,
 		     rotation_group = excluded.rotation_group,
 		     model = excluded.model,
 		     effort = excluded.effort,
@@ -271,7 +274,7 @@ func (s *Store) UpsertSession(ctx context.Context, sess SessionRecord) (SessionR
 		     archived_at = excluded.archived_at,
 		     updated_at = excluded.updated_at`,
 		sess.ID, nullString(sess.NodeID), string(sess.Source), string(sess.Engine),
-		sess.Project, sess.NativeID, sess.WorkDir, sess.AccountSlot,
+		sess.Project, sess.NativeID, sess.WorkDir, sess.AccountSlot, boolInt(sess.AccountSlotExplicit),
 		sess.RotationGroup, sess.Model, sess.Effort, sess.Mode, sess.Title,
 		string(sess.Status), string(capsBytes), useWorktree, sess.LastSeq,
 		archived, formatNullTime(sess.ArchivedAt),
@@ -341,8 +344,10 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 		nextWorkDir := firstNonEmpty(existing.WorkDir, entry.WorkDir)
 		nextProject := firstNonEmpty(existing.Project, entry.Project)
 		nextSlot := existing.AccountSlot
-		if nextSlot == 0 && entry.AccountSlot > 0 {
+		nextSlotExplicit := existing.AccountSlotExplicit
+		if !nextSlotExplicit && nextSlot == 0 && entry.AccountSlot > 0 {
 			nextSlot = entry.AccountSlot
+			nextSlotExplicit = true
 		}
 		nextRotGroup := firstNonEmpty(existing.RotationGroup, entry.RotationGroup)
 		incomingModel := strings.TrimSpace(entry.Model)
@@ -369,6 +374,7 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 			     project = ?,
 			     work_dir = ?,
 			     account_slot = ?,
+			     account_slot_explicit = ?,
 			     rotation_group = ?,
 			     model = COALESCE(NULLIF(?, ''), model),
 			     effort = ?,
@@ -376,7 +382,7 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 			     capabilities_json = ?,
 			     updated_at = ?
 			 WHERE id = ?`,
-			nextTitle, string(nextStatus), nextProject, nextWorkDir, nextSlot,
+			nextTitle, string(nextStatus), nextProject, nextWorkDir, nextSlot, boolInt(nextSlotExplicit),
 			nextRotGroup, incomingModel, nextEffort, incomingMode,
 			string(mergedCapsBytes), formatTime(updatedAt), existing.ID,
 		); err != nil {
@@ -397,6 +403,7 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 		existing.Project = nextProject
 		existing.WorkDir = nextWorkDir
 		existing.AccountSlot = nextSlot
+		existing.AccountSlotExplicit = nextSlotExplicit
 		existing.RotationGroup = nextRotGroup
 		existing.Model = nextModel
 		existing.Effort = nextEffort
@@ -410,32 +417,33 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 	}
 
 	rec := SessionRecord{
-		ID:            uuid.NewString(),
-		NodeID:        nodeID,
-		Source:        protocol.SourceNativeAgent,
-		Engine:        entry.Engine,
-		Project:       entry.Project,
-		NativeID:      entry.NativeID,
-		WorkDir:       entry.WorkDir,
-		AccountSlot:   entry.AccountSlot,
-		RotationGroup: entry.RotationGroup,
-		Model:         strings.TrimSpace(entry.Model),
-		Effort:        entry.Effort,
-		Mode:          strings.TrimSpace(entry.Mode),
-		Title:         entry.Title,
-		Status:        status,
-		Capabilities:  entry.Capabilities,
-		CreatedAt:     now,
-		UpdatedAt:     updatedAt,
+		ID:                  uuid.NewString(),
+		NodeID:              nodeID,
+		Source:              protocol.SourceNativeAgent,
+		Engine:              entry.Engine,
+		Project:             entry.Project,
+		NativeID:            entry.NativeID,
+		WorkDir:             entry.WorkDir,
+		AccountSlot:         entry.AccountSlot,
+		AccountSlotExplicit: entry.AccountSlot > 0,
+		RotationGroup:       entry.RotationGroup,
+		Model:               strings.TrimSpace(entry.Model),
+		Effort:              entry.Effort,
+		Mode:                strings.TrimSpace(entry.Mode),
+		Title:               entry.Title,
+		Status:              status,
+		Capabilities:        entry.Capabilities,
+		CreatedAt:           now,
+		UpdatedAt:           updatedAt,
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO sessions (
-		     id, node_id, source, engine, project, native_id, work_dir, account_slot,
+		     id, node_id, source, engine, project, native_id, work_dir, account_slot, account_slot_explicit,
 		     rotation_group, model, effort, mode, title,
 		     status, capabilities_json, use_worktree, last_seq, archived, archived_at, created_at, updated_at
-		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, NULL, ?, ?)`,
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, NULL, ?, ?)`,
 		rec.ID, rec.NodeID, string(rec.Source), string(rec.Engine), rec.Project,
-		rec.NativeID, rec.WorkDir, rec.AccountSlot,
+		rec.NativeID, rec.WorkDir, rec.AccountSlot, boolInt(rec.AccountSlotExplicit || rec.AccountSlot > 0),
 		rec.RotationGroup, rec.Model, rec.Effort, rec.Mode, rec.Title, string(rec.Status),
 		string(capsBytes), formatTime(rec.CreatedAt), formatTime(rec.UpdatedAt),
 	); err != nil {
@@ -491,6 +499,7 @@ func scanSession(row interface{ Scan(...any) error }) (SessionRecord, error) {
 		status                            string
 		capsJSON                          string
 		useWorktree                       int
+		accountSlotExplicit               int
 		archived                          int
 		archivedAt                        sql.NullString
 		createdAt                         string
@@ -499,7 +508,7 @@ func scanSession(row interface{ Scan(...any) error }) (SessionRecord, error) {
 		evidenceJSON                      string
 	)
 	if err := row.Scan(
-		&s.ID, &nodeID, &source, &engine, &s.Project, &s.NativeID, &s.WorkDir, &s.AccountSlot,
+		&s.ID, &nodeID, &source, &engine, &s.Project, &s.NativeID, &s.WorkDir, &s.AccountSlot, &accountSlotExplicit,
 		&s.RotationGroup, &s.Model, &s.Effort, &s.Mode, &s.Title,
 		&status, &capsJSON, &useWorktree, &s.LastSeq, &archived, &archivedAt, &createdAt, &updatedAt, &clientVersion, &startedAt, &endedAt, &evidenceJSON, &s.CaptureQuality,
 	); err != nil {
@@ -522,6 +531,7 @@ func scanSession(row interface{ Scan(...any) error }) (SessionRecord, error) {
 	s.Engine = protocol.Engine(engine)
 	s.Status = protocol.SessionStatus(status)
 	s.UseWorktree = useWorktree != 0
+	s.AccountSlotExplicit = accountSlotExplicit != 0
 	s.Archived = archived != 0
 	if capsJSON != "" {
 		if err := json.Unmarshal([]byte(capsJSON), &s.Capabilities); err != nil {
@@ -981,6 +991,13 @@ func (s *Store) UpdateSessionNativeRefForNode(ctx context.Context, id, nodeID, n
 
 // UpdateSessionRuntimeMeta updates non-empty runtime metadata fields on an existing session.
 func (s *Store) UpdateSessionRuntimeMeta(ctx context.Context, sessionID string, accountSlot int, rotationGroup, model, effort, mode string) error {
+	return s.UpdateSessionRuntimeMetaWithPresence(ctx, sessionID, accountSlot, false, rotationGroup, model, effort, mode)
+}
+
+// UpdateSessionRuntimeMetaWithPresence updates runtime metadata while preserving
+// whether account_slot was explicitly present. This is required because slot 0
+// is a real AGY default profile, while an omitted slot means "leave unchanged".
+func (s *Store) UpdateSessionRuntimeMetaWithPresence(ctx context.Context, sessionID string, accountSlot int, accountSlotExplicit bool, rotationGroup, model, effort, mode string) error {
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -993,16 +1010,18 @@ func (s *Store) UpdateSessionRuntimeMeta(ctx context.Context, sessionID string, 
 	if err != nil {
 		return err
 	}
-	if err := validateNativeAccountBinding(sess, accountSlot, rotationGroup); err != nil {
+	if err := validateNativeAccountBinding(sess, accountSlot, accountSlotExplicit, rotationGroup); err != nil {
 		return err
 	}
 
 	var sets []string
 	var args []any
 
-	if accountSlot > 0 {
+	if accountSlotExplicit || accountSlot > 0 {
 		sets = append(sets, "account_slot = ?")
 		args = append(args, accountSlot)
+		sets = append(sets, "account_slot_explicit = ?")
+		args = append(args, boolInt(accountSlotExplicit || accountSlot > 0))
 	}
 	if rotationGroup != "" {
 		sets = append(sets, "rotation_group = ?")
@@ -1041,7 +1060,7 @@ func (s *Store) UpdateSessionRuntimeMeta(ctx context.Context, sessionID string, 
 // UpdateSessionSlot updates the account_slot on an existing session.
 func (s *Store) UpdateSessionSlot(ctx context.Context, sessionID string, slot int) error {
 	res, err := s.writer.ExecContext(ctx,
-		`UPDATE sessions SET account_slot = ?, updated_at = ? WHERE id = ?`,
+		`UPDATE sessions SET account_slot = ?, account_slot_explicit = 1, updated_at = ? WHERE id = ?`,
 		slot, formatTime(time.Now().UTC()), sessionID,
 	)
 	if err != nil {
@@ -1060,7 +1079,7 @@ func (s *Store) UpdateSessionSlot(ctx context.Context, sessionID string, slot in
 // UpdateSessionSlotForNode updates the selected slot only while nodeID still owns the session.
 func (s *Store) UpdateSessionSlotForNode(ctx context.Context, sessionID, nodeID string, slot int) error {
 	res, err := s.writer.ExecContext(ctx,
-		`UPDATE sessions SET account_slot = ?, updated_at = ? WHERE id = ? AND node_id = ?`,
+		`UPDATE sessions SET account_slot = ?, account_slot_explicit = 1, updated_at = ? WHERE id = ? AND node_id = ?`,
 		slot, formatTime(time.Now().UTC()), sessionID, nodeID,
 	)
 	if err != nil {
@@ -1074,6 +1093,13 @@ func (s *Store) UpdateSessionSlotForNode(ctx context.Context, sessionID, nodeID 
 		return ErrNotFound
 	}
 	return nil
+}
+
+func boolInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
 }
 
 func (s *Store) EnqueuePrompt(ctx context.Context, item PromptQueueItem) (PromptQueueItem, error) {
@@ -1788,8 +1814,8 @@ func (s *Store) AppendAudit(ctx context.Context, entry AuditEntry) error {
 
 var ErrNativeAccountPinned = errors.New("native session account is pinned")
 
-func validateNativeAccountBinding(sess SessionRecord, slot int, group string) error {
-	if sess.Engine == protocol.EngineAGY && sess.NativeID != "" && ((slot > 0 && slot != sess.AccountSlot) || (group != "" && group != sess.RotationGroup)) {
+func validateNativeAccountBinding(sess SessionRecord, slot int, slotExplicit bool, group string) error {
+	if sess.Engine == protocol.EngineAGY && sess.NativeID != "" && ((slotExplicit && slot != sess.AccountSlot) || (slot > 0 && slot != sess.AccountSlot) || (group != "" && group != sess.RotationGroup)) {
 		return ErrNativeAccountPinned
 	}
 	return nil

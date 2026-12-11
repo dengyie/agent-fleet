@@ -29,14 +29,15 @@ type sendMessageResponse struct {
 	QueuedItem   *store.PromptQueueItem `json:"queued_item,omitempty"`
 }
 
-type hubSessionStartArgs struct {
-	protocol.SessionStartArgs
-	EnableBidirectionalControl bool `json:"enable_bidirectional_control,omitempty"`
+type expectedNodeConnContextKey struct{}
+
+func withExpectedNodeConn(ctx context.Context, nc *realtime.NodeConn) context.Context {
+	return context.WithValue(ctx, expectedNodeConnContextKey{}, nc)
 }
 
-type hubSessionSendArgs struct {
-	protocol.SessionSendArgs
-	EnableBidirectionalControl bool `json:"enable_bidirectional_control,omitempty"`
+func expectedNodeConn(ctx context.Context) *realtime.NodeConn {
+	nc, _ := ctx.Value(expectedNodeConnContextKey{}).(*realtime.NodeConn)
+	return nc
 }
 
 func capStatusEnabled(entry protocol.EngineCapabilityEntry, dim string, fallback bool) bool {
@@ -290,7 +291,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		Title         string                 `json:"title"`
 		Prompt        string                 `json:"prompt"`
 		UseWorktree   bool                   `json:"use_worktree"`
-		AccountSlot   int                    `json:"account_slot"`
+		AccountSlot   *int                   `json:"account_slot"`
 		RotationGroup string                 `json:"rotation_group"`
 		Model         string                 `json:"model"`
 		Effort        string                 `json:"effort"`
@@ -312,7 +313,12 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "node_id and engine are required")
 		return
 	}
-	if req.AccountSlot < 0 {
+	accountSlot := 0
+	accountSlotExplicit := req.AccountSlot != nil
+	if req.AccountSlot != nil {
+		accountSlot = *req.AccountSlot
+	}
+	if accountSlot < 0 {
 		writeError(w, http.StatusBadRequest, "invalid_request", "account_slot must be non-negative")
 		return
 	}
@@ -365,23 +371,24 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 
 	now := time.Now().UTC()
 	sess, err := s.store.UpsertSession(r.Context(), store.SessionRecord{
-		ID:            uuid.NewString(),
-		NodeID:        req.NodeID,
-		Source:        source,
-		Engine:        req.Engine,
-		Project:       req.Project,
-		WorkDir:       req.WorkDir,
-		AccountSlot:   req.AccountSlot,
-		RotationGroup: req.RotationGroup,
-		Model:         req.Model,
-		Effort:        req.Effort,
-		Mode:          req.Mode,
-		Title:         title,
-		Status:        status,
-		UseWorktree:   req.UseWorktree,
-		Capabilities:  deriveSessionCapabilities(req.Engine, &nodeRec),
-		CreatedAt:     now,
-		UpdatedAt:     now,
+		ID:                  uuid.NewString(),
+		NodeID:              req.NodeID,
+		Source:              source,
+		Engine:              req.Engine,
+		Project:             req.Project,
+		WorkDir:             req.WorkDir,
+		AccountSlot:         accountSlot,
+		AccountSlotExplicit: accountSlotExplicit,
+		RotationGroup:       req.RotationGroup,
+		Model:               req.Model,
+		Effort:              req.Effort,
+		Mode:                req.Mode,
+		Title:               title,
+		Status:              status,
+		UseWorktree:         req.UseWorktree,
+		Capabilities:        deriveSessionCapabilities(req.Engine, &nodeRec),
+		CreatedAt:           now,
+		UpdatedAt:           now,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to create session")
@@ -421,21 +428,20 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if strings.TrimSpace(req.Prompt) != "" {
-		argsBytes, _ := json.Marshal(hubSessionStartArgs{
-			SessionStartArgs: protocol.SessionStartArgs{
-				SessionID:     sess.ID,
-				Engine:        sess.Engine,
-				Project:       sess.Project,
-				WorkDir:       sess.WorkDir,
-				Prompt:        req.Prompt,
-				UseWorktree:   sess.UseWorktree,
-				AccountSlot:   sess.AccountSlot,
-				RotationGroup: sess.RotationGroup,
-				Model:         sess.Model,
-				Effort:        sess.Effort,
-				Mode:          sess.Mode,
-				StartSeq:      sess.LastSeq,
-			},
+		argsBytes, _ := json.Marshal(protocol.SessionStartArgs{
+			SessionID:                  sess.ID,
+			Engine:                     sess.Engine,
+			Project:                    sess.Project,
+			WorkDir:                    sess.WorkDir,
+			Prompt:                     req.Prompt,
+			UseWorktree:                sess.UseWorktree,
+			AccountSlot:                sess.AccountSlot,
+			AccountSlotExplicit:        accountSlotExplicit,
+			RotationGroup:              sess.RotationGroup,
+			Model:                      sess.Model,
+			Effort:                     sess.Effort,
+			Mode:                       sess.Mode,
+			StartSeq:                   sess.LastSeq,
 			EnableBidirectionalControl: true,
 		})
 		cmdRec, _, err := s.store.CreateOrGetCommand(r.Context(), store.CommandRecord{
@@ -451,7 +457,21 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "internal_error", "failed to create session start command")
 			return
 		}
-		s.tryDispatchCommand(r, cmdRec)
+		dispatched, dispatchErr := s.tryDispatchCommandDetailed(r.Context(), cmdRec)
+		if dispatchErr != nil && errors.Is(dispatchErr, realtime.ErrProtocolCapabilityRequired) {
+			// The capability gate rejects before writing any WSS frame. The
+			// session was initially projected as running because a prompt was
+			// supplied, so close that speculative lifecycle transition and leave
+			// the newly created session retryable from idle.
+			if err := s.store.UpdateSessionStatus(r.Context(), sess.ID, protocol.StatusIdle, sess.LastSeq); err != nil {
+				s.logger.Warn("failed to restore idle session after deterministic dispatch rejection", "session_id", sess.ID, "err", err)
+			} else {
+				sess.Status = protocol.StatusIdle
+				s.broker.Publish("session.updated", toSessionDTO(sess))
+				resp["session"] = toSessionDTO(sess)
+			}
+		}
+		_ = dispatched
 		resp["command_id"] = cmdRec.ID
 	}
 
@@ -633,7 +653,7 @@ func (s *Server) handleSendSessionMessage(w http.ResponseWriter, r *http.Request
 	var req struct {
 		Text          string `json:"text"`
 		ClientToken   string `json:"client_token"`
-		AccountSlot   int    `json:"account_slot"`
+		AccountSlot   *int   `json:"account_slot"`
 		RotationGroup string `json:"rotation_group"`
 		Model         string `json:"model"`
 		Effort        string `json:"effort"`
@@ -663,7 +683,12 @@ func (s *Server) handleSendSessionMessage(w http.ResponseWriter, r *http.Request
 	req.Model = strings.TrimSpace(req.Model)
 	req.Effort = strings.TrimSpace(req.Effort)
 	req.Mode = strings.TrimSpace(req.Mode)
-	if req.AccountSlot < 0 {
+	accountSlot := 0
+	accountSlotExplicit := req.AccountSlot != nil
+	if req.AccountSlot != nil {
+		accountSlot = *req.AccountSlot
+	}
+	if accountSlot < 0 {
 		writeError(w, http.StatusBadRequest, "invalid_request", "account_slot must be non-negative")
 		return
 	}
@@ -673,7 +698,7 @@ func (s *Server) handleSendSessionMessage(w http.ResponseWriter, r *http.Request
 	}
 
 	receipt, err := s.sessions.Append(r.Context(), principal, strings.TrimSpace(r.PathValue("id")), hubsession.AppendRequest{
-		Text: req.Text, ClientToken: req.ClientToken, AccountSlot: req.AccountSlot,
+		Text: req.Text, ClientToken: req.ClientToken, AccountSlot: accountSlot, AccountSlotExplicit: accountSlotExplicit,
 		RotationGroup: req.RotationGroup, Model: req.Model, Effort: req.Effort, Mode: req.Mode,
 	})
 	if err != nil {
@@ -782,8 +807,37 @@ func (s *Server) tryDispatchCommandDetailed(ctx context.Context, cmdRec store.Co
 		s.logger.Warn("failed to sign command", "command_id", cmdRec.ID, "err", err)
 		return false, err
 	}
-	if err := s.nodeHub.SendCommand(ctx, cmdRec.NodeID, signedCmd); err != nil {
+	var sendErr error
+	if expected := expectedNodeConn(ctx); expected != nil {
+		sendErr = s.nodeHub.SendCommandOnConnection(ctx, cmdRec.NodeID, expected, signedCmd)
+	} else {
+		sendErr = s.nodeHub.SendCommand(ctx, cmdRec.NodeID, signedCmd)
+	}
+	if err := sendErr; err != nil {
 		s.logger.Warn("failed to send command to node", "command_id", cmdRec.ID, "node_id", cmdRec.NodeID, "err", err)
+		if errors.Is(err, realtime.ErrNodeConnectionReplaced) {
+			rollback := s.store.RollbackSessionMessageDispatchClaim
+			if cmdRec.Action == "session.answer" {
+				rollback = s.store.RollbackSessionAnswerDispatchClaim
+			}
+			if rolledBack, rollbackErr := rollback(context.WithoutCancel(ctx), cmdRec.ID); rollbackErr != nil {
+				return false, rollbackErr
+			} else if rolledBack {
+				return false, err
+			}
+		}
+		if errors.Is(err, realtime.ErrProtocolCapabilityRequired) {
+			message := "node must support " + protocol.CapabilitySessionAccountSlotPresence + " for explicit AGY account_slot 0"
+			if rejectErr := s.store.RejectCommandDispatch(context.WithoutCancel(ctx), cmdRec.ID, "node_capability_required", message); rejectErr != nil {
+				return false, rejectErr
+			}
+			if current, getErr := s.store.GetCommand(context.WithoutCancel(ctx), cmdRec.ID); getErr == nil {
+				s.broker.Publish("command.updated", map[string]any{
+					"command_id": current.ID, "session_id": current.SessionID, "node_id": current.NodeID,
+					"status": current.Status, "error_code": current.ErrorCode, "message": current.Message,
+				})
+			}
+		}
 		return false, err
 	}
 	if err := s.store.UpdateCommandStatus(context.WithoutCancel(ctx), cmdRec.ID, "dispatched", "", "", nil, nil); err != nil {
@@ -826,6 +880,17 @@ func (s *Server) drainPromptQueueOnce(ctx context.Context, sessionID string) (st
 	if err != nil || !ok {
 		return "", false
 	}
+	if item.OperationID == "" && sess.Engine == protocol.EngineAGY && sess.AccountSlot == 0 && sess.AccountSlotExplicit &&
+		!s.nodeHub.SupportsProtocolCapability(sess.NodeID, protocol.CapabilitySessionAccountSlotPresence) {
+		// Legacy queue rows do not carry frozen execution options. Restore the
+		// row after popping it so an old daemon never receives an ambiguous
+		// explicit slot-zero command. Durable session-message rows are gated by
+		// their command's frozen options in the dispatch path below.
+		if restoreErr := s.store.UpdatePromptQueueItem(context.WithoutCancel(ctx), sess.ID, item.ID, "queued", "", 0); restoreErr != nil {
+			s.logger.Warn("failed to restore legacy queue item after capability gate", "queue_item_id", item.ID, "err", restoreErr)
+		}
+		return "", false
+	}
 
 	if item.OperationID == "" {
 		if lastSeq, appendErr := s.appendUserMessageEvent(ctx, sess.ID, item.Prompt); appendErr == nil {
@@ -835,21 +900,20 @@ func (s *Server) drainPromptQueueOnce(ctx context.Context, sessionID string) (st
 		}
 	}
 
-	argsBytes, _ := json.Marshal(hubSessionSendArgs{
-		SessionSendArgs: protocol.SessionSendArgs{
-			SessionID:     sess.ID,
-			NativeID:      sess.NativeID,
-			Engine:        sess.Engine,
-			Project:       sess.Project,
-			Text:          item.Prompt,
-			AccountSlot:   sess.AccountSlot,
-			RotationGroup: sess.RotationGroup,
-			Model:         sess.Model,
-			Effort:        sess.Effort,
-			Mode:          sess.Mode,
-			WorkDir:       sess.WorkDir,
-			StartSeq:      sess.LastSeq,
-		},
+	argsBytes, _ := json.Marshal(protocol.SessionSendArgs{
+		SessionID:                  sess.ID,
+		NativeID:                   sess.NativeID,
+		Engine:                     sess.Engine,
+		Project:                    sess.Project,
+		Text:                       item.Prompt,
+		AccountSlot:                sess.AccountSlot,
+		AccountSlotExplicit:        sess.AccountSlotExplicit,
+		RotationGroup:              sess.RotationGroup,
+		Model:                      sess.Model,
+		Effort:                     sess.Effort,
+		Mode:                       sess.Mode,
+		WorkDir:                    sess.WorkDir,
+		StartSeq:                   sess.LastSeq,
 		EnableBidirectionalControl: true,
 	})
 	clientToken := "queue-" + item.ID
@@ -894,6 +958,15 @@ func (s *Server) drainPromptQueueOnce(ctx context.Context, sessionID string) (st
 
 	dispatched, dispatchErr := s.tryDispatchCommandDetailed(ctx, cmdRec)
 	if dispatchErr != nil {
+		if errors.Is(dispatchErr, realtime.ErrProtocolCapabilityRequired) {
+			if item.OperationID == "" {
+				if err := s.store.UpdatePromptQueueItem(context.WithoutCancel(ctx), sess.ID, item.ID, "failed", "", 0); err != nil {
+					s.logger.Warn("failed to preserve rejected legacy queue prompt", "queue_item_id", item.ID, "err", err)
+				}
+			}
+			_ = s.store.UpdateSessionStatus(context.WithoutCancel(ctx), sess.ID, protocol.StatusIdle, sess.LastSeq)
+			return "", false
+		}
 		if item.OperationID != "" {
 			if err := s.store.SetSessionMessageReceiptState(context.WithoutCancel(ctx), item.OperationID, "dispatch_unknown"); err != nil {
 				s.logger.Warn("failed to preserve ambiguous operation receipt", "operation_id", item.OperationID, "err", err)
@@ -1445,7 +1518,7 @@ func (s *Server) handleUpdateSessionRuntime(w http.ResponseWriter, r *http.Reque
 	}
 
 	var req struct {
-		AccountSlot   int    `json:"account_slot"`
+		AccountSlot   *int   `json:"account_slot"`
 		RotationGroup string `json:"rotation_group"`
 		Model         string `json:"model"`
 		Effort        string `json:"effort"`
@@ -1460,7 +1533,12 @@ func (s *Server) handleUpdateSessionRuntime(w http.ResponseWriter, r *http.Reque
 	req.Effort = strings.TrimSpace(req.Effort)
 	req.Mode = strings.TrimSpace(req.Mode)
 
-	if req.AccountSlot < 0 {
+	accountSlot := 0
+	accountSlotExplicit := req.AccountSlot != nil
+	if req.AccountSlot != nil {
+		accountSlot = *req.AccountSlot
+	}
+	if accountSlot < 0 {
 		writeError(w, http.StatusBadRequest, "invalid_request", "account_slot must be non-negative")
 		return
 	}
@@ -1468,12 +1546,12 @@ func (s *Server) handleUpdateSessionRuntime(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, "invalid_request", "rotation_group must be at most 24 characters")
 		return
 	}
-	if req.AccountSlot == 0 && req.RotationGroup == "" && req.Model == "" && req.Effort == "" && req.Mode == "" {
+	if !accountSlotExplicit && req.RotationGroup == "" && req.Model == "" && req.Effort == "" && req.Mode == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request", "at least one runtime field is required")
 		return
 	}
 
-	if err := s.store.UpdateSessionRuntimeMeta(r.Context(), sess.ID, req.AccountSlot, req.RotationGroup, req.Model, req.Effort, req.Mode); err != nil {
+	if err := s.store.UpdateSessionRuntimeMetaWithPresence(r.Context(), sess.ID, accountSlot, accountSlotExplicit, req.RotationGroup, req.Model, req.Effort, req.Mode); err != nil {
 		if errors.Is(err, store.ErrNativeAccountPinned) {
 			writeError(w, http.StatusConflict, "session_account_pinned", "native session account cannot be changed")
 			return
@@ -1494,7 +1572,7 @@ func (s *Server) handleUpdateSessionRuntime(w http.ResponseWriter, r *http.Reque
 	dto := toSessionDTO(refreshed)
 	s.broker.Publish("session.updated", dto)
 	s.recordAudit(r.Context(), r, &p.User, "session.runtime_update", "session", sess.ID, map[string]any{
-		"account_slot":   req.AccountSlot,
+		"account_slot":   accountSlot,
 		"rotation_group": req.RotationGroup,
 		"model":          req.Model,
 		"effort":         req.Effort,

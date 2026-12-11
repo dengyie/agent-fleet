@@ -239,18 +239,21 @@ type ReadHistoryResponse struct {
 }
 
 type SessionStartArgs struct {
-	SessionID     string `json:"session_id,omitempty"`
-	Engine        Engine `json:"engine"`
-	Project       string `json:"project,omitempty"`
-	WorkDir       string `json:"work_dir,omitempty"`
-	Prompt        string `json:"prompt"`
-	UseWorktree   bool   `json:"use_worktree,omitempty"`
-	AccountSlot   int    `json:"account_slot,omitempty"`
-	RotationGroup string `json:"rotation_group,omitempty"`
-	Model         string `json:"model,omitempty"`
-	Effort        string `json:"effort,omitempty"`
-	Mode          string `json:"mode,omitempty"`
-	StartSeq      int64  `json:"start_seq,omitempty"`
+	SessionID                  string `json:"session_id,omitempty"`
+	NativeID                   string `json:"native_id,omitempty"`
+	Engine                     Engine `json:"engine"`
+	Project                    string `json:"project,omitempty"`
+	WorkDir                    string `json:"work_dir,omitempty"`
+	Prompt                     string `json:"prompt"`
+	UseWorktree                bool   `json:"use_worktree,omitempty"`
+	AccountSlot                int    `json:"account_slot,omitempty"`
+	AccountSlotExplicit        bool   `json:"account_slot_explicit,omitempty"`
+	RotationGroup              string `json:"rotation_group,omitempty"`
+	Model                      string `json:"model,omitempty"`
+	Effort                     string `json:"effort,omitempty"`
+	Mode                       string `json:"mode,omitempty"`
+	StartSeq                   int64  `json:"start_seq,omitempty"`
+	EnableBidirectionalControl bool   `json:"enable_bidirectional_control,omitempty"`
 }
 
 type SessionSendArgs struct {
@@ -259,7 +262,9 @@ type SessionSendArgs struct {
 	Engine                     Engine `json:"engine"`
 	Project                    string `json:"project,omitempty"`
 	Text                       string `json:"text"`
+	Prompt                     string `json:"prompt,omitempty"` // legacy session.send alias
 	AccountSlot                int    `json:"account_slot,omitempty"`
+	AccountSlotExplicit        bool   `json:"account_slot_explicit,omitempty"`
 	RotationGroup              string `json:"rotation_group,omitempty"`
 	Model                      string `json:"model,omitempty"`
 	Effort                     string `json:"effort,omitempty"`
@@ -590,6 +595,7 @@ type ReleaseManifest struct {
 	SHA256      string    `json:"sha256"`
 	DownloadURL string    `json:"download_url"`
 	Signature   string    `json:"signature,omitempty"`
+	SignatureV2 string    `json:"signature_v2,omitempty"`
 	SizeBytes   int64     `json:"size_bytes"`
 	PublishedAt time.Time `json:"published_at"`
 }

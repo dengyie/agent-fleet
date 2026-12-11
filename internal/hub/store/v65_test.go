@@ -132,7 +132,7 @@ func TestV65MigrationFreshAndFromV5(t *testing.T) {
 	}
 }
 
-func TestV65RollbackHubOpensNextAdditiveCoreSchema(t *testing.T) {
+func TestCurrentHubPreservesAdditiveObjectsAndRejectsUnsupportedSchema(t *testing.T) {
 	ctx := context.Background()
 	dataDir := t.TempDir()
 
@@ -152,7 +152,7 @@ func TestV65RollbackHubOpensNextAdditiveCoreSchema(t *testing.T) {
 		_ = db.Close()
 		t.Fatalf("add next-version additive table: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, `PRAGMA user_version = 10`); err != nil {
+	if _, err := db.ExecContext(ctx, `PRAGMA user_version = 11`); err != nil {
 		_ = db.Close()
 		t.Fatalf("advance to next schema version: %v", err)
 	}
@@ -162,10 +162,10 @@ func TestV65RollbackHubOpensNextAdditiveCoreSchema(t *testing.T) {
 
 	rollback, err := Open(dataDir)
 	if err != nil {
-		t.Fatalf("rollback Hub rejected additive schema 10: %v", err)
+		t.Fatalf("rollback Hub rejected additive schema 11: %v", err)
 	}
 	var version int
-	if err := rollback.reader.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != 10 {
+	if err := rollback.reader.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != 11 {
 		t.Fatalf("rollback Hub changed future schema version: got %d, err=%v", version, err)
 	}
 	var tableCount int
@@ -181,7 +181,7 @@ func TestV65RollbackHubOpensNextAdditiveCoreSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen future schema: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, `PRAGMA user_version = 11`); err != nil {
+	if _, err := db.ExecContext(ctx, `PRAGMA user_version = 12`); err != nil {
 		_ = db.Close()
 		t.Fatalf("advance beyond compatibility ceiling: %v", err)
 	}
@@ -215,11 +215,11 @@ func TestV65PriorBinaryCanOpenNextAdditiveSchema(t *testing.T) {
 		t.Fatalf("apply next additive migration: %v", err)
 	}
 
-	if err := applyMigrationsWithVersionCeiling(ctx, db, coreMigrations[:9], false, coreSchemaCompatibilityCeiling); err != nil {
+	if err := applyMigrationsWithVersionCeiling(ctx, db, coreMigrations[:9], false, 10); err != nil {
 		t.Fatalf("rollback target rejected additive schema version 10: %v", err)
 	}
-	if err := validateCoreSchema(ctx, db); err != nil {
-		t.Fatalf("rollback target required schema validation: %v", err)
+	if err := requireSQLiteColumns(ctx, db, "sessions", []string{"id", "node_id", "native_id", "work_dir", "evidence_json"}); err != nil {
+		t.Fatalf("schema 9 rollback target required columns: %v", err)
 	}
 	var version int
 	if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != 10 {

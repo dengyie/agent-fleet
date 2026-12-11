@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/cookiejar"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,6 +26,10 @@ import (
 )
 
 func setupAdminAndNodeWS(t *testing.T, env *testEnv) (nodeID string, wsConn *websocket.Conn, sendFrame func(protocol.FrameType, string, any), sseEvents chan string) {
+	return setupAdminAndNodeWSWithCapabilities(t, env, nil)
+}
+
+func setupAdminAndNodeWSWithCapabilities(t *testing.T, env *testEnv, capabilities map[string]protocol.CapabilityEvidence) (nodeID string, wsConn *websocket.Conn, sendFrame func(protocol.FrameType, string, any), sseEvents chan string) {
 	t.Helper()
 
 	resp, data := doJSONReq(t, env.client, http.MethodPost, env.srv.URL+"/api/v1/auth/setup", map[string]string{
@@ -120,8 +125,9 @@ func setupAdminAndNodeWS(t *testing.T, env *testEnv) (nodeID string, wsConn *web
 	}
 
 	sendFrame(protocol.FrameHello, "hello-1", protocol.HelloPayload{
-		NodeID:   enrollOut.NodeID,
-		NodeName: enrollOut.NodeName,
+		NodeID:               enrollOut.NodeID,
+		NodeName:             enrollOut.NodeName,
+		ProtocolCapabilities: capabilities,
 		Telemetry: protocol.NodeTelemetry{
 			OS:           "linux",
 			Arch:         "amd64",
@@ -806,8 +812,25 @@ func TestPhase1ApprovalProviderAccountsAndReleases(t *testing.T) {
 	if !ed25519.Verify(env.hubPubKey, []byte(canonical), sigBytes) {
 		t.Fatalf("manifest Ed25519 signature verification failed")
 	}
+	v2SigBytes, err := base64.StdEncoding.DecodeString(manifest.SignatureV2)
+	if err != nil {
+		t.Fatalf("decode manifest v2 signature: %v", err)
+	}
+	v2Canonical := canonical + "|" + manifest.DownloadURL
+	if !ed25519.Verify(env.hubPubKey, []byte(v2Canonical), v2SigBytes) {
+		t.Fatalf("manifest Ed25519 v2 signature verification failed")
+	}
 
-	resp, binData := doJSONReq(t, rawClient, http.MethodGet, manifest.DownloadURL, nil, nil)
+	baseURL, err := url.Parse(env.srv.URL)
+	if err != nil {
+		t.Fatalf("parse test server URL: %v", err)
+	}
+	downloadRef, err := url.Parse(manifest.DownloadURL)
+	if err != nil {
+		t.Fatalf("parse manifest download URL: %v", err)
+	}
+	downloadURL := baseURL.ResolveReference(downloadRef)
+	resp, binData := doJSONReq(t, rawClient, http.MethodGet, downloadURL.String(), nil, nil)
 	if resp.StatusCode != http.StatusOK || string(binData) != string(fakeBin) || resp.Header.Get("X-Checksum-SHA256") != expectedHex {
 		t.Fatalf("binary download mismatch: status=%d checksum=%s len=%d", resp.StatusCode, resp.Header.Get("X-Checksum-SHA256"), len(binData))
 	}

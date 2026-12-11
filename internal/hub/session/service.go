@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/dengyie/agent-fleet/internal/hub/auth"
+	"github.com/dengyie/agent-fleet/internal/hub/realtime"
 	"github.com/dengyie/agent-fleet/internal/hub/store"
 	"github.com/dengyie/agent-fleet/internal/protocol"
 	"github.com/google/uuid"
@@ -106,13 +107,14 @@ type EventPage struct {
 }
 
 type AppendRequest struct {
-	Text          string
-	ClientToken   string
-	AccountSlot   int
-	RotationGroup string
-	Model         string
-	Effort        string
-	Mode          string
+	Text                string
+	ClientToken         string
+	AccountSlot         int
+	AccountSlotExplicit bool
+	RotationGroup       string
+	Model               string
+	Effort              string
+	Mode                string
 }
 
 type AppendReceipt struct {
@@ -286,7 +288,7 @@ func (s *Service) Append(ctx context.Context, principal auth.Principal, sessionI
 	op, err := store.AcceptSessionMessageOperation(ctx, s.store, store.AcceptSessionMessageInput{
 		OperatorID: principal.User.ID, SessionID: sess.ID, ClientToken: req.ClientToken, Text: req.Text,
 		Options: store.SessionMessageOptions{
-			AccountSlot: req.AccountSlot, RotationGroup: req.RotationGroup, Model: req.Model, Effort: req.Effort, Mode: req.Mode,
+			AccountSlot: req.AccountSlot, AccountSlotExplicit: req.AccountSlotExplicit, RotationGroup: req.RotationGroup, Model: req.Model, Effort: req.Effort, Mode: req.Mode,
 		},
 	})
 	if err != nil {
@@ -314,9 +316,13 @@ func (s *Service) Append(ctx context.Context, principal auth.Principal, sessionI
 	}
 	if op.Created && op.Command != nil && s.dispatcher != nil {
 		if dispatched, dispatchErr := s.dispatcher.DispatchSessionCommand(ctx, *op.Command); dispatchErr != nil {
-			op.ReceiptState = "dispatch_unknown"
-			if err := s.store.SetSessionMessageReceiptState(context.WithoutCancel(ctx), op.OperationID, "dispatch_unknown"); err != nil {
-				return AppendReceipt{}, err
+			if errors.Is(dispatchErr, realtime.ErrProtocolCapabilityRequired) {
+				op.ReceiptState = "rejected"
+			} else {
+				op.ReceiptState = "dispatch_unknown"
+				if err := s.store.SetSessionMessageReceiptState(context.WithoutCancel(ctx), op.OperationID, "dispatch_unknown"); err != nil {
+					return AppendReceipt{}, err
+				}
 			}
 		} else if dispatched {
 			op.ReceiptState = "dispatched"

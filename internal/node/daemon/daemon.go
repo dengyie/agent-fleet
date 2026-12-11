@@ -253,6 +253,9 @@ func (d *Daemon) runSession(ctx context.Context) error {
 		NodeID:    d.cfg.NodeID,
 		NodeName:  d.cfg.NodeName,
 		Telemetry: CollectTelemetry(ctx, d.cfg, d.agentVersion, d.startedAt),
+		ProtocolCapabilities: map[string]protocol.CapabilityEvidence{
+			protocol.CapabilitySessionAccountSlotPresence: {Status: protocol.CapSupported, Source: "protocol_contract"},
+		},
 	}
 	if err := sc.sendFrame(ctx, protocol.FrameHello, uuid.NewString(), hello); err != nil {
 		return fmt.Errorf("send hello: %w", err)
@@ -515,11 +518,7 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 			Output: out,
 		}
 	case "session.start":
-		var args struct {
-			protocol.SessionStartArgs
-			NativeID                   string `json:"native_id,omitempty"`
-			EnableBidirectionalControl bool   `json:"enable_bidirectional_control,omitempty"`
-		}
+		var args protocol.SessionStartArgs
 		if len(cmd.Args) > 0 {
 			if err := json.Unmarshal(cmd.Args, &args); err != nil {
 				return invalidArgsResult("invalid session.start args", err)
@@ -537,6 +536,7 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 			Prompt:                     args.Prompt,
 			UseWorktree:                args.UseWorktree,
 			AccountSlot:                args.AccountSlot,
+			AccountSlotExplicit:        args.AccountSlotExplicit,
 			RotationGroup:              args.RotationGroup,
 			Model:                      args.Model,
 			Effort:                     args.Effort,
@@ -546,14 +546,7 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 			EnableBidirectionalControl: args.EnableBidirectionalControl,
 		})
 	case "session.send":
-		var args struct {
-			protocol.SessionSendArgs
-			Prompt                     string `json:"prompt,omitempty"`
-			Model                      string `json:"model,omitempty"`
-			Effort                     string `json:"effort,omitempty"`
-			Mode                       string `json:"mode,omitempty"`
-			EnableBidirectionalControl bool   `json:"enable_bidirectional_control,omitempty"`
-		}
+		var args protocol.SessionSendArgs
 		if len(cmd.Args) > 0 {
 			if err := json.Unmarshal(cmd.Args, &args); err != nil {
 				return invalidArgsResult("invalid session.send args", err)
@@ -574,6 +567,7 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 			WorkDir:                    args.WorkDir,
 			Prompt:                     prompt,
 			AccountSlot:                args.AccountSlot,
+			AccountSlotExplicit:        args.AccountSlotExplicit,
 			RotationGroup:              args.RotationGroup,
 			Model:                      args.Model,
 			Effort:                     args.Effort,

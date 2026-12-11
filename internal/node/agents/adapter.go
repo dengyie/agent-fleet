@@ -1219,7 +1219,15 @@ func (m *Manager) ReadHistory(ctx context.Context, req protocol.ReadHistoryReque
 	}
 
 	var projectDir string
-	if strings.TrimSpace(req.Project) != "" {
+	project := strings.TrimSpace(req.Project)
+	isAGYNativeHistory := req.Engine == protocol.EngineAGY && strings.TrimSpace(req.NativeID) != "" && (project == "" || project == "agy-native")
+	if isAGYNativeHistory {
+		// AGY history is resolved by native identity inside node-owned storage,
+		// never from a workspace path. The discovery marker is not an allowlist
+		// project, and an old workspace may have moved or no longer exist.
+		req.Project = ""
+		req.WorkDir = ""
+	} else if project != "" {
 		resolved, err := m.cfg.ResolveProject(req.Project)
 		if err != nil {
 			return protocol.ReadHistoryResponse{}, err

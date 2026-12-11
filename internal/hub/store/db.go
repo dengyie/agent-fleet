@@ -22,7 +22,7 @@ var migrationsFS embed.FS
 const (
 	sqliteDriver                   = "sqlite"
 	timeFormat                     = "2006-01-02T15:04:05.000000000Z"
-	coreSchemaCompatibilityCeiling = 10
+	coreSchemaCompatibilityCeiling = 11
 )
 
 var (
@@ -50,6 +50,7 @@ var coreMigrations = []migration{
 	{version: 8, file: "migrations/008_session_directory_cursor.sql"},
 	{version: 9, file: "migrations/009_session_observation_evidence.sql"},
 	{version: 10, file: "migrations/010_turn_receipt_recovery.sql"},
+	{version: 11, file: "migrations/011_session_account_slot_presence.sql"},
 }
 
 var cacheMigrations = []migration{
@@ -234,7 +235,7 @@ func validateCoreSchema(ctx context.Context, db *sql.DB) error {
 	}); err != nil {
 		return err
 	}
-	if err := requireSQLiteColumns(ctx, db, "sessions", []string{"id", "node_id", "native_id", "work_dir", "updated_at", "client_version", "native_started_at", "native_ended_at", "evidence_json", "capture_quality"}); err != nil {
+	if err := requireSQLiteColumns(ctx, db, "sessions", []string{"id", "node_id", "native_id", "work_dir", "updated_at", "client_version", "native_started_at", "native_ended_at", "evidence_json", "capture_quality", "account_slot_explicit"}); err != nil {
 		return err
 	}
 	if err := requireSQLiteColumns(ctx, db, "session_message_operations", []string{"operation_id", "token_hash", "operator_id", "session_id", "request_digest", "receipt_state", "projection_pending"}); err != nil {

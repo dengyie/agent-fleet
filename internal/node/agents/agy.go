@@ -386,10 +386,10 @@ func (a *AGYAdapter) Available() bool {
 func (a *AGYAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit EventEmitter) (RunResult, error) {
 	rotationGroup := strings.TrimSpace(opts.RotationGroup)
 	resumingSlot0 := opts.AccountSlot == 0 && rotationGroup == "" && strings.TrimSpace(opts.NativeID) != ""
-	explicitSlot0 := opts.AccountSlot == 0 && rotationGroup == "" && opts.AccountSlotExplicit
+	explicitSlot0 := opts.AccountSlot == 0 && opts.AccountSlotExplicit
 
 	slot := opts.AccountSlot
-	if opts.AccountSlot == 0 && rotationGroup != "" {
+	if opts.AccountSlot == 0 && rotationGroup != "" && !opts.AccountSlotExplicit {
 		if strings.TrimSpace(opts.NativeID) != "" {
 			// A rotation group can select a profile for a new session, but cannot
 			// recover the profile of an existing native session. Never guess it.

@@ -186,9 +186,9 @@ func TestDaemonWorkflowRunStepAgentAndSandbox(t *testing.T) {
 				t.Errorf("sandbox workflow output was not redacted: %s", string(res.Output))
 			}
 			var out struct {
-				Summary  string                    `json:"summary"`
-				ExitCode int                       `json:"exit_code"`
-				DiffStat []protocol.DiffFileStat   `json:"diff_stat"`
+				Summary  string                  `json:"summary"`
+				ExitCode int                     `json:"exit_code"`
+				DiffStat []protocol.DiffFileStat `json:"diff_stat"`
 			}
 			if err := json.Unmarshal(res.Output, &out); err != nil || out.ExitCode != 0 || out.Summary == "" {
 				t.Errorf("unexpected sandbox workflow output: %s (%v)", string(res.Output), err)

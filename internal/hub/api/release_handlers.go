@@ -69,15 +69,24 @@ func (s *Server) handleReleaseManifest(w http.ResponseWriter, r *http.Request) {
 	if version == "" {
 		version = "dev"
 	}
+	downloadPath := "/api/v1/releases/agf/" + target + "/binary"
+	downloadURL := downloadPath
+	if publicURL := strings.TrimRight(strings.TrimSpace(s.cfg.PublicURL), "/"); publicURL != "" {
+		downloadURL = publicURL + downloadPath
+	}
+	// Keep the v1 signature so already-installed nodes can upgrade to the
+	// URL-bound verifier. New nodes require v2 whenever it is present.
 	canonical := fmt.Sprintf("%s|%s|%s|%d", version, target, sha256Hex, size)
 	sig := ed25519.Sign(s.hubPrivKey, []byte(canonical))
+	sigV2 := ed25519.Sign(s.hubPrivKey, []byte(canonical+"|"+downloadURL))
 
 	manifest := protocol.ReleaseManifest{
 		Version:     version,
 		Target:      target,
 		SHA256:      sha256Hex,
-		DownloadURL: s.baseURL(r) + "/api/v1/releases/agf/" + target + "/binary",
+		DownloadURL: downloadURL,
 		Signature:   base64.StdEncoding.EncodeToString(sig),
+		SignatureV2: base64.StdEncoding.EncodeToString(sigV2),
 		SizeBytes:   size,
 		PublishedAt: info.ModTime().UTC(),
 	}

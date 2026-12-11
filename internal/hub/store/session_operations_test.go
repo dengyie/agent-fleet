@@ -108,6 +108,46 @@ func TestMarkSessionRunningForCommandDoesNotReopenTerminalSession(t *testing.T) 
 	}
 }
 
+func TestRejectCommandDispatchConvergesCommandAndReceipt(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	seedMessageOperation(t, st)
+	op, err := AcceptSessionMessageOperation(ctx, st, AcceptSessionMessageInput{
+		OperatorID: "operator-a", SessionID: "session-a", ClientToken: "capability-rejection-token", Text: "explicit default",
+		Options: SessionMessageOptions{AccountSlot: 0, AccountSlotExplicit: true},
+	})
+	if err != nil {
+		t.Fatalf("accept session message: %v", err)
+	}
+	if op.CommandID == "" {
+		t.Fatal("accepted idle operation did not create a command")
+	}
+	claimed, err := st.ClaimSessionMessageDispatch(ctx, op.CommandID)
+	if err != nil || !claimed {
+		t.Fatalf("claim dispatch: claimed=%t err=%v", claimed, err)
+	}
+	if err := st.RejectCommandDispatch(ctx, op.CommandID, "node_capability_required", "missing session_account_slot_presence"); err != nil {
+		t.Fatalf("reject dispatch: %v", err)
+	}
+	command, err := st.GetCommand(ctx, op.CommandID)
+	if err != nil {
+		t.Fatalf("get rejected command: %v", err)
+	}
+	if command.Status != "rejected" || command.ErrorCode != "node_capability_required" || command.Message == "" || command.FinishedAt == nil {
+		t.Fatalf("rejected command did not persist terminal metadata: %+v", command)
+	}
+	replay, err := AcceptSessionMessageOperation(ctx, st, AcceptSessionMessageInput{
+		OperatorID: "operator-a", SessionID: "session-a", ClientToken: "capability-rejection-token", Text: "explicit default",
+		Options: SessionMessageOptions{AccountSlot: 0, AccountSlotExplicit: true},
+	})
+	if err != nil {
+		t.Fatalf("replay rejected operation: %v", err)
+	}
+	if replay.ReceiptState != "rejected" || replay.CommandID != op.CommandID {
+		t.Fatalf("replay did not preserve rejected receipt: %+v", replay)
+	}
+}
+
 func TestMarkSessionRunningForCommandPreservesNativeInteractionWaits(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)
@@ -444,7 +484,7 @@ func TestDurableQueuePopAtomicallyCreatesFrozenCommand(t *testing.T) {
 	st := openTestStore(t)
 	seedMessageOperation(t, st)
 	ctx := context.Background()
-	input := AcceptSessionMessageInput{OperatorID: "operator-a", SessionID: "session-running", ClientToken: "frozen-queue", Text: "frozen prompt", Options: SessionMessageOptions{Model: "original-model", AccountSlot: 2}}
+	input := AcceptSessionMessageInput{OperatorID: "operator-a", SessionID: "session-running", ClientToken: "frozen-queue", Text: "frozen prompt", Options: SessionMessageOptions{Model: "original-model", AccountSlot: 0, AccountSlotExplicit: true}}
 	op, err := AcceptSessionMessageOperation(ctx, st, input)
 	if err != nil {
 		t.Fatal(err)
@@ -467,7 +507,7 @@ func TestDurableQueuePopAtomicallyCreatesFrozenCommand(t *testing.T) {
 	if err := json.Unmarshal(replay.Command.Args, &args); err != nil {
 		t.Fatal(err)
 	}
-	if args.Model != "original-model" || args.AccountSlot != 2 || args.Text != input.Text {
+	if args.Model != "original-model" || args.AccountSlot != 0 || !args.AccountSlotExplicit || args.Text != input.Text {
 		t.Fatalf("queue changed frozen execution: %+v", args)
 	}
 	if err := st.DeletePromptQueueItem(ctx, input.SessionID, op.QueueItemID); !errors.Is(err, ErrConflict) {
@@ -570,6 +610,73 @@ func TestQueuedSessionMessageReconnectSelectionExcludesUnknown(t *testing.T) {
 	claimed, err = st.ClaimSessionMessageDispatch(ctx, op.CommandID)
 	if err != nil || claimed {
 		t.Fatalf("duplicate send claim=%v err=%v", claimed, err)
+	}
+}
+
+func TestRollbackSessionMessageDispatchClaimOnlyReopensReplacement(t *testing.T) {
+	st := openTestStore(t)
+	seedMessageOperation(t, st)
+	ctx := context.Background()
+	op, err := AcceptSessionMessageOperation(ctx, st, AcceptSessionMessageInput{
+		OperatorID: "operator-a", SessionID: "session-a", ClientToken: "replacement-rollback", Text: "retry after reconnect",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := st.ClaimSessionMessageDispatch(ctx, op.CommandID)
+	if err != nil || !claimed {
+		t.Fatalf("claim=%v err=%v", claimed, err)
+	}
+	rolledBack, err := st.RollbackSessionMessageDispatchClaim(ctx, op.CommandID)
+	if err != nil || !rolledBack {
+		t.Fatalf("rollback=%v err=%v", rolledBack, err)
+	}
+	command, err := st.GetCommand(ctx, op.CommandID)
+	if err != nil || command.Status != "pending" {
+		t.Fatalf("command after rollback=%+v err=%v", command, err)
+	}
+	queued, err := st.ListQueuedSessionMessageCommands(ctx, "node-operations", 10)
+	if err != nil || len(queued) != 1 || queued[0].ID != op.CommandID {
+		t.Fatalf("rollback did not restore retry selection: %+v err=%v", queued, err)
+	}
+	if _, _, err := st.ApplyNodeCommandStatus(ctx, "node-operations", op.CommandID, "session-a", "succeeded", "", "late", nil, nil); err != nil {
+		t.Fatalf("late receipt unexpectedly failed: %v", err)
+	}
+	rolledBack, err = st.RollbackSessionMessageDispatchClaim(ctx, op.CommandID)
+	if err != nil || rolledBack {
+		t.Fatalf("terminal command was reopened: rollback=%v err=%v", rolledBack, err)
+	}
+}
+
+func TestRollbackSessionAnswerDispatchClaimOnlyReopensReplacement(t *testing.T) {
+	st := openTestStore(t)
+	seedMessageOperation(t, st)
+	ctx := context.Background()
+	command, _, err := st.CreateOrGetCommand(ctx, CommandRecord{
+		ClientToken: "answer-replacement-rollback", NodeID: "node-operations", SessionID: "session-a",
+		Action: "session.answer", Status: "pending",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := st.ClaimPendingSessionAnswerDispatch(ctx, command.ID)
+	if err != nil || !claimed {
+		t.Fatalf("claim=%v err=%v", claimed, err)
+	}
+	rolledBack, err := st.RollbackSessionAnswerDispatchClaim(ctx, command.ID)
+	if err != nil || !rolledBack {
+		t.Fatalf("rollback=%v err=%v", rolledBack, err)
+	}
+	current, err := st.GetCommand(ctx, command.ID)
+	if err != nil || current.Status != "pending" {
+		t.Fatalf("answer after rollback=%+v err=%v", current, err)
+	}
+	if _, _, err := st.ApplyNodeCommandStatus(ctx, "node-operations", command.ID, "session-a", "succeeded", "", "late", nil, nil); err != nil {
+		t.Fatalf("late answer receipt unexpectedly failed: %v", err)
+	}
+	rolledBack, err = st.RollbackSessionAnswerDispatchClaim(ctx, command.ID)
+	if err != nil || rolledBack {
+		t.Fatalf("terminal answer was reopened: rollback=%v err=%v", rolledBack, err)
 	}
 }
 
