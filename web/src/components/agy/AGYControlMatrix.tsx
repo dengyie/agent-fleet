@@ -194,10 +194,13 @@ interface LoginModalState {
   nodeName: string;
   slot: number;
   sessionToken: string | null;
-  status: "starting" | "url_ready" | "completed" | "error" | "cancelled";
+  status: "starting" | "url_ready" | "verifying" | "completed" | "error" | "cancelled";
+  mode?: "code" | "loopback" | string;
   url?: string;
   email?: string;
   message?: string;
+  codeInput: string;
+  submitError?: string | null;
   remainingSec: number;
 }
 
@@ -210,6 +213,7 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
   const queryClient = useQueryClient();
   const [refreshingKey, setRefreshingKey] = useState<string | null>(null);
   const [updatingGroupKey, setUpdatingGroupKey] = useState<string | null>(null);
+  const [loggingOutKey, setLoggingOutKey] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -274,6 +278,24 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
     },
   });
 
+  const logoutMutation = useMutation({
+    mutationFn: ({ nodeId, slot }: { nodeId: string; slot: number }) => {
+      setLoggingOutKey(`${nodeId}:${slot}`);
+      return api.logoutAGY(nodeId, slot);
+    },
+    onSuccess: (_res, vars) => {
+      setError(null);
+      setNotice(`已向节点派发 Slot #${vars.slot} ACP 登出指令`);
+      void queryClient.invalidateQueries({ queryKey: ["nodes"] });
+    },
+    onError: (err) => {
+      setError(err instanceof Error ? err.message : "AGY 登出失败");
+    },
+    onSettled: () => {
+      setLoggingOutKey(null);
+    },
+  });
+
   useEffect(() => {
     if (!loginModal) return;
     return subscribeAGYLoginEvents((ev) => {
@@ -287,11 +309,12 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
           return {
             ...prev,
             status: "url_ready",
+            mode: ev.mode || "code",
             url: ev.url,
             remainingSec:
               typeof ev.expires_in === "number" && ev.expires_in > 0
                 ? ev.expires_in
-                : 60,
+                : 300,
           };
         }
         if (ev.event === "completed") {
@@ -348,7 +371,9 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
       slot: slotNum,
       sessionToken: null,
       status: "starting",
-      remainingSec: 60,
+      codeInput: "",
+      submitError: null,
+      remainingSec: 300,
     });
     try {
       const res = await api.startAGYLogin(node.id, slotNum);
@@ -370,12 +395,42 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
     }
   };
 
+  const submitLoginResponse = async () => {
+    const active = loginModal;
+    if (!active || !active.sessionToken) return;
+    const value = active.codeInput.trim();
+    if (!value) {
+      setLoginModal((prev) =>
+        prev ? { ...prev, submitError: "请粘贴授权页面显示的授权码或完整回调 URL" } : prev
+      );
+      return;
+    }
+    setLoginModal((prev) =>
+      prev ? { ...prev, status: "verifying", submitError: null } : prev
+    );
+    try {
+      await api.respondAGYLogin(active.nodeId, active.slot, active.sessionToken, value);
+    } catch (err) {
+      setLoginModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              status: "url_ready",
+              submitError: err instanceof Error ? err.message : "提交授权码失败",
+            }
+          : prev
+      );
+    }
+  };
+
   const handleCancelOrCloseLoginModal = async () => {
     const active = loginModal;
     if (!active) return;
     if (
       active.sessionToken &&
-      (active.status === "starting" || active.status === "url_ready")
+      (active.status === "starting" ||
+        active.status === "url_ready" ||
+        active.status === "verifying")
     ) {
       try {
         await api.cancelAGYLogin(active.nodeId, active.slot, active.sessionToken);
@@ -683,6 +738,24 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
                             <span>网页授权登录</span>
                           </button>
 
+                          {slot?.logged_in && (
+                            <button
+                              type="button"
+                              disabled={!isOnline || logoutMutation.isPending}
+                              onClick={() =>
+                                logoutMutation.mutate({
+                                  nodeId: node.id,
+                                  slot: slotNum,
+                                })
+                              }
+                              title={`登出 Slot #${slotNum} 账号`}
+                              className="inline-flex items-center gap-1 rounded-lg border border-rose-200 dark:border-rose-800/60 bg-rose-50/70 dark:bg-rose-950/30 px-2 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-900/40 disabled:opacity-40"
+                            >
+                              <UiIcon name="circle-x" size={11} />
+                              <span>{loggingOutKey === slotRefreshKey ? "登出中..." : "登出"}</span>
+                            </button>
+                          )}
+
                           <button
                             type="button"
                             onClick={() => handleCopy(useCopyKey, useCmd)}
@@ -798,9 +871,61 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
                   </div>
                 )}
 
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void submitLoginResponse();
+                  }}
+                  className="space-y-2 pt-1"
+                >
+                  <label className="block text-[11px] font-medium text-zinc-700 dark:text-zinc-300">
+                    {loginModal.mode === "loopback"
+                      ? "若是远程设备，请粘贴跳转后的完整回调 URL："
+                      : "登录完成后，请粘贴 Antigravity 页面显示的授权码或完整 URL："}
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={loginModal.codeInput}
+                      onChange={(e) =>
+                        setLoginModal((prev) =>
+                          prev ? { ...prev, codeInput: e.target.value, submitError: null } : prev
+                        )
+                      }
+                      placeholder={
+                        loginModal.mode === "loopback"
+                          ? "http://127.0.0.1:.../..."
+                          : "粘贴授权码或 https://antigravity.google/oauth-callback?..."
+                      }
+                      className="flex-1 min-w-0 rounded-xl border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!loginModal.sessionToken || !loginModal.codeInput.trim()}
+                      className="shrink-0 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-white disabled:opacity-45 transition-colors"
+                    >
+                      提交
+                    </button>
+                  </div>
+                  {loginModal.submitError && (
+                    <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                      {loginModal.submitError}
+                    </p>
+                  )}
+                </form>
+
                 <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                  授权完成后控制平面将通过 SSE 实时接收回调并自动刷新槽位状态。
+                  {loginModal.mode === "loopback"
+                    ? "同机浏览器授权后将自动回传；远程设备可粘贴回调 URL 完成登录。"
+                    : "提交授权码后节点将完成凭证落盘并通过 SSE 自动刷新槽位状态。"}
                 </p>
+              </div>
+            )}
+
+            {loginModal.status === "verifying" && (
+              <div className="flex items-center gap-3 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/50 dark:bg-indigo-950/30 p-4 text-xs text-indigo-700 dark:text-indigo-300">
+                <UiIcon name="loader" size={16} className="animate-spin text-indigo-500 shrink-0" />
+                <span>已提交授权码，正在验证 Google 账号并刷新槽位额度...</span>
               </div>
             )}
 

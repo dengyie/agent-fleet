@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -178,8 +180,10 @@ func (m *AGYLoginManager) Start(
 	return nil
 }
 
-// Respond delivers the authorization code (or full antigravity.google/oauth-callback URL)
-// pasted by the user into `agy acp --login`'s stdin, mirroring t3code's AntigravityAuth.respond.
+// Respond delivers either:
+//   - the authorization code / callback URL for `code` mode (`agy acp --login` stdin), OR
+//   - a validated remote loopback callback URL (`http://127.0.0.1:<port>/?state=...&code=...`)
+//     forwarded directly to localhost with no proxy or redirects (mirrors t3code antigravityCallback.ts).
 func (m *AGYLoginManager) Respond(sessionToken, response string) error {
 	token := strings.TrimSpace(sessionToken)
 	if token == "" {
@@ -193,25 +197,115 @@ func (m *AGYLoginManager) Respond(sessionToken, response string) error {
 	}
 
 	attempt.mu.Lock()
-	defer attempt.mu.Unlock()
-
 	if attempt.codeSent {
+		attempt.mu.Unlock()
 		return errors.New("the sign-in response was already sent")
 	}
 	if attempt.pending == nil {
+		attempt.mu.Unlock()
 		return errors.New("wait for the Google sign-in link before submitting a code")
 	}
-	validated, ok := ValidateAntigravityLoginResponse(*attempt.pending, response)
+	pending := *attempt.pending
+	if pending.Kind == "loopback" {
+		callbackURL, err := validateAntigravityCallbackURL(pending, response)
+		if err != nil {
+			attempt.mu.Unlock()
+			return err
+		}
+		attempt.codeSent = true
+		attempt.mu.Unlock()
+		if err := forwardAntigravityCallback(context.Background(), callbackURL); err != nil {
+			attempt.mu.Lock()
+			attempt.codeSent = false
+			attempt.mu.Unlock()
+			return err
+		}
+		return nil
+	}
+
+	validated, ok := ValidateAntigravityLoginResponse(pending, response)
 	if !ok {
+		attempt.mu.Unlock()
 		return errors.New("paste the code from the Antigravity page, or that page's full URL")
 	}
 	if attempt.stdin == nil {
+		attempt.mu.Unlock()
 		return errors.New("login input stream is closed")
 	}
 	if _, err := io.WriteString(attempt.stdin, validated+"\n"); err != nil {
+		attempt.mu.Unlock()
 		return fmt.Errorf("submit agy login code: %w", err)
 	}
 	attempt.codeSent = true
+	attempt.mu.Unlock()
+	return nil
+}
+
+// validateAntigravityCallbackURL mirrors t3code's antigravityCallback.ts:
+// validates a pasted loopback redirect URL against the pending OAuth request's origin, path, state,
+// single code/error parameter, and optional Google issuer.
+func validateAntigravityCallbackURL(pending AGYAuthorizationURL, rawCallback string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(rawCallback)
+	if len(trimmed) == 0 || len(trimmed) > agyMaxAuthURLLength {
+		return nil, errors.New("the sign-in response URL is invalid or too long")
+	}
+	cb, err := url.Parse(trimmed)
+	if err != nil {
+		return nil, errors.New("paste the complete redirect URL from the Google sign-in page")
+	}
+	expected, err := url.Parse(pending.RedirectURI)
+	if err != nil {
+		return nil, errors.New("pending redirect URI is invalid")
+	}
+	if cb.Scheme != "http" || cb.Hostname() != "127.0.0.1" ||
+		cb.Host != expected.Host || cb.Path != expected.Path ||
+		cb.User != nil || cb.Fragment != "" {
+		return nil, errors.New("this redirect URL does not belong to the current sign-in")
+	}
+	q := cb.Query()
+	if len(q["state"]) != 1 || q["state"][0] != pending.State {
+		return nil, errors.New("this redirect URL does not belong to the current sign-in")
+	}
+	codes := q["code"]
+	errs := q["error"]
+	validCode := len(codes) == 1 && strings.TrimSpace(codes[0]) != "" && len(errs) == 0
+	validErr := len(errs) == 1 && strings.TrimSpace(errs[0]) != "" && len(codes) == 0
+	if !validCode && !validErr {
+		return nil, errors.New("the redirect URL must contain one Google sign-in response")
+	}
+	issuers := q["iss"]
+	if len(issuers) > 1 || (len(issuers) == 1 && issuers[0] != "https://accounts.google.com") {
+		return nil, errors.New("the redirect URL is not a Google sign-in response")
+	}
+	return cb, nil
+}
+
+// forwardAntigravityCallback mirrors t3code's forwardAntigravityCallback():
+// sends a one-shot HTTP GET directly to 127.0.0.1 with no proxy, no redirect following, and 10s timeout.
+func forwardAntigravityCallback(ctx context.Context, callback *url.URL) error {
+	fwdCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	client := &http.Client{
+		Transport: &http.Transport{
+			Proxy: nil,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	req, err := http.NewRequestWithContext(fwdCtx, http.MethodGet, callback.String(), nil)
+	if err != nil {
+		return errors.New("could not deliver the sign-in response")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return errors.New("could not deliver the sign-in response; start sign-in again")
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return errors.New("could not deliver the sign-in response; start sign-in again")
+	}
 	return nil
 }
 

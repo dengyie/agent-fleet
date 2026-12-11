@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -142,15 +143,21 @@ func newAgyChatCmd() *cobra.Command {
 			adapter := agents.NewAGYAdapter()
 			defer adapter.Close()
 
+			var reqQuestion func(ctx context.Context, req protocol.QuestionRequestPayload) (protocol.QuestionAnswerArgs, error)
+			if !asJSON && isInteractiveTTY(os.Stdin, os.Stderr) {
+				reqQuestion = promptTerminalQuestion(cmd.InOrStdin(), cmd.ErrOrStderr())
+			}
+
 			res, err := adapter.StartOrSend(cmd.Context(), agents.RunOptions{
-				SessionID:   "cli-agy-chat",
-				NativeID:    strings.TrimSpace(resumeID),
-				WorkDir:     wd,
-				Prompt:      prompt,
-				AccountSlot: slot,
-				Model:       strings.TrimSpace(model),
-				Mode:        strings.TrimSpace(mode),
-				Effort:      strings.TrimSpace(effort),
+				SessionID:       "cli-agy-chat",
+				NativeID:        strings.TrimSpace(resumeID),
+				WorkDir:         wd,
+				Prompt:          prompt,
+				AccountSlot:     slot,
+				Model:           strings.TrimSpace(model),
+				Mode:            strings.TrimSpace(mode),
+				Effort:          strings.TrimSpace(effort),
+				RequestQuestion: reqQuestion,
 			}, func(ev protocol.TranscriptEvent) {
 				if asJSON {
 					return
@@ -185,6 +192,57 @@ func newAgyChatCmd() *cobra.Command {
 	cmd.Flags().StringVar(&effort, "effort", "", "reasoning effort / thought_level")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "output structured RunResult JSON")
 	return cmd
+}
+
+func promptTerminalQuestion(in io.Reader, out io.Writer) func(ctx context.Context, req protocol.QuestionRequestPayload) (protocol.QuestionAnswerArgs, error) {
+	reader := bufio.NewReader(in)
+	return func(ctx context.Context, req protocol.QuestionRequestPayload) (protocol.QuestionAnswerArgs, error) {
+		fmt.Fprintf(out, "\n[%s] %s\n", req.Header, req.Prompt)
+		for i, opt := range req.Options {
+			if opt.Description != "" {
+				fmt.Fprintf(out, "  %d) %s — %s\n", i+1, opt.Label, opt.Description)
+			} else {
+				fmt.Fprintf(out, "  %d) %s\n", i+1, opt.Label)
+			}
+		}
+		if req.AllowFreeform {
+			fmt.Fprint(out, "Choose option number or type custom answer (empty to cancel): ")
+		} else {
+			fmt.Fprint(out, "Choose option number (empty to cancel): ")
+		}
+		lineCh := make(chan string, 1)
+		go func() {
+			line, _ := reader.ReadString('\n')
+			lineCh <- strings.TrimSpace(line)
+		}()
+		select {
+		case <-ctx.Done():
+			return protocol.QuestionAnswerArgs{SessionID: req.SessionID, RequestID: req.RequestID, CommandID: req.CommandID, Dismissed: true}, ctx.Err()
+		case ans := <-lineCh:
+			if ans == "" {
+				return protocol.QuestionAnswerArgs{SessionID: req.SessionID, RequestID: req.RequestID, CommandID: req.CommandID, Dismissed: true}, nil
+			}
+			if idx, err := strconv.Atoi(ans); err == nil && idx >= 1 && idx <= len(req.Options) {
+				chosen := req.Options[idx-1]
+				return protocol.QuestionAnswerArgs{
+					SessionID:         req.SessionID,
+					RequestID:         req.RequestID,
+					CommandID:         req.CommandID,
+					SelectedOptionIDs: []string{chosen.ID},
+					Answer:            chosen.Label,
+				}, nil
+			}
+			if req.AllowFreeform {
+				return protocol.QuestionAnswerArgs{
+					SessionID: req.SessionID,
+					RequestID: req.RequestID,
+					CommandID: req.CommandID,
+					Answer:    ans,
+				}, nil
+			}
+			return protocol.QuestionAnswerArgs{SessionID: req.SessionID, RequestID: req.RequestID, CommandID: req.CommandID, Dismissed: true}, nil
+		}
+	}
 }
 
 func newAgyLogoutCmd() *cobra.Command {

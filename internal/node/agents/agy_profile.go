@@ -215,6 +215,9 @@ func PrepareAGYProfile(slot int) (*AGYProfile, []string, error) {
 		}
 	}
 
+	// Retire stale antigravity-acp/tmp leftovers off the startup path (mirrors t3code AntigravitySessionFiles.ts).
+	retireAntigravityRuntimeTempDirs(filepath.Join(acpDir, "tmp"))
+
 	// Sync token between antigravity-acp and antigravity-cli within this isolated slot
 	// so logging in via `agy acp --login` or native `agf agy -N` works seamlessly in both modes.
 	syncAGYSlotTokensLocked(acpDir, cliDir)
@@ -876,6 +879,57 @@ func ValidateAntigravityLoginResponse(pending AGYAuthorizationURL, response stri
 		return "", false
 	}
 	return value, true
+}
+
+// retireAntigravityRuntimeTempDirs mirrors t3code's AntigravitySessionFiles.ts:
+// moves stale per-launch runtime temp directories aside and removes older retired folders asynchronously.
+func retireAntigravityRuntimeTempDirs(tempDir string) {
+	if strings.TrimSpace(tempDir) == "" {
+		return
+	}
+	parent := filepath.Dir(tempDir)
+	prefix := filepath.Base(tempDir) + ".old-"
+	if info, err := os.Lstat(tempDir); err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+		if retired, mkErr := os.MkdirTemp(parent, prefix); mkErr == nil {
+			if rErr := os.Rename(tempDir, filepath.Join(retired, "runtime")); rErr != nil {
+				_ = os.RemoveAll(retired)
+				_ = os.RemoveAll(tempDir)
+			}
+		}
+	}
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return
+	}
+	var stale []string
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), prefix) {
+			stale = append(stale, filepath.Join(parent, entry.Name()))
+		}
+	}
+	if len(stale) > 0 {
+		go func(dirs []string) {
+			for _, d := range dirs {
+				_ = os.RemoveAll(d)
+			}
+		}(stale)
+	}
+}
+
+// removeAntigravitySessionFiles mirrors t3code's AntigravitySessionFiles.ts:
+// removes temporary disposable session files (conversations/<id>.db*, brain/<id>, annotations/<id>.pbtxt)
+// only when sessionID is a valid UUID.
+func removeAntigravitySessionFiles(geminiHome, sessionID string) {
+	if !agyUUIDPattern.MatchString(strings.TrimSpace(sessionID)) || strings.TrimSpace(geminiHome) == "" {
+		return
+	}
+	acpDir := filepath.Join(geminiHome, AntigravityAppDataDirName)
+	base := filepath.Join(acpDir, "conversations", sessionID)
+	for _, suffix := range []string{".db", ".db-wal", ".db-shm", ".db-journal", ".meta"} {
+		_ = os.Remove(base + suffix)
+	}
+	_ = os.RemoveAll(filepath.Join(acpDir, "brain", sessionID))
+	_ = os.Remove(filepath.Join(acpDir, "annotations", sessionID+".pbtxt"))
 }
 
 // findAGYTokenFile locates the active OAuth token file for a slot, preferring the t3code

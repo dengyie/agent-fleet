@@ -6,6 +6,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -788,5 +790,150 @@ func TestAGYT3CodeProfileSyncOAuthValidatorsAndChildWork(t *testing.T) {
 	}
 	if !hasAntigravityChildrenAtWork(profile.GeminiHome, sid) {
 		t.Fatal("expected active swarm worker detected")
+	}
+}
+
+func TestAGYT3CodeAutoAcceptEditsWorkspaceContainmentAndClientFileErrors(t *testing.T) {
+	ws := t.TempDir()
+	outside := t.TempDir()
+	insideFile := filepath.Join(ws, "src", "app.go")
+	outsideFile := filepath.Join(outside, "secret.txt")
+
+	makeEditReq := func(path string) acpRequestPermissionParams {
+		return acpRequestPermissionParams{
+			SessionID: "s1",
+			ToolCall: acpPermissionToolCall{
+				ToolCallID: "edit-1",
+				Kind:       "edit",
+				Locations:  []acpToolLocation{{Path: path}},
+			},
+		}
+	}
+
+	// 1. Inside workspace -> auto-allowed in auto-accept-edits.
+	if got := antigravityPermissionDisposition("auto-accept-edits", ws, makeEditReq(insideFile)); got != "allow" {
+		t.Fatalf("expected inside-workspace edit to be allowed, got %q", got)
+	}
+	// 2. Outside workspace -> MUST ask.
+	if got := antigravityPermissionDisposition("auto-accept-edits", ws, makeEditReq(outsideFile)); got != "ask" {
+		t.Fatalf("expected outside-workspace edit to ask, got %q", got)
+	}
+	// 3. Relative traversal escaping workspace -> MUST ask.
+	if got := antigravityPermissionDisposition("auto-accept-edits", ws, makeEditReq(filepath.Join("..", "escape.txt"))); got != "ask" {
+		t.Fatalf("expected traversal edit to ask, got %q", got)
+	}
+	// 4. Missing/unknown path on edit -> MUST ask.
+	if got := antigravityPermissionDisposition("auto-accept-edits", ws, acpRequestPermissionParams{
+		SessionID: "s1",
+		ToolCall:  acpPermissionToolCall{ToolCallID: "edit-empty", Kind: "edit"},
+	}); got != "ask" {
+		t.Fatalf("expected pathless edit to ask, got %q", got)
+	}
+
+	// 5. fs/read_text_file error codes: missing inside workspace -> -32002; outside -> -32602.
+	_, errMissing := readAntigravityClientTextFile(ws, []string{ws}, acpReadTextFileParams{Path: "does-not-exist.txt"})
+	var rpcErr *acpRPCError
+	if errMissing == nil || !strings.Contains(errMissing.Error(), "code=-32002") {
+		t.Fatalf("expected -32002 for missing workspace file, got %v (%T)", errMissing, rpcErr)
+	}
+	_, errOutside := readAntigravityClientTextFile(ws, []string{ws}, acpReadTextFileParams{Path: outsideFile})
+	if errOutside == nil || !strings.Contains(errOutside.Error(), "code=-32602") {
+		t.Fatalf("expected -32602 for outside-workspace file, got %v", errOutside)
+	}
+	_, errNul := readAntigravityClientTextFile(ws, []string{ws}, acpReadTextFileParams{Path: "a\x00b.txt"})
+	if errNul == nil || !strings.Contains(errNul.Error(), "code=-32602") {
+		t.Fatalf("expected -32602 for NUL byte path, got %v", errNul)
+	}
+}
+
+func TestAGYT3CodeLoopbackCallbackValidationAndForwarding(t *testing.T) {
+	var receivedPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedPath = r.URL.RequestURI()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	pending := AGYAuthorizationURL{
+		RedirectURI: srv.URL + "/",
+		State:       "st-999",
+		Kind:        "loopback",
+	}
+
+	// Reject bad state, wrong host, missing code/error, invalid iss.
+	for _, bad := range []string{
+		srv.URL + "/?state=wrong&code=abc",
+		"http://evil.example/?state=st-999&code=abc",
+		srv.URL + "/?state=st-999",
+		srv.URL + "/?state=st-999&code=abc&error=denied",
+		srv.URL + "/?state=st-999&code=abc&iss=https://evil.example",
+	} {
+		if _, err := validateAntigravityCallbackURL(pending, bad); err == nil {
+			t.Fatalf("expected invalid loopback callback %q to be rejected", bad)
+		}
+	}
+
+	cb, err := validateAntigravityCallbackURL(pending, srv.URL+"/?state=st-999&code=xyz&iss=https%3A%2F%2Faccounts.google.com")
+	if err != nil {
+		t.Fatalf("expected valid loopback callback, got err=%v", err)
+	}
+	if err := forwardAntigravityCallback(context.Background(), cb); err != nil {
+		t.Fatalf("forwardAntigravityCallback failed: %v", err)
+	}
+	if !strings.Contains(receivedPath, "state=st-999") || !strings.Contains(receivedPath, "code=xyz") {
+		t.Fatalf("unexpected forwarded path: %q", receivedPath)
+	}
+}
+
+func TestAGYT3CodeSwarmFormattingSanitizationAndSessionCleanup(t *testing.T) {
+	// 1. Swarm formatting.
+	u := acpSessionUpdate{
+		Kind:     "tool_call",
+		CallID:   "sw-1",
+		Title:    "Run swarm",
+		Status:   "in_progress",
+		RawInput: json.RawMessage(`{"action":"add","name":"@alpha","model":"gemini-3.8-pro","toolSummary":"hidden"}`),
+	}
+	norm := normalizeAntigravityToolCall(u)
+	if norm.Title != "Add swarm worker @alpha" || !norm.IsSubagent {
+		t.Fatalf("unexpected swarm add normalization: %+v", norm)
+	}
+
+	// 2. Sanitization strips toolSummary and data:image URIs.
+	sanitized, ok := sanitizeAGYToolPayload(json.RawMessage(`{"toolSummary":"dropme","img":"data:image/png;base64,AAAA","ok":"keep"}`)).(map[string]any)
+	if !ok || sanitized["toolSummary"] != nil || sanitized["img"] != nil || sanitized["ok"] != "keep" {
+		t.Fatalf("unexpected sanitized payload: %+v", sanitized)
+	}
+
+	// 3. Safe error messages.
+	if msg := safeAGYErrorMessage(&acpRPCError{Code: -32603, Message: "SUBSCRIPTION_REQUIRED"}); !strings.Contains(msg, "subscription") {
+		t.Fatalf("expected subscription message, got %q", msg)
+	}
+	if msg := safeAGYErrorMessage(&acpRPCError{Code: -32603, Data: json.RawMessage(`{"details":"python-socks is required to use a SOCKS proxy"}`)}); !strings.Contains(msg, "python-socks") {
+		t.Fatalf("expected python-socks message, got %q", msg)
+	}
+
+	// 4. Disposable session file cleanup & runtime temp retirement.
+	geminiHome := t.TempDir()
+	acpDir := filepath.Join(geminiHome, AntigravityAppDataDirName)
+	sid := "11111111-2222-4333-8444-555555555555"
+	_ = os.MkdirAll(filepath.Join(acpDir, "conversations"), 0o700)
+	_ = os.MkdirAll(filepath.Join(acpDir, "brain", sid), 0o700)
+	_ = os.MkdirAll(filepath.Join(acpDir, "annotations"), 0o700)
+	_ = os.WriteFile(filepath.Join(acpDir, "conversations", sid+".db"), []byte("db"), 0o600)
+	_ = os.WriteFile(filepath.Join(acpDir, "annotations", sid+".pbtxt"), []byte("ann"), 0o600)
+	removeAntigravitySessionFiles(geminiHome, sid)
+	if _, err := os.Stat(filepath.Join(acpDir, "conversations", sid+".db")); !os.IsNotExist(err) {
+		t.Fatalf("expected disposable session db removed, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(acpDir, "brain", sid)); !os.IsNotExist(err) {
+		t.Fatalf("expected disposable brain dir removed, err=%v", err)
+	}
+
+	tmpDir := filepath.Join(acpDir, "tmp")
+	_ = os.MkdirAll(filepath.Join(tmpDir, "nested"), 0o700)
+	retireAntigravityRuntimeTempDirs(tmpDir)
+	if _, err := os.Stat(tmpDir); !os.IsNotExist(err) {
+		t.Fatalf("expected stale tmp dir moved aside, err=%v", err)
 	}
 }

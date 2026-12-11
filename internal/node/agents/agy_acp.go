@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -26,6 +27,10 @@ const (
 	agyACPIdleTTL        = 20 * time.Minute
 	agyACPPromptTimeout  = 30 * time.Minute
 )
+
+// agyACPPromptInactivityTimeout matches t3code's 15-minute inactivity watchdog
+// (paused while awaiting human permission/question or active tool execution).
+var agyACPPromptInactivityTimeout = 15 * time.Minute
 
 var agyACPAccountLeases [agyMaxSlot + 1]sync.Mutex
 
@@ -176,7 +181,30 @@ type agyActiveTurnState struct {
 	nativeRequests map[string]bool
 	updateSteps    *agyUpdateStepsTracker
 	readRepair     *agyReadRepair
+	lastActivity   atomic.Int64
+	awaitingHuman  atomic.Int32
+	steerWG        sync.WaitGroup
 	mu             sync.Mutex
+}
+
+func (s *agyActiveTurnState) touch() {
+	if s != nil {
+		s.lastActivity.Store(time.Now().UnixNano())
+	}
+}
+
+func (s *agyActiveTurnState) hasRunningTool() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, st := range s.toolStates {
+		if st == "pending" || st == "in_progress" {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *agyActiveTurnState) nextEvent(kind string, payload map[string]any) {
@@ -581,6 +609,7 @@ func (rt *agySessionRuntime) RunTurn(ctx context.Context, opts RunOptions, emit 
 		updateSteps:    newAGYUpdateStepsTracker(),
 		readRepair:     newAGYReadRepair(),
 	}
+	turnState.touch()
 
 	rt.mu.Lock()
 	rt.activeTurn = turnState
@@ -594,23 +623,32 @@ func (rt *agySessionRuntime) RunTurn(ctx context.Context, opts RunOptions, emit 
 	}()
 
 	// Wire real mid-turn ACP active steer (agy >= 1.5.0 accepts concurrent session/prompt as steer).
+	// Uses CallAsync so SteerSession proves wire delivery immediately without blocking on full turn completion.
 	if opts.onLiveSteer != nil && antigravitySteersWithPrompt(rt.initResult) {
-		opts.onLiveSteer(func(steerCtx context.Context, steerText string) error {
+		opts.onLiveSteer(func(_ context.Context, steerText string) error {
 			if !rt.IsAlive() {
 				return acpError("transport_closed")
 			}
-			callCtx := steerCtx
-			if callCtx == nil {
-				callCtx = context.Background()
-			}
-			// Send concurrent prompt steer in background or wait for acknowledgment without cancelling running turn.
-			_, steerErr := rt.conn.Call(callCtx, "session/prompt", map[string]any{
+			turnState.touch()
+			replyCh, steerErr := rt.conn.CallAsync("session/prompt", map[string]any{
 				"sessionId": rt.nativeID,
 				"prompt": []any{
 					map[string]string{"type": "text", "text": steerText},
 				},
 			})
-			return steerErr
+			if steerErr != nil {
+				return steerErr
+			}
+			turnState.steerWG.Add(1)
+			go func() {
+				defer turnState.steerWG.Done()
+				select {
+				case <-replyCh:
+					turnState.touch()
+				case <-rt.conn.Closed():
+				}
+			}()
+			return nil
 		})
 	}
 
@@ -627,12 +665,10 @@ func (rt *agySessionRuntime) RunTurn(ctx context.Context, opts RunOptions, emit 
 	defer promptCancel()
 
 	promptDone := make(chan struct{})
-	cancelTriggered := make(chan struct{})
-	var cancelOnce sync.Once
+	var inactivityTimedOut atomic.Bool
 	go func() {
 		select {
 		case <-ctx.Done():
-			cancelOnce.Do(func() { close(cancelTriggered) })
 			notifyCtx, stopNotify := context.WithTimeout(context.Background(), 500*time.Millisecond)
 			_ = rt.conn.Notify(notifyCtx, "session/cancel", map[string]string{"sessionId": rt.nativeID})
 			stopNotify()
@@ -647,6 +683,39 @@ func (rt *agySessionRuntime) RunTurn(ctx context.Context, opts RunOptions, emit 
 		}
 	}()
 
+	// Activity-aware 15-minute inactivity watchdog (mirrors t3code promptInactivityTimeout: "15 minutes").
+	if inactivityLimit := agyACPPromptInactivityTimeout; inactivityLimit > 0 {
+		go func() {
+			checkInterval := min(inactivityLimit/4, 30*time.Second)
+			if checkInterval < 10*time.Millisecond {
+				checkInterval = 10 * time.Millisecond
+			}
+			ticker := time.NewTicker(checkInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-promptDone:
+					return
+				case <-ticker.C:
+					if turnState.awaitingHuman.Load() > 0 || turnState.hasRunningTool() {
+						turnState.touch()
+						continue
+					}
+					last := time.Unix(0, turnState.lastActivity.Load())
+					if time.Since(last) >= inactivityLimit {
+						inactivityTimedOut.Store(true)
+						notifyCtx, stopNotify := context.WithTimeout(context.Background(), 500*time.Millisecond)
+						_ = rt.conn.Notify(notifyCtx, "session/cancel", map[string]string{"sessionId": rt.nativeID})
+						stopNotify()
+						promptCancel()
+						rt.Close()
+						return
+					}
+				}
+			}
+		}()
+	}
+
 	raw, callErr := rt.conn.Call(promptCtx, "session/prompt", map[string]any{
 		"sessionId": rt.nativeID,
 		"prompt": []any{
@@ -654,6 +723,17 @@ func (rt *agySessionRuntime) RunTurn(ctx context.Context, opts RunOptions, emit 
 		},
 	})
 	close(promptDone)
+
+	// Wait briefly for any concurrent mid-turn steer prompts to settle before draining notifications.
+	steerDone := make(chan struct{})
+	go func() {
+		turnState.steerWG.Wait()
+		close(steerDone)
+	}()
+	select {
+	case <-steerDone:
+	case <-time.After(5 * time.Second):
+	}
 
 	// Drain any notifications queued before the prompt response so all deltas/tool results are emitted.
 	drainCtx, drainCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -671,12 +751,18 @@ func (rt *agySessionRuntime) RunTurn(ctx context.Context, opts RunOptions, emit 
 		res.Model = executedModel
 	}
 
+	if inactivityTimedOut.Load() {
+		return res, nil, acpError("prompt_inactivity_timeout")
+	}
 	if ctx.Err() != nil {
 		return res, nil, ctx.Err()
 	}
 	if callErr != nil {
 		if isAntigravitySignInRequiredError(callErr) {
 			return res, nil, acpError("native_auth_required")
+		}
+		if safeMsg := safeAGYErrorMessage(callErr); safeMsg != "" {
+			return res, nil, errors.New(safeMsg)
 		}
 		return res, nil, callErr
 	}
@@ -911,6 +997,7 @@ func (rt *agySessionRuntime) handleNotification(f acpFrame) {
 }
 
 func (rt *agySessionRuntime) dispatchSessionUpdate(turn *agyActiveTurnState, sessionID string, u acpSessionUpdate) {
+	turn.touch()
 	switch u.Kind {
 	case "agent_message_chunk", "agent_thought_chunk", "user_message_chunk":
 		var c struct {
@@ -989,14 +1076,14 @@ func (rt *agySessionRuntime) dispatchSessionUpdate(turn *agyActiveTurnState, ses
 			payload["exit_code"] = *norm.ExitCode
 		}
 		if len(u.RawInput) > 0 {
-			payload["arguments"] = acpVisibleValue(u.RawInput)
+			payload["arguments"] = sanitizeAGYToolPayload(u.RawInput)
 		}
 		if norm.Output != "" {
 			payload["result"] = norm.Output
 		} else if len(u.RawOutput) > 0 {
-			payload["result"] = acpVisibleValue(u.RawOutput)
+			payload["result"] = sanitizeAGYToolPayload(u.RawOutput)
 		} else if len(u.Content) > 0 {
-			payload["result"] = acpVisibleValue(u.Content)
+			payload["result"] = sanitizeAGYToolPayload(u.Content)
 		}
 		turn.nextEvent(kind, payload)
 
@@ -1111,8 +1198,8 @@ func (rt *agySessionRuntime) handlePermissionRequest(ctx context.Context, turn *
 	turn.nativeRequests[reqKey] = true
 	turn.mu.Unlock()
 
-	// Enforce live client permission policy (t3code pattern: yolo/auto-accept-edits answered without restart).
-	if antigravityPermissionDisposition(turn.runtimeMode, p) == "allow" {
+	// Enforce live client permission policy (t3code pattern: yolo/auto-accept-edits with workspace containment).
+	if antigravityPermissionDisposition(turn.runtimeMode, rt.workDir, p) == "allow" {
 		if optID, ok := selectAllowOnceOption(p.Options); ok {
 			return map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": optID}}, nil
 		}
@@ -1169,7 +1256,10 @@ func (rt *agySessionRuntime) handlePermissionRequest(ctx context.Context, turn *
 
 	answerCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
+	turn.awaitingHuman.Add(1)
 	ans, err := turn.opts.RequestQuestion(answerCtx, req)
+	turn.awaitingHuman.Add(-1)
+	turn.touch()
 	if err != nil || answerCtx.Err() != nil || ans.Dismissed ||
 		ans.SessionID != req.SessionID || ans.RequestID != req.RequestID || ans.CommandID != req.CommandID ||
 		len(ans.SelectedOptionIDs) != 1 {
@@ -1222,7 +1312,10 @@ func (rt *agySessionRuntime) handleElicitationRequest(ctx context.Context, turn 
 			Delivery:      "native_question",
 		}
 		answerCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		turn.awaitingHuman.Add(1)
 		ans, err := turn.opts.RequestQuestion(answerCtx, req)
+		turn.awaitingHuman.Add(-1)
+		turn.touch()
 		ctxErr := answerCtx.Err()
 		cancel()
 		if err != nil || ctxErr != nil || ans.Dismissed ||

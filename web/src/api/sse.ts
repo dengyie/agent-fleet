@@ -401,6 +401,7 @@ export function useFleetSSE(enabled: boolean): StatusType {
         slot: typeof parsed.slot === "number" ? parsed.slot : 0,
         session_token: parsed.session_token,
         event: parsed.event,
+        mode: typeof parsed.mode === "string" ? parsed.mode : undefined,
         url: typeof parsed.url === "string" ? parsed.url : undefined,
         email: typeof parsed.email === "string" ? parsed.email : undefined,
         expires_in: typeof parsed.expires_in === "number" ? parsed.expires_in : undefined,
