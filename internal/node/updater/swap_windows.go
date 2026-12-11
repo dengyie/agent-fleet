@@ -3,25 +3,33 @@
 package updater
 
 import (
-	"encoding/base64"
-	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
-	"unicode/utf16"
+	"syscall"
 )
 
-// swapExecutableForUpdate stages the verified binary beside the running
-// executable and delegates the rename to PowerShell. Windows keeps the image
-// file open while agf is running, so the current process cannot safely rename
-// itself. The detached helper waits for this process to exit, replaces the
-// executable, and leaves service managers to restart agf.
-func swapExecutableForUpdate(exePath, newBinPath string) error {
-	if strings.TrimSpace(exePath) == "" || strings.TrimSpace(newBinPath) == "" {
-		return errors.New("executable and update paths are required")
+const createNoWindow = 0x08000000
+
+// SwapExecutable hands the staged binary to a detached copy of agf. Windows
+// keeps the running executable image open, so the parent must exit before the
+// helper performs the rename. The helper then starts the replacement with the
+// original command line.
+func SwapExecutable(exePath, newBinPath string) error {
+	if strings.TrimSpace(exePath) == "" {
+		return errors.New("executable path is required")
+	}
+	if strings.TrimSpace(newBinPath) == "" {
+		return errors.New("new binary path is required")
+	}
+	sourcePath, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve upgrade helper executable: %w", err)
 	}
 	absExe, err := filepath.Abs(filepath.Clean(exePath))
 	if err != nil {
@@ -29,70 +37,117 @@ func swapExecutableForUpdate(exePath, newBinPath string) error {
 	}
 	absNew, err := filepath.Abs(filepath.Clean(newBinPath))
 	if err != nil {
-		return fmt.Errorf("resolve new binary path: %w", err)
+		return fmt.Errorf("resolve staged binary path: %w", err)
 	}
-	if _, err := os.Stat(absNew); err != nil {
-		return fmt.Errorf("stat new binary %s: %w", absNew, err)
-	}
-	if err := os.MkdirAll(filepath.Dir(absExe), 0o755); err != nil {
-		return fmt.Errorf("ensure executable dir: %w", err)
-	}
-	staged, err := stageInDir(filepath.Dir(absExe), filepath.Base(absExe), absNew)
+	helperPath, err := stageHelperExecutable(filepath.Dir(absExe), sourcePath)
 	if err != nil {
 		return err
 	}
-
-	script := windowsSwapScript(os.Getpid(), absExe, staged, absExe+".prev")
-	encoded := base64.StdEncoding.EncodeToString(utf16LE(script))
-	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded)
-	cmd.Stdout = nil
-	cmd.Stderr = nil
-	cmd.Stdin = nil
+	args := windowsUpgradeHelperArgs(os.Getpid(), absExe, absNew, helperPath, os.Args[1:])
+	cmd := exec.Command(helperPath, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
 	if err := cmd.Start(); err != nil {
-		_ = os.Remove(staged)
-		return fmt.Errorf("start detached update helper: %w", err)
+		_ = os.Remove(helperPath)
+		return fmt.Errorf("start upgrade helper: %w", err)
 	}
-	_ = cmd.Process.Release()
 	return nil
 }
 
-func utf16LE(value string) []byte {
-	words := utf16.Encode([]rune(value))
-	out := make([]byte, len(words)*2)
-	for i, word := range words {
-		binary.LittleEndian.PutUint16(out[i*2:], word)
+func stageHelperExecutable(dir, sourcePath string) (string, error) {
+	src, err := os.Open(sourcePath)
+	if err != nil {
+		return "", fmt.Errorf("open upgrade helper source: %w", err)
 	}
-	return out
+	defer src.Close()
+	dst, err := os.CreateTemp(dir, ".agf-updater-*.exe")
+	if err != nil {
+		return "", fmt.Errorf("create upgrade helper: %w", err)
+	}
+	path := dst.Name()
+	cleanup := func() {
+		_ = dst.Close()
+		_ = os.Remove(path)
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		cleanup()
+		return "", fmt.Errorf("copy upgrade helper: %w", err)
+	}
+	if err := dst.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", fmt.Errorf("close upgrade helper: %w", err)
+	}
+	return path, nil
 }
 
-func windowsSwapScript(parentPID int, exePath, stagedPath, backupPath string) string {
-	quote := func(value string) string { return "'" + strings.ReplaceAll(value, "'", "''") + "'" }
-	return fmt.Sprintf(`$ErrorActionPreference = 'Stop'
-$parent = Get-Process -Id %d -ErrorAction SilentlyContinue
-if ($null -ne $parent) { $parent.WaitForExit() }
-$exe = %s
-$staged = %s
-$backup = %s
-$last = $null
-for ($attempt = 0; $attempt -lt 120; $attempt++) {
-  try {
-    if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force }
-    $movedOriginal = $false
-    if (Test-Path -LiteralPath $exe) { Move-Item -LiteralPath $exe -Destination $backup -Force; $movedOriginal = $true }
-    try {
-      Move-Item -LiteralPath $staged -Destination $exe -Force
-      exit 0
-    } catch {
-      if ($movedOriginal -and (Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $exe)) {
-        Move-Item -LiteralPath $backup -Destination $exe -Force
-      }
-      throw
-    }
-  } catch {
-    $last = $_
-    Start-Sleep -Milliseconds 250
-  }
+type windowsUpgradeHelperConfig struct {
+	parentPID  int
+	exePath    string
+	newBinPath string
+	helperPath string
+	restart    []string
 }
-throw $last
-`, parentPID, quote(exePath), quote(stagedPath), quote(backupPath))
+
+func parseWindowsUpgradeHelperArgs(args []string) (windowsUpgradeHelperConfig, error) {
+	var cfg windowsUpgradeHelperConfig
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--restart-arg" {
+			if i+1 >= len(args) {
+				return cfg, errors.New("--restart-arg requires a value")
+			}
+			cfg.restart = append(cfg.restart, args[i+1])
+			i++
+			continue
+		}
+		if i+1 >= len(args) {
+			return cfg, fmt.Errorf("%s requires a value", args[i])
+		}
+		value := args[i+1]
+		switch args[i] {
+		case "--parent-pid":
+			pid, err := strconv.Atoi(value)
+			if err != nil || pid <= 0 {
+				return cfg, fmt.Errorf("invalid --parent-pid %q", value)
+			}
+			cfg.parentPID = pid
+		case "--exe":
+			cfg.exePath = value
+		case "--new":
+			cfg.newBinPath = value
+		case "--helper":
+			cfg.helperPath = value
+		default:
+			return cfg, fmt.Errorf("unknown upgrade helper argument %q", args[i])
+		}
+		i++
+	}
+	if cfg.parentPID <= 0 || strings.TrimSpace(cfg.exePath) == "" || strings.TrimSpace(cfg.newBinPath) == "" || strings.TrimSpace(cfg.helperPath) == "" {
+		return cfg, errors.New("upgrade helper requires --parent-pid, --exe, --new, and --helper")
+	}
+	return cfg, nil
+}
+
+// RunUpgradeHelper waits for the parent agf process, replaces its executable,
+// and starts the replacement. It is called only by the hidden CLI command.
+func RunUpgradeHelper(args []string) error {
+	cfg, err := parseWindowsUpgradeHelperArgs(args)
+	if err != nil {
+		return err
+	}
+	parent, err := os.FindProcess(cfg.parentPID)
+	if err != nil {
+		return fmt.Errorf("open parent process %d: %w", cfg.parentPID, err)
+	}
+	if _, err := parent.Wait(); err != nil {
+		return fmt.Errorf("wait for parent process %d: %w", cfg.parentPID, err)
+	}
+	if err := swapExecutableFiles(cfg.exePath, cfg.newBinPath); err != nil {
+		return err
+	}
+	cmd := exec.Command(cfg.exePath, cfg.restart...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("restart upgraded executable: %w", err)
+	}
+	_ = os.Remove(cfg.helperPath)
+	return nil
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/dengyie/agent-fleet/internal/node/agents"
 	"github.com/dengyie/agent-fleet/internal/node/config"
 	"github.com/dengyie/agent-fleet/internal/node/daemon"
+	"github.com/dengyie/agent-fleet/internal/node/updater"
 	"github.com/spf13/cobra"
 )
 
@@ -70,9 +71,26 @@ func newRootCmd(info BuildInfo) *cobra.Command {
 		newUpgradeCmd(&cfgPath, &proxyMode, info.Version),
 		newVersionCmd(info),
 		newAgyBrowserHelperCmd(),
+		newUpgradeHelperCmd(),
 	)
 
 	return rootCmd
+}
+
+// newUpgradeHelperCmd is launched by the Windows updater as a detached copy
+// of agf. It waits for the parent process, swaps the staged binary, and starts
+// the replacement before exiting.
+func newUpgradeHelperCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:                "__upgrade-helper",
+		Hidden:             true,
+		DisableFlagParsing: true,
+		SilenceUsage:       true,
+		SilenceErrors:      true,
+		RunE: func(_ *cobra.Command, args []string) error {
+			return updater.RunUpgradeHelper(args)
+		},
+	}
 }
 
 // newAgyBrowserHelperCmd is invoked via BROWSER="<agf> __agy-browser-helper %s" to suppress
