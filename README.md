@@ -35,8 +35,8 @@ AgentFleet v6 provides a lightweight, zero-trust control plane for supervising a
 +---------------------------------------+-------------------------------+
 |  Managed Node: agf (Single Go Binary, Linux / macOS / Windows)        |
 |  - agf daemon (1 process, 1 WSS)  |  agf node install (launchd/systemd/Task)
-|  - 5 Native Engines: claude_code | codex | zcode (CLI + bridge)       |
-|                      hermes | agy (1-10 isolated slots; ACP planned) |
+           |  - 5 Native Engines: claude_code | codex | zcode (CLI + bridge)       |
+           |                      hermes | agy (1-10 isolated slots; ACP runtime) |
 |  - Lean Process Sandbox & Cold History RPC (on-demand pagination)     |
 +-----------------------------------------------------------------------+
 ```

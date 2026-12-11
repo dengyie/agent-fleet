@@ -377,7 +377,7 @@ func ApplyTarget(
 	if err != nil {
 		return false, manifest, err
 	}
-	if err := SwapExecutable(exePath, tmpBinPath); err != nil {
+	if err := swapExecutableForUpdate(exePath, tmpBinPath); err != nil {
 		_ = os.Remove(tmpBinPath)
 		return false, manifest, err
 	}

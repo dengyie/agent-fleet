@@ -4,6 +4,8 @@
 - **Scope**: Go v6.5 T3 capability ledger, bidirectional control, immutable turn timeline, P0 node ownership guards, and Windows AGY slot hardening
 - **Supersedes (for Go v6)**: Pre-v6 Python review findings in [`2026-12-10-agf-agy-t3code-cli-review.md`](2026-12-10-agf-agy-t3code-cli-review.md) remain pinned to Python commit `a3418517f2b44c83bc52bf8463797466afa45441` and do not apply to the Go v6 mainline.
 
+> **Current status (2026-12-11)**: The capability contracts below are implemented on `origin/main=f7f1cbd4` (Hub/Web v6.7.2, PR210/PR211). The matrix remains a contract/evidence ledger; signed AGF v6.7.2 packages are published, while per-node installation and installed-vendor acceptance remain pending. The historical title and v6.5 scope describe the origin of this ledger, not the current production version.
+
 ---
 
 ## 1. Single Mainline Baseline
