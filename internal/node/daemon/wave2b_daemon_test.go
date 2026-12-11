@@ -274,6 +274,7 @@ func TestDaemonWorkflowCancelStepAndAGYLoginEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer d.Close()
 
 	runCtx, cancelRun := context.WithCancel(context.Background())
 	runErrCh := make(chan error, 1)

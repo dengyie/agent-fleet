@@ -145,6 +145,16 @@ func (d *Daemon) SetSelfRestartHook(delay time.Duration, exitFn func(int)) {
 	d.selfRestartExit = exitFn
 }
 
+// Close releases persistent agent runtimes owned by the daemon. Run calls this
+// on its normal shutdown path; callers that construct a daemon for a bounded
+// operation can use it as an idempotent cleanup guard as well.
+func (d *Daemon) Close() {
+	if d == nil || d.agentMgr == nil {
+		return
+	}
+	d.agentMgr.Close()
+}
+
 // Transport returns the daemon's proxy-aware transport.
 func (d *Daemon) Transport() *Transport {
 	return d.transport
@@ -152,7 +162,7 @@ func (d *Daemon) Transport() *Transport {
 
 // Run maintains a persistent outbound WebSocket connection to the Hub until ctx is canceled.
 func (d *Daemon) Run(ctx context.Context) error {
-	defer d.agentMgr.Close()
+	defer d.Close()
 	backoff := initialBackoff
 
 	for {

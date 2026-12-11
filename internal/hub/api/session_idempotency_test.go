@@ -104,14 +104,34 @@ func TestQueuedSessionMessageDispatchesOnceAfterOwningNodeReconnects(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = oldConn.CloseNow()
+	// The WebSocket handler persists the node's online status after the
+	// handshake returns. Synchronize on both durable and in-memory liveness
+	// before closing the connection so this test cannot mistake the freshly
+	// enrolled node's initial offline status for a completed disconnect.
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
-		node, err := env.app.Store().GetNode(context.Background(), nodeID)
-		if err == nil && node.Status == "offline" {
+		node, getErr := env.app.Store().GetNode(context.Background(), nodeID)
+		if getErr == nil && node.Status == "online" && env.app.NodeHub().IsOnline(nodeID) {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	node, err := env.app.Store().GetNode(context.Background(), nodeID)
+	if err != nil || node.Status != "online" || !env.app.NodeHub().IsOnline(nodeID) {
+		t.Fatalf("node did not become online before disconnect: node=%+v err=%v hub_online=%t", node, err, env.app.NodeHub().IsOnline(nodeID))
+	}
+	_ = oldConn.CloseNow()
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		node, err := env.app.Store().GetNode(context.Background(), nodeID)
+		if err == nil && node.Status == "offline" && !env.app.NodeHub().IsOnline(nodeID) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	node, err = env.app.Store().GetNode(context.Background(), nodeID)
+	if err != nil || node.Status != "offline" || env.app.NodeHub().IsOnline(nodeID) {
+		t.Fatalf("node did not become offline before message: node=%+v err=%v hub_online=%t", node, err, env.app.NodeHub().IsOnline(nodeID))
 	}
 	postURL := env.srv.URL + "/api/v1/sessions/" + sess.ID + "/messages"
 	resp, body := doJSONReq(t, env.client, http.MethodPost, postURL, map[string]string{"text": "send after reconnect", "client_token": "node-reconnect-token"}, nil)
