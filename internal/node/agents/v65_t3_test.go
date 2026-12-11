@@ -330,8 +330,8 @@ func TestV65CapabilityLedgerTruthfulnessAndVersionProbe(t *testing.T) {
 	if claudeEntry.Capabilities["generic_question"].Status != protocol.CapPartial {
 		t.Fatalf("expected claude generic_question partial, got %+v", claudeEntry.Capabilities["generic_question"])
 	}
-	if agyEntry.Capabilities["permission_approval"].Status != protocol.CapPartial || agyEntry.Capabilities["generic_question"].Status != protocol.CapUnsupported {
-		t.Fatalf("AGY capability ledger overstates unverified stream response protocols: %+v", agyEntry.Capabilities)
+	if agyEntry.Capabilities["permission_approval"].Status != protocol.CapPartial || agyEntry.Capabilities["generic_question"].Status != protocol.CapPartial {
+		t.Fatalf("AGY capability ledger does not expose implemented ACP question handling: %+v", agyEntry.Capabilities)
 	}
 
 	codexEntry := BuildEngineCapabilityEntry(protocol.EngineCodex, true, "0.98.0")

@@ -276,7 +276,7 @@ func BuildEngineCapabilityEntry(engine protocol.Engine, installed bool, version 
 		setEvidence("streaming_text", protocol.CapSupported, "adapter_contract", "Streams agent_message_chunk and agent_thought_chunk over persistent ACP JSON-RPC")
 		setEvidence("tool_timeline", protocol.CapSupported, "adapter_contract", "Normalizes ACP tool_call/tool_call_update with non-zero exitCode repair and client read repair")
 		setEvidence("permission_approval", protocol.CapPartial, "adapter_contract", "Manager confirm-mode and ACP permission handling are implemented; installed vendor wire acceptance remains separate")
-		setEvidence("generic_question", protocol.CapUnsupported, "adapter_contract", "Generic question responses require installed vendor ACP acceptance and are not exposed through the generic stream adapter")
+		setEvidence("generic_question", protocol.CapPartial, "adapter_contract", "Handles ACP interaction questions and elicitation forms through the Hub question flow; installed vendor wire acceptance remains separate")
 		setEvidence("active_steer", protocol.CapSupported, "adapter_contract", "Mid-turn concurrent ACP session/prompt steering on agy >= 1.5.0 with queue fallback")
 		setEvidence("cancel_interrupt", protocol.CapSupported, "adapter_contract", "Supports ACP session/cancel with graceful prompt wait and process tree cleanup")
 		setEvidence("model_mode_control", protocol.CapSupported, "adapter_contract", "Live ACP session configuration and model/mode mapping")
