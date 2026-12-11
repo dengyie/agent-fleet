@@ -669,4 +669,52 @@ func TestAgyACPSubcommandHeadlessLoginAndChat(t *testing.T) {
 	if res.NativeID != "cli-chat-native-1" || res.Summary != "cli-acp-ok" || res.AccountSlot != 2 {
 		t.Fatalf("unexpected agy chat RunResult: %+v", res)
 	}
+
+	// Explicit --slot 0 means the shared/default AGY profile. It must not be
+	// silently rewritten to isolated slot 1, which remains the default only
+	// when --slot is omitted.
+	defaultHome := t.TempDir()
+	t.Setenv("AGF_AGY_DEFAULT_HOME", defaultHome)
+	slot1ACPDir, err := agents.AGYSlotACPDir(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(slot1ACPDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(slot1ACPDir, "antigravity-oauth-token"), []byte(`{"id_token_email":"slot1@example.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	root = newRootCmd(BuildInfo{Version: "test"})
+	root.SetOut(&stdout)
+	root.SetErr(&stdout)
+	root.SetArgs([]string{"agy", "chat", "--slot", "0", "--json", "hello"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("agy chat explicit default slot execute: %v", err)
+	}
+	var defaultRes agents.RunResult
+	if err := json.Unmarshal(stdout.Bytes(), &defaultRes); err != nil {
+		t.Fatalf("unmarshal explicit default slot result %q: %v", stdout.String(), err)
+	}
+	if defaultRes.AccountSlot != 0 {
+		t.Fatalf("explicit --slot 0 was remapped to isolated slot: %+v", defaultRes)
+	}
+
+	// Omitting --slot keeps the existing new-session default of isolated slot 1.
+	stdout.Reset()
+	root = newRootCmd(BuildInfo{Version: "test"})
+	root.SetOut(&stdout)
+	root.SetErr(&stdout)
+	root.SetArgs([]string{"agy", "chat", "--json", "hello"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("agy chat implicit default slot execute: %v", err)
+	}
+	var implicitRes agents.RunResult
+	if err := json.Unmarshal(stdout.Bytes(), &implicitRes); err != nil {
+		t.Fatalf("unmarshal implicit default slot result %q: %v", stdout.String(), err)
+	}
+	if implicitRes.AccountSlot != 1 {
+		t.Fatalf("omitted --slot changed new-session default: %+v", implicitRes)
+	}
 }

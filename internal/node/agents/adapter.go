@@ -302,15 +302,19 @@ type TurnCallback func(protocol.TurnDiffPayload)
 
 // RunOptions describes a single agent turn execution request.
 type RunOptions struct {
-	SessionID                  string
-	NativeID                   string
-	Engine                     protocol.Engine
-	Project                    string
-	ProjectDir                 string
-	WorkDir                    string
-	Prompt                     string
-	UseWorktree                bool
-	AccountSlot                int
+	SessionID   string
+	NativeID    string
+	Engine      protocol.Engine
+	Project     string
+	ProjectDir  string
+	WorkDir     string
+	Prompt      string
+	UseWorktree bool
+	AccountSlot int
+	// AccountSlotExplicit distinguishes an explicit default slot (0) from an
+	// omitted slot. Callers that expose slot 0 as a user-selectable profile
+	// should set this when the user supplied the slot flag.
+	AccountSlotExplicit        bool
 	RotationGroup              string
 	Model                      string
 	Effort                     string

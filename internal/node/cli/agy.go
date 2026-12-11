@@ -149,15 +149,16 @@ func newAgyChatCmd() *cobra.Command {
 			}
 
 			res, err := adapter.StartOrSend(cmd.Context(), agents.RunOptions{
-				SessionID:       "cli-agy-chat",
-				NativeID:        strings.TrimSpace(resumeID),
-				WorkDir:         wd,
-				Prompt:          prompt,
-				AccountSlot:     slot,
-				Model:           strings.TrimSpace(model),
-				Mode:            strings.TrimSpace(mode),
-				Effort:          strings.TrimSpace(effort),
-				RequestQuestion: reqQuestion,
+				SessionID:           "cli-agy-chat",
+				NativeID:            strings.TrimSpace(resumeID),
+				WorkDir:             wd,
+				Prompt:              prompt,
+				AccountSlot:         slot,
+				AccountSlotExplicit: cmd.Flags().Changed("slot"),
+				Model:               strings.TrimSpace(model),
+				Mode:                strings.TrimSpace(mode),
+				Effort:              strings.TrimSpace(effort),
+				RequestQuestion:     reqQuestion,
 			}, func(ev protocol.TranscriptEvent) {
 				if asJSON {
 					return

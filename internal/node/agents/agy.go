@@ -386,6 +386,7 @@ func (a *AGYAdapter) Available() bool {
 func (a *AGYAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit EventEmitter) (RunResult, error) {
 	rotationGroup := strings.TrimSpace(opts.RotationGroup)
 	resumingSlot0 := opts.AccountSlot == 0 && rotationGroup == "" && strings.TrimSpace(opts.NativeID) != ""
+	explicitSlot0 := opts.AccountSlot == 0 && rotationGroup == "" && opts.AccountSlotExplicit
 
 	slot := opts.AccountSlot
 	if opts.AccountSlot == 0 && rotationGroup != "" {
@@ -399,7 +400,7 @@ func (a *AGYAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit Even
 			return RunResult{}, err
 		}
 		slot = selected
-	} else if slot == 0 && !resumingSlot0 {
+	} else if slot == 0 && !resumingSlot0 && !explicitSlot0 {
 		// New unslotted AGY sessions without a RotationGroup default to isolated Slot 1.
 		slot = 1
 	}
