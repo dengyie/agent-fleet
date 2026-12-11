@@ -183,7 +183,9 @@ type agyActiveTurnState struct {
 	readRepair     *agyReadRepair
 	lastActivity   atomic.Int64
 	awaitingHuman  atomic.Int32
+	steerMu        sync.Mutex
 	steerWG        sync.WaitGroup
+	steerClosed    bool
 	mu             sync.Mutex
 }
 
@@ -205,6 +207,33 @@ func (s *agyActiveTurnState) hasRunningTool() bool {
 		}
 	}
 	return false
+}
+
+// beginSteer admits one asynchronous steer reply before the final drain
+// closes admission. Keeping the admission transition separate from the
+// WaitGroup prevents Add from racing with Wait when the prompt returns while
+// a concurrent steer request is still entering the callback.
+func (s *agyActiveTurnState) beginSteer() bool {
+	if s == nil {
+		return false
+	}
+	s.steerMu.Lock()
+	defer s.steerMu.Unlock()
+	if s.steerClosed {
+		return false
+	}
+	s.steerWG.Add(1)
+	return true
+}
+
+func (s *agyActiveTurnState) closeSteersAndWait() {
+	if s == nil {
+		return
+	}
+	s.steerMu.Lock()
+	s.steerClosed = true
+	s.steerMu.Unlock()
+	s.steerWG.Wait()
 }
 
 func (s *agyActiveTurnState) nextEvent(kind string, payload map[string]any) {
@@ -629,6 +658,9 @@ func (rt *agySessionRuntime) RunTurn(ctx context.Context, opts RunOptions, emit 
 			if !rt.IsAlive() {
 				return acpError("transport_closed")
 			}
+			if !turnState.beginSteer() {
+				return acpError("turn_complete")
+			}
 			turnState.touch()
 			replyCh, steerErr := rt.conn.CallAsync("session/prompt", map[string]any{
 				"sessionId": rt.nativeID,
@@ -637,9 +669,9 @@ func (rt *agySessionRuntime) RunTurn(ctx context.Context, opts RunOptions, emit 
 				},
 			})
 			if steerErr != nil {
+				turnState.steerWG.Done()
 				return steerErr
 			}
-			turnState.steerWG.Add(1)
 			go func() {
 				defer turnState.steerWG.Done()
 				select {
@@ -726,10 +758,7 @@ func (rt *agySessionRuntime) RunTurn(ctx context.Context, opts RunOptions, emit 
 
 	// Wait briefly for any concurrent mid-turn steer prompts to settle before draining notifications.
 	steerDone := make(chan struct{})
-	go func() {
-		turnState.steerWG.Wait()
-		close(steerDone)
-	}()
+	go func() { turnState.closeSteersAndWait(); close(steerDone) }()
 	select {
 	case <-steerDone:
 	case <-time.After(5 * time.Second):
