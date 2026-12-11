@@ -32,12 +32,14 @@ type TurnResultRecord struct {
 	TestSummaryJSON json.RawMessage `json:"test_summary_json,omitempty"`
 	SubagentsJSON   json.RawMessage `json:"subagents_json,omitempty"`
 	CreatedAt       time.Time       `json:"created_at"`
+	EventState      string          `json:"-"`
+	EventClaimedAt  *time.Time      `json:"-"`
 }
 
 const turnResultSelectColumns = `id, session_id, command_id, turn_index, status, summary,
 	diff_stat_json, diff_patch, tokens_in, tokens_out, cost_usd,
 	native_turn_id, model, account_slot, capture_state,
-	plan_json, test_summary_json, subagents_json, created_at`
+	plan_json, test_summary_json, subagents_json, created_at, event_state, event_claimed_at`
 
 func normalizeJSONWithDefault(raw json.RawMessage, fallback string) json.RawMessage {
 	trimmed := strings.TrimSpace(string(raw))
@@ -62,17 +64,38 @@ type ReviewCommentRecord struct {
 	UpdatedAt   time.Time `json:"updated_at"`
 }
 
-// SaveTurnResult persists a turn result, assigning a UUID and sequential turn_index when unset.
-// When command_id is non-empty, SaveTurnResult enforces per-(session_id, command_id) immutability:
-// if a turn result already exists for that pair, it returns the existing record unchanged.
+// SaveTurnResult preserves the legacy non-outbox behavior, assigning an ID and
+// sequential turn_index when unset. Hub node receipts should use
+// PersistTurnReceipt so usage, slot changes, and event state commit atomically.
 func (s *Store) SaveTurnResult(ctx context.Context, rec TurnResultRecord) (TurnResultRecord, error) {
+	// Keep the original helper's auto-ID behavior for non-receipt callers. New
+	// receipt paths should use SaveTurnResultWithCreated with a stable ID.
+	if strings.TrimSpace(rec.ID) == "" {
+		rec.ID = uuid.NewString()
+	}
+	saved, _, err := s.SaveTurnResultWithCreated(ctx, rec)
+	return saved, err
+}
+
+// SaveTurnResultWithCreated persists a turn result and reports whether this call
+// inserted the row. The lookup and insert occur in one transaction, so concurrent
+// duplicate receipts can safely gate all downstream side effects on created=true.
+func (s *Store) SaveTurnResultWithCreated(ctx context.Context, rec TurnResultRecord) (TurnResultRecord, bool, error) {
 	if strings.TrimSpace(rec.SessionID) == "" {
-		return TurnResultRecord{}, errors.New("session_id must not be empty")
+		return TurnResultRecord{}, false, errors.New("session_id must not be empty")
 	}
 	rec.CommandID = strings.TrimSpace(rec.CommandID)
+	rec.ID = strings.TrimSpace(rec.ID)
+	// This receipt API must be able to recognize a replay. Preserve the legacy
+	// SaveTurnResult behavior for callers that rely on generated IDs, while
+	// requiring a stable ID whenever the caller asks for created semantics.
+	if rec.CommandID == "" && rec.ID == "" {
+		return TurnResultRecord{}, false, errors.New("turn_id must not be empty when command_id is empty")
+	}
 	if rec.ID == "" {
 		rec.ID = uuid.NewString()
 	}
+	rec.EventState = "published"
 	if rec.Status == "" {
 		rec.Status = "completed"
 	}
@@ -88,7 +111,7 @@ func (s *Store) SaveTurnResult(ctx context.Context, rec TurnResultRecord) (TurnR
 
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
-		return TurnResultRecord{}, fmt.Errorf("begin save turn result: %w", err)
+		return TurnResultRecord{}, false, fmt.Errorf("begin save turn result: %w", err)
 	}
 	defer func() {
 		_ = tx.Rollback()
@@ -105,21 +128,39 @@ func (s *Store) SaveTurnResult(ctx context.Context, rec TurnResultRecord) (TurnR
 		existing, lookupErr := scanTurnResult(row)
 		if lookupErr == nil {
 			if commitErr := tx.Commit(); commitErr != nil {
-				return TurnResultRecord{}, fmt.Errorf("commit save turn result lookup: %w", commitErr)
+				return TurnResultRecord{}, false, fmt.Errorf("commit save turn result lookup: %w", commitErr)
 			}
-			return existing, nil
+			return existing, false, nil
 		}
 		if !errors.Is(lookupErr, sql.ErrNoRows) {
-			return TurnResultRecord{}, fmt.Errorf("lookup existing turn result: %w", lookupErr)
+			return TurnResultRecord{}, false, fmt.Errorf("lookup existing turn result: %w", lookupErr)
 		}
 	}
-
+	if rec.CommandID == "" {
+		row := tx.QueryRowContext(ctx,
+			`SELECT `+turnResultSelectColumns+`
+			 FROM turn_results WHERE id = ? LIMIT 1`, rec.ID,
+		)
+		existing, lookupErr := scanTurnResult(row)
+		if lookupErr == nil {
+			if existing.SessionID != rec.SessionID {
+				return TurnResultRecord{}, false, fmt.Errorf("turn_id belongs to another session: %w", ErrConflict)
+			}
+			if commitErr := tx.Commit(); commitErr != nil {
+				return TurnResultRecord{}, false, fmt.Errorf("commit save turn result id lookup: %w", commitErr)
+			}
+			return existing, false, nil
+		}
+		if !errors.Is(lookupErr, sql.ErrNoRows) {
+			return TurnResultRecord{}, false, fmt.Errorf("lookup existing turn result by id: %w", lookupErr)
+		}
+	}
 	if rec.TurnIndex <= 0 {
 		if err := tx.QueryRowContext(ctx,
 			`SELECT COALESCE(MAX(turn_index), 0) + 1 FROM turn_results WHERE session_id = ?`,
 			rec.SessionID,
 		).Scan(&rec.TurnIndex); err != nil {
-			return TurnResultRecord{}, fmt.Errorf("compute turn index: %w", err)
+			return TurnResultRecord{}, false, fmt.Errorf("compute turn index: %w", err)
 		}
 	}
 
@@ -141,16 +182,16 @@ func (s *Store) SaveTurnResult(ctx context.Context, rec TurnResultRecord) (TurnR
 			_ = tx.Rollback()
 			existing, getErr := s.getTurnResultBySessionCommand(ctx, rec.SessionID, rec.CommandID)
 			if getErr == nil {
-				return existing, nil
+				return existing, false, nil
 			}
 		}
-		return TurnResultRecord{}, fmt.Errorf("insert turn result: %w", err)
+		return TurnResultRecord{}, false, fmt.Errorf("insert turn result: %w", err)
 	}
 
 	if err := tx.Commit(); err != nil {
-		return TurnResultRecord{}, fmt.Errorf("commit save turn result: %w", err)
+		return TurnResultRecord{}, false, fmt.Errorf("commit save turn result: %w", err)
 	}
-	return rec, nil
+	return rec, true, nil
 }
 
 func (s *Store) getTurnResultBySessionCommand(ctx context.Context, sessionID, commandID string) (TurnResultRecord, error) {
@@ -180,12 +221,13 @@ func scanTurnResult(row interface{ Scan(...any) error }) (TurnResultRecord, erro
 		testSummaryJSON string
 		subagentsJSON   string
 		createdAt       string
+		eventClaimedAt  sql.NullString
 	)
 	if err := row.Scan(
 		&rec.ID, &rec.SessionID, &commandID, &rec.TurnIndex, &rec.Status, &rec.Summary,
 		&diffStatJSON, &rec.DiffPatch, &rec.TokensIn, &rec.TokensOut, &rec.CostUSD,
 		&rec.NativeTurnID, &rec.Model, &rec.AccountSlot, &rec.CaptureState,
-		&planJSON, &testSummaryJSON, &subagentsJSON, &createdAt,
+		&planJSON, &testSummaryJSON, &subagentsJSON, &createdAt, &rec.EventState, &eventClaimedAt,
 	); err != nil {
 		return TurnResultRecord{}, err
 	}
@@ -202,6 +244,13 @@ func scanTurnResult(row interface{ Scan(...any) error }) (TurnResultRecord, erro
 	var err error
 	if rec.CreatedAt, err = parseTime(createdAt); err != nil {
 		return TurnResultRecord{}, err
+	}
+	if eventClaimedAt.Valid && eventClaimedAt.String != "" {
+		claimedAt, parseErr := parseTime(eventClaimedAt.String)
+		if parseErr != nil {
+			return TurnResultRecord{}, parseErr
+		}
+		rec.EventClaimedAt = &claimedAt
 	}
 	return rec, nil
 }
@@ -252,6 +301,245 @@ func (s *Store) GetTurnResult(ctx context.Context, id string) (TurnResultRecord,
 		return TurnResultRecord{}, fmt.Errorf("get turn result: %w", err)
 	}
 	return rec, nil
+}
+
+// PersistTurnReceipt atomically stores a Hub turn receipt, its usage row, the
+// owning session's selected slot, and a durable turn.completed outbox marker.
+// Duplicate receipts are immutable no-ops, including all derived effects.
+func (s *Store) PersistTurnReceipt(ctx context.Context, rec TurnResultRecord, nodeID string, usage *UsageRecord) (TurnResultRecord, bool, error) {
+	if strings.TrimSpace(rec.SessionID) == "" || strings.TrimSpace(nodeID) == "" {
+		return TurnResultRecord{}, false, errors.New("session_id and node_id must not be empty")
+	}
+	rec.ID = strings.TrimSpace(rec.ID)
+	rec.CommandID = strings.TrimSpace(rec.CommandID)
+	if rec.ID == "" {
+		if rec.CommandID == "" {
+			return TurnResultRecord{}, false, errors.New("turn_id must not be empty when command_id is empty")
+		}
+		// Legacy command-backed receipts use command_id as their stable
+		// idempotency key, so they may omit turn_id.
+		rec.ID = uuid.NewString()
+	}
+	if rec.Status == "" {
+		rec.Status = "completed"
+	}
+	if strings.TrimSpace(rec.CaptureState) == "" {
+		rec.CaptureState = "unknown"
+	}
+	rec.PlanJSON = normalizeJSONWithDefault(rec.PlanJSON, "[]")
+	rec.TestSummaryJSON = normalizeJSONWithDefault(rec.TestSummaryJSON, "{}")
+	rec.SubagentsJSON = normalizeJSONWithDefault(rec.SubagentsJSON, "[]")
+	if rec.CreatedAt.IsZero() {
+		rec.CreatedAt = time.Now().UTC()
+	}
+	rec.EventState = "pending"
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return TurnResultRecord{}, false, fmt.Errorf("begin persist turn receipt: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var owned int
+	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM sessions WHERE id=? AND node_id=?`, rec.SessionID, nodeID).Scan(&owned); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return TurnResultRecord{}, false, ErrNotFound
+		}
+		return TurnResultRecord{}, false, fmt.Errorf("validate turn session ownership: %w", err)
+	}
+	if rec.CommandID != "" {
+		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM commands WHERE id=? AND session_id=? AND node_id=?`, rec.CommandID, rec.SessionID, nodeID).Scan(&owned); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return TurnResultRecord{}, false, ErrNotFound
+			}
+			return TurnResultRecord{}, false, fmt.Errorf("validate turn command ownership: %w", err)
+		}
+	}
+
+	if rec.CommandID != "" {
+		existing, lookupErr := scanTurnResult(tx.QueryRowContext(ctx,
+			`SELECT `+turnResultSelectColumns+` FROM turn_results WHERE session_id=? AND command_id=? LIMIT 1`,
+			rec.SessionID, rec.CommandID,
+		))
+		if lookupErr == nil {
+			if err := tx.Commit(); err != nil {
+				return TurnResultRecord{}, false, fmt.Errorf("commit duplicate turn receipt lookup: %w", err)
+			}
+			return existing, false, nil
+		}
+		if !errors.Is(lookupErr, sql.ErrNoRows) {
+			return TurnResultRecord{}, false, fmt.Errorf("lookup duplicate turn receipt: %w", lookupErr)
+		}
+	}
+	if rec.ID != "" {
+		existing, lookupErr := scanTurnResult(tx.QueryRowContext(ctx,
+			`SELECT `+turnResultSelectColumns+` FROM turn_results WHERE id=? LIMIT 1`, rec.ID,
+		))
+		if lookupErr == nil {
+			if existing.SessionID != rec.SessionID {
+				return TurnResultRecord{}, false, fmt.Errorf("turn_id belongs to another session: %w", ErrConflict)
+			}
+			if err := tx.Commit(); err != nil {
+				return TurnResultRecord{}, false, fmt.Errorf("commit duplicate turn ID lookup: %w", err)
+			}
+			return existing, false, nil
+		}
+		if !errors.Is(lookupErr, sql.ErrNoRows) {
+			return TurnResultRecord{}, false, fmt.Errorf("lookup duplicate turn ID: %w", lookupErr)
+		}
+	}
+	if rec.TurnIndex <= 0 {
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(turn_index),0)+1 FROM turn_results WHERE session_id=?`, rec.SessionID).Scan(&rec.TurnIndex); err != nil {
+			return TurnResultRecord{}, false, fmt.Errorf("compute turn index: %w", err)
+		}
+	}
+	_, err = tx.ExecContext(ctx,
+		`INSERT INTO turn_results (
+		     id,session_id,command_id,turn_index,status,summary,diff_stat_json,diff_patch,tokens_in,tokens_out,cost_usd,
+		     native_turn_id,model,account_slot,capture_state,plan_json,test_summary_json,subagents_json,created_at,event_state,event_claimed_at
+		 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',NULL)`,
+		rec.ID, rec.SessionID, nullString(rec.CommandID), rec.TurnIndex, rec.Status, rec.Summary,
+		normalizeJSON(rec.DiffStatJSON), rec.DiffPatch, rec.TokensIn, rec.TokensOut, rec.CostUSD,
+		rec.NativeTurnID, rec.Model, rec.AccountSlot, rec.CaptureState, string(rec.PlanJSON),
+		string(rec.TestSummaryJSON), string(rec.SubagentsJSON), formatTime(rec.CreatedAt),
+	)
+	if err != nil {
+		if isUniqueConstraintErr(err) && rec.CommandID != "" {
+			existing, lookupErr := scanTurnResult(tx.QueryRowContext(ctx,
+				`SELECT `+turnResultSelectColumns+` FROM turn_results WHERE session_id=? AND command_id=? LIMIT 1`, rec.SessionID, rec.CommandID))
+			if lookupErr == nil {
+				if commitErr := tx.Commit(); commitErr == nil {
+					return existing, false, nil
+				}
+			}
+		}
+		return TurnResultRecord{}, false, fmt.Errorf("insert pending turn receipt: %w", err)
+	}
+	if usage != nil && (usage.TokensIn > 0 || usage.TokensOut > 0 || usage.CostUSD > 0) {
+		u := *usage
+		if u.ID == "" {
+			u.ID = uuid.NewString()
+		}
+		// The Hub has already resolved and ownership-checked this session/node.
+		// Do not let caller-supplied accounting metadata escape that boundary.
+		u.SessionID = rec.SessionID
+		u.NodeID = nodeID
+		if u.RecordedAt.IsZero() {
+			u.RecordedAt = rec.CreatedAt
+		}
+		u.TurnID = rec.ID
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO usage_ledger(id,session_id,node_id,provider,model,tokens_in,tokens_out,cost_usd,recorded_at,turn_id)
+			 VALUES(?,?,?,?,?,?,?,?,?,?)`,
+			u.ID, nullString(u.SessionID), nullString(u.NodeID), u.Provider, u.Model, u.TokensIn, u.TokensOut, u.CostUSD,
+			formatTime(u.RecordedAt.UTC()), rec.ID,
+		); err != nil {
+			return TurnResultRecord{}, false, fmt.Errorf("insert turn usage: %w", err)
+		}
+	}
+	if rec.AccountSlot > 0 {
+		res, err := tx.ExecContext(ctx,
+			`UPDATE sessions SET account_slot=?, updated_at=? WHERE id=? AND node_id=?`,
+			rec.AccountSlot, formatTime(time.Now().UTC()), rec.SessionID, nodeID,
+		)
+		if err != nil {
+			return TurnResultRecord{}, false, fmt.Errorf("update owning session slot: %w", err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return TurnResultRecord{}, false, fmt.Errorf("check owning session slot update: %w", err)
+		}
+		if affected != 1 {
+			return TurnResultRecord{}, false, ErrNotFound
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return TurnResultRecord{}, false, fmt.Errorf("commit turn receipt effects: %w", err)
+	}
+	return rec, true, nil
+}
+
+const listPendingTurnResultsQuery = `SELECT %s FROM turn_results
+	WHERE event_state != 'published'
+	  AND (event_state='pending' OR (event_state='publishing' AND event_claimed_at < ?))
+	ORDER BY created_at ASC, id ASC`
+
+// ListTurnResultsPendingEvent returns unpublished receipts and claims whose
+// lease expired, allowing startup recovery after a Hub restart.
+func (s *Store) ListTurnResultsPendingEvent(ctx context.Context, limit int) ([]TurnResultRecord, error) {
+	leaseExpired := formatTime(time.Now().UTC().Add(-time.Minute))
+	query := fmt.Sprintf(listPendingTurnResultsQuery, turnResultSelectColumns)
+	args := []any{leaseExpired}
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	rows, err := s.reader.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list pending turn events: %w", err)
+	}
+	defer rows.Close()
+	var events []TurnResultRecord
+	for rows.Next() {
+		rec, err := scanTurnResult(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan pending turn event: %w", err)
+		}
+		events = append(events, rec)
+	}
+	return events, rows.Err()
+}
+
+// ClaimTurnResultEvent leases one pending turn event to avoid concurrent
+// maintenance workers publishing the same receipt at the same time.
+func (s *Store) ClaimTurnResultEvent(ctx context.Context, id string, lease time.Duration) (TurnResultRecord, bool, error) {
+	if lease <= 0 {
+		lease = time.Minute
+	}
+	now := time.Now().UTC()
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return TurnResultRecord{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx,
+		`UPDATE turn_results SET event_state='publishing',event_claimed_at=?
+		 WHERE id=? AND (event_state='pending' OR (event_state='publishing' AND event_claimed_at < ?))`,
+		formatTime(now), id, formatTime(now.Add(-lease)),
+	)
+	if err != nil {
+		return TurnResultRecord{}, false, fmt.Errorf("claim turn event: %w", err)
+	}
+	count, err := res.RowsAffected()
+	if err != nil {
+		return TurnResultRecord{}, false, err
+	}
+	if count != 1 {
+		if err := tx.Commit(); err != nil {
+			return TurnResultRecord{}, false, err
+		}
+		return TurnResultRecord{}, false, nil
+	}
+	rec, err := scanTurnResult(tx.QueryRowContext(ctx, `SELECT `+turnResultSelectColumns+` FROM turn_results WHERE id=?`, id))
+	if err != nil {
+		return TurnResultRecord{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return TurnResultRecord{}, false, err
+	}
+	return rec, true, nil
+}
+
+func (s *Store) MarkTurnResultEventPublished(ctx context.Context, id string) error {
+	res, err := s.writer.ExecContext(ctx,
+		`UPDATE turn_results SET event_state='published',event_claimed_at=NULL WHERE id=? AND event_state='publishing'`, id,
+	)
+	if err != nil {
+		return fmt.Errorf("mark turn event published: %w", err)
+	}
+	if count, _ := res.RowsAffected(); count == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // CreateReviewComment inserts a new diff review comment.

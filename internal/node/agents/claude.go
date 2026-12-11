@@ -34,13 +34,24 @@ func (a *ClaudeAdapter) Available() bool {
 func (a *ClaudeAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit EventEmitter) (RunResult, error) {
 	bin := resolveBinary("AGF_CLAUDE_BIN", "claude")
 	args := []string{"-p", "--verbose", "--output-format", "stream-json", "--include-partial-messages"}
+	if opts.shouldEnableStreamStdin() {
+		args = append(args, "--input-format", "stream-json")
+		if opts.RequestApproval != nil {
+			args = append(args, "--permission-prompt-tool", "stdio")
+		}
+	}
 	if strings.TrimSpace(opts.NativeID) != "" {
 		args = append(args, "--resume", opts.NativeID)
 	}
 	if strings.TrimSpace(opts.Model) != "" {
 		args = append(args, "--model", opts.Model)
 	}
-	args = append(args, "--", opts.Prompt)
+	var initialInput []byte
+	if opts.shouldEnableStreamStdin() {
+		initialInput = append(streamJSONUserPrompt(opts.Prompt), '\n')
+	} else {
+		args = append(args, "--", opts.Prompt)
+	}
 
 	res := RunResult{
 		NativeID: opts.NativeID,
@@ -54,7 +65,8 @@ func (a *ClaudeAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit E
 		return seq
 	}
 
-	_, err := streamCLIWithLiveStdin(ctx, bin, args, opts.WorkDir, nil, opts.shouldEnableStreamStdin(), opts.onLiveStdin, func(line []byte, stdin io.Writer) {
+	streamInput := opts.shouldEnableStreamStdin()
+	_, err := streamCLIWithLiveStdinInput(ctx, bin, args, opts.WorkDir, nil, streamInput, initialInput, streamInput, opts.onLiveStdin, func(line []byte, stdin io.Writer) {
 		var obj map[string]any
 		if uerr := json.Unmarshal(line, &obj); uerr != nil {
 			return

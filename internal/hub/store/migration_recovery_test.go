@@ -60,7 +60,7 @@ func TestMigrationRollbackAtEveryDDLAndCopyBoundary(t *testing.T) {
 		list  []migration
 		index int
 		cache bool
-	}{{"receipts", coreMigrations, 6, false}, {"directory", coreMigrations, 7, false}, {"observation", coreMigrations, 8, false}, {"cache", cacheMigrations, 1, true}}
+	}{{"receipts", coreMigrations, 6, false}, {"directory", coreMigrations, 7, false}, {"observation", coreMigrations, 8, false}, {"turn-receipt-recovery", coreMigrations, 9, false}, {"cache", cacheMigrations, 1, true}}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			raw, err := migrationsFS.ReadFile(c.list[c.index].file)

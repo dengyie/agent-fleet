@@ -60,12 +60,19 @@ func main() {
 
 	emit(map[string]any{"type": "system", "subtype": "init", "session_id": "d-nat-1", "turn_id": "d-turn-1"})
 	emit(map[string]any{
-		"type":          "question_request",
-		"request_id":    "dq-1",
-		"header":        "Deploy check",
-		"prompt":        "Confirm target?",
-		"options":       []map[string]any{{"id": "staging", "label": "Staging"}},
-		"allow_freeform": true,
+		"type":       "control_request",
+		"request_id": "dq-1",
+		"request": map[string]any{
+			"subtype":     "request_user_dialog",
+			"dialog_kind": "AskUserQuestionPermissionDialog",
+			"payload": map[string]any{
+				"questions": []map[string]any{{
+					"header":   "Deploy check",
+					"question": "Confirm target?",
+					"options":  []map[string]any{{"id": "staging", "label": "Staging"}},
+				}},
+			},
+		},
 	})
 
 	sc := bufio.NewScanner(os.Stdin)
@@ -73,7 +80,7 @@ func main() {
 	for sc.Scan() {
 		line := sc.Text()
 		got = append(got, line)
-		if strings.Contains(line, "question_answer") && strings.Contains(line, "dq-1") {
+		if strings.Contains(line, "control_response") && strings.Contains(line, "dq-1") {
 			break
 		}
 	}
@@ -82,7 +89,11 @@ func main() {
 	for sc.Scan() {
 		line := sc.Text()
 		got = append(got, line)
-		if strings.Contains(line, "user_steer") {
+		// Claude bidirectional sessions use the vendor stream-json user
+		// envelope for live steer. Keep accepting the legacy Fleet fixture
+		// envelope so this mock remains useful for older adapters too.
+		if strings.Contains(line, "user_steer") ||
+			(strings.Contains(line, "\"type\":\"user\"") && strings.Contains(line, "Run go test next")) {
 			break
 		}
 	}

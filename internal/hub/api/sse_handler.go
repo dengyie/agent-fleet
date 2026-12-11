@@ -19,7 +19,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	filter, lastEventID := parseSSEStreamFilter(r)
+	filter := parseSSEStreamFilter(r)
+	_, ch, replay, lastSentID, unsubscribe := s.broker.SubscribeWithOptionsAndSequence(filter)
+	defer unsubscribe()
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -29,10 +31,6 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprint(w, ": connected\n\n")
 	flusher.Flush()
 
-	_, ch, replay, unsubscribe := s.broker.SubscribeWithOptions(filter)
-	defer unsubscribe()
-
-	lastSentID := lastEventID
 	for _, ev := range replay {
 		if ev.ID != 0 && ev.ID <= lastSentID {
 			continue
@@ -78,18 +76,16 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func parseSSEStreamFilter(r *http.Request) (realtime.SubscribeFilter, uint64) {
+func parseSSEStreamFilter(r *http.Request) realtime.SubscribeFilter {
 	q := r.URL.Query()
 
 	rawLastID := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
 	if rawLastID == "" {
 		rawLastID = strings.TrimSpace(q.Get("last_event_id"))
 	}
-	var lastEventID uint64
+	var lastEventCursor string
 	if rawLastID != "" {
-		if parsed, err := strconv.ParseUint(rawLastID, 10, 64); err == nil {
-			lastEventID = parsed
-		}
+		lastEventCursor = rawLastID
 	}
 
 	var topics map[string]bool
@@ -107,12 +103,12 @@ func parseSSEStreamFilter(r *http.Request) (realtime.SubscribeFilter, uint64) {
 	}
 
 	return realtime.SubscribeFilter{
-		Topics:      topics,
-		SessionID:   strings.TrimSpace(q.Get("session_id")),
-		NodeID:      strings.TrimSpace(q.Get("node_id")),
-		JobID:       strings.TrimSpace(q.Get("job_id")),
-		LastEventID: lastEventID,
-	}, lastEventID
+		Topics:          topics,
+		SessionID:       strings.TrimSpace(q.Get("session_id")),
+		NodeID:          strings.TrimSpace(q.Get("node_id")),
+		JobID:           strings.TrimSpace(q.Get("job_id")),
+		LastEventCursor: lastEventCursor,
+	}
 }
 
 func writeSSEFrame(w http.ResponseWriter, ev realtime.Event) error {
@@ -120,6 +116,10 @@ func writeSSEFrame(w http.ResponseWriter, ev realtime.Event) error {
 		_, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, ev.Data)
 		return err
 	}
-	_, err := fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.ID, ev.Type, ev.Data)
+	cursor := ev.Cursor
+	if cursor == "" {
+		cursor = strconv.FormatUint(ev.ID, 10)
+	}
+	_, err := fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", cursor, ev.Type, ev.Data)
 	return err
 }

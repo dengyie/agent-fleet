@@ -327,11 +327,16 @@ type RunOptions struct {
 }
 
 func (o RunOptions) shouldEnableStreamStdin() bool {
-	if o.RequestApproval == nil && o.RequestQuestion == nil && o.onLiveStdin == nil {
+	// Codex exec --json consumes piped stdin as additional prompt text and does
+	// not expose the stream-json input protocol used by the other adapters.
+	if o.Engine == protocol.EngineCodex {
 		return false
 	}
 	if o.EnableBidirectionalControl {
 		return true
+	}
+	if o.RequestApproval == nil && o.RequestQuestion == nil && o.onLiveStdin == nil {
+		return false
 	}
 	envVal := strings.TrimSpace(os.Getenv("AGF_STREAM_STDIN"))
 	return envVal == "1" || strings.EqualFold(envVal, "true")
@@ -371,6 +376,7 @@ type turnCountEntry struct {
 
 type activeTurnHandle struct {
 	commandID string
+	engine    protocol.Engine
 	mu        sync.Mutex
 	stdin     io.Writer
 	steerFn   func(ctx context.Context, text string) error
@@ -614,37 +620,28 @@ func (m *Manager) SteerSession(_ context.Context, req protocol.SessionSteerArgs)
 		steerErr := steerFn(steerCtx, redactedText)
 		cancel()
 		if steerErr != nil {
-			return SteerResult{
-				Delivered: false,
-				Mode:      "queue_fallback",
-				Reason:    fmt.Sprintf("live ACP steer failed: %v", steerErr),
-			}, nil
+			return SteerResult{Delivered: false, Mode: "queue_fallback", Reason: fmt.Sprintf("live ACP steer failed: %v", steerErr)}, nil
 		}
 		if emit != nil {
-			emit(newTranscriptEvent(sessionID, 0, "user_steer", map[string]any{
-				"text":       redactedText,
-				"mode":       "live_acp_prompt",
-				"command_id": req.CommandID,
-			}, time.Now().UTC()))
+			emit(newTranscriptEvent(sessionID, 0, "user_steer", map[string]any{"text": redactedText, "mode": "live_acp_prompt", "command_id": req.CommandID}, time.Now().UTC()))
 		}
-		return SteerResult{
-			Delivered: true,
-			Mode:      "live_acp_prompt",
-		}, nil
+		return SteerResult{Delivered: true, Mode: "live_acp_prompt"}, nil
 	}
 	if stdin == nil {
 		handle.mu.Unlock()
-		return SteerResult{
-			Delivered: false,
-			Mode:      "queue_fallback",
-			Reason:    "active turn does not expose a live stdin pipe",
-		}, nil
+		return SteerResult{Delivered: false, Mode: "queue_fallback", Reason: "active turn does not expose a live stdin pipe"}, nil
 	}
-	payloadBytes, err := json.Marshal(map[string]any{
-		"type":       "user_steer",
-		"session_id": sessionID,
-		"text":       redactedText,
-	})
+	var payloadBytes []byte
+	var err error
+	if handle.engine == protocol.EngineClaudeCode || handle.engine == protocol.EngineAGY {
+		payloadBytes = streamJSONUserPrompt(redactedText)
+	} else {
+		payloadBytes, err = json.Marshal(map[string]any{
+			"type":       "user_steer",
+			"session_id": sessionID,
+			"text":       redactedText,
+		})
+	}
 	if err != nil {
 		handle.mu.Unlock()
 		return SteerResult{}, fmt.Errorf("marshal steer payload: %w", err)
@@ -900,6 +897,7 @@ func (m *Manager) RunTurn(ctx context.Context, opts RunOptions, emit EventEmitte
 
 	handle := &activeTurnHandle{
 		commandID: resolvedOpts.CommandID,
+		engine:    resolvedOpts.Engine,
 		emit:      safeEmit,
 	}
 	m.mu.Lock()
@@ -1071,11 +1069,23 @@ func (m *Manager) resolveRunWorkDir(ctx context.Context, opts RunOptions) (RunOp
 			if err != nil {
 				return opts, err
 			}
-			if !isSubpathOrEqual(projDir, absWork) && !isManagedWorktreeForProject(absWork, opts.Project, projDir) {
+			canonicalProj, canonicalErr := CanonicalExistingDirectory(projDir)
+			if canonicalErr != nil {
+				return opts, fmt.Errorf("%w: project root is not a resolvable directory", config.ErrProjectNotAllowed)
+			}
+			resolvedWork, resolveErr := ResolveWorkspaceWithinRoot(canonicalProj, absWork)
+			managed := isManagedWorktreeForProject(absWork, opts.Project, projDir)
+			if resolveErr != nil && !managed {
 				return opts, fmt.Errorf("%w: workdir %q outside allowlisted project %q", config.ErrProjectNotAllowed, opts.WorkDir, opts.Project)
 			}
-			opts.ProjectDir = projDir
-			opts.WorkDir = absWork
+			if managed {
+				resolvedWork, resolveErr = CanonicalExistingDirectory(absWork)
+				if resolveErr != nil {
+					return opts, fmt.Errorf("%w: invalid managed worktree %q", config.ErrProjectNotAllowed, opts.WorkDir)
+				}
+			}
+			opts.ProjectDir = canonicalProj
+			opts.WorkDir = resolvedWork
 			return opts, nil
 		}
 
@@ -1084,18 +1094,30 @@ func (m *Manager) resolveRunWorkDir(ctx context.Context, opts RunOptions) (RunOp
 			if err != nil {
 				continue
 			}
-			if isSubpathOrEqual(projDir, absWork) || isManagedWorktreeForProject(absWork, p.Name, projDir) {
+			canonicalProj, canonicalErr := CanonicalExistingDirectory(projDir)
+			if canonicalErr != nil {
+				continue
+			}
+			resolvedWork, resolveErr := ResolveWorkspaceWithinRoot(canonicalProj, absWork)
+			managed := isManagedWorktreeForProject(absWork, p.Name, projDir)
+			if resolveErr == nil || managed {
+				if managed {
+					resolvedWork, resolveErr = CanonicalExistingDirectory(absWork)
+				}
+				if resolveErr != nil {
+					continue
+				}
 				opts.Project = p.Name
-				opts.ProjectDir = projDir
-				opts.WorkDir = absWork
+				opts.ProjectDir = canonicalProj
+				opts.WorkDir = resolvedWork
 				return opts, nil
 			}
 		}
 
 		if isAGYNativeResume && isDefaultOrNativeProj {
-			if info, statErr := os.Stat(absWork); statErr == nil && info.IsDir() {
-				opts.ProjectDir = absWork
-				opts.WorkDir = absWork
+			if resolvedWork, resolveErr := CanonicalExistingDirectory(absWork); resolveErr == nil {
+				opts.ProjectDir = resolvedWork
+				opts.WorkDir = resolvedWork
 				return opts, nil
 			}
 		}
@@ -1198,15 +1220,34 @@ func (m *Manager) ReadHistory(ctx context.Context, req protocol.ReadHistoryReque
 		if err != nil {
 			return protocol.ReadHistoryResponse{}, err
 		}
-		projectDir = resolved
+		canonical, err := CanonicalExistingDirectory(resolved)
+		if err != nil {
+			return protocol.ReadHistoryResponse{}, fmt.Errorf("%w: project root is not a resolvable directory", config.ErrProjectNotAllowed)
+		}
+		projectDir = canonical
 	} else if strings.TrimSpace(req.WorkDir) != "" {
 		absWork, err := filepath.Abs(filepath.Clean(req.WorkDir))
 		if err == nil {
 			projects := m.cfg.GetProjects()
 			for _, p := range projects {
 				projDir, rerr := m.cfg.ResolveProject(p.Name)
-				if rerr == nil && (isSubpathOrEqual(projDir, absWork) || isManagedWorktreeForProject(absWork, p.Name, projDir)) {
-					projectDir = projDir
+				if rerr == nil {
+					resolvedWork, resolveErr := ResolveWorkspaceWithinRoot(projDir, absWork)
+					if resolveErr != nil && !isManagedWorktreeForProject(absWork, p.Name, projDir) {
+						continue
+					}
+					if resolveErr != nil {
+						resolvedWork, resolveErr = CanonicalExistingDirectory(absWork)
+						if resolveErr != nil {
+							continue
+						}
+					}
+					canonicalRoot, rootErr := CanonicalExistingDirectory(projDir)
+					if rootErr != nil {
+						continue
+					}
+					projectDir = canonicalRoot
+					req.WorkDir = resolvedWork
 					break
 				}
 			}
@@ -1283,13 +1324,15 @@ func isSubpathOrEqual(base, target string) bool {
 
 func isManagedWorktreeForProject(workDir, projectName, projDir string) bool {
 	root := WorktreesRoot()
-	if !isSubpathOrEqual(root, workDir) {
+	canonicalRoot, rootErr := CanonicalExistingDirectory(root)
+	canonicalWork, workErr := CanonicalExistingDirectory(workDir)
+	if rootErr != nil || workErr != nil || !isSubpathOrEqual(canonicalRoot, canonicalWork) {
 		return false
 	}
-	if filepath.Clean(workDir) == filepath.Clean(root) {
+	if filepath.Clean(canonicalWork) == filepath.Clean(canonicalRoot) {
 		return false
 	}
-	base := filepath.Base(workDir)
+	base := filepath.Base(canonicalWork)
 	for _, candidate := range []string{sanitizeSlug(projectName), sanitizeSlug(filepath.Base(projDir))} {
 		if candidate != "" && strings.HasPrefix(strings.ToLower(base), strings.ToLower(candidate)+"-") {
 			return true
@@ -1320,6 +1363,39 @@ func maybeHandleStreamApproval(ctx context.Context, opts RunOptions, stdin io.Wr
 	switch evType {
 	case "permission_request", "approval_request", "control_request", "exec_approval_request", "approval_required":
 	default:
+		return false
+	}
+	if opts.Engine == protocol.EngineAGY {
+		return false
+	}
+	if opts.Engine == protocol.EngineClaudeCode && evType == "control_request" {
+		reqObj, _ := rawObj["request"].(map[string]any)
+		subtype := strings.ToLower(strings.TrimSpace(extractString(reqObj, "subtype")))
+		if subtype == "request_user_dialog" {
+			// Claude Code uses this control request for AskUserQuestion. Leave it
+			// to maybeHandleStreamQuestion below instead of rejecting it as an
+			// unsupported permission-control subtype.
+			return false
+		}
+		if subtype != "can_use_tool" {
+			if requestID := extractString(rawObj, "request_id", "requestId", "id"); requestID != "" && stdin != nil {
+				writeClaudeControlResponse(stdin, requestID, nil, fmt.Sprintf("unsupported control request subtype %q", subtype))
+				return true
+			}
+			return false
+		}
+	}
+	if opts.Engine == protocol.EngineClaudeCode && evType == "control_request" && opts.RequestApproval == nil {
+		reqObj, _ := rawObj["request"].(map[string]any)
+		requestID := extractString(rawObj, "request_id", "requestId", "id")
+		permission := map[string]any{
+			"behavior": "deny", "message": ErrApprovalDenied.Error(),
+			"toolUseID": extractString(reqObj, "tool_use_id", "toolUseID"),
+		}
+		if requestID != "" && stdin != nil {
+			writeClaudeControlResponse(stdin, requestID, permission, "")
+			return true
+		}
 		return false
 	}
 	if opts.RequestApproval == nil {
@@ -1412,13 +1488,37 @@ func maybeHandleStreamApproval(ctx context.Context, opts RunOptions, stdin io.Wr
 	}
 
 	if stdin != nil {
-		respBytes, merr := json.Marshal(map[string]any{
-			"type":       "approval_decision",
-			"request_id": req.RequestID,
-			"decision":   decision,
-			"approved":   approved,
-			"reason":     protocol.RedactText(dec.Reason),
-		})
+		var response any
+		if opts.Engine == protocol.EngineClaudeCode && evType == "control_request" &&
+			strings.EqualFold(extractString(reqObj, "subtype"), "can_use_tool") {
+			toolUseID := extractString(reqObj, "tool_use_id", "toolUseID")
+			permission := map[string]any{"behavior": "allow", "toolUseID": toolUseID}
+			if !approved {
+				message := strings.TrimSpace(dec.Reason)
+				if err != nil {
+					message = err.Error()
+				}
+				if message == "" {
+					message = ErrApprovalDenied.Error()
+				}
+				permission = map[string]any{
+					"behavior":  "deny",
+					"message":   protocol.RedactText(message),
+					"toolUseID": toolUseID,
+				}
+			}
+			writeClaudeControlResponse(stdin, req.RequestID, permission, "")
+			return true
+		} else {
+			response = map[string]any{
+				"type":       "approval_decision",
+				"request_id": req.RequestID,
+				"decision":   decision,
+				"approved":   approved,
+				"reason":     protocol.RedactText(dec.Reason),
+			}
+		}
+		respBytes, merr := json.Marshal(response)
 		if merr == nil {
 			_, _ = stdin.Write(append(respBytes, '\n'))
 		}
@@ -1426,12 +1526,45 @@ func maybeHandleStreamApproval(ctx context.Context, opts RunOptions, stdin io.Wr
 	return true
 }
 
+func writeClaudeControlResponse(stdin io.Writer, requestID string, result map[string]any, errorMessage string) {
+	var response any
+	if errorMessage != "" {
+		response = map[string]any{
+			"type": "control_response",
+			"response": map[string]any{
+				"subtype": "error", "request_id": requestID,
+				"error": protocol.RedactText(errorMessage),
+			},
+		}
+	} else {
+		if result == nil {
+			result = map[string]any{}
+		}
+		response = map[string]any{
+			"type": "control_response",
+			"response": map[string]any{
+				"subtype": "success", "request_id": requestID, "response": result,
+			},
+		}
+	}
+	respBytes, err := json.Marshal(response)
+	if err == nil {
+		_, _ = stdin.Write(append(respBytes, '\n'))
+	}
+}
+
 func maybeHandleStreamQuestion(ctx context.Context, opts RunOptions, stdin io.Writer, rawObj map[string]any) bool {
-	if len(rawObj) == 0 || opts.RequestQuestion == nil {
+	if len(rawObj) == 0 {
 		return false
 	}
 
 	evType := strings.ToLower(strings.TrimSpace(extractString(rawObj, "type", "event", "kind")))
+	if opts.Engine == protocol.EngineAGY {
+		return false
+	}
+	if opts.Engine == protocol.EngineClaudeCode {
+		return maybeHandleClaudeUserDialog(ctx, opts, stdin, rawObj, evType)
+	}
 	isToolQuestion := false
 	switch evType {
 	case "question_request", "user_question", "ask_user_question", "input_request":
@@ -1537,6 +1670,98 @@ func maybeHandleStreamQuestion(ctx context.Context, opts RunOptions, stdin io.Wr
 			_, _ = stdin.Write(append(respBytes, '\n'))
 		}
 	}
+	return true
+}
+
+func maybeHandleClaudeUserDialog(ctx context.Context, opts RunOptions, stdin io.Writer, rawObj map[string]any, evType string) bool {
+	if evType != "control_request" {
+		return false
+	}
+	reqObj, _ := rawObj["request"].(map[string]any)
+	if reqObj == nil || !strings.EqualFold(extractString(reqObj, "subtype"), "request_user_dialog") {
+		return false
+	}
+	requestID := extractString(rawObj, "request_id", "requestId", "id")
+	if requestID == "" || stdin == nil {
+		return true
+	}
+	cancel := func() {
+		writeClaudeControlResponse(stdin, requestID, map[string]any{"behavior": "cancelled"}, "")
+	}
+	if !strings.EqualFold(extractString(reqObj, "dialog_kind"), "AskUserQuestionPermissionDialog") {
+		cancel()
+		return true
+	}
+	if opts.RequestQuestion == nil {
+		cancel()
+		return true
+	}
+	payload, _ := reqObj["payload"].(map[string]any)
+	questions, _ := payload["questions"].([]any)
+	if len(questions) != 1 {
+		cancel()
+		return true
+	}
+	question, _ := questions[0].(map[string]any)
+	if question == nil {
+		cancel()
+		return true
+	}
+	prompt := strings.TrimSpace(extractString(question, "question"))
+	header := strings.TrimSpace(extractString(question, "header"))
+	if prompt == "" {
+		cancel()
+		return true
+	}
+	options := extractQuestionOptions(question)
+	if len(options) == 0 || len(options) > 4 {
+		cancel()
+		return true
+	}
+	request := protocol.QuestionRequestPayload{
+		RequestID:     requestID,
+		SessionID:     opts.SessionID,
+		CommandID:     opts.CommandID,
+		Header:        protocol.RedactText(header),
+		Prompt:        protocol.RedactText(prompt),
+		Options:       options,
+		AllowFreeform: true,
+		CreatedAt:     time.Now().UTC(),
+	}
+	answer, err := opts.RequestQuestion(ctx, request)
+	if err != nil || answer.Dismissed || ctx.Err() != nil {
+		cancel()
+		return true
+	}
+	selected := make(map[string]struct{}, len(answer.SelectedOptionIDs))
+	for _, id := range answer.SelectedOptionIDs {
+		selected[id] = struct{}{}
+	}
+	answerText := strings.TrimSpace(answer.Answer)
+	if answerText == "" {
+		for _, option := range options {
+			if _, ok := selected[option.ID]; ok {
+				answerText = option.Label
+				break
+			}
+		}
+	}
+	if answerText == "" {
+		cancel()
+		return true
+	}
+	result := map[string]any{
+		"behavior": "completed",
+		"result": map[string]any{
+			"questions": []any{map[string]any{
+				"question": request.Prompt,
+				"header":   request.Header,
+				"options":  options,
+			}},
+			"answers": map[string]string{request.Prompt: protocol.RedactText(answerText)},
+		},
+	}
+	writeClaudeControlResponse(stdin, requestID, result, "")
 	return true
 }
 
@@ -1671,6 +1896,21 @@ func streamCLIWithLiveStdin(
 	onLiveStdin func(io.Writer),
 	onLine func(line []byte, stdin io.Writer),
 ) (string, error) {
+	return streamCLIWithLiveStdinInput(ctx, bin, args, workDir, env, enableStdin, nil, false, onLiveStdin, onLine)
+}
+
+func streamCLIWithLiveStdinInput(
+	ctx context.Context,
+	bin string,
+	args []string,
+	workDir string,
+	env []string,
+	enableStdin bool,
+	initialInput []byte,
+	closeStdinOnResult bool,
+	onLiveStdin func(io.Writer),
+	onLine func(line []byte, stdin io.Writer),
+) (string, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
 	if workDir != "" {
 		cmd.Dir = workDir
@@ -1708,6 +1948,14 @@ func streamCLIWithLiveStdin(
 		return "", fmt.Errorf("start %s: %w", bin, err)
 	}
 
+	if stdinWriter != nil && len(initialInput) > 0 {
+		if _, err := stdinWriter.Write(initialInput); err != nil {
+			_ = stdinPipe.Close()
+			_ = cmd.Wait()
+			return stderrBuf.String(), fmt.Errorf("write %s initial stdin: %w", bin, err)
+		}
+	}
+
 	if stdinWriter != nil && onLiveStdin != nil {
 		onLiveStdin(stdinWriter)
 		defer onLiveStdin(nil)
@@ -1719,6 +1967,18 @@ func streamCLIWithLiveStdin(
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) > 0 && onLine != nil {
 			onLine(trimmed, stdinWriter)
+		}
+		if stdinPipe != nil && closeStdinOnResult && isCLIStreamResult(trimmed) {
+			// Stream-json CLIs can stay open for another stdin message after
+			// emitting the completed turn. This adapter owns one Hub turn per
+			// process, so close the input side at the terminal result to let the
+			// CLI exit and release the active-turn handle.
+			_ = stdinPipe.Close()
+			stdinPipe = nil
+			stdinWriter = nil
+			if onLiveStdin != nil {
+				onLiveStdin(nil)
+			}
 		}
 		if readErr != nil {
 			if stdinPipe != nil {
@@ -1743,6 +2003,37 @@ func streamCLIWithLiveStdin(
 		return "", fmt.Errorf("%s failed: %w", bin, err)
 	}
 	return strings.TrimSpace(stderrBuf.String()), nil
+}
+
+func isCLIStreamResult(line []byte) bool {
+	var event struct {
+		Type string `json:"type"`
+		Kind string `json:"kind"`
+	}
+	if json.Unmarshal(line, &event) != nil {
+		return false
+	}
+	for _, value := range []string{event.Type, event.Kind} {
+		switch strings.ToLower(strings.TrimSpace(value)) {
+		case "result", "turn.completed", "turn_result":
+			return true
+		}
+	}
+	return false
+}
+
+func streamJSONUserPrompt(prompt string) []byte {
+	message := map[string]any{
+		"type":       "user",
+		"session_id": "",
+		"message": map[string]any{
+			"role":    "user",
+			"content": []any{map[string]any{"type": "text", "text": prompt}},
+		},
+		"parent_tool_use_id": nil,
+	}
+	data, _ := json.Marshal(message)
+	return data
 }
 
 type cappedBuffer struct {

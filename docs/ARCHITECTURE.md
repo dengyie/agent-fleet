@@ -2,7 +2,7 @@
 
 This document is the canonical architectural reference for **AgentFleet v6** (`github.com/dengyie/agent-fleet`). It covers the technology stack, engine matrix, zero-trust node security, storage layout, Hub subsystems, and Shadow Instance v5-to-v6 cutover SOP.
 
-For the pre-v6 Python AGF/AGY review and migration handoff, see [`AGF / AGY CLI: Python ACP Review and v6 T3 Capability Handoff`](reviews/2026-12-10-agf-agy-t3code-cli-review.md) (Python findings are pinned to their source commit and are not Go v6 findings). For the current Go v6.5 mainline T3 capability ledger, real host binary baseline, and evidence boundary, see [`Go v6.5 T3 Capability Matrix & Evidence Ledger`](reviews/2026-12-10-go-v6-t3-capability-matrix.md).
+For the pre-v6 Python AGF/AGY review and migration handoff, see [`AGF / AGY CLI: Python ACP Review and v6 T3 Capability Handoff`](reviews/2026-12-10-agf-agy-t3code-cli-review.md) (Python findings are pinned to their source commit and are not Go v6 findings). For the current Go v6.7.1 mainline T3 capability ledger, real host binary baseline, and evidence boundary, see [`Go v6.5 T3 Capability Matrix & Evidence Ledger`](reviews/2026-12-10-go-v6-t3-capability-matrix.md). The filename is historical; the evidence ledger must be read with the current `main` commit and operator runbook.
 
 ---
 
@@ -25,7 +25,7 @@ The current frontend adaptation and interaction plan is documented in [`docs/sup
 
 ## 2. Engine Matrix & Node Lifecycle
 
-### Published v6.5 Engine Adapters and Development Preview
+### Published v6.7.1 Engine Adapters and Development Preview
 
 Web users can inspect transcripts, send prompts, queue/steer messages, interrupt/stop, and approve actions across five native engines:
 
@@ -37,7 +37,7 @@ Web users can inspect transcripts, send prompts, queue/steer messages, interrupt
 | `hermes` | Native adapter | Preserve current execution and history reading; do not infer unsupported controls. |
 | `agy` | Official node-owned ACP adapter with isolated slots `1`–`10` | Interactive sessions use the persistent, per-session `agy acp` runtime, exact native session identity, selected-profile authentication, and bounded control. Login remains user initiated. See [Native Session API](native-session-api.md) and [the adaptation plan](superpowers/plans/2026-12-10-v6-backend-adaptation.md). |
 
-PR205 made the node-owned ACP runtime the default AGY interactive path on `main`. The runtime keeps one ACP child per session/profile and resumes the exact native ID; quota failure never authorizes replay to another account. Existing AGY history remains readable, while installed-binary compatibility and exact legacy-session resume still require user-driven macOS/Windows acceptance. The production node rollout is separate from the Hub release.
+PR208 is the current `main` baseline for the node-owned ACP runtime. Workspace containment, exact filesystem error codes, asynchronous steer, inactivity watchdog, loopback callback forwarding, and web/terminal login controls follow the t3code contract. The runtime keeps one ACP child per session/profile and resumes the exact native ID; quota failure never authorizes replay to another account. Existing AGY history remains readable, while installed-binary compatibility and exact legacy-session resume still require user-driven macOS/Windows acceptance. The production node rollout is separate from the Hub release.
 
 ### Truthful T3 Capability Ledger, Bidirectional Control & Slot Hardening (v6.5)
 
@@ -50,7 +50,7 @@ PR205 made the node-owned ACP runtime the default AGY interactive path on `main`
 
 ### Working Directory Policy & Lean Process Sandbox
 
-- **Default Working Directory**: Sessions execute directly in the **original project directory** (`ProjectRef.Path`) so existing toolchains, caches, and dirty trees work naturally, with optional `git worktree` isolation (`use_worktree: true`).
+- **Default Working Directory**: Sessions execute directly in the **original project directory** (`ProjectRef.Path`) so existing toolchains, caches, and dirty trees work naturally, with optional `git worktree` isolation (`use_worktree: true`). AGY ACP filesystem tools additionally enforce canonical workspace containment and reject symlink/reparse escapes.
 - **Lean Sandbox (`internal/node/sandbox`)**: Executes bounded node commands with workdir validation, configurable `Timeout` (default `5m`), `MaxOutputBytes` caps (default `256 KiB`), secret redaction on captured output, and OS-level process isolation (`sandbox_linux.go` / `sandbox_windows.go`).
 
 ### Node CLI, OS Service Installer & Signed Upgrade
@@ -65,7 +65,7 @@ PR205 made the node-owned ACP runtime the default AGY interactive path on `main`
 
 ### Explicitly Dropped from v6
 
-Legacy v5 components removed in v6: `browser-worker`, `dag_fixed_test`, `Delegation G`, and `pi_rpc`. The published v6.5 AGY adapter does not use ACP; the approved target adaptation restores official AGY ACP as a node-side protocol adapter rather than restoring the v5 wrapper.
+Legacy v5 components removed in v6: `browser-worker`, `dag_fixed_test`, `Delegation G`, and `pi_rpc`. The current v6.7.1 AGY adapter uses the official node-owned ACP runtime; old stream-json/print fallback is not part of the default interactive path.
 
 ---
 
@@ -130,7 +130,7 @@ Hub storage inside `data_dir` separates authoritative state, bounded hot cache, 
 
 ## 6. Five Web UI Pillars & Shadow Instance Cutover
 
-Session API compatibility, safe public DTOs, bounded history cursors, durable message receipts, and the AGY ACP node adapter are specified in [Native Session API](native-session-api.md). The staged implementation and remaining acceptance gates are recorded in [the v6 backend adaptation plan](superpowers/plans/2026-12-10-v6-backend-adaptation.md). Those documents distinguish merged code, installed-Agent acceptance, and node deployment.
+Session API compatibility, safe public DTOs, bounded history cursors, durable receipts/outbox recovery, and the default node-owned AGY ACP runtime are specified in [Native Session API](native-session-api.md). The staged implementation and current acceptance gates are in the [v6 backend adaptation plan](superpowers/plans/2026-12-10-v6-backend-adaptation.md). Those documents distinguish the current `main` baseline from installed-vendor, node-package, rollback, and production release evidence.
 
 The allowlisted session DTO keeps a deprecated `work_dir` JSON alias containing only the safe project display label, so the current web client's `@file` gate continues to work without receiving the node path. A follow-up frontend change should switch to `file_search_available` and `project`, then the alias can be removed. Message refresh recovery still needs the web client to retain its operation token; the current web client creates a new token per send and does not consume directory/event cursors or expired-cursor recovery. These remain separate release gates.
 

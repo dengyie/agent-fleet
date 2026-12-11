@@ -28,12 +28,13 @@ import (
 )
 
 const (
-	maintenanceInterval     = 30 * time.Minute
-	maintenanceStartupDelay = 15 * time.Second
-	staleNodeCutoff         = 3 * time.Minute
-	staleNodeAlertWindow    = 15 * time.Minute
-	staleSessionCutoff      = 30 * time.Minute
-	shutdownTimeout         = 10 * time.Second
+	maintenanceInterval       = 30 * time.Minute
+	maintenanceStartupDelay   = 15 * time.Second
+	turnEventRecoveryInterval = 5 * time.Second
+	staleNodeCutoff           = 3 * time.Minute
+	staleNodeAlertWindow      = 15 * time.Minute
+	staleSessionCutoff        = 30 * time.Minute
+	shutdownTimeout           = 10 * time.Second
 )
 
 // App encapsulates the Hub runtime lifecycle (store, keyring, signing key, realtime broker, HTTP/WS server).
@@ -231,6 +232,12 @@ func (a *App) Run(ctx context.Context) error {
 
 	maintCtx, cancelMaint := context.WithCancel(ctx)
 	defer cancelMaint()
+	if recovered, recoverErr := a.server.RepairPendingTurnEvents(maintCtx); recoverErr != nil {
+		a.logger.Warn("turn event recovery on startup was incomplete", "recovered", recovered, "err", recoverErr)
+	} else if recovered > 0 {
+		a.logger.Info("recovered pending turn events on startup", "count", recovered)
+	}
+	go a.turnEventRecoveryLoop(maintCtx)
 	go a.maintenanceLoop(maintCtx)
 	if a.scheduler != nil {
 		go func() {
@@ -311,6 +318,43 @@ func (a *App) maintenanceLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			a.runMaintenanceOnce(ctx)
+		}
+	}
+}
+
+func (a *App) turnEventRecoveryLoop(ctx context.Context) {
+	runTurnEventRecoveryLoop(ctx, turnEventRecoveryInterval, func(loopCtx context.Context) {
+		if a.server == nil {
+			return
+		}
+		recoveryCtx, cancel := context.WithTimeout(loopCtx, 2*time.Minute)
+		defer cancel()
+		recovered, err := a.server.RepairPendingTurnEvents(recoveryCtx)
+		if err != nil {
+			if loopCtx.Err() == nil {
+				a.logger.Warn("turn event recovery failed", "recovered", recovered, "err", err)
+			}
+		} else if recovered > 0 {
+			a.logger.Info("recovered pending turn events", "count", recovered)
+		}
+	})
+}
+
+func runTurnEventRecoveryLoop(ctx context.Context, interval time.Duration, runRecovery func(context.Context)) {
+	if interval <= 0 {
+		interval = turnEventRecoveryInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if ctx.Err() != nil {
+				return
+			}
+			runRecovery(ctx)
 		}
 	}
 }

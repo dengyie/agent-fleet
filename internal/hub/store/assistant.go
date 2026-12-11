@@ -81,6 +81,7 @@ type UsageRecord struct {
 	TokensOut  int64     `json:"tokens_out"`
 	CostUSD    float64   `json:"cost_usd"`
 	RecordedAt time.Time `json:"recorded_at"`
+	TurnID     string    `json:"turn_id,omitempty"`
 }
 
 // AppendAssistantMessage appends a message to assistant_messages and touches the session's updated_at.
@@ -613,10 +614,10 @@ func (s *Store) RecordUsage(ctx context.Context, rec UsageRecord) error {
 
 	_, err := s.writer.ExecContext(ctx,
 		`INSERT INTO usage_ledger (
-		     id, session_id, node_id, provider, model, tokens_in, tokens_out, cost_usd, recorded_at
-		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		     id, session_id, node_id, provider, model, tokens_in, tokens_out, cost_usd, recorded_at, turn_id
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		rec.ID, nullString(rec.SessionID), nullString(rec.NodeID),
-		rec.Provider, rec.Model, rec.TokensIn, rec.TokensOut, rec.CostUSD, formatTime(rec.RecordedAt),
+		rec.Provider, rec.Model, rec.TokensIn, rec.TokensOut, rec.CostUSD, formatTime(rec.RecordedAt), nullString(rec.TurnID),
 	)
 	if err != nil {
 		return fmt.Errorf("record usage: %w", err)

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
@@ -17,7 +18,7 @@ import (
 )
 
 type rawSSEFrame struct {
-	ID    uint64
+	ID    string
 	Event string
 	Data  string
 }
@@ -71,7 +72,7 @@ func openFilteredSSE(t *testing.T, env *testEnv, query string, lastEventID strin
 				continue
 			}
 			if strings.HasPrefix(line, "id: ") {
-				cur.ID, _ = strconv.ParseUint(strings.TrimPrefix(line, "id: "), 10, 64)
+				cur.ID = strings.TrimPrefix(line, "id: ")
 			} else if strings.HasPrefix(line, "event: ") {
 				cur.Event = strings.TrimPrefix(line, "event: ")
 			} else if strings.HasPrefix(line, "data: ") {
@@ -80,6 +81,15 @@ func openFilteredSSE(t *testing.T, env *testEnv, query string, lastEventID strin
 		}
 	}()
 	return ch, cancel
+}
+
+func sseCursorSequence(cursor string) (uint64, bool) {
+	sequence := cursor
+	if separator := strings.LastIndexByte(cursor, ':'); separator >= 0 {
+		sequence = cursor[separator+1:]
+	}
+	id, err := strconv.ParseUint(sequence, 10, 64)
+	return id, err == nil
 }
 
 func TestWave63SSEReplayAndFiltering(t *testing.T) {
@@ -117,12 +127,12 @@ func TestWave63SSEReplayAndFiltering(t *testing.T) {
 	_ = json.Unmarshal(data, &outB)
 
 	// Wait until session.updated events are observed on baseCh and record the first event ID.
-	var firstSessAID uint64
+	var firstSessAID string
 	deadline := time.After(4 * time.Second)
-	for firstSessAID == 0 {
+	for firstSessAID == "" {
 		select {
 		case f := <-baseCh:
-			if f.ID == 0 {
+			if f.ID == "" {
 				t.Fatalf("expected non-zero id: on SSE frame %+v", f)
 			}
 			if f.Event == "session.updated" && strings.Contains(f.Data, outA.Session.ID) {
@@ -169,7 +179,7 @@ ringReady:
 		t,
 		env,
 		"?session_id="+outA.Session.ID+"&topics=session.event",
-		strconv.FormatUint(firstSessAID, 10),
+		firstSessAID,
 	)
 	defer cancelFiltered()
 
@@ -184,15 +194,19 @@ ringReady:
 	})
 
 	var gotReplayA1, gotLiveA2 bool
-	var prevID uint64 = firstSessAID
+	prevID, ok := sseCursorSequence(firstSessAID)
+	if !ok {
+		t.Fatalf("invalid initial SSE cursor %q", firstSessAID)
+	}
 	deadline = time.After(4 * time.Second)
 	for !(gotReplayA1 && gotLiveA2) {
 		select {
 		case f := <-filteredCh:
-			if f.ID <= prevID {
-				t.Fatalf("expected strictly increasing SSE ID > %d, got %d (%+v)", prevID, f.ID, f)
+			sequence, ok := sseCursorSequence(f.ID)
+			if !ok || sequence <= prevID {
+				t.Fatalf("expected strictly increasing SSE sequence > %d, got %q (%+v)", prevID, f.ID, f)
 			}
-			prevID = f.ID
+			prevID = sequence
 			if f.Event != "session.event" || strings.Contains(f.Data, outB.Session.ID) {
 				t.Fatalf("unexpected unfiltered frame delivered: %+v", f)
 			}
@@ -208,15 +222,38 @@ ringReady:
 	}
 
 	// Verify ?last_event_id= query param fallback also replays properly.
-	qCh, cancelQ := openFilteredSSE(t, env, "?session_id="+outA.Session.ID+"&topics=session.event&last_event_id="+strconv.FormatUint(firstSessAID, 10), "")
+	qCh, cancelQ := openFilteredSSE(t, env, "?session_id="+outA.Session.ID+"&topics=session.event&last_event_id="+url.QueryEscape(firstSessAID), "")
 	defer cancelQ()
 	select {
 	case f := <-qCh:
-		if f.ID <= firstSessAID || !strings.Contains(f.Data, "replay-a-1") {
+		sequence, ok := sseCursorSequence(f.ID)
+		firstSequence, firstOK := sseCursorSequence(firstSessAID)
+		if !ok || !firstOK || sequence <= firstSequence || !strings.Contains(f.Data, "replay-a-1") {
 			t.Fatalf("expected query param last_event_id replay of replay-a-1, got %+v", f)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for ?last_event_id= replay")
+	}
+}
+
+func TestWave63SSEReplaysCurrentGenerationForStaleCursor(t *testing.T) {
+	env := newTestEnv(t)
+	_, _, _, _ = setupAdminAndNodeWS(t, env)
+
+	env.app.Broker().Publish("turn.completed", map[string]any{"session_id": "restart-session", "turn_id": "turn-after-restart"})
+	env.app.Broker().Publish("turn.completed", map[string]any{"session_id": "restart-session", "turn_id": "turn-after-restart-2"})
+
+	frames, cancel := openFilteredSSE(t, env, "?session_id=restart-session&topics=turn.completed", "500")
+	defer cancel()
+	for _, turnID := range []string{"turn-after-restart", "turn-after-restart-2"} {
+		select {
+		case frame := <-frames:
+			if frame.Event != "turn.completed" || !strings.Contains(frame.Data, turnID) {
+				t.Fatalf("replayed frame = %+v, want turn %q", frame, turnID)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for %s from current Hub generation", turnID)
+		}
 	}
 }
 

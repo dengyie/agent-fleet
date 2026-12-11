@@ -1748,6 +1748,28 @@ func (s *Store) GetCommandForNode(ctx context.Context, id, nodeID string) (Comma
 	return cmd, nil
 }
 
+// GetCommandBySessionActionClientToken resolves only a command owned by the
+// supplied session, action, token, and creator. It is used for durable replay
+// receipts where a client token is globally unique and must not reveal a
+// command from another scope.
+func (s *Store) GetCommandBySessionActionClientToken(ctx context.Context, sessionID, action, clientToken, createdBy string) (CommandRecord, error) {
+	row := s.reader.QueryRowContext(ctx,
+		`SELECT id, client_token, node_id, session_id, action, args_json, status,
+		        error_code, message, output_json, created_by, created_at, updated_at, finished_at
+		 FROM commands
+		 WHERE session_id = ? AND action = ? AND client_token = ? AND created_by = ?`,
+		sessionID, action, clientToken, createdBy,
+	)
+	cmd, err := scanCommand(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return CommandRecord{}, ErrNotFound
+		}
+		return CommandRecord{}, fmt.Errorf("get command replay receipt: %w", err)
+	}
+	return cmd, nil
+}
+
 func (s *Store) AppendAudit(ctx context.Context, entry AuditEntry) error {
 	if entry.CreatedAt.IsZero() {
 		entry.CreatedAt = time.Now().UTC()

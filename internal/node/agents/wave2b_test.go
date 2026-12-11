@@ -392,7 +392,8 @@ func TestAGYUnknownStepKindSkippedAndWorkspaceExtraction(t *testing.T) {
 		Project:  "agy-native",
 		WorkDir:  outsideDir,
 	})
-	if err != nil || resolved.WorkDir != outsideDir {
+	canonicalOutside, _ := filepath.EvalSymlinks(outsideDir)
+	if err != nil || resolved.WorkDir != canonicalOutside {
 		t.Fatalf("expected AGY native resume with valid WorkDir to succeed, got resolved=%+v err=%v", resolved, err)
 	}
 }

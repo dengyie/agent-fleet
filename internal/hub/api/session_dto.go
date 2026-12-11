@@ -265,6 +265,153 @@ func sanitizeTranscriptEvent(sess store.SessionRecord, event protocol.Transcript
 	return protocol.TranscriptEvent{}, false
 }
 
+// publicTurnResult projects the durable node receipt before it reaches either
+// REST or SSE. Turn receipts contain provider controlled diff, plan, test and
+// subagent fields; treating the store record as a public DTO would leak paths,
+// credentials and unbounded output after an outbox replay.
+func publicTurnResult(sess store.SessionRecord, rec store.TurnResultRecord) map[string]any {
+	rec = sanitizeTurnResult(sess, rec)
+	payload := turnResultPublicMap(rec)
+	encoded, err := json.Marshal(payload)
+	if err == nil && len(encoded) <= maxPublicTranscriptPayloadBytes {
+		return payload
+	}
+
+	// Source string limits do not bound JSON size: a control byte expands to
+	// six bytes when encoded. Shrink the largest provider-controlled fields and
+	// remove optional structured data before either REST or SSE can serialize it.
+	rec.ID = truncatePublicUTF8(rec.ID, 128)
+	rec.SessionID = truncatePublicUTF8(rec.SessionID, 128)
+	rec.CommandID = truncatePublicUTF8(rec.CommandID, 128)
+	rec.Status = truncatePublicUTF8(rec.Status, 64)
+	rec.Summary = truncatePublicUTF8(rec.Summary, 2048)
+	rec.DiffPatch = truncatePublicUTF8(rec.DiffPatch, 4096)
+	rec.NativeTurnID = truncatePublicUTF8(rec.NativeTurnID, 128)
+	rec.Model = truncatePublicUTF8(rec.Model, 128)
+	rec.CaptureState = truncatePublicUTF8(rec.CaptureState, 64)
+	rec.DiffStatJSON = json.RawMessage(`null`)
+	rec.PlanJSON = json.RawMessage(`null`)
+	rec.TestSummaryJSON = json.RawMessage(`null`)
+	rec.SubagentsJSON = json.RawMessage(`null`)
+	payload = turnResultPublicMap(rec)
+	payload["truncated"] = true
+	encoded, err = json.Marshal(payload)
+	if err == nil && len(encoded) <= maxPublicTranscriptPayloadBytes {
+		return payload
+	}
+
+	// Keep a final constant-size representation even if a future field is added
+	// to the full projection without a corresponding budget.
+	return map[string]any{
+		"id":         truncatePublicUTF8(rec.ID, 128),
+		"turn_id":    truncatePublicUTF8(rec.ID, 128),
+		"session_id": truncatePublicUTF8(rec.SessionID, 128),
+		"status":     truncatePublicUTF8(rec.Status, 64),
+		"created_at": rec.CreatedAt,
+		"truncated":  true,
+	}
+}
+
+func turnResultPublicMap(rec store.TurnResultRecord) map[string]any {
+	return map[string]any{
+		"id":                rec.ID,
+		"turn_id":           rec.ID,
+		"session_id":        rec.SessionID,
+		"command_id":        rec.CommandID,
+		"turn_index":        rec.TurnIndex,
+		"status":            rec.Status,
+		"summary":           rec.Summary,
+		"diff_stat":         rec.DiffStatJSON,
+		"diff_patch":        rec.DiffPatch,
+		"tokens_in":         rec.TokensIn,
+		"tokens_out":        rec.TokensOut,
+		"cost_usd":          rec.CostUSD,
+		"native_turn_id":    rec.NativeTurnID,
+		"model":             rec.Model,
+		"account_slot":      rec.AccountSlot,
+		"capture_state":     rec.CaptureState,
+		"plan_json":         rec.PlanJSON,
+		"test_summary_json": rec.TestSummaryJSON,
+		"subagents_json":    rec.SubagentsJSON,
+		"created_at":        rec.CreatedAt,
+	}
+}
+
+func sanitizeTurnResult(sess store.SessionRecord, rec store.TurnResultRecord) store.TurnResultRecord {
+	clean := func(value string, maxBytes int) string {
+		return truncatePublicUTF8(sanitizePublicText(value, sess.WorkDir), maxBytes)
+	}
+	rec.ID = clean(rec.ID, 256)
+	rec.SessionID = clean(rec.SessionID, 256)
+	rec.CommandID = clean(rec.CommandID, 256)
+	rec.Status = clean(rec.Status, 64)
+	rec.Summary = clean(rec.Summary, 4096)
+	rec.DiffPatch = clean(rec.DiffPatch, 24*1024)
+	rec.NativeTurnID = clean(publicIdentifier(rec.NativeTurnID), 256)
+	rec.Model = clean(rec.Model, 512)
+	rec.CaptureState = clean(rec.CaptureState, 128)
+
+	encode := func(value any, maxBytes int) json.RawMessage {
+		data, err := json.Marshal(value)
+		if err != nil || len(data) > maxBytes {
+			return json.RawMessage(`null`)
+		}
+		return data
+	}
+	var files []protocol.DiffFileStat
+	if json.Unmarshal(rec.DiffStatJSON, &files) == nil {
+		if len(files) > 128 {
+			files = files[:128]
+		}
+		for i := range files {
+			files[i].Path = clean(files[i].Path, 512)
+			files[i].Status = clean(files[i].Status, 64)
+		}
+		rec.DiffStatJSON = encode(files, 8*1024)
+	} else {
+		rec.DiffStatJSON = json.RawMessage(`null`)
+	}
+	var plan []protocol.TurnPlanItem
+	if json.Unmarshal(rec.PlanJSON, &plan) == nil {
+		if len(plan) > 64 {
+			plan = plan[:64]
+		}
+		for i := range plan {
+			plan[i].ID = clean(plan[i].ID, 128)
+			plan[i].Label = clean(plan[i].Label, 512)
+			plan[i].Status = clean(plan[i].Status, 64)
+		}
+		rec.PlanJSON = encode(plan, 8*1024)
+	} else {
+		rec.PlanJSON = json.RawMessage(`null`)
+	}
+	var testSummary protocol.TurnTestSummary
+	if json.Unmarshal(rec.TestSummaryJSON, &testSummary) == nil {
+		testSummary.Command = clean(testSummary.Command, 1024)
+		testSummary.Status = clean(testSummary.Status, 64)
+		rec.TestSummaryJSON = encode(testSummary, 8*1024)
+	} else {
+		rec.TestSummaryJSON = json.RawMessage(`null`)
+	}
+	var subagents []protocol.TurnSubagentItem
+	if json.Unmarshal(rec.SubagentsJSON, &subagents) == nil {
+		if len(subagents) > 64 {
+			subagents = subagents[:64]
+		}
+		for i := range subagents {
+			subagents[i].ID = clean(subagents[i].ID, 128)
+			subagents[i].Name = clean(subagents[i].Name, 256)
+			subagents[i].Role = clean(subagents[i].Role, 128)
+			subagents[i].Status = clean(subagents[i].Status, 64)
+			subagents[i].Summary = clean(subagents[i].Summary, 1024)
+		}
+		rec.SubagentsJSON = encode(subagents, 8*1024)
+	} else {
+		rec.SubagentsJSON = json.RawMessage(`null`)
+	}
+	return rec
+}
+
 func largestTranscriptContentField(payload map[string]any) string {
 	largestKey := ""
 	largestLength := 0
@@ -468,7 +615,7 @@ func pathBoundaryBefore(value string, i int) bool {
 		return true
 	}
 	prev := value[i-1]
-	return strings.ContainsRune(" \t\r\n\"'`([{=:,;", rune(prev))
+	return strings.ContainsRune(" \t\r\n\"'`([{=:,;+-", rune(prev))
 }
 
 func isWebURLStart(value string, i int) bool {

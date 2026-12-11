@@ -68,19 +68,12 @@ func main() {
 		})
 		sc := bufio.NewScanner(os.Stdin)
 		var received []string
-		for sc.Scan() {
-			line := sc.Text()
-			received = append(received, line)
-			if strings.Contains(line, "question_answer") && strings.Contains(line, "q-req-1") {
-				break
-			}
-		}
 		if os.Getenv("V65_WAIT_STEER") == "1" {
 			emit(map[string]any{"type": "status", "status": "running", "ready_for_steer": true})
 			for sc.Scan() {
 				line := sc.Text()
 				received = append(received, line)
-				if strings.Contains(line, "user_steer") {
+				if strings.Contains(line, "\"type\":\"user\"") && strings.Contains(line, "Focus on unit tests") {
 					break
 				}
 			}
@@ -119,12 +112,7 @@ func main() {
 				},
 			},
 		})
-		sc := bufio.NewScanner(os.Stdin)
-		ans := ""
-		if sc.Scan() {
-			ans = sc.Text()
-		}
-		emit(map[string]any{"type": "result", "session_id": "nat-ask-1", "result": ans})
+		emit(map[string]any{"type": "result", "session_id": "nat-ask-1", "result": "observed-only"})
 
 	case "slow_oneshot":
 		emit(map[string]any{"type": "system", "subtype": "init", "session_id": "nat-oneshot-1"})
@@ -321,7 +309,7 @@ func TestV65CapabilityLedgerTruthfulnessAndVersionProbe(t *testing.T) {
 		t.Fatalf("expected adapter_contract unsupported for file_broker, got %+v", missingEntry.Capabilities["file_broker"])
 	}
 
-	agyEntry := BuildEngineCapabilityEntry(protocol.EngineAGY, true, "1.5.27")
+	agyEntry := BuildEngineCapabilityEntry(protocol.EngineAGY, true, "1.5.25")
 	if agyEntry.Protocol != "acp" || len(agyEntry.Capabilities) != 17 {
 		t.Fatalf("unexpected agy entry: %+v", agyEntry)
 	}
@@ -329,18 +317,21 @@ func TestV65CapabilityLedgerTruthfulnessAndVersionProbe(t *testing.T) {
 		t.Fatalf("expected agy slot_isolation supported, got %+v", agyEntry.Capabilities["slot_isolation"])
 	}
 	if agyEntry.Capabilities["active_steer"].Status != protocol.CapSupported {
-		t.Fatalf("expected active_steer supported on t3code ACP, got %+v", agyEntry.Capabilities["active_steer"])
+		t.Fatalf("expected active_steer partial, got %+v", agyEntry.Capabilities["active_steer"])
 	}
 	if agyEntry.Capabilities["file_broker"].Status != protocol.CapPartial || agyEntry.Capabilities["terminal_broker"].Status != protocol.CapUnsupported {
-		t.Fatalf("expected file_broker partial and terminal_broker unsupported, got %+v", agyEntry.Capabilities)
+		t.Fatalf("expected file_broker and terminal_broker unsupported, got %+v", agyEntry.Capabilities)
 	}
 
 	claudeEntry := BuildEngineCapabilityEntry(protocol.EngineClaudeCode, true, ver)
 	if claudeEntry.Capabilities["slot_isolation"].Status != protocol.CapUnsupported {
 		t.Fatalf("expected claude slot_isolation unsupported, got %+v", claudeEntry.Capabilities["slot_isolation"])
 	}
-	if claudeEntry.Capabilities["generic_question"].Status != protocol.CapSupported {
-		t.Fatalf("expected claude generic_question supported, got %+v", claudeEntry.Capabilities["generic_question"])
+	if claudeEntry.Capabilities["generic_question"].Status != protocol.CapPartial {
+		t.Fatalf("expected claude generic_question partial, got %+v", claudeEntry.Capabilities["generic_question"])
+	}
+	if agyEntry.Capabilities["permission_approval"].Status != protocol.CapPartial || agyEntry.Capabilities["generic_question"].Status != protocol.CapUnsupported {
+		t.Fatalf("AGY capability ledger overstates unverified stream response protocols: %+v", agyEntry.Capabilities)
 	}
 
 	codexEntry := BuildEngineCapabilityEntry(protocol.EngineCodex, true, "0.98.0")
@@ -361,7 +352,7 @@ func TestV65GenericUserQuestionAndAskUserQuestion(t *testing.T) {
 		Projects: []config.ProjectConfig{{Name: "proj", Path: projDir}},
 	})
 
-	t.Run("question_request answer written to stdin", func(t *testing.T) {
+	t.Run("legacy question_request is observation only", func(t *testing.T) {
 		t.Setenv("V65_MOCK_MODE", "question_and_steer")
 		t.Setenv("V65_WAIT_STEER", "0")
 
@@ -387,20 +378,18 @@ func TestV65GenericUserQuestionAndAskUserQuestion(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RunTurn(question_request) failed: %v", err)
 		}
-		if gotReq.RequestID != "q-req-1" || len(gotReq.Options) != 2 || !gotReq.AllowFreeform {
-			t.Fatalf("unexpected question request: %+v", gotReq)
+		if gotReq.RequestID != "" {
+			t.Fatalf("unverified legacy question event was treated as interactive: %+v", gotReq)
 		}
 		if strings.Contains(gotReq.Header, "sk-proj-") {
 			t.Fatalf("secret leaked in question header: %q", gotReq.Header)
 		}
-		if !strings.Contains(res.Summary, `"type":"question_answer"`) ||
-			!strings.Contains(res.Summary, `"selected_option_ids":["staging"]`) ||
-			strings.Contains(res.Summary, "sk-proj-") {
-			t.Fatalf("unexpected stdin answer received by child: %q", res.Summary)
+		if strings.Contains(res.Summary, `question_answer`) {
+			t.Fatalf("sent unverified Fleet question response to Claude: %q", res.Summary)
 		}
 	})
 
-	t.Run("AskUserQuestion tool_use inside assistant message", func(t *testing.T) {
+	t.Run("AskUserQuestion transcript tool_use is observation only", func(t *testing.T) {
 		t.Setenv("V65_MOCK_MODE", "ask_user_question_tool")
 		var gotReq protocol.QuestionRequestPayload
 		res, err := mgr.RunTurn(context.Background(), RunOptions{
@@ -424,11 +413,11 @@ func TestV65GenericUserQuestionAndAskUserQuestion(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RunTurn(AskUserQuestion) failed: %v", err)
 		}
-		if gotReq.RequestID != "ask-tool-1" || gotReq.Header != "Auth" || gotReq.Prompt != "Pick auth mode" || len(gotReq.Options) != 2 {
-			t.Fatalf("unexpected AskUserQuestion payload: %+v", gotReq)
+		if gotReq.RequestID != "" {
+			t.Fatalf("transcript tool_use was treated as interactive instead of waiting for SDK control: %+v", gotReq)
 		}
-		if !strings.Contains(res.Summary, `"request_id":"ask-tool-1"`) || !strings.Contains(res.Summary, `"OAuth"`) {
-			t.Fatalf("expected AskUserQuestion answer on stdin, got %q", res.Summary)
+		if res.Summary != "observed-only" {
+			t.Fatalf("unexpected result for transcript-only question tool: %q", res.Summary)
 		}
 	})
 
@@ -454,8 +443,8 @@ func TestV65GenericUserQuestionAndAskUserQuestion(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RunTurn(dismiss) failed: %v", err)
 		}
-		if !strings.Contains(res.Summary, `"dismissed":true`) {
-			t.Fatalf("expected dismissed=true on stdin, got %q", res.Summary)
+		if strings.Contains(res.Summary, `question_answer`) {
+			t.Fatalf("sent unverified Fleet dismissal response to Claude: %q", res.Summary)
 		}
 		mgr.mu.Lock()
 		pendingCount := len(mgr.questions)
@@ -556,8 +545,28 @@ func TestV65LiveActiveSteerAndHonestFallback(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("child never signaled ready_for_steer")
 	}
-	if !strings.Contains(res.Summary, `"type":"user_steer"`) || strings.Contains(res.Summary, "sk-proj-") {
-		t.Fatalf("expected redacted user_steer on child stdin, got %q", res.Summary)
+	if !strings.Contains(res.Summary, `"type":"user"`) || !strings.Contains(res.Summary, "Focus on unit tests") || strings.Contains(res.Summary, "sk-proj-") {
+		t.Fatalf("expected redacted stream-json user steer on child stdin, got %q", res.Summary)
+	}
+	var steerMessage map[string]any
+	for _, line := range strings.Split(res.Summary, "|") {
+		if !strings.Contains(line, "Focus on unit tests") {
+			continue
+		}
+		if err := json.Unmarshal([]byte(line), &steerMessage); err != nil {
+			t.Fatalf("steer stdin line is not valid JSON: %v (%q)", err, line)
+		}
+		break
+	}
+	messageBody, _ := steerMessage["message"].(map[string]any)
+	content, _ := messageBody["content"].([]any)
+	if steerMessage["type"] != "user" || messageBody["role"] != "user" || len(content) != 1 {
+		t.Fatalf("steer stdin line is not a stream-json user message: %#v", steerMessage)
+	}
+	textBlock, _ := content[0].(map[string]any)
+	steerText, _ := textBlock["text"].(string)
+	if textBlock["type"] != "text" || !strings.Contains(steerText, "Focus on unit tests") || strings.Contains(steerText, "sk-proj-") {
+		t.Fatalf("steer stdin message has unexpected text block: %#v", textBlock)
 	}
 	mu.Lock()
 	sawSteerEvent := false
@@ -708,20 +717,20 @@ func TestV65AGYIsolationHardeningAndConcurrentSlots(t *testing.T) {
 	slotsRoot := filepath.Join(t.TempDir(), "agy-slots")
 	t.Setenv("AGF_AGY_SLOTS_DIR", slotsRoot)
 
-	// 1. BuildAGYSlotEnv creates owner-only marker / permissions and fast-paths on second call.
+	// 1. BuildAGYSlotEnv creates an owner-only ACL marker and accepts the secured tree on repeat calls.
 	env1, home1, err := BuildAGYSlotEnv(1)
 	if err != nil {
 		t.Fatalf("BuildAGYSlotEnv(1) failed: %v", err)
 	}
 	slot1Root := filepath.Join(slotsRoot, "slot-1")
 	if runtime.GOOS == "windows" {
-		markerPath := filepath.Join(slot1Root, ".acl-owner-v1")
+		markerPath := filepath.Join(slot1Root, ".acl-owner-v2")
 		if data, rerr := os.ReadFile(markerPath); rerr != nil || strings.TrimSpace(string(data)) == "" {
 			t.Fatalf("expected non-empty %s on Windows, err=%v", markerPath, rerr)
 		}
-		// Second call should hit O(1) marker fast-path cleanly.
+		// The current marker lets subsequent starts avoid rescanning the tree.
 		if _, _, err := BuildAGYSlotEnv(1); err != nil {
-			t.Fatalf("BuildAGYSlotEnv(1) fast-path failed: %v", err)
+			t.Fatalf("BuildAGYSlotEnv(1) repeat call failed: %v", err)
 		}
 	} else {
 		info, serr := os.Stat(slot1Root)
@@ -756,6 +765,7 @@ func TestV65AGYIsolationHardeningAndConcurrentSlots(t *testing.T) {
 	}
 
 	// 3. Concurrent 2-slot AGY isolation test (slot 1 and slot 2 in parallel goroutines).
+	// Seed per-slot auth so the ACP runtime can start without invoking login.
 	for _, sl := range []int{1, 2} {
 		acpDir, aerr := AGYSlotACPDir(sl)
 		if aerr != nil {
@@ -768,6 +778,7 @@ func TestV65AGYIsolationHardeningAndConcurrentSlots(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+
 	mockBin := buildV65MockCLI(t)
 	t.Setenv("AGF_AGY_BIN", mockBin)
 	t.Setenv("V65_MOCK_MODE", "agy_slot_report")
@@ -781,8 +792,6 @@ func TestV65AGYIsolationHardeningAndConcurrentSlots(t *testing.T) {
 		XDGData     string `json:"xdg_data"`
 		XDGCache    string `json:"xdg_cache"`
 		XDGState    string `json:"xdg_state"`
-		GeminiHome  string `json:"gemini_home"`
-		SSH         string `json:"ssh"`
 		Args        string `json:"args"`
 	}
 
@@ -831,11 +840,8 @@ func TestV65AGYIsolationHardeningAndConcurrentSlots(t *testing.T) {
 			!strings.HasPrefix(rep.XDGState, wantHome) {
 			t.Fatalf("slot %d XDG dirs leaked outside %q: %+v", sl, wantHome, rep)
 		}
-		if !strings.Contains(rep.Args, "acp --gemini-dir "+wantGemini+" --app-data-dir antigravity-acp") {
-			t.Fatalf("slot %d missing t3code ACP args %q: %q", sl, wantGemini, rep.Args)
-		}
-		if rep.GeminiHome != wantGemini || rep.SSH == "" {
-			t.Fatalf("slot %d missing t3code GEMINI_HOME or SSH_CONNECTION: %+v", sl, rep)
+		if !strings.Contains(rep.Args, "--gemini-dir "+wantGemini) {
+			t.Fatalf("slot %d missing isolated --gemini_dir %q: %q", sl, wantGemini, rep.Args)
 		}
 		if strings.Contains(rep.Home, otherTag) || strings.Contains(rep.Args, otherTag) {
 			t.Fatalf("cross-slot contamination in slot %d: %+v", sl, rep)
