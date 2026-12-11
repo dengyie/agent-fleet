@@ -1,6 +1,6 @@
 # AgentFleet Testing Entry Points
 
-This is the test command index for the Go v6 repository. The current upstream baseline is `origin/main` `90a7c9d9` (PR212, Hub/Web v6.7.3), including the t3code-aligned node-owned AGY ACP runtime and the root-fix continuation. Historical checkpoints later in this file describe earlier PR198/v6.5 and PR208/v6.7.1 work and are not current status.
+This is the test command index for the Go v6 repository. The current main/release baseline is `origin/main` `8b13ae78` (v6.7.3 release documentation); the PR212 runtime implementation checkpoint is `90a7c9d9` (Hub/Web v6.7.3), including the t3code-aligned node-owned AGY ACP runtime and the root-fix continuation. Historical checkpoints later in this file describe earlier PR198/v6.5 and PR208/v6.7.1 work and are not current status.
 
 ## Current production acceptance (2026-12-11)
 
@@ -14,7 +14,7 @@ The following acceptance boundaries remain pending and are intentionally separat
 
 ## Current root-fix continuation (2026-12-11)
 
-The continuation is merged in `90a7c9d9` by PR212. Its core schema migration is 010 (the upstream baseline was schema 9); migration 010 adds durable turn receipt/outbox and pending-question state while retaining the published migrations 006–009. Production now runs Hub/Web `v6.7.3` from the PR212 runtime line, with the current main documentation/runtime baseline at `90a7c9d9`, core schema 10 and cache schema 2. Signed `v6.7.3` AGF packages were published and verified, but Hub deployment does not update the separately distributed node package; per-node installation remains pending. Direct installed-AGY login/logout, exact resume, permission/question/steer/cancel flows, multi-turn model execution, multi-account quota behavior, native Windows acceptance, post-upgrade telemetry, and vendor-provider execution remain distinct gates. Do not treat fixture tests as installed-AGY, OAuth, external-model, node-upgrade, or production evidence.
+The continuation is implemented at PR212 checkpoint `90a7c9d9`. Its core schema migration is 010 (the upstream baseline was schema 9); migration 010 adds durable turn receipt/outbox and pending-question state while retaining the published migrations 006–009. Production now runs Hub/Web `v6.7.3` from the PR212 runtime line, with current main/release documentation at `8b13ae78`, core schema 10 and cache schema 2. Signed `v6.7.3` AGF packages were published and verified, but Hub deployment does not update the separately distributed node package; per-node installation remains pending. Direct installed-AGY login/logout, exact resume, permission/question/steer/cancel flows, multi-turn model execution, multi-account quota behavior, native Windows acceptance, post-upgrade telemetry, and vendor-provider execution remain distinct gates. Do not treat fixture tests as installed-AGY, OAuth, external-model, node-upgrade, or production evidence.
 
 Current focused checks for the continuation:
 
