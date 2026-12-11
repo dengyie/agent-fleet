@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"sort"
 	"strings"
@@ -24,6 +25,11 @@ const (
 	maxSyncEventPayloadBytes   = 8 * 1024
 	syncPayloadPreviewBytes    = 512
 )
+
+// ErrSyncerAlreadyRunning reports an attempt to start a second polling loop on
+// the same Syncer. A Syncer owns one post-turn refresh admission gate and wait
+// group, so concurrent Run calls cannot safely share that lifecycle.
+var ErrSyncerAlreadyRunning = errors.New("syncer already running")
 
 type sessionParseCacheKey struct {
 	path string
@@ -176,6 +182,8 @@ type Syncer struct {
 	postTurnInFlight  map[int]bool
 	postTurnClosed    bool
 	postTurnWG        sync.WaitGroup
+	runMu             sync.Mutex
+	running           bool
 	periodicInFlight  bool
 	agyAvailableFn    func() bool
 	refreshAGYQuotaFn func(context.Context, int) ([]protocol.AGYSlotSummary, error)
@@ -213,6 +221,14 @@ func (s *Syncer) SetInterval(d time.Duration) {
 // Run polls immediately at start and then at the configured interval until ctx is cancelled,
 // while refreshing logged-in AGY slot quotas every 15 minutes when agy is available.
 func (s *Syncer) Run(ctx context.Context) error {
+	s.runMu.Lock()
+	if s.running {
+		s.runMu.Unlock()
+		return ErrSyncerAlreadyRunning
+	}
+	s.running = true
+	s.runMu.Unlock()
+
 	s.mu.Lock()
 	s.runCtx = ctx
 	s.postTurnClosed = false
@@ -228,6 +244,9 @@ func (s *Syncer) Run(ctx context.Context) error {
 		}
 		s.mu.Unlock()
 		s.postTurnWG.Wait()
+		s.runMu.Lock()
+		s.running = false
+		s.runMu.Unlock()
 	}()
 
 	s.SyncOnce(ctx)
