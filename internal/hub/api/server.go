@@ -95,7 +95,7 @@ type Server struct {
 	approvalsMu      sync.RWMutex
 	pendingApprovals map[string]map[string]protocol.ApprovalRequestPayload
 	questionsMu      sync.RWMutex
-	pendingQuestions map[string]map[string]protocol.QuestionRequestPayload
+	pendingQuestions map[string]map[string]pendingQuestion
 	notifierMu       sync.RWMutex
 }
 
@@ -194,7 +194,10 @@ func NewServer(deps ServerDependencies) (*Server, error) {
 		drainLocks:          newKeyedLockMap(),
 		securityTelemetryAt: make(map[string]time.Time),
 		pendingApprovals:    make(map[string]map[string]protocol.ApprovalRequestPayload),
-		pendingQuestions:    make(map[string]map[string]protocol.QuestionRequestPayload),
+		pendingQuestions:    make(map[string]map[string]pendingQuestion),
+	}
+	if err := s.restorePendingQuestions(context.Background()); err != nil {
+		return nil, fmt.Errorf("restore pending questions: %w", err)
 	}
 	if s.workflow == nil {
 		s.workflow = workflow.NewEngine(s.store, s, s.broker)
@@ -239,6 +242,24 @@ func NewServer(deps ServerDependencies) (*Server, error) {
 	s.AttachWorkflowTerminalHook()
 	s.registerRoutes()
 	return s, nil
+}
+
+func (s *Server) restorePendingQuestions(ctx context.Context) error {
+	rows, err := s.store.ListPendingSessionQuestions(ctx)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		var req protocol.QuestionRequestPayload
+		if err := json.Unmarshal(row.QuestionJSON, &req); err != nil {
+			return fmt.Errorf("decode pending question %s/%s: %w", row.SessionID, row.RequestID, err)
+		}
+		if req.SessionID != row.SessionID || req.RequestID != row.RequestID || row.Generation == "" {
+			return fmt.Errorf("invalid pending question identity %s/%s", row.SessionID, row.RequestID)
+		}
+		s.addPendingQuestion(req, row.Generation)
+	}
+	return nil
 }
 
 // SetArtifacts sets the artifact store used by artifact HTTP handlers.

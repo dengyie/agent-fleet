@@ -794,7 +794,8 @@ func TestDaemonSessionStartStreamTurnAndSessionSync(t *testing.T) {
 						NativeID string `json:"native_id"`
 						WorkDir  string `json:"work_dir"`
 					}
-					if err := json.Unmarshal(res.Output, &out); err != nil || out.NativeID != "claude-daemon-native-1" || out.WorkDir != selectedDir {
+					canonicalSelected, _ := filepath.EvalSymlinks(selectedDir)
+					if err := json.Unmarshal(res.Output, &out); err != nil || out.NativeID != "claude-daemon-native-1" || out.WorkDir != canonicalSelected {
 						t.Errorf("unexpected command output: %s (err=%v)", string(res.Output), err)
 					}
 					gotResult = true

@@ -8,11 +8,27 @@
 
 **Tech Stack:** Go 1.27.1, `net/http`, `github.com/coder/websocket`, `modernc.org/sqlite`, SQLite WAL, JSON-RPC 2.0 over owned stdio for `agy acp`, React/TypeScript contract compatibility, GitHub Actions Linux race tests and Windows tests.
 
-## Baseline update (2026-12-10)
+## Historical baseline update (2026-12-10)
 
 **Delivery update:** Tasks 1–9 merged through PR198/199 as `ae1d5f58`; frontend receipt/cursor/history work is merged through PR200/202. The selected-directory contract was fixed in PR201 (`e3b0a86b`) and deployed in Hub v6.6.3 from main `ecd2a393` (CI `48587412197`). The backend-only rollout preserved production static assets. Vendor ACP and browser deployment acceptance remain independent. See [selected session directory](2026-12-10-session-create-workdir.md).
 
-Fetched latest main `f5b31554` (v6.5.0) and rebased the isolated development branch. Preserve its published core migration 006 (immutable Turn timeline) unchanged. This work uses 007 message operations, 008 directory cursor, and 009 observation evidence; cache migration 002 is unchanged. Reuse v6.5.0 capability ledger, native parser model/mode observations, ownership checks and bidirectional control instead of reimplementing them. Original v6.4.2 findings below describe the initial audit, not the current production baseline. No `web/` product code is changed by this branch.
+Fetched latest main `7989260c` (PR208/v6.7.1) and rebased the isolated development branch. Preserve its published core migration 006 (immutable Turn timeline) unchanged. This work uses 007 message operations, 008 directory cursor, and 009 observation evidence; cache migration 002 is unchanged. Reuse v6.5.0 capability ledger, native parser model/mode observations, ownership checks and bidirectional control instead of reimplementing them. Original v6.4.2 findings below describe the initial audit, not the current production baseline. No `web/` product code is changed by this branch.
+
+## Current continuation status (2026-12-11)
+
+The current upstream baseline is `origin/main` `7989260c` (PR208/v6.7.1), which includes the t3code-aligned node-owned official `agy acp` runtime. The earlier “ACP preview” and “v6.5.0 baseline” descriptions below are historical checkpoints. This continuation is rebased onto PR208 and addresses:
+
+- atomically persisting turn receipts, usage, account-slot state, and a durable `turn.completed` outbox in core schema 10;
+- reclaiming pending/expired outbox events after restart while publishing with a stable turn ID for consumer deduplication;
+- bounding and sanitizing public turn payloads, and using opaque generation-scoped SSE cursors with race-safe subscription setup;
+- routing Claude `request_user_dialog` to the Hub's existing question/answer flow;
+- repairing Windows AGY profile ACL isolation and migration behavior.
+
+The review also found a slow-consumer loss path: when the per-subscriber SSE queue fills, the broker now unregisters and closes that subscriber so EventSource reconnects from its last written cursor; reconnect invalidation refreshes durable turns and session history. The `/turns` route still allows up to 500 individually bounded records (about 32 MiB worst case); aggregate paging/budget remains a tracked performance follow-up, while the default response remains limited to 50 records.
+
+Production documentation currently records Hub and signed AGF package `v6.7.1` / source `7989260c`, core schema 9 and cache schema 2, with node installation tracked separately. A read-only installed `agy 1.5.27` initialize handshake is recorded; login, exact resume and multi-turn model execution remain pending. Before this continuation's release, validate a real schema-10 copy with the schema-9 rollback binary, then follow the existing shadow deployment runbook. Hub rollout does not update AGF nodes; signed node-package publication and per-node upgrade are separate release actions. Offline Windows-node acceptance remains pending until directly exercised.
+
+Current continuation acceptance has completed the PR208 rebase and local Go focused/full checks; matching-head GitHub CI/security checks, schema-10 rollback rehearsal, and production shadow health verification remain release gates. Do not use the historical PR198/CI485 checkpoints below as evidence for these changes.
 
 ## Global Constraints
 
@@ -114,7 +130,7 @@ Continuation prompt for this workstream:
 
 > Continue the first unfinished gate in this plan using the current branch and existing diff. Preserve unrelated edits. Verify the documented public contract against real temporary SQLite and independent fake Node/ACP peers before changing implementation. Fix one demonstrated cause at a time; retain bounded storage, operator authorization, exact native/account binding and conservative at-most-once behavior. Keep the current frontend's `work_dir` presence check compatible with a path-free display alias until the UI adopts `file_search_available` and `project`. Record exact commands, results and limitations in the API/testing docs and progress table. Rebase onto latest main before any merge. Do not equate fixtures with installed Agent acceptance. Stop only when the development checklist, matching branch CI and documentation governance pass; report external acceptance/release gates as pending, never as passed.
 
-## Execution progress (2026-12-10)
+## Historical execution progress through PR198 (2026-12-10)
 
 | Task | State | Evidence / next gate |
 | --- | --- | --- |

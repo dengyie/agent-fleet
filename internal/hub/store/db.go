@@ -49,6 +49,7 @@ var coreMigrations = []migration{
 	{version: 7, file: "migrations/007_session_message_operations.sql"},
 	{version: 8, file: "migrations/008_session_directory_cursor.sql"},
 	{version: 9, file: "migrations/009_session_observation_evidence.sql"},
+	{version: 10, file: "migrations/010_turn_receipt_recovery.sql"},
 }
 
 var cacheMigrations = []migration{
@@ -229,7 +230,7 @@ func maxMigrationVersion(migrations []migration) int {
 func validateCoreSchema(ctx context.Context, db *sql.DB) error {
 	if err := requireSQLiteObjects(ctx, db, []string{
 		"table:sessions", "table:commands", "table:prompt_queue", "table:session_message_operations",
-		"table:session_directory", "table:directory_metadata",
+		"table:session_directory", "table:directory_metadata", "table:pending_session_questions",
 	}); err != nil {
 		return err
 	}
@@ -237,6 +238,9 @@ func validateCoreSchema(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	if err := requireSQLiteColumns(ctx, db, "session_message_operations", []string{"operation_id", "token_hash", "operator_id", "session_id", "request_digest", "receipt_state", "projection_pending"}); err != nil {
+		return err
+	}
+	if err := requireSQLiteColumns(ctx, db, "pending_session_questions", []string{"session_id", "request_id", "question_generation", "question_json", "created_at", "updated_at"}); err != nil {
 		return err
 	}
 	return requireSQLiteColumns(ctx, db, "session_directory", []string{"seq", "session_id"})

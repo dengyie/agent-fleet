@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,6 +32,7 @@ var (
 // Event represents a server-sent event broadcast to connected operator UIs.
 type Event struct {
 	ID        uint64
+	Cursor    string
 	Type      string
 	Data      json.RawMessage
 	SessionID string
@@ -44,14 +47,18 @@ type Event struct {
 //   - NodeID != "": matches ev.NodeID == NodeID
 //   - JobID != "": matches ev.JobID == JobID
 //
-// When LastEventID > 0, SubscribeWithOptions replays buffered events with ID > LastEventID
-// that satisfy the filter before delivering live events.
+// When a cursor is present, SubscribeWithOptions replays buffered events newer
+// than that cursor. A cursor from a different process generation replays the
+// full retained ring because its sequence cannot be compared safely.
 type SubscribeFilter struct {
 	Topics      map[string]bool
 	SessionID   string
 	NodeID      string
 	JobID       string
 	LastEventID uint64
+	// LastEventCursor is an opaque SSE cursor scoped to one Broker process.
+	// Cursors from another process intentionally replay the retained ring from its start.
+	LastEventCursor string
 }
 
 func (f SubscribeFilter) matches(ev Event) bool {
@@ -92,23 +99,28 @@ type brokerSubscriber struct {
 // Broker fans out realtime Hub events to active SSE subscribers without blocking publishers,
 // and retains a bounded replay buffer for Last-Event-ID resumption.
 type Broker struct {
-	mu        sync.Mutex
-	nextID    uint64
-	ring      []Event
-	ringHead  int
-	ringCount int
-	subs      map[string]*brokerSubscriber
+	mu         sync.Mutex
+	generation string
+	nextID     uint64
+	ring       []Event
+	ringHead   int
+	ringCount  int
+	subs       map[string]*brokerSubscriber
 }
 
 // NewBroker creates an empty SSE event broker.
 func NewBroker() *Broker {
 	return &Broker{
-		ring: make([]Event, replayBufferSize),
-		subs: make(map[string]*brokerSubscriber),
+		generation: uuid.NewString(),
+		ring:       make([]Event, replayBufferSize),
+		subs:       make(map[string]*brokerSubscriber),
 	}
 }
 
 func (b *Broker) ensureInitializedLocked() {
+	if b.generation == "" {
+		b.generation = uuid.NewString()
+	}
 	if len(b.ring) == 0 {
 		b.ring = make([]Event, replayBufferSize)
 	}
@@ -138,9 +150,18 @@ func (b *Broker) Subscribe() (string, <-chan Event, func()) {
 	return id, ch, unsub
 }
 
-// SubscribeWithOptions atomically registers a filtered SSE subscriber and returns any buffered
-// matching replay events newer than filter.LastEventID (when LastEventID > 0).
+// SubscribeWithOptions atomically registers a filtered SSE subscriber and returns buffered
+// matching replay events newer than the process-scoped cursor, or the full retained ring when
+// the cursor belongs to another broker generation.
 func (b *Broker) SubscribeWithOptions(filter SubscribeFilter) (string, <-chan Event, []Event, func()) {
+	id, ch, replay, _, unsubscribe := b.SubscribeWithOptionsAndSequence(filter)
+	return id, ch, replay, unsubscribe
+}
+
+// SubscribeWithOptionsAndSequence also returns the effective sequence cursor
+// used for replay. It calculates the cursor and subscribes under one lock so
+// the HTTP writer cannot disagree with the broker about a stale or future ID.
+func (b *Broker) SubscribeWithOptionsAndSequence(filter SubscribeFilter) (string, <-chan Event, []Event, uint64, func()) {
 	id := uuid.NewString()
 	ch := make(chan Event, subscriberBufferSize)
 	normalized := cloneSubscribeFilter(filter)
@@ -148,12 +169,27 @@ func (b *Broker) SubscribeWithOptions(filter SubscribeFilter) (string, <-chan Ev
 	b.mu.Lock()
 	b.ensureInitializedLocked()
 
+	lastEventID := normalized.LastEventID
+	replayRequested := lastEventID > 0 || normalized.LastEventCursor != ""
+	if normalized.LastEventCursor != "" {
+		generation, sequence, ok := parseEventCursor(normalized.LastEventCursor)
+		if ok && generation == b.generation && sequence <= b.nextID {
+			lastEventID = sequence
+		} else {
+			// A cursor from another process generation cannot be compared with
+			// this broker's sequence. Replay its retained events from the start.
+			lastEventID = 0
+		}
+	}
+	if lastEventID > b.nextID {
+		lastEventID = 0
+	}
 	var replay []Event
-	if normalized.LastEventID > 0 && b.ringCount > 0 {
+	if replayRequested && b.ringCount > 0 {
 		capRing := len(b.ring)
 		for i := 0; i < b.ringCount; i++ {
 			ev := b.ring[(b.ringHead+i)%capRing]
-			if ev.ID > normalized.LastEventID && normalized.matches(ev) {
+			if ev.ID > lastEventID && normalized.matches(ev) {
 				replay = append(replay, ev)
 			}
 		}
@@ -177,7 +213,19 @@ func (b *Broker) SubscribeWithOptions(filter SubscribeFilter) (string, <-chan Ev
 			b.mu.Unlock()
 		})
 	}
-	return id, ch, replay, unsub
+	return id, ch, replay, lastEventID, unsub
+}
+
+func parseEventCursor(cursor string) (generation string, sequence uint64, ok bool) {
+	separator := strings.LastIndexByte(cursor, ':')
+	if separator <= 0 || separator == len(cursor)-1 {
+		return "", 0, false
+	}
+	sequence, err := strconv.ParseUint(cursor[separator+1:], 10, 64)
+	if err != nil {
+		return "", 0, false
+	}
+	return cursor[:separator], sequence, true
 }
 
 type eventRoutingMeta struct {
@@ -292,6 +340,7 @@ func (b *Broker) Publish(eventType string, payload any) {
 	b.nextID++
 	ev := Event{
 		ID:        b.nextID,
+		Cursor:    fmt.Sprintf("%s:%d", b.generation, b.nextID),
 		Type:      eventType,
 		Data:      raw,
 		SessionID: sessionID,
@@ -307,15 +356,12 @@ func (b *Broker) Publish(eventType string, payload any) {
 		select {
 		case sub.ch <- ev:
 		default:
-			// Drop oldest queued event when subscriber falls behind so publishers never stall.
-			select {
-			case <-sub.ch:
-			default:
-			}
-			select {
-			case sub.ch <- ev:
-			default:
-			}
+			// A live subscriber that cannot keep up has already lost the
+			// continuity guarantee. Close and unregister it instead of silently
+			// dropping an event. The SSE handler observes the close, reconnects,
+			// and replays from the last cursor it successfully wrote.
+			delete(b.subs, sub.id)
+			close(sub.ch)
 		}
 	}
 }

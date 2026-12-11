@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,7 +18,8 @@ import (
 
 func (s *Server) handleListTurns(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
-	if _, err := s.store.GetSession(r.Context(), id); err != nil {
+	sess, err := s.store.GetSession(r.Context(), id)
+	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "session not found")
 			return
@@ -41,11 +43,12 @@ func (s *Server) handleListTurns(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to list turn results")
 		return
 	}
-	if turns == nil {
-		turns = []store.TurnResultRecord{}
+	publicTurns := make([]map[string]any, 0, len(turns))
+	for _, turn := range turns {
+		publicTurns = append(publicTurns, publicTurnResult(sess, turn))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"turns": turns,
+		"turns": publicTurns,
 	})
 }
 
@@ -526,21 +529,53 @@ func (s *Server) handleApproveSession(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) addPendingQuestion(req protocol.QuestionRequestPayload) {
+type pendingQuestion struct {
+	Request    protocol.QuestionRequestPayload
+	Generation string
+}
+
+func (s *Server) addPendingQuestion(req protocol.QuestionRequestPayload, generation string) {
 	if req.SessionID == "" || req.RequestID == "" {
 		return
+	}
+	if generation == "" {
+		generation = uuid.NewString()
 	}
 	s.questionsMu.Lock()
 	defer s.questionsMu.Unlock()
 	if s.pendingQuestions == nil {
-		s.pendingQuestions = make(map[string]map[string]protocol.QuestionRequestPayload)
+		s.pendingQuestions = make(map[string]map[string]pendingQuestion)
 	}
 	byReq, ok := s.pendingQuestions[req.SessionID]
 	if !ok {
-		byReq = make(map[string]protocol.QuestionRequestPayload)
+		byReq = make(map[string]pendingQuestion)
 		s.pendingQuestions[req.SessionID] = byReq
 	}
-	byReq[req.RequestID] = req
+	byReq[req.RequestID] = pendingQuestion{Request: req, Generation: generation}
+}
+
+func (s *Server) savePendingQuestion(ctx context.Context, req protocol.QuestionRequestPayload) (string, error) {
+	if req.SessionID == "" || req.RequestID == "" {
+		return "", errors.New("session_id and request_id are required")
+	}
+	// Keep durable and in-memory state ordered against answer claims and session
+	// cleanup, which use this same lock.
+	s.questionsMu.Lock()
+	defer s.questionsMu.Unlock()
+	generation, err := s.store.SavePendingSessionQuestion(ctx, req)
+	if err != nil {
+		return "", err
+	}
+	if s.pendingQuestions == nil {
+		s.pendingQuestions = make(map[string]map[string]pendingQuestion)
+	}
+	byReq := s.pendingQuestions[req.SessionID]
+	if byReq == nil {
+		byReq = make(map[string]pendingQuestion)
+		s.pendingQuestions[req.SessionID] = byReq
+	}
+	byReq[req.RequestID] = pendingQuestion{Request: req, Generation: generation}
+	return generation, nil
 }
 
 func (s *Server) removePendingQuestion(sessionID, requestID string) int {
@@ -566,8 +601,12 @@ func (s *Server) clearPendingQuestions(sessionID string) {
 		return
 	}
 	s.questionsMu.Lock()
+	defer s.questionsMu.Unlock()
+	if err := s.store.DeletePendingSessionQuestions(context.Background(), sessionID); err != nil {
+		s.logger.Warn("failed to clear durable pending questions", "session_id", sessionID, "err", err)
+		return
+	}
 	delete(s.pendingQuestions, sessionID)
-	s.questionsMu.Unlock()
 }
 
 func (s *Server) listPendingQuestions(sessionID string) []protocol.QuestionRequestPayload {
@@ -578,8 +617,8 @@ func (s *Server) listPendingQuestions(sessionID string) []protocol.QuestionReque
 		return []protocol.QuestionRequestPayload{}
 	}
 	out := make([]protocol.QuestionRequestPayload, 0, len(byReq))
-	for _, req := range byReq {
-		out = append(out, req)
+	for _, pending := range byReq {
+		out = append(out, pending.Request)
 	}
 	s.questionsMu.RUnlock()
 
@@ -590,6 +629,71 @@ func (s *Server) listPendingQuestions(sessionID string) []protocol.QuestionReque
 		return out[i].RequestID < out[j].RequestID
 	})
 	return out
+}
+
+func equalQuestionOptionIDs(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func questionAnswerArgsMatchRequest(stored, requested protocol.QuestionAnswerArgs) bool {
+	return stored.SessionID == requested.SessionID &&
+		stored.RequestID == requested.RequestID &&
+		stored.Answer == requested.Answer &&
+		stored.Dismissed == requested.Dismissed &&
+		equalQuestionOptionIDs(stored.SelectedOptionIDs, requested.SelectedOptionIDs)
+}
+
+type questionAnswerCommandArgs struct {
+	protocol.QuestionAnswerArgs
+	QuestionGeneration string `json:"question_generation,omitempty"`
+}
+
+func (s *Server) getQuestionAnswerReplay(ctx context.Context, sess store.SessionRecord, userID, clientToken string, requested protocol.QuestionAnswerArgs) (store.CommandRecord, bool, error) {
+	command, err := s.store.GetCommandBySessionActionClientToken(ctx, sess.ID, "session.answer", clientToken, userID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return store.CommandRecord{}, false, nil
+		}
+		return store.CommandRecord{}, false, err
+	}
+	var stored questionAnswerCommandArgs
+	if json.Unmarshal(command.Args, &stored) != nil || !questionAnswerArgsMatchRequest(stored.QuestionAnswerArgs, requested) {
+		return store.CommandRecord{}, false, nil
+	}
+	if stored.CommandID != "" {
+		origin, originErr := s.store.GetCommandForNode(ctx, stored.CommandID, sess.NodeID)
+		if originErr != nil || origin.SessionID != sess.ID || (origin.Action != "session.start" && origin.Action != "session.send") {
+			return store.CommandRecord{}, false, nil
+		}
+	}
+	return command, true, nil
+}
+
+func (s *Server) dispatchPendingQuestionAnswer(ctx context.Context, command store.CommandRecord) bool {
+	if !s.nodeHub.IsOnline(command.NodeID) {
+		return false
+	}
+	claimed, err := s.store.ClaimPendingSessionAnswerDispatch(ctx, command.ID)
+	if err != nil {
+		s.logger.Warn("failed to claim session answer dispatch", "command_id", command.ID, "err", err)
+		return false
+	}
+	if !claimed {
+		return false
+	}
+	command.Status = "dispatch_unknown"
+	if _, err := s.tryDispatchCommandDetailed(ctx, command); err != nil {
+		s.logger.Warn("session answer dispatch outcome is unknown", "command_id", command.ID, "err", err)
+	}
+	return true
 }
 
 func (s *Server) handleListSessionQuestions(w http.ResponseWriter, r *http.Request) {
@@ -658,32 +762,69 @@ func (s *Server) handleAnswerSessionQuestion(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	clientTokenProvided := req.ClientToken != ""
 	clientToken := req.ClientToken
 	if clientToken == "" {
 		clientToken = uuid.NewString()
 	}
-
-	originatingCommand := ""
-	for _, pending := range s.listPendingQuestions(sess.ID) {
-		if pending.RequestID == req.RequestID && pending.Delivery == "native_permission" {
-			originatingCommand = pending.CommandID
-			break
-		}
-	}
-	argsBytes, err := json.Marshal(protocol.QuestionAnswerArgs{
-		CommandID:         originatingCommand,
+	requestedArgs := protocol.QuestionAnswerArgs{
 		SessionID:         sess.ID,
 		RequestID:         req.RequestID,
 		Answer:            req.Answer,
 		SelectedOptionIDs: selectedIDs,
 		Dismissed:         req.Dismissed,
-	})
+	}
+
+	// Serialize checking, command creation, and pending removal for a question.
+	// This makes the in-memory pending request the single-use claim while the
+	// store's unique client_token constraint remains the durable idempotency key.
+	s.questionsMu.Lock()
+	byRequest := s.pendingQuestions[sess.ID]
+	pending, pendingExists := byRequest[req.RequestID]
+	if !pendingExists {
+		s.questionsMu.Unlock()
+		if clientTokenProvided {
+			if existing, matched, lookupErr := s.getQuestionAnswerReplay(r.Context(), sess, p.User.ID, clientToken, requestedArgs); lookupErr != nil {
+				s.logger.Warn("failed to load question answer replay receipt", "session_id", sess.ID, "err", lookupErr)
+				writeError(w, http.StatusInternalServerError, "internal_error", "failed to validate question answer")
+				return
+			} else if matched {
+				if existing.Status == "pending" {
+					if s.dispatchPendingQuestionAnswer(r.Context(), existing) {
+						existing.Status = "dispatch_unknown"
+					}
+				}
+				writeJSON(w, http.StatusOK, map[string]any{
+					"ok": true, "command_id": existing.ID, "status": commandHTTPStatus(existing.Status),
+				})
+				return
+			}
+		}
+		writeError(w, http.StatusConflict, "question_not_pending", "question is no longer pending")
+		return
+	}
+	if pending.Request.Delivery == "native_permission" {
+		if pending.Request.CommandID == "" {
+			s.questionsMu.Unlock()
+			writeError(w, http.StatusConflict, "question_not_pending", "question is no longer pending")
+			return
+		}
+		origin, originErr := s.store.GetCommandForNode(r.Context(), pending.Request.CommandID, sess.NodeID)
+		if originErr != nil || origin.SessionID != sess.ID || (origin.Action != "session.start" && origin.Action != "session.send") {
+			s.questionsMu.Unlock()
+			writeError(w, http.StatusConflict, "question_not_pending", "question is no longer pending")
+			return
+		}
+		requestedArgs.CommandID = pending.Request.CommandID
+	}
+	requestedEnvelope := questionAnswerCommandArgs{QuestionAnswerArgs: requestedArgs, QuestionGeneration: pending.Generation}
+	argsBytes, err := json.Marshal(requestedEnvelope)
 	if err != nil {
+		s.questionsMu.Unlock()
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to encode question answer args")
 		return
 	}
-
-	cmdRec, created, err := s.store.CreateOrGetCommand(r.Context(), store.CommandRecord{
+	cmdRec, created, err := s.store.CreateSessionAnswerCommand(r.Context(), store.CommandRecord{
 		ClientToken: clientToken,
 		NodeID:      sess.NodeID,
 		SessionID:   sess.ID,
@@ -691,21 +832,44 @@ func (s *Server) handleAnswerSessionQuestion(w http.ResponseWriter, r *http.Requ
 		Args:        argsBytes,
 		Status:      "pending",
 		CreatedBy:   p.User.ID,
-	})
+	}, req.RequestID, pending.Generation)
 	if err != nil {
+		s.questionsMu.Unlock()
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to create question answer command")
 		return
 	}
 	if !created {
+		var stored questionAnswerCommandArgs
+		if cmdRec.SessionID != sess.ID || cmdRec.Action != "session.answer" || cmdRec.CreatedBy != p.User.ID ||
+			json.Unmarshal(cmdRec.Args, &stored) != nil || stored.CommandID != requestedArgs.CommandID ||
+			!questionAnswerArgsMatchRequest(stored.QuestionAnswerArgs, requestedArgs) ||
+			stored.QuestionGeneration == "" || stored.QuestionGeneration != requestedEnvelope.QuestionGeneration {
+			s.questionsMu.Unlock()
+			writeError(w, http.StatusConflict, "idempotency_conflict", "client_token is already bound to another request")
+			return
+		}
+	}
+	delete(byRequest, req.RequestID)
+	if len(byRequest) == 0 {
+		delete(s.pendingQuestions, sess.ID)
+	}
+	s.questionsMu.Unlock()
+	if !created {
+		if err := s.store.DeletePendingSessionQuestion(r.Context(), sess.ID, req.RequestID, pending.Generation); err != nil {
+			s.logger.Warn("failed to clear durable replayed question", "session_id", sess.ID, "request_id", req.RequestID, "err", err)
+		}
+	}
+	if !created {
+		// A durable receipt can outlive the request that originally created it.
+		// Retry only a never-attempted answer; the store claim makes concurrent
+		// replays at-most-once and leaves ambiguous sends unreplayed.
+		s.dispatchPendingQuestionAnswer(r.Context(), cmdRec)
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":         true,
-			"command_id": cmdRec.ID,
-			"status":     commandHTTPStatus(cmdRec.Status),
+			"ok": true, "command_id": cmdRec.ID, "status": commandHTTPStatus(cmdRec.Status),
 		})
 		return
 	}
 
-	s.removePendingQuestion(sess.ID, req.RequestID)
 	s.broker.Publish("question.answered", map[string]any{
 		"session_id": sess.ID,
 		"request_id": req.RequestID,
@@ -721,7 +885,7 @@ func (s *Server) handleAnswerSessionQuestion(w http.ResponseWriter, r *http.Requ
 		}
 	}
 
-	s.tryDispatchCommand(r, cmdRec)
+	s.dispatchPendingQuestionAnswer(r.Context(), cmdRec)
 	s.recordAudit(r.Context(), r, &p.User, "session.answer", "session", sess.ID, map[string]any{
 		"command_id":          cmdRec.ID,
 		"request_id":          req.RequestID,

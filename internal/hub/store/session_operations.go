@@ -628,6 +628,67 @@ func (s *Store) ClaimSessionMessageDispatch(ctx context.Context, commandID strin
 	return true, nil
 }
 
+// ClaimPendingSessionAnswerDispatch is the durable at-most-once send boundary
+// for answers to native permission/question requests. A replay or node reconnect
+// may retry only while the command remains pending; moving it to dispatch_unknown
+// before writing to the socket prevents a concurrent caller from sending twice.
+func (s *Store) ClaimPendingSessionAnswerDispatch(ctx context.Context, commandID string) (bool, error) {
+	if strings.TrimSpace(commandID) == "" {
+		return false, errors.New("command id is required")
+	}
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("begin session answer dispatch claim: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `UPDATE commands SET status='dispatch_unknown',updated_at=? WHERE id=? AND action='session.answer' AND status='pending'`, formatTime(time.Now().UTC()), commandID)
+	if err != nil {
+		return false, fmt.Errorf("claim session answer dispatch: %w", err)
+	}
+	changed, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("read session answer dispatch claim: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit session answer dispatch claim: %w", err)
+	}
+	return changed == 1, nil
+}
+
+// ListQueuedSessionAnswerCommands recovers accepted answer commands that were
+// committed before their first dispatch attempt. Ambiguous prior attempts are
+// intentionally excluded by the pending-only predicate.
+func (s *Store) ListQueuedSessionAnswerCommands(ctx context.Context, nodeID string, limit int) ([]CommandRecord, error) {
+	if strings.TrimSpace(nodeID) == "" {
+		return nil, errors.New("node id is required")
+	}
+	if limit < 1 {
+		limit = 100
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	rows, err := s.reader.QueryContext(ctx, `SELECT id,client_token,node_id,session_id,action,args_json,status,error_code,message,output_json,created_by,created_at,updated_at,finished_at
+	 FROM commands WHERE node_id=? AND action='session.answer' AND status='pending' ORDER BY created_at ASC,id ASC LIMIT ?`, nodeID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list queued session answer commands: %w", err)
+	}
+	defer rows.Close()
+	commands := make([]CommandRecord, 0, limit)
+	for rows.Next() {
+		command, err := scanCommand(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan queued session answer command: %w", err)
+		}
+		commands = append(commands, command)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate queued session answer commands: %w", err)
+	}
+	return commands, nil
+}
+
 func (s *Store) markCommandDispatched(ctx context.Context, id string) error {
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {

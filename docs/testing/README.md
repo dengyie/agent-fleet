@@ -1,7 +1,25 @@
 # AgentFleet Testing Entry Points
 
-This is the test command index for the Go v6 repository. Native-session backend adaptation merged through PR198/199; selected-directory forwarding merged in PR201 and was deployed with Hub v6.6.3 from runtime source `ecd2a393`. Frontend receipt/cursor/history recovery merged through PR202. PR205 merged the default T3-style node-owned AGY ACP runtime at `cdf5b5fa`; CI `48620655559` passed Linux race/cross-build, Windows Go tests, frontend build/E2E, and GitGuardian. PR205 has not been deployed to production nodes: production remains on the previously verified v6.6.3 runtime, and installed AGY acceptance remains pending. Match local/CI validation to the exact code commit; a prior release's green CI does not verify later runtime changes.
+This is the test command index for the Go v6 repository. The current upstream baseline is `origin/main` `7989260c` (PR208/v6.7.1), including the t3code-aligned node-owned AGY ACP runtime. The continuation below adds Hub receipt/outbox recovery, public turn projection, SSE recovery, Claude dialog routing, and Windows AGY profile isolation fixes. Historical checkpoints later in this file describe the earlier PR198/v6.5 adaptation and are not current status.
 
+## Current root-fix continuation (2026-12-11)
+
+The continuation is rebased onto `7989260c` before final acceptance. Its core schema migration is 010 (the upstream baseline is schema 9); migration 010 adds durable turn receipt/outbox and pending-question state while retaining the published migrations 006–009. Production was last recorded at Hub and AGF `v6.7.1` from `7989260c`, core schema 9 and cache schema 2. Hub deployment does not update the separately distributed AGF node package. A read-only installed `agy 1.5.27` initialize handshake is recorded; login, exact resume, multi-turn model execution, and native Windows ACL acceptance remain distinct gates. Do not treat fixture tests as installed-AGY, OAuth, external-model, or production evidence.
+
+Current focused checks for the continuation:
+
+```bash
+go test ./internal/hub/store ./internal/hub/api -run 'TestV65(TurnResult|PendingTurnEventRecovery|Answer)|TestListPendingTurnResultsQuery' -count=1
+go test ./internal/node/agents -run 'TestClaude(UserDialog|RequestUserDialog|UnknownAndMultiQuestionDialogs)|TestAGYUnverifiedInteractiveFrames' -count=1
+go test -race ./internal/hub/realtime -run 'TestBrokerSubscriberOverflowClosesAndReplaysFromCursor' -count=1
+go test ./...
+go vet ./...
+go test -race ./... -count=1
+```
+
+The local focused and full Go gates have been run after the PR208 rebase; fresh race, cross-build, matching-head GitHub Actions, and deployment evidence remain separate release gates. The final gate also includes Darwin arm64 and Windows amd64 AGF cross-builds, Linux amd64 Hub cross-build, matching-head GitHub Actions (Linux race/vet, Windows Go, frontend build and Playwright), and same-head security scanning. Use a real schema-10 database copy to validate the schema-9 rollback binary before rollout; the in-code migration tests alone do not prove that operational rollback path. Do not upgrade the production database until its snapshot, shadow health check and rollback binary are verified.
+
+The deployment acceptance remains separate: run the signed AGF release and node-upgrade flow for online nodes, report offline nodes as pending, and record installed AGY handshake/resume/login/model acceptance separately. Production Hub success does not prove the node package was updated.
 ## Current baseline checks
 
 Use the Go version required by `go.mod` (`1.27.1`).
@@ -9,15 +27,12 @@ Use the Go version required by `go.mod` (`1.27.1`).
 ```bash
 go test ./internal/hub/api ./internal/hub/store
 go test ./internal/node/agents ./internal/node/daemon ./internal/protocol
-go test ./internal/hub/api -run '^TestPhase3MonitorServicesIncidentsAndSettings$' -count=5
 go vet ./...
 go test -race ./...
 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -o /tmp/agf-darwin-arm64 ./cmd/agf
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o /tmp/agf-windows-amd64.exe ./cmd/agf
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/fleet-hub-linux-amd64 ./cmd/fleet-hub
 ```
-
-`TestPhase3MonitorServicesIncidentsAndSettings` clears its synthetic Telegram credential before generating an incident. The intended local-webhook SSRF assertion must never send a fixture token to the external Telegram API.
 
 Frontend contract checks (run because public response compatibility is part of the backend change):
 
@@ -32,16 +47,6 @@ npm run test:e2e
 The checked-in CI is `.github/workflows/ci.yml`: Linux `go vet`, `go test -race ./...`, Linux/macOS/Windows cross-builds, Windows `go test ./...`, frontend typecheck/build, and Playwright E2E.
 
 ## Native-session adaptation focused checks
-
-Selected-directory create contract regression ([repair plan](../superpowers/plans/2026-12-10-session-create-workdir.md)):
-
-```bash
-go test ./internal/hub/api -run 'TestCreateSession.*WorkDir' -count=1
-go test ./internal/node/agents -run TestSelectedSessionWorkDirUsesNodeProjectAllowlist -count=1
-go test ./internal/protocol ./internal/node/daemon ./internal/hub/api -count=1
-```
-
-These exercise real HTTP plus authenticated signed-command WSS with temporary SQLite: POSIX/Windows/UNC selection, initial-prompt and deferred-first-message paths, private stored directory versus safe HTTP/SSE display alias, and invalid/oversized/relative/worktree-conflicting input without session side effects. Node resolver tests cover allowed subdirectories and rejected outside directories for new Claude/Codex/AGY sessions without launching any CLI. Existing tests retain omitted-directory and worktree behavior. They do not replace actual Windows filesystem/process or vendor acceptance.
 
 As the implementation plan adds these files, each command should become runnable at the task where its package is introduced:
 

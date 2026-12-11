@@ -268,7 +268,7 @@ func TestAGYACPPreviewHasTruthfulCapabilitiesAndNoPrintFallback(t *testing.T) {
 	t.Setenv("AGF_AGY_BIN", filepath.Join(t.TempDir(), "must-not-run"))
 	entry := BuildEngineCapabilityEntry(protocol.EngineAGY, true, "1.5.27")
 	if entry.Protocol != "acp" ||
-		entry.Capabilities["generic_question"].Status != protocol.CapSupported ||
+		entry.Capabilities["generic_question"].Status != protocol.CapUnsupported ||
 		entry.Capabilities["active_steer"].Status != protocol.CapSupported ||
 		entry.Capabilities["exact_resume"].Status != protocol.CapSupported ||
 		entry.Capabilities["plan_checkpoint"].Status != protocol.CapSupported ||

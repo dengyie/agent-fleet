@@ -25,7 +25,9 @@ func TestSelectedSessionWorkDirUsesNodeProjectAllowlist(t *testing.T) {
 				opts, err := mgr.resolveRunWorkDir(context.Background(), RunOptions{
 					SessionID: "new-session", Engine: engine, Project: project, WorkDir: selected,
 				})
-				if err != nil || opts.WorkDir != selected || opts.ProjectDir != root || opts.Project != "project" {
+				canonicalSelected, _ := filepath.EvalSymlinks(selected)
+				canonicalRoot, _ := filepath.EvalSymlinks(root)
+				if err != nil || opts.WorkDir != canonicalSelected || opts.ProjectDir != canonicalRoot || opts.Project != "project" {
 					t.Fatalf("selected directory not resolved against project: %+v %v", opts, err)
 				}
 				_, err = mgr.resolveRunWorkDir(context.Background(), RunOptions{
@@ -36,5 +38,21 @@ func TestSelectedSessionWorkDirUsesNodeProjectAllowlist(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSelectedSessionWorkDirRejectsProjectSymlinkEscape(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	mgr := NewManager(&config.NodeConfig{Projects: []config.ProjectConfig{{Name: "project", Path: root}}})
+	_, err := mgr.resolveRunWorkDir(context.Background(), RunOptions{
+		SessionID: "symlink-escape", Engine: protocol.EngineAGY, Project: "project", WorkDir: link,
+	})
+	if !errors.Is(err, config.ErrProjectNotAllowed) {
+		t.Fatalf("expected symlink escape to be rejected, got %v", err)
 	}
 }

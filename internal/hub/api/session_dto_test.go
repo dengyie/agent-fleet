@@ -152,6 +152,27 @@ func TestTranscriptProjectionRedactsEventIdentity(t *testing.T) {
 	}
 }
 
+func TestPublicTurnResultBoundsEncodedPayloadWithEscapedControlBytes(t *testing.T) {
+	sess := store.SessionRecord{ID: "session-bounded-turn", WorkDir: "/Users/alice/project"}
+	rec := store.TurnResultRecord{
+		ID:        "turn-bounded-payload",
+		SessionID: sess.ID,
+		Status:    "completed",
+		Summary:   "safe summary",
+		// JSON expands each control byte to six encoded bytes. Bounding only
+		// the source string length does not bound the public JSON event size.
+		DiffPatch: strings.Repeat("\x00", 24*1024),
+		CreatedAt: time.Now().UTC(),
+	}
+	encoded, err := json.Marshal(publicTurnResult(sess, rec))
+	if err != nil {
+		t.Fatalf("marshal projected turn result: %v", err)
+	}
+	if len(encoded) > maxPublicTranscriptPayloadBytes {
+		t.Fatalf("encoded turn result exceeded %d bytes: %d", maxPublicTranscriptPayloadBytes, len(encoded))
+	}
+}
+
 func TestCommandOutputProjectionFiltersCredentialFieldsAndBoundsBeforeDecode(t *testing.T) {
 	output := json.RawMessage(`{"api_token":"plain-secret-value","refresh_token":"refresh-secret","nested":{"oauth_access_token":"oauth-secret","tokens_in":12,"summary":"safe"},"native_db_path":"/Users/alice/private.db"}`)
 	projected := sanitizePublicCommandOutput(output, "")

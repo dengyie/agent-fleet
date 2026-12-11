@@ -114,6 +114,10 @@ export function useFleetSSE(enabled: boolean): StatusType {
       void queryClient.invalidateQueries({ queryKey: ["session-events"] });
       void queryClient.invalidateQueries({ queryKey: ["session-detail"] });
       void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
+      // Turn completion events live in the Hub's process-local SSE broker.
+      // Reload the durable REST snapshot after every reconnect to recover turns
+      // that completed before a Hub restart or while this client was offline.
+      void queryClient.invalidateQueries({ queryKey: ["session-turns"] });
     };
 
     const onError = () => {

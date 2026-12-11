@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -193,6 +194,39 @@ func TestV65RollbackHubOpensNextAdditiveCoreSchema(t *testing.T) {
 	}
 }
 
+func TestV65PriorBinaryCanOpenNextAdditiveSchema(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "fleet.db")
+	db, err := sql.Open(sqliteDriver, buildSQLiteDSN(path, "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)"))
+	if err != nil {
+		t.Fatalf("open test db: %v", err)
+	}
+	defer db.Close()
+
+	if err := applyMigrations(ctx, db, coreMigrations[:9], false); err != nil {
+		t.Fatalf("apply rollback target schema: %v", err)
+	}
+	nextMigration, err := migrationsFS.ReadFile(coreMigrations[9].file)
+	if err != nil {
+		t.Fatalf("read next migration: %v", err)
+	}
+	if err := executeMigrationSQL(ctx, db, coreMigrations[9].version, string(nextMigration)); err != nil {
+		t.Fatalf("apply next additive migration: %v", err)
+	}
+
+	if err := applyMigrationsWithVersionCeiling(ctx, db, coreMigrations[:9], false, coreSchemaCompatibilityCeiling); err != nil {
+		t.Fatalf("rollback target rejected additive schema version 10: %v", err)
+	}
+	if err := validateCoreSchema(ctx, db); err != nil {
+		t.Fatalf("rollback target required schema validation: %v", err)
+	}
+	var version int
+	if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != 10 {
+		t.Fatalf("rollback target changed schema version: got %d, err=%v", version, err)
+	}
+}
+
 func TestV65SaveTurnResultImmutabilityByCommandID(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
@@ -316,6 +350,262 @@ func TestV65SaveTurnResultImmutabilityByCommandID(t *testing.T) {
 	listed, err := s.ListTurnResults(ctx, sess.ID, 10)
 	if err != nil || len(listed) != 2 {
 		t.Fatalf("expected 2 turn results, got %d (%v)", len(listed), err)
+	}
+}
+
+func TestV65SaveTurnResultWithCreatedSerializesDuplicateReceipts(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	if _, err := s.UpsertNode(ctx, NodeRecord{ID: "node-turn-race", Name: "turn-race", PublicKey: "pk-race", Status: "online"}); err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+	if _, err := s.UpsertSession(ctx, SessionRecord{ID: "sess-turn-race", NodeID: "node-turn-race", Source: protocol.SourceAssistant, Engine: protocol.EngineClaudeCode}); err != nil {
+		t.Fatalf("UpsertSession: %v", err)
+	}
+	if _, _, err := s.CreateOrGetCommand(ctx, CommandRecord{ID: "cmd-turn-race", ClientToken: "tok-turn-race", NodeID: "node-turn-race", SessionID: "sess-turn-race", Action: "session.send"}); err != nil {
+		t.Fatalf("CreateOrGetCommand: %v", err)
+	}
+
+	const workers = 12
+	type result struct {
+		record  TurnResultRecord
+		created bool
+		err     error
+	}
+	results := make(chan result, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			record, created, err := s.SaveTurnResultWithCreated(ctx, TurnResultRecord{
+				SessionID: "sess-turn-race", CommandID: "cmd-turn-race", Status: "completed", Summary: "same command receipt",
+			})
+			results <- result{record: record, created: created, err: err}
+		}()
+	}
+	wg.Wait()
+	close(results)
+
+	createdCount := 0
+	var canonicalID string
+	for result := range results {
+		if result.err != nil {
+			t.Fatalf("SaveTurnResultWithCreated: %v", result.err)
+		}
+		if result.created {
+			createdCount++
+		}
+		if canonicalID == "" {
+			canonicalID = result.record.ID
+		} else if result.record.ID != canonicalID {
+			t.Fatalf("duplicate call returned a different record: got=%s want=%s", result.record.ID, canonicalID)
+		}
+	}
+	if createdCount != 1 {
+		t.Fatalf("expected one caller to create the turn, got %d", createdCount)
+	}
+	turns, err := s.ListTurnResults(ctx, "sess-turn-race", 10)
+	if err != nil || len(turns) != 1 {
+		t.Fatalf("expected one stored turn, got %d (%v)", len(turns), err)
+	}
+}
+
+func TestV65CommandlessTurnResultUsesTurnIDForIdempotency(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	if _, err := s.UpsertNode(ctx, NodeRecord{ID: "node-turn-idempotency", Name: "turn-idempotency", PublicKey: "pk-turn-idempotency", Status: "online"}); err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+	if _, err := s.UpsertSession(ctx, SessionRecord{ID: "sess-turn-idempotency", NodeID: "node-turn-idempotency", Source: protocol.SourceAssistant, Engine: protocol.EngineClaudeCode}); err != nil {
+		t.Fatalf("UpsertSession: %v", err)
+	}
+
+	first, created, err := s.SaveTurnResultWithCreated(ctx, TurnResultRecord{
+		ID: "native-turn-stable-id", SessionID: "sess-turn-idempotency", Summary: "first receipt", TokensIn: 11,
+	})
+	if err != nil || !created {
+		t.Fatalf("first receipt: created=%v err=%v", created, err)
+	}
+	duplicate, created, err := s.SaveTurnResultWithCreated(ctx, TurnResultRecord{
+		ID: "native-turn-stable-id", SessionID: "sess-turn-idempotency", Summary: "replayed receipt", TokensIn: 999,
+	})
+	if err != nil {
+		t.Fatalf("duplicate receipt: %v", err)
+	}
+	if created || duplicate.ID != first.ID || duplicate.Summary != first.Summary || duplicate.TokensIn != first.TokensIn {
+		t.Fatalf("expected immutable duplicate result (created=false), got created=%v duplicate=%+v first=%+v", created, duplicate, first)
+	}
+
+	turns, err := s.ListTurnResults(ctx, "sess-turn-idempotency", 10)
+	if err != nil || len(turns) != 1 {
+		t.Fatalf("expected one stored turn, got %d (%v)", len(turns), err)
+	}
+
+	if _, err := s.UpsertSession(ctx, SessionRecord{ID: "sess-turn-idempotency-other", NodeID: "node-turn-idempotency", Source: protocol.SourceAssistant, Engine: protocol.EngineClaudeCode}); err != nil {
+		t.Fatalf("UpsertSession other: %v", err)
+	}
+	if _, created, err := s.SaveTurnResultWithCreated(ctx, TurnResultRecord{
+		ID: "native-turn-stable-id", SessionID: "sess-turn-idempotency-other", Summary: "cross-session collision",
+	}); !errors.Is(err, ErrConflict) || created {
+		t.Fatalf("expected cross-session turn ID conflict, got created=%v err=%v", created, err)
+	}
+}
+
+func TestV65CommandlessTurnResultRequiresStableTurnID(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	if _, err := s.UpsertNode(ctx, NodeRecord{ID: "node-turn-no-id", Name: "turn-no-id", PublicKey: "pk-turn-no-id", Status: "online"}); err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+	if _, err := s.UpsertSession(ctx, SessionRecord{ID: "sess-turn-no-id", NodeID: "node-turn-no-id", Source: protocol.SourceAssistant, Engine: protocol.EngineClaudeCode}); err != nil {
+		t.Fatalf("UpsertSession: %v", err)
+	}
+	if _, created, err := s.SaveTurnResultWithCreated(ctx, TurnResultRecord{SessionID: "sess-turn-no-id", Summary: "unidentifiable receipt"}); err == nil || created {
+		t.Fatalf("expected commandless receipt without turn ID to be rejected, got created=%v err=%v", created, err)
+	}
+	turns, err := s.ListTurnResults(ctx, "sess-turn-no-id", 10)
+	if err != nil || len(turns) != 0 {
+		t.Fatalf("expected no turn for rejected receipt, got %d (%v)", len(turns), err)
+	}
+}
+
+func TestV65CommandBackedTurnReceiptMayOmitTurnID(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	if _, err := s.UpsertNode(ctx, NodeRecord{ID: "node-command-turn-no-id", Name: "command-turn-no-id", PublicKey: "pk-command-turn-no-id", Status: "online"}); err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+	if _, err := s.UpsertSession(ctx, SessionRecord{ID: "sess-command-turn-no-id", NodeID: "node-command-turn-no-id", Source: protocol.SourceAssistant, Engine: protocol.EngineClaudeCode}); err != nil {
+		t.Fatalf("UpsertSession: %v", err)
+	}
+	cmd, _, err := s.CreateOrGetCommand(ctx, CommandRecord{
+		ID: "cmd-command-turn-no-id", ClientToken: "tok-command-turn-no-id", NodeID: "node-command-turn-no-id",
+		SessionID: "sess-command-turn-no-id", Action: "session.send",
+	})
+	if err != nil {
+		t.Fatalf("CreateOrGetCommand: %v", err)
+	}
+
+	first, created, err := s.PersistTurnReceipt(ctx, TurnResultRecord{
+		SessionID: "sess-command-turn-no-id", CommandID: cmd.ID, Summary: "legacy command receipt", TokensIn: 4,
+	}, "node-command-turn-no-id", nil)
+	if err != nil || !created || first.ID == "" {
+		t.Fatalf("command receipt without turn ID should get a generated stable ID: record=%+v created=%v err=%v", first, created, err)
+	}
+	second, created, err := s.PersistTurnReceipt(ctx, TurnResultRecord{
+		SessionID: "sess-command-turn-no-id", CommandID: cmd.ID, Summary: "replayed command receipt",
+	}, "node-command-turn-no-id", nil)
+	if err != nil || created || second.ID != first.ID || second.Summary != first.Summary {
+		t.Fatalf("command_id should deduplicate receipt without turn ID: first=%+v second=%+v created=%v err=%v", first, second, created, err)
+	}
+}
+
+func TestV65TurnReceiptEffectsRecoverAfterRestart(t *testing.T) {
+	dataDir := t.TempDir()
+	s, err := Open(dataDir)
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	ctx := context.Background()
+	if _, err := s.UpsertNode(ctx, NodeRecord{ID: "node-turn-recovery", Name: "turn-recovery", PublicKey: "pk-turn-recovery", Status: "online"}); err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+	if _, err := s.UpsertSession(ctx, SessionRecord{ID: "sess-turn-recovery", NodeID: "node-turn-recovery", Source: protocol.SourceAssistant, Engine: protocol.EngineClaudeCode}); err != nil {
+		t.Fatalf("UpsertSession: %v", err)
+	}
+	turn := TurnResultRecord{
+		ID: "recoverable-turn", SessionID: "sess-turn-recovery", Summary: "committed before publish",
+		TokensIn: 25, TokensOut: 10, CostUSD: 0.05, AccountSlot: 3, Model: "claude-sonnet-4",
+	}
+	usage := &UsageRecord{
+		SessionID: turn.SessionID, NodeID: "node-turn-recovery", Provider: "claude_code", Model: turn.Model,
+		TokensIn: turn.TokensIn, TokensOut: turn.TokensOut, CostUSD: turn.CostUSD,
+	}
+	if _, created, err := s.PersistTurnReceipt(ctx, turn, "node-turn-recovery", usage); err != nil || !created {
+		t.Fatalf("PersistTurnReceipt: created=%v err=%v", created, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close store before simulated restart: %v", err)
+	}
+	s, err = Open(dataDir)
+	if err != nil {
+		t.Fatalf("reopen store after simulated restart: %v", err)
+	}
+
+	pending, err := s.ListTurnResultsPendingEvent(ctx, 10)
+	if err != nil || len(pending) != 1 || pending[0].ID != turn.ID {
+		t.Fatalf("expected one durable pending event after restart, got %+v err=%v", pending, err)
+	}
+	claimed, ok, err := s.ClaimTurnResultEvent(ctx, turn.ID, time.Minute)
+	if err != nil || !ok || claimed.ID != turn.ID {
+		t.Fatalf("claim pending turn event: ok=%v event=%+v err=%v", ok, claimed, err)
+	}
+	if _, ok, err := s.ClaimTurnResultEvent(ctx, turn.ID, time.Minute); err != nil || ok {
+		t.Fatalf("expected fresh claim to exclude concurrent recovery, ok=%v err=%v", ok, err)
+	}
+	if err := s.MarkTurnResultEventPublished(ctx, turn.ID); err != nil {
+		t.Fatalf("mark turn event published: %v", err)
+	}
+	if pending, err := s.ListTurnResultsPendingEvent(ctx, 10); err != nil || len(pending) != 0 {
+		t.Fatalf("expected published turn removed from recovery queue, got %+v err=%v", pending, err)
+	}
+
+	var usageCount int
+	if err := s.reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM usage_ledger WHERE turn_id = ?`, turn.ID).Scan(&usageCount); err != nil || usageCount != 1 {
+		t.Fatalf("expected exactly one usage row keyed by turn ID, got %d (%v)", usageCount, err)
+	}
+	session, err := s.GetSession(ctx, turn.SessionID)
+	if err != nil || session.AccountSlot != 3 {
+		t.Fatalf("expected slot update committed with turn, session=%+v err=%v", session, err)
+	}
+
+	if _, created, err := s.PersistTurnReceipt(ctx, turn, "node-turn-recovery", usage); err != nil || created {
+		t.Fatalf("replayed receipt must be a no-op: created=%v err=%v", created, err)
+	}
+	if err := s.reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM usage_ledger WHERE turn_id = ?`, turn.ID).Scan(&usageCount); err != nil || usageCount != 1 {
+		t.Fatalf("replay duplicated usage row, got %d (%v)", usageCount, err)
+	}
+}
+
+func TestV65GetCommandBySessionActionClientTokenScope(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	if _, err := s.CreateUser(ctx, User{ID: "operator-a", Username: "operator-a", PasswordHash: "test-hash"}); err != nil {
+		t.Fatalf("CreateUser operator-a: %v", err)
+	}
+	if _, err := s.CreateUser(ctx, User{ID: "operator-b", Username: "operator-b", PasswordHash: "test-hash"}); err != nil {
+		t.Fatalf("CreateUser operator-b: %v", err)
+	}
+	if _, err := s.UpsertNode(ctx, NodeRecord{ID: "node-answer-replay", Name: "answer-replay", PublicKey: "pk-answer", Status: "online"}); err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+	if _, err := s.UpsertSession(ctx, SessionRecord{ID: "sess-answer-replay", NodeID: "node-answer-replay", Source: protocol.SourceAssistant, Engine: protocol.EngineClaudeCode}); err != nil {
+		t.Fatalf("UpsertSession: %v", err)
+	}
+	command, _, err := s.CreateOrGetCommand(ctx, CommandRecord{
+		ID: "cmd-answer-replay", ClientToken: "answer-replay-token", NodeID: "node-answer-replay",
+		SessionID: "sess-answer-replay", Action: "session.answer", CreatedBy: "operator-a",
+		Args: json.RawMessage(`{"request_id":"question-1"}`), Status: "pending",
+	})
+	if err != nil {
+		t.Fatalf("CreateOrGetCommand: %v", err)
+	}
+
+	got, err := s.GetCommandBySessionActionClientToken(ctx, "sess-answer-replay", "session.answer", "answer-replay-token", "operator-a")
+	if err != nil || got.ID != command.ID {
+		t.Fatalf("scoped receipt lookup got %+v (%v), want command %s", got, err, command.ID)
+	}
+	for _, scope := range []struct{ session, action, token, creator string }{
+		{"other-session", "session.answer", "answer-replay-token", "operator-a"},
+		{"sess-answer-replay", "session.send", "answer-replay-token", "operator-a"},
+		{"sess-answer-replay", "session.answer", "answer-replay-token", "operator-b"},
+		{"sess-answer-replay", "session.answer", "unknown-token", "operator-a"},
+	} {
+		if _, err := s.GetCommandBySessionActionClientToken(ctx, scope.session, scope.action, scope.token, scope.creator); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("lookup leaked mismatched command for %+v: %v", scope, err)
+		}
 	}
 }
 

@@ -11,6 +11,11 @@ import (
 	"github.com/dengyie/agent-fleet/internal/protocol"
 )
 
+const (
+	turnEventRecoveryBatchSize  = 100
+	turnEventRecoveryMaxBatches = 5
+)
+
 // DispatchSessionCommand adapts the application use case to the existing signed
 // Hub-to-Node command path.
 func (s *Server) DispatchSessionCommand(ctx context.Context, command store.CommandRecord) (bool, error) {
@@ -93,6 +98,88 @@ func (s *Server) RepairPendingSessionMessageProjections(ctx context.Context) (in
 		completed++
 	}
 	return completed, nil
+}
+
+// RepairPendingTurnEvents republishes durable turn.completed outbox entries.
+// Delivery is at-least-once: the Hub may crash after publish but before marking
+// the row delivered, so clients should deduplicate by turn.id.
+func (s *Server) RepairPendingTurnEvents(ctx context.Context) (int, error) {
+	completed := 0
+	var firstErr error
+	for batch := 0; batch < turnEventRecoveryMaxBatches; batch++ {
+		if err := ctx.Err(); err != nil {
+			return completed, err
+		}
+		pending, err := s.store.ListTurnResultsPendingEvent(ctx, turnEventRecoveryBatchSize)
+		if err != nil {
+			return completed, err
+		}
+		if len(pending) == 0 {
+			break
+		}
+
+		batchCompleted := 0
+		for _, candidate := range pending {
+			if err := ctx.Err(); err != nil {
+				return completed, err
+			}
+			claimed, ok, claimErr := s.store.ClaimTurnResultEvent(ctx, candidate.ID, time.Minute)
+			if claimErr != nil {
+				if firstErr == nil {
+					firstErr = claimErr
+				}
+				continue
+			}
+			if !ok {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return completed, err
+			}
+			if publishErr := s.publishPublicTurnResult(ctx, claimed); publishErr != nil {
+				if firstErr == nil {
+					firstErr = publishErr
+				}
+				continue
+			}
+			if markErr := s.store.MarkTurnResultEventPublished(ctx, claimed.ID); markErr != nil {
+				if firstErr == nil {
+					firstErr = markErr
+				}
+				continue
+			}
+			completed++
+			batchCompleted++
+		}
+		// A short batch means the eligible queue was drained. If nothing in a
+		// full batch could be claimed, every candidate is leased elsewhere or
+		// failed; another immediate scan would only spin on the same rows.
+		if len(pending) < turnEventRecoveryBatchSize || batchCompleted == 0 {
+			break
+		}
+	}
+	return completed, firstErr
+}
+
+func (s *Server) publishTurnResultEvent(ctx context.Context, turnID string) error {
+	claimed, ok, err := s.store.ClaimTurnResultEvent(ctx, turnID, time.Minute)
+	if err != nil || !ok {
+		return err
+	}
+	if err := s.publishPublicTurnResult(ctx, claimed); err != nil {
+		return err
+	}
+	return s.store.MarkTurnResultEventPublished(ctx, claimed.ID)
+}
+
+func (s *Server) publishPublicTurnResult(ctx context.Context, turn store.TurnResultRecord) error {
+	sess, err := s.store.GetSession(ctx, turn.SessionID)
+	if err != nil {
+		s.logger.Warn("failed to load turn session for public projection", "turn_id", turn.ID, "err", err)
+		return err
+	}
+	s.broker.Publish("turn.completed", publicTurnResult(sess, turn))
+	return nil
 }
 
 type sessionPublisher struct{ server *Server }

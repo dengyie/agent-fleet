@@ -138,6 +138,7 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 
 	nc := s.nodeHub.Register(node.ID, conn, cancel)
 	go s.dispatchQueuedSessionMessages(node.ID)
+	go s.dispatchQueuedSessionAnswers(node.ID)
 
 	if err := s.store.SetNodeStatus(context.Background(), node.ID, "online"); err != nil {
 		s.logger.Warn("failed to mark node online", "node_id", node.ID, "err", err)
@@ -207,6 +208,40 @@ func (s *Server) dispatchQueuedSessionMessages(nodeID string) {
 				}
 				cancel()
 				return
+			}
+		}
+		cancel()
+	}
+}
+
+// dispatchQueuedSessionAnswers recovers committed answers after a node
+// reconnect. The durable claim makes the pending-only queue safe to race with
+// a client-token replay and other Hub dispatch attempts.
+func (s *Server) dispatchQueuedSessionAnswers(nodeID string) {
+	for batch := 0; batch < 5; batch++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		commands, err := s.store.ListQueuedSessionAnswerCommands(ctx, nodeID, 100)
+		if err != nil {
+			cancel()
+			s.logger.Warn("failed to list queued session answers on reconnect", "node_id", nodeID, "err", err)
+			return
+		}
+		if len(commands) == 0 {
+			cancel()
+			return
+		}
+		for _, command := range commands {
+			if !s.nodeHub.IsOnline(nodeID) {
+				cancel()
+				return
+			}
+			claimed, claimErr := s.store.ClaimPendingSessionAnswerDispatch(ctx, command.ID)
+			if claimErr != nil || !claimed {
+				continue
+			}
+			command.Status = "dispatch_unknown"
+			if _, dispatchErr := s.tryDispatchCommandDetailed(ctx, command); dispatchErr != nil {
+				s.logger.Warn("queued session answer dispatch outcome is unknown", "node_id", nodeID, "command_id", command.ID, "err", dispatchErr)
 			}
 		}
 		cancel()
@@ -493,6 +528,10 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			s.logger.Warn("ignored turn result without an owned session", "node_id", nodeID)
 			return
 		}
+		if strings.TrimSpace(turn.CommandID) == "" && strings.TrimSpace(turn.TurnID) == "" {
+			s.logger.Warn("ignored commandless turn result without a stable turn_id", "node_id", nodeID, "session_id", sessionID)
+			return
+		}
 		turnSession, err := s.store.GetSessionForNode(ctx, sessionID, nodeID)
 		if err != nil {
 			s.recordNodeBoundaryViolation(nodeID, "turn_session_not_owned")
@@ -532,7 +571,20 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			}
 			subagentsJSON = b
 		}
-		saved, err := s.store.SaveTurnResult(ctx, store.TurnResultRecord{
+		provider := string(turnSession.Engine)
+		if provider == "" {
+			provider = "unknown"
+		}
+		usage := &store.UsageRecord{
+			SessionID: sessionID,
+			NodeID:    nodeID,
+			Provider:  provider,
+			Model:     turn.Model,
+			TokensIn:  turn.TokensIn,
+			TokensOut: turn.TokensOut,
+			CostUSD:   turn.CostUSD,
+		}
+		turnRecord := store.TurnResultRecord{
 			ID:              turn.TurnID,
 			SessionID:       sessionID,
 			CommandID:       turn.CommandID,
@@ -552,46 +604,33 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			TestSummaryJSON: testSummaryJSON,
 			SubagentsJSON:   subagentsJSON,
 			CreatedAt:       turn.CreatedAt,
-		})
+		}
+		turnRecord = sanitizeTurnResult(turnSession, turnRecord)
+		saved, created, err := s.store.PersistTurnReceipt(ctx, turnRecord, nodeID, usage)
 		if err != nil {
 			s.logger.Warn("failed to save turn result", "session_id", sessionID, "err", err)
+			return
+		}
+		// PersistTurnReceipt commits the immutable turn, usage, slot, and pending
+		// event together. A replay is a no-op; an unpublished event is recovered
+		// by the durable outbox worker.
+		if !created {
 			return
 		}
 		if sessionID != "" {
 			s.clearPendingApprovals(sessionID)
 			s.clearPendingQuestions(sessionID)
 		}
-		if sessionID != "" && turn.AccountSlot > 0 {
-			if err := s.store.UpdateSessionSlotForNode(ctx, sessionID, nodeID, turn.AccountSlot); err != nil {
-				if !errors.Is(err, store.ErrNotFound) {
-					s.logger.Warn("failed to update session slot from turn result", "session_id", sessionID, "slot", turn.AccountSlot, "err", err)
-				}
-			} else if updatedSess, getErr := s.store.GetSessionForNode(ctx, sessionID, nodeID); getErr == nil {
+		if turn.AccountSlot > 0 {
+			if updatedSess, getErr := s.store.GetSessionForNode(ctx, sessionID, nodeID); getErr == nil {
 				s.broker.Publish("session.updated", toSessionDTO(updatedSess))
+			} else {
+				s.logger.Warn("failed to reload session after turn receipt", "session_id", sessionID, "err", getErr)
 			}
 		}
-		if turn.TokensIn > 0 || turn.TokensOut > 0 || turn.CostUSD > 0 {
-			provider := ""
-			if sessionID != "" {
-				provider = string(turnSession.Engine)
-			}
-			if provider == "" {
-				provider = "unknown"
-			}
-			if usageErr := s.store.RecordUsage(ctx, store.UsageRecord{
-				SessionID:  sessionID,
-				NodeID:     nodeID,
-				Provider:   provider,
-				Model:      turn.Model,
-				TokensIn:   turn.TokensIn,
-				TokensOut:  turn.TokensOut,
-				CostUSD:    turn.CostUSD,
-				RecordedAt: turn.CreatedAt,
-			}); usageErr != nil {
-				s.logger.Warn("failed to record turn usage", "session_id", sessionID, "err", usageErr)
-			}
+		if err := s.publishTurnResultEvent(ctx, saved.ID); err != nil {
+			s.logger.Warn("failed to publish turn result event; receipt remains recoverable", "session_id", sessionID, "turn_id", saved.ID, "err", err)
 		}
-		s.broker.Publish("turn.completed", saved)
 
 	case protocol.FrameApprovalRequest:
 		req, err := protocol.DecodePayload[protocol.ApprovalRequestPayload](frame)
@@ -715,7 +754,11 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			}
 			req.Options = cleanOpts
 		}
-		s.addPendingQuestion(req)
+		_, err = s.savePendingQuestion(ctx, req)
+		if err != nil {
+			s.logger.Warn("failed to persist question request", "session_id", req.SessionID, "request_id", req.RequestID, "err", err)
+			return
+		}
 		if hasSess {
 			if err := s.store.UpdateSessionStatus(ctx, loadedSess.ID, protocol.StatusWaitingInput, loadedSess.LastSeq); err == nil {
 				if updated, err := s.store.GetSession(ctx, loadedSess.ID); err == nil {

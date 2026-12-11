@@ -7,6 +7,8 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -107,6 +109,84 @@ func runHelperProcess() {
 			"total_cost_usd": 0.015,
 			"usage":          map[string]any{"input_tokens": 120, "output_tokens": 45},
 		})
+
+	case "claude_args":
+		fmtJSONLine(map[string]any{
+			"type": "assistant",
+			"message": map[string]any{
+				"model":   "claude-sonnet-4-5",
+				"content": []any{map[string]any{"type": "text", "text": "args=" + strings.Join(args, " ")}},
+			},
+		})
+		fmtJSONLine(map[string]any{"type": "result", "subtype": "success", "result": "done"})
+
+	case "stream_json_input":
+		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmtJSONLine(map[string]any{
+			"type": "assistant",
+			"message": map[string]any{
+				"model": "fixture-model",
+				"content": []any{map[string]any{
+					"type": "text",
+					"text": "args=" + strings.Join(args, " ") + " stdin=" + strings.TrimSpace(line),
+				}},
+			},
+		})
+		fmtJSONLine(map[string]any{"type": "result", "subtype": "success", "result": "done"})
+
+	case "stream_json_result_waits_for_eof":
+		if _, err := bufio.NewReader(os.Stdin).ReadString('\n'); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmtJSONLine(map[string]any{"type": "result", "subtype": "success", "result": "done"})
+		if _, err := io.ReadAll(os.Stdin); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+
+	case "claude_sdk_permission":
+		scanner := bufio.NewScanner(os.Stdin)
+		if !scanner.Scan() {
+			fmt.Fprintln(os.Stderr, "missing initial stream-json prompt")
+			os.Exit(1)
+		}
+		fmtJSONLine(map[string]any{
+			"type":       "control_request",
+			"request_id": "sdk-request-42",
+			"request": map[string]any{
+				"subtype":     "can_use_tool",
+				"tool_name":   "Bash",
+				"input":       map[string]any{"command": "echo sdk-compatible"},
+				"tool_use_id": "tool-use-99",
+			},
+		})
+		responseLine := ""
+		if scanner.Scan() {
+			responseLine = scanner.Text()
+		}
+		fmtJSONLine(map[string]any{
+			"type": "assistant",
+			"message": map[string]any{
+				"content": []any{map[string]any{
+					"type": "text",
+					"text": "args=" + strings.Join(args, " ") + " response=" + responseLine,
+				}},
+			},
+		})
+		fmtJSONLine(map[string]any{"type": "result", "subtype": "success", "result": "done"})
+
+	case "stdin_eof":
+		if _, err := io.ReadAll(os.Stdin); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmtJSONLine(map[string]any{"type": "thread.started", "thread_id": "stdin-eof"})
+		fmtJSONLine(map[string]any{"type": "turn.completed", "usage": map[string]any{}})
 
 	case "codex":
 		fmtJSONLine(map[string]any{
@@ -250,8 +330,12 @@ func runHelperProcess() {
 		})
 		scanner := bufio.NewScanner(os.Stdin)
 		decisionLine := "{}"
-		if scanner.Scan() {
-			decisionLine = scanner.Text()
+		for scanner.Scan() {
+			line := scanner.Text()
+			if strings.Contains(line, `"type":"approval_decision"`) {
+				decisionLine = line
+				break
+			}
 		}
 		fmtJSONLine(map[string]any{
 			"type": "assistant_message",

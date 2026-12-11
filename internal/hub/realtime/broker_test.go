@@ -3,6 +3,7 @@ package realtime
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -81,6 +82,129 @@ func TestBrokerLastEventIDReplayAndLiveContinuity(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for live event after replay")
 	}
+}
+
+func TestBrokerReplayCursorIsScopedToBrokerGeneration(t *testing.T) {
+	previousProcess := NewBroker()
+	_, previousEvents, unsubscribePrevious := previousProcess.Subscribe()
+	defer unsubscribePrevious()
+	previousProcess.Publish("turn.completed", map[string]any{"turn_id": "old"})
+	oldCursor := (<-previousEvents).Cursor
+
+	currentProcess := NewBroker()
+	currentProcess.Publish("turn.completed", map[string]any{"turn_id": "new-1"})
+	currentProcess.Publish("turn.completed", map[string]any{"turn_id": "new-2"})
+
+	_, _, replay, unsubscribe := currentProcess.SubscribeWithOptions(SubscribeFilter{
+		Topics:          map[string]bool{"turn.completed": true},
+		LastEventCursor: oldCursor,
+	})
+	defer unsubscribe()
+	if len(replay) != 2 {
+		t.Fatalf("reconnecting from a previous broker generation should replay current events, got %d", len(replay))
+	}
+	if got := string(replay[0].Data); !containsTurnID(got, "new-1") {
+		t.Fatalf("first replayed event = %s, want new-1", got)
+	}
+	if got := string(replay[1].Data); !containsTurnID(got, "new-2") {
+		t.Fatalf("second replayed event = %s, want new-2", got)
+	}
+
+	currentCursor := replay[0].Cursor
+	_, _, sameGenerationReplay, unsubscribeSame := currentProcess.SubscribeWithOptions(SubscribeFilter{
+		Topics:          map[string]bool{"turn.completed": true},
+		LastEventCursor: currentCursor,
+	})
+	defer unsubscribeSame()
+	if len(sameGenerationReplay) != 1 || !containsTurnID(string(sameGenerationReplay[0].Data), "new-2") {
+		t.Fatalf("same-generation replay = %+v, want only new-2", sameGenerationReplay)
+	}
+}
+
+func containsTurnID(data, id string) bool {
+	return strings.Contains(data, `"turn_id":"`+id+`"`)
+}
+
+func TestBrokerFutureCursorReplaysCurrentEvents(t *testing.T) {
+	b := NewBroker()
+	_, events, unsubscribeEvents := b.Subscribe()
+	defer unsubscribeEvents()
+	b.Publish("turn.completed", map[string]any{"turn_id": "current"})
+	currentEvent := <-events
+	generation, _, _ := parseEventCursor(currentEvent.Cursor)
+	_, _, currentReplay, sequence, unsubscribe := b.SubscribeWithOptionsAndSequence(SubscribeFilter{
+		LastEventCursor: generation + ":99",
+	})
+	defer unsubscribe()
+	if len(currentReplay) != 1 || sequence != 0 {
+		t.Fatalf("future cursor should replay current events from sequence zero; replay=%d sequence=%d", len(currentReplay), sequence)
+	}
+}
+
+func TestBrokerSubscriberOverflowClosesAndReplaysFromCursor(t *testing.T) {
+	b := NewBroker()
+	_, ch, unsubscribe := b.Subscribe()
+
+	// Simulate an SSE client that successfully wrote the first event, then
+	// stopped consuming its live channel. The broker must close this slow
+	// subscriber once its bounded queue is exhausted.
+	b.Publish("turn.completed", map[string]any{"turn_id": "received"})
+	received := <-ch
+	if received.Cursor == "" {
+		t.Fatal("received event did not include a replay cursor")
+	}
+
+	for i := 0; i < subscriberBufferSize+1; i++ {
+		b.Publish("turn.completed", map[string]any{"turn_id": fmt.Sprintf("queued-%d", i)})
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		for range ch {
+		}
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("slow subscriber was not closed after queue overflow")
+	}
+
+	b.mu.Lock()
+	if len(b.subs) != 0 {
+		t.Fatalf("overflowed subscriber was not unregistered: %d subscribers remain", len(b.subs))
+	}
+	b.mu.Unlock()
+
+	// The overflowed subscriber's last acknowledged cursor is still valid. A
+	// reconnect from it must recover every event that was queued or triggered
+	// the overflow, including the event that caused the close.
+	_, _, replay, reconnect := b.SubscribeWithOptions(SubscribeFilter{
+		Topics:          map[string]bool{"turn.completed": true},
+		LastEventCursor: received.Cursor,
+	})
+	defer reconnect()
+	if len(replay) != subscriberBufferSize+1 {
+		t.Fatalf("reconnect replay length = %d, want %d", len(replay), subscriberBufferSize+1)
+	}
+	if replay[0].ID != received.ID+1 {
+		t.Fatalf("reconnect replay starts at ID %d, want %d", replay[0].ID, received.ID+1)
+	}
+	if replay[len(replay)-1].ID != received.ID+subscriberBufferSize+1 {
+		t.Fatalf("reconnect replay ends at ID %d, want %d", replay[len(replay)-1].ID, received.ID+subscriberBufferSize+1)
+	}
+
+	// The handler defers unsubscribe after observing a closed channel. Calling
+	// it repeatedly, including concurrently, must remain harmless.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			unsubscribe()
+		}()
+	}
+	wg.Wait()
 }
 
 func TestBrokerRingBufferWraparound(t *testing.T) {

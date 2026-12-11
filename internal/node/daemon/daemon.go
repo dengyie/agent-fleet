@@ -1302,7 +1302,15 @@ func (d *Daemon) runWorkflowSandboxStep(ctx context.Context, sc *sessionConn, co
 
 func (d *Daemon) resolveWorkflowProjectDir(project, workDir string) (string, error) {
 	if strings.TrimSpace(project) != "" {
-		return d.cfg.ResolveProject(project)
+		projDir, err := d.cfg.ResolveProject(project)
+		if err != nil {
+			return "", err
+		}
+		canonical, err := agents.CanonicalExistingDirectory(projDir)
+		if err != nil {
+			return "", fmt.Errorf("%w: project %q is not a resolvable directory", config.ErrProjectNotAllowed, project)
+		}
+		return canonical, nil
 	}
 	if strings.TrimSpace(workDir) != "" {
 		absWork, err := filepath.Abs(filepath.Clean(workDir))
@@ -1314,9 +1322,8 @@ func (d *Daemon) resolveWorkflowProjectDir(project, workDir string) (string, err
 			if err != nil {
 				continue
 			}
-			rel, relErr := filepath.Rel(projDir, absWork)
-			if relErr == nil && (rel == "." || (!strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel))) {
-				return absWork, nil
+			if resolved, resolveErr := agents.ResolveWorkspaceWithinRoot(projDir, absWork); resolveErr == nil {
+				return resolved, nil
 			}
 		}
 		return "", fmt.Errorf("%w: work_dir %q does not match any allowlisted project", config.ErrProjectNotAllowed, workDir)
