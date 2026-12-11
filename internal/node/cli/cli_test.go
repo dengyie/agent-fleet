@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -904,5 +905,89 @@ func TestAgyCLIHardeningSevenFixes(t *testing.T) {
 	}
 	if len(got.Args) != 2 || got.Args[0] != "--gemini_dir" || got.Args[1] != wantDefaultGemini {
 		t.Fatalf("expected menu slot 0 to launch default gemini dir %q, got %v", wantDefaultGemini, got.Args)
+	}
+}
+
+type notifyingReader struct {
+	reader  io.Reader
+	started chan struct{}
+	once    sync.Once
+}
+
+func (r *notifyingReader) Read(p []byte) (int, error) {
+	r.once.Do(func() { close(r.started) })
+	return r.reader.Read(p)
+}
+
+func TestTerminalQuestionPromptDropsInputAfterCancellation(t *testing.T) {
+	pipeReader, writer := io.Pipe()
+	defer pipeReader.Close()
+	defer writer.Close()
+	reader := &notifyingReader{reader: pipeReader, started: make(chan struct{})}
+
+	prompt := newTerminalQuestionPrompter(reader, io.Discard)
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	firstCh := make(chan struct {
+		answer protocol.QuestionAnswerArgs
+		err    error
+	}, 1)
+	go func() {
+		answer, err := prompt(cancelCtx, protocol.QuestionRequestPayload{
+			SessionID: "session", RequestID: "old-question", CommandID: "command",
+			Options: []protocol.QuestionOption{{ID: "old-allow", Label: "Allow old read"}},
+		})
+		firstCh <- struct {
+			answer protocol.QuestionAnswerArgs
+			err    error
+		}{answer, err}
+	}()
+	<-reader.started
+	cancel()
+
+	// Input that was typed after the cancelled prompt must not be carried over
+	// as the answer to a later, unrelated question.
+	writeDone := make(chan error, 1)
+	go func() {
+		_, writeErr := io.WriteString(writer, "1\n")
+		writeDone <- writeErr
+	}()
+	select {
+	case writeErr := <-writeDone:
+		if writeErr != nil {
+			t.Fatal(writeErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancelled prompt input was not consumed by the reader")
+	}
+	first := <-firstCh
+	if first.err == nil || !first.answer.Dismissed {
+		t.Fatalf("cancelled prompt = %+v, err=%v; want dismissed cancellation", first.answer, first.err)
+	}
+
+	nextCtx, nextCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer nextCancel()
+	next, err := prompt(nextCtx, protocol.QuestionRequestPayload{
+		SessionID: "session", RequestID: "new-question", CommandID: "command",
+		Options: []protocol.QuestionOption{{ID: "new-allow", Label: "Allow different write"}},
+	})
+	if err == nil && !next.Dismissed {
+		t.Fatalf("stale cancelled-prompt input authorized a later question: %+v", next)
+	}
+}
+
+func TestTerminalQuestionPromptConsumesPrefilledInput(t *testing.T) {
+	prompt := newTerminalQuestionPrompter(strings.NewReader("1"), io.Discard)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	answer, err := prompt(ctx, protocol.QuestionRequestPayload{
+		SessionID: "session", RequestID: "prefilled-question", CommandID: "command",
+		Options: []protocol.QuestionOption{{ID: "allow", Label: "Allow"}},
+	})
+	if err != nil {
+		t.Fatalf("prefilled prompt returned error: %v", err)
+	}
+	if answer.Dismissed || len(answer.SelectedOptionIDs) != 1 || answer.SelectedOptionIDs[0] != "allow" {
+		t.Fatalf("prefilled prompt answer = %+v; want selected allow", answer)
 	}
 }

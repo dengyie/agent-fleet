@@ -266,3 +266,104 @@ func TestDurableQueuedNumberedSlotUsesFrozenOptionsAfterSessionSlotChanges(t *te
 		t.Fatalf("queued command lost frozen numbered options: %+v", args)
 	}
 }
+
+func TestDurableQueueContinuesAfterCapabilityRejectedCommand(t *testing.T) {
+	env := newTestEnv(t)
+	nodeID, conn, sendFrame, events := setupAdminAndNodeWS(t, env)
+	waitForSSE(t, events, "node.updated", "v6-test")
+	ctx := context.Background()
+	sess, err := env.app.Store().UpsertSession(ctx, store.SessionRecord{
+		ID: "capability-rejected-queue-session", NodeID: nodeID, Source: protocol.SourceNativeAgent,
+		Engine: protocol.EngineAGY, Title: "continue after rejected queue entry", Status: protocol.StatusRunning,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	messageURL := env.srv.URL + "/api/v1/sessions/" + sess.ID + "/messages"
+	type messageReceipt struct {
+		OperationID  string `json:"operation_id"`
+		CommandID    string `json:"command_id"`
+		QueueItemID  string `json:"queue_item_id"`
+		ReceiptState string `json:"receipt_state"`
+	}
+	postMessage := func(token string, slot int) messageReceipt {
+		t.Helper()
+		resp, body := doJSONReq(t, env.client, http.MethodPost, messageURL, map[string]any{
+			"text": token, "client_token": token, "account_slot": slot,
+		}, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("post %s: %d %s", token, resp.StatusCode, body)
+		}
+		var receipt messageReceipt
+		if err := json.Unmarshal(body, &receipt); err != nil {
+			t.Fatalf("decode %s receipt: %s err=%v", token, body, err)
+		}
+		return receipt
+	}
+	first := postMessage("queue-explicit-zero", 0)
+	second := postMessage("queue-numbered-slot", 2)
+	for _, receipt := range []messageReceipt{first, second} {
+		if receipt.OperationID == "" || receipt.QueueItemID == "" || receipt.CommandID != "" || receipt.ReceiptState != "queued" {
+			t.Fatalf("expected durable queued receipt before drain: %+v", receipt)
+		}
+	}
+
+	// This single transition must drain past the rejected entry. The Hub cannot
+	// rely on a node result for a command it deliberately never wrote.
+	sendFrame(protocol.FrameStreamEvent, "capability-queue-idle", protocol.TranscriptEvent{
+		EventID: "capability-queue-idle", SessionID: sess.ID, Seq: 1,
+		Kind: "status", Payload: json.RawMessage(`{"status":"idle"}`), EmittedAt: time.Now().UTC(),
+	})
+	readCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	_, raw, err := conn.Read(readCtx)
+	if err != nil {
+		t.Fatalf("later queue entry was not dispatched after capability rejection: %v", err)
+	}
+	frame, err := protocol.DecodeFrame(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if frame.Type != protocol.FrameCommand {
+		t.Fatalf("queue frame type=%s, want command", frame.Type)
+	}
+	signed, err := protocol.DecodePayload[protocol.SignedCommand](frame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var args protocol.SessionSendArgs
+	if err := json.Unmarshal(signed.Payload.Args, &args); err != nil {
+		t.Fatal(err)
+	}
+	if args.Text != "queue-numbered-slot" || args.AccountSlot != 2 || !args.AccountSlotExplicit {
+		t.Fatalf("old node received rejected entry or lost frozen options: %+v", args)
+	}
+	firstReplay := postMessage("queue-explicit-zero", 0)
+	if firstReplay.OperationID != first.OperationID || firstReplay.QueueItemID != first.QueueItemID || firstReplay.ReceiptState != "rejected" || firstReplay.CommandID == "" {
+		t.Fatalf("rejected durable receipt did not converge: %+v", firstReplay)
+	}
+	command, err := env.app.Store().GetCommand(ctx, firstReplay.CommandID)
+	if err != nil || command.Status != "rejected" || command.ErrorCode != "node_capability_required" {
+		t.Fatalf("rejected command did not converge: %+v err=%v", command, err)
+	}
+	if signed.Payload.CommandID == firstReplay.CommandID {
+		t.Fatal("capability-rejected command was written to old node")
+	}
+
+	// Consumers must observe the restored idle lifecycle before the next
+	// operation moves it back to running; otherwise the rejected turn appears
+	// to be stuck even when it was the last item in the queue.
+	waitForSSE(t, events, "command.updated", firstReplay.CommandID)
+	idleEvent := waitForSSE(t, events, "session.updated", sess.ID)
+	var restored struct {
+		Status protocol.SessionStatus `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(idleEvent, "session.updated:")), &restored); err != nil || restored.Status != protocol.StatusIdle {
+		t.Fatalf("missing idle update after rejected entry: %s err=%v", idleEvent, err)
+	}
+	waitForSSE(t, events, "command.updated", signed.Payload.CommandID)
+	secondReplay := postMessage("queue-numbered-slot", 2)
+	if secondReplay.OperationID != second.OperationID || secondReplay.CommandID != signed.Payload.CommandID || secondReplay.ReceiptState != "dispatched" {
+		t.Fatalf("later durable receipt did not dispatch: %+v", secondReplay)
+	}
+}

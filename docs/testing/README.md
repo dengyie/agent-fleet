@@ -1,35 +1,55 @@
 # AgentFleet Testing Entry Points
 
-This is the test command index for the Go v6 repository. The current main/release baseline is `origin/main` `1740bbe7` (v6.7.4, PR214 AGY CLI hardening), with core schema 10/cache schema 2. The committed v6.7.5 candidate is rebased onto that baseline and targets schema 11; it has not been deployed. The PR212 checkpoint remains the node-owned AGY ACP runtime foundation. Historical checkpoints later in this file describe earlier PR198/v6.5 and PR208/v6.7.1 work and are not current status.
+This is the test command index for the Go v6 repository. The review baseline is GitHub `main` **`f5a52837`**, which includes `3f9730eb` contract fixes and Windows SQLite core/cache path separation. Main supports **core 11/cache 2**. Matching-head [CI48891018727](https://github.com/dengyie/agent-fleet/actions/runs/48891018727) passed Backend Test & Cross-Build, Windows Go Test, Frontend Typecheck & Build, and Playwright E2E.
 
 ## Current production baseline (2026-12-12)
 
-Production is independently verified at v6.7.4 / commit `1740bbe7`, with core schema 10 and cache schema 2. The public SPA and authentication boundary remain part of the recorded v6.7.4 acceptance, and the production service is active. This document does not claim a newer deployment.
+Recorded production remains **v6.7.4/`1740bbe7`, core 10/cache 2**. The published v6.7.4 AGF package, Hub deployment, and installed-node inventory are distinct records. Target release **v6.7.5** is not deployed. A local or CI schema-11 database is not evidence of a production migration.
 
-The v6.7.5 candidate adds migration 011 and would move core schema 10 to 11. It has not been deployed. The isolated migration rehearsal now passes the candidate copy through `PRAGMA integrity_check` and an empty `PRAGMA foreign_key_check`, verifies slot-presence backfill, and proves a schema-10 compatibility ceiling rejects schema 11 without lowering `user_version` or changing the additive column. The production stop-write rollback rehearsal, matching-head CI, package publication and deployment acceptance remain pending; no isolated schema-11 result should be read as current production evidence.
+The earlier isolated core-10→11 rehearsal recorded `integrity_check=ok`, empty `foreign_key_check`, correct slot-presence backfill, and rejection by a schema-10 compatibility ceiling without mutating schema 11. Production snapshot/shadow/stop-write rollback with later-write preservation, package publication and deployment acceptance remain separate. Never run the old binary against schema 11 or lower `user_version` to simulate rollback.
 
-The published v6.7.4 AGF package and installed-node observations are separate operational records. Hub deployment does not update the separately distributed node package, so per-node installation, upgrade and installed-AGY acceptance remain pending unless directly evidenced on that node.
+Installed AGY OAuth/login/logout, exact resume, permission/question/steer/cancel, real external-model turns, multi-account quota/binding, native Windows ACL/process-tree/stdio, actual running-executable self-upgrade, and post-upgrade telemetry/operator turns remain pending direct evidence. Fixture, fake peer, cross-build and Hub health evidence do not close those gates.
 
-The following acceptance boundaries remain pending and are intentionally separate from CI, fixtures, migration rehearsal, and shadow deployment: user-driven Google/OAuth login/logout, exact native-session resume against the installed AGY, native permission-answer/question/active-steer/cancel flows, multiple real external-model turns, multi-account quota and account-binding behavior, native Windows ACL/process-tree/stdio acceptance, a real Windows running-executable self-upgrade, vendor-provider execution, and post-upgrade node health/telemetry plus a real operator turn. These must be recorded only after direct evidence on the relevant node/account; fixture or fake ACP success cannot close them.
+## Current root-fix verification ledger (2026-12-12)
 
-## Current root-fix continuation (2026-12-12; pending final evidence)
+The four corrections below were found after main CI48891018727. Root-owned focused and repository-wide checks on the current worktree are green; each remains **locally verified; candidate CI/release pending** because matching-head CI, package publication, migration/rollback rehearsal and deployment are separate gates. The older full-suite, web and cross-build results near the end of this file belong to the earlier contract-fix checkpoint; the current worktree evidence is recorded immediately below.
 
-The current continuation is rebased onto PR214 `1740bbe7`; its core target is migration 011 (schema 11) while production remains on core schema 10/cache schema 2. Migration 010 and the published migrations 006–009 are part of the existing baseline; migration 011 and its compatibility gate are candidate work. Direct installed-AGY login/logout, exact resume, permission/question/steer/cancel flows, multi-turn model execution, multi-account quota behavior, native Windows acceptance, post-upgrade telemetry, and vendor-provider execution remain distinct gates. Do not treat fixture tests as installed-AGY, OAuth, external-model, node-upgrade, or production evidence.
+| Root-fix item | Focused candidate evidence | Status |
+| --- | --- | --- |
+| Durable queue starvation after pre-send capability rejection | Same-session first explicit-zero rejection and next numbered-slot dispatch; red/green failure was a 4-second socket timeout. Frozen args, rejected command/receipt and idle SSE are asserted. Queue/capability focused `-count=10` and local race are green. | **locally verified; candidate CI/release pending** |
+| AGY native-history cross-account fallback / fuzzy JSONL identity | `TestAGYNativeHistoryDoesNotFallBackAcrossAccountSlots`, `TestAGYNativeHistoryReadsOnlySelectedAccountSlot`, and `TestAGYNativeHistoryRequiresExactJSONLNativeID` pass. | **locally verified; candidate CI/release pending** |
+| Terminal input reuse after cancelled question | Cancellation and prefilled-input regressions pass; focused CLI package `-count=10` is green. | **locally verified; candidate CI/release pending** |
+| Legacy updater redirect authority | `TestLegacyManifestRejectsCrossOriginBinaryRedirect`, legacy/v2 signature compatibility and endpoint-authority regressions pass; focused updater package `-count=10` is green. | **locally verified; candidate CI/release pending** |
 
-Current focused checks for the continuation:
+Focused verification entry points:
 
 ```bash
-go test ./internal/hub/store ./internal/hub/api -run 'TestV65(TurnResult|PendingTurnEventRecovery|Answer)|TestListPendingTurnResultsQuery' -count=1
-go test ./internal/node/agents -run 'TestClaude(UserDialog|RequestUserDialog|UnknownAndMultiQuestionDialogs)|TestAGYUnverifiedInteractiveFrames' -count=1
-go test -race ./internal/hub/realtime -run 'TestBrokerSubscriberOverflowClosesAndReplaysFromCursor' -count=1
-go test ./...
-go vet ./...
-go test -race ./... -count=1
+go test ./internal/hub/api -run 'Test(DurableQueueContinuesAfterCapabilityRejectedCommand|DurableQueuedNumberedSlotUsesFrozenOptionsAfterSessionSlotChanges|ReconnectReplayContinuesAfterCapabilityRejectedCommand|OldNodeRejectsExplicitDefaultSlotBeforeWrite)$' -count=10
+go test -race ./internal/hub/api -run 'Test(DurableQueueContinuesAfterCapabilityRejectedCommand|DurableQueuedNumberedSlotUsesFrozenOptionsAfterSessionSlotChanges|ReconnectReplayContinuesAfterCapabilityRejectedCommand|OldNodeRejectsExplicitDefaultSlotBeforeWrite)$' -count=1
+go test ./internal/node/agents -run TestAGYNativeHistory -count=1
+go test ./internal/node/cli ./internal/node/updater -count=10
 ```
 
-The prior local/CI gates and schema-10 rehearsal are historical PR212/v6.7.4 evidence. Fresh candidate evidence on 2026-12-12 includes `go test ./... -count=1`, `go vet ./...`, `go test -race ./... -count=1`, frontend `npm run build --prefix web`, Playwright E2E with 32 passing tests, focused capability/reconnect/rollback tests at `-count=10`, and Darwin arm64, Windows amd64 and Linux amd64 cross-builds. The final automated gate still includes matching-head GitHub Actions (Linux race/vet, Windows Go, frontend build and Playwright), and same-head security scanning. No production schema-11 migration has been performed; future release work must repeat the snapshot, shadow, stop-write rollback and deployment checks. In-code migration tests alone do not prove rollback safety.
+Final candidate verification must record exact revision and actual results for `go test ./... -count=1`, `go vet ./...`, `go test -race ./... -count=1`, platform builds and matching GitHub checks. Candidate package signing/download, schema-11 release/rollback and deployment results are recorded separately. A successful Hub rollout does not update a separately installed node binary.
 
-The deployment acceptance remains separate: the signed AGF release is published and verified, while the node-upgrade flow for online nodes still must be run and offline nodes reported as pending. On Windows, the release includes a detached helper for replacing the running executable. A one-shot `agf upgrade` installs the binary and exits; a `daemon` invocation is the only command the helper relaunches, while a scheduled task or other supervisor owns the normal daemon lifecycle. The helper contract is only cross-compiled and fixture-tested until an installed node completes an upgrade and restart. Record installed AGY handshake/resume/login/model acceptance separately. Production Hub success does not prove the node package was updated.
+### Root-owned current worktree verification (2026-12-12)
+
+The current worktree was verified after all four fixes were applied. The commands below ran against the same candidate tree prepared for the next candidate CI run:
+
+```text
+go test ./... -count=1                                                        PASS
+go vet ./...                                                                  PASS
+go test -race ./internal/hub/store ./internal/hub/api ./internal/hub/session ./internal/hub/realtime ./internal/node/agents ./internal/node/cli ./internal/node/updater -count=1  PASS
+npm run build (cwd web)                                                       PASS
+PLAYWRIGHT_BROWSERS_PATH=/Users/mango/Library/Caches/ms-playwright npm run test:e2e -- --reporter=line (cwd web)  PASS (32/32)
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./cmd/agf                              PASS
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./cmd/agf                            PASS
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/fleet-hub                         PASS
+python3 .local/bin/doc-check --quick (Obsidian vault)                                  PASS (3/3)
+git diff --check; UTF-8/no-BOM scan                                                   PASS
+```
+
+The full race command covers the touched Hub and node packages; the matching-head workflow still must rerun against this candidate. The online service remains v6.7.4/core 10/cache 2, and no schema-11 production migration or package publication was performed.
 
 ## Historical PR212 corrective verification (2026-12-11)
 
@@ -194,15 +214,15 @@ Rewritten-history checkpoint `c940e395` passed GitGuardian, but [CI48487323399](
 
 Historical code acceptance: `29b591bd161379f3b5a5598948d396a79c68a671` passed [CI48488255318](https://github.com/dengyie/agent-fleet/actions/runs/48488255318), all four product jobs, and the same-head GitGuardian check. PR210's `5c2cd1f7` and CI `48743015906` are later historical references, superseded by the current baseline at the top of this file. No installed-vendor or current candidate acceptance is implied by this historical checkpoint.
 
-## Rebase continuation: PR214 review fixes (2026-12-12)
+## Earlier contract-fix checkpoint: `3f9730eb` (2026-12-12)
 
-This branch is rebased onto `origin/main=1740bbe7` / v6.7.4. The committed v6.7.5 candidate addresses four contract gaps; local final evidence is recorded below, while matching-head CI, package publication and deployment remain pending:
+The following work was based on PR214 `1740bbe7` and merged as `3f9730eb`; main `f5a52837` adds the Windows SQLite path fix and passed CI48891018727. This is earlier evidence and does not cover the four additional regressions in the current ledger:
 
 - `account_slot: 0` explicitly selects the shared native/default AGY profile; only slots 1–10 are isolated. Presence must survive create, direct send, runtime patch, assistant dispatch, queue drain, replay, restart, discovery, and node protocol JSON. Schema 11 persists `account_slot_explicit`; omitted slot requests retain legacy default behavior and an omitted/explicit mismatch returns `409 idempotency_conflict`. Old-daemon compatibility is gated by the authenticated Hello `session_account_slot_presence` capability before WSS send, including reconnect/replay paths; AGY vendor versions cannot authorize it.
 - Release manifests retain the legacy `signature` canonical for old nodes and add `signature_v2` covering `download_url`. New verification prefers v2; legacy manifests are restricted to the configured Hub binary endpoint.
 - SSE reconnect invalidates durable questions, approvals, and queue snapshots in addition to sessions, turns, and history. The reconnect regression must verify recovery after the replay ring is missed.
 - AGY native history with native identity and the `agy-native` discovery marker reads only node-owned native storage; it clears the supplied workspace before entering the adapter. Workspace file search and new execution containment remain unchanged.
 
-Fresh local evidence on 2026-12-12: full Go tests, `go vet`, and whole-repository race tests passed; focused capability/reconnect/claim-rollback tests passed at `-count=10`; the schema-10-to-11 isolated copy passed integrity and foreign-key checks and the old compatibility ceiling rejected schema 11 without mutation; updater/API manifest compatibility tests passed; `npm run build --prefix web` passed; Playwright passed 32/32; and all three requested cross-builds passed. Matching-head CI, package publication, production snapshot/shadow/stop-write rollback rehearsal and deployment remain separate gates. Fixture and fake-peer results cannot prove installed AGY OAuth, external-model behavior, or node-upgrade acceptance.
+Recorded local evidence for that earlier checkpoint on 2026-12-12: full Go tests, `go vet`, and whole-repository race tests passed; focused capability/reconnect/claim-rollback tests passed at `-count=10`; the schema-10-to-11 isolated copy passed integrity and foreign-key checks and the old compatibility ceiling rejected schema 11 without mutation; updater/API manifest compatibility tests passed; `npm run build --prefix web` passed; Playwright passed 32/32; and all three requested cross-builds passed. Main CI48891018727 subsequently passed. New candidate verification, package publication, production snapshot/shadow/stop-write rollback rehearsal and deployment remain separate gates. Fixture and fake-peer results cannot prove installed AGY OAuth, external-model behavior, or node-upgrade acceptance.
 
-The unstripped local candidate artifacts were written outside the repository to `/tmp/agf-v675-build`: `agf-darwin-arm64` (19,342,290 bytes, SHA-256 `9a5348bc43d817d72133d30fcb40e2b34df2341fe3e5b47a0884ad430bd5997f`), `agf-windows-amd64.exe` (20,676,608 bytes, SHA-256 `a8c8df0af7e340c15f1aa85864a8e06bf32e811d7ecfcc9448174f1476033da5`), and `fleet-hub-linux-amd64` (22,575,317 bytes, SHA-256 `ef7002524b590961b472bf16e250a701da855de43ef22ae38a5678cf03a73bc5`). These are verification artifacts only; no release manifest or package was published.
+The unstripped local candidate artifacts were written outside the repository to `/tmp/agf-v675-build`: `agf-darwin-arm64` (19,342,290 bytes, SHA-256 `9a5348bc43d817d72133d30fcb40e2b34df2341fe3e5b47a0884ad430bd5997f`), `agf-windows-amd64.exe` (20,676,608 bytes, SHA-256 `a8c8df0af7e340c15f1aa85864a8e06bf32e811d7ecfcc9448174f1476033da5`), and `fleet-hub-linux-amd64` (22,575,317 bytes, SHA-256 `ef7002524b590961b472bf16e250a701da855de43ef22ae38a5678cf03a73bc5`). These are earlier checkpoint verification artifacts only; they do not contain the four new corrections and are not current release artifacts. No release manifest or package was published at that checkpoint.

@@ -479,6 +479,47 @@ func agyStorageRoots(preferredSlot int) []agySearchRoot {
 	return roots
 }
 
+// agyHistoryStorageRoots returns only the node-owned storage roots bound to an
+// account slot. Discovery intentionally scans every configured slot, but a
+// history read must never use another account's transcript as a fallback when
+// the selected slot does not contain the requested native session.
+func agyHistoryStorageRoots(accountSlot int) []agySearchRoot {
+	var roots []agySearchRoot
+	seen := make(map[string]struct{})
+	addRoot := func(slot int, dir string) {
+		clean := filepath.Clean(dir)
+		if _, dup := seen[clean]; dup {
+			return
+		}
+		if info, err := os.Stat(clean); err == nil && info.IsDir() {
+			seen[clean] = struct{}{}
+			roots = append(roots, agySearchRoot{slot: slot, dir: clean})
+		}
+	}
+
+	if accountSlot >= agyMinSlot && accountSlot <= agyMaxSlot {
+		if homeDir, err := agySlotHomeDir(accountSlot); err == nil {
+			addRoot(accountSlot, homeDir)
+		}
+		return roots
+	}
+	if accountSlot != 0 {
+		return roots
+	}
+
+	// Slot 0 is the shared native profile. Preserve both supported legacy
+	// native-home locations when the override is absent, but never add isolated
+	// numbered slot homes to this route.
+	nativeHome := resolveHomeDir("AGF_AGY_NATIVE_HOME", ".gemini", "antigravity-cli")
+	addRoot(0, nativeHome)
+	if v := strings.TrimSpace(os.Getenv("AGF_AGY_NATIVE_HOME")); v == "" {
+		if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+			addRoot(0, filepath.Join(home, ".gemini", "antigravity"))
+		}
+	}
+	return roots
+}
+
 func (a *AGYAdapter) DiscoverSessions(ctx context.Context, projects []config.ProjectConfig) ([]protocol.SessionSyncEntry, error) {
 	byID := make(map[string]protocol.SessionSyncEntry)
 	maxAge := discoveryMaxAge()
@@ -540,7 +581,7 @@ func (a *AGYAdapter) ReadHistory(ctx context.Context, req protocol.ReadHistoryRe
 		sessionID = req.NativeID
 	}
 
-	for _, root := range agyStorageRoots(req.AccountSlot) {
+	for _, root := range agyHistoryStorageRoots(req.AccountSlot) {
 		if ctx.Err() != nil {
 			return protocol.ReadHistoryResponse{}, ctx.Err()
 		}
@@ -578,7 +619,7 @@ func (a *AGYAdapter) ReadHistory(ctx context.Context, req protocol.ReadHistoryRe
 				dbMatch = path
 				return fs.SkipAll
 			}
-			if ext == ".jsonl" && (stem == req.NativeID || strings.Contains(stem, req.NativeID)) && jsonlMatch == "" {
+			if ext == ".jsonl" && stem == req.NativeID && jsonlMatch == "" {
 				jsonlMatch = path
 			}
 			return nil

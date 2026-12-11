@@ -16,27 +16,41 @@ The implementation branch was originally fetched from main `7989260c` (PR208/v6.
 
 ## Current continuation status (2026-12-12)
 
-The current main/release baseline is `origin/main` `1740bbe7` (v6.7.4 / PR214). PR212 remains the node-owned ACP runtime foundation. The candidate v6.7.5 continuation adds schema 11 slot presence, manifest signature compatibility, SSE reconnect recovery, and AGY native-history routing on top of the t3code-aligned node-owned official `agy acp` runtime and its post-turn quota-refresh shutdown fix. The earlier “ACP preview”, “v6.5.0 baseline”, and PR208/v6.7.1 descriptions below are historical checkpoints. The published runtime already includes:
+GitHub `main` is `f5a52837`, containing `3f9730eb` slot-presence/daemon gate, additive manifest URL signature, SSE reconnect, and native-history routing changes, plus Windows SQLite core/cache path separation. The source supports core 11/cache 2. Matching-head [CI48891018727](https://github.com/dengyie/agent-fleet/actions/runs/48891018727) passed all four product jobs.
 
-- atomically persisting turn receipts, usage, account-slot state, and a durable `turn.completed` outbox in core schema 10;
-- reclaiming pending/expired outbox events after restart while publishing with a stable turn ID for consumer deduplication;
-- bounding and sanitizing public turn payloads, and using opaque generation-scoped SSE cursors with race-safe subscription setup;
-- routing Claude `request_user_dialog` to the Hub's existing question/answer flow;
-- repairing Windows AGY profile ACL isolation and migration behavior.
+Recorded production remains **v6.7.4/`1740bbe7`, core 10/cache 2**. Target release **v6.7.5** has not been deployed. The four new candidate corrections below have focused local evidence and remain **locally verified; candidate CI/release pending**. Release package verification, production snapshot/shadow/stop-write rollback rehearsal, publication and deployment are separate gates.
 
-The review also found a slow-consumer loss path: when the per-subscriber SSE queue fills, the broker now unregisters and closes that subscriber so EventSource reconnects from its last written cursor; reconnect invalidation refreshes durable turns and session history. The `/turns` route still allows up to 500 individually bounded records (about 32 MiB worst case); aggregate paging/budget remains a tracked performance follow-up, while the default response remains limited to 50 records.
+PR210–PR212's published foundation includes durable turn/usage/outbox recovery, stable turn-ID deduplication, bounded public turn projection, generation-scoped SSE recovery, Claude dialog routing, Windows profile ACL repair and post-turn AGY quota-refresh shutdown draining. The `/turns` route still permits up to 500 individually bounded records (about 32 MiB worst case); aggregate paging/budget remains a performance follow-up. Earlier ACP preview, v6.5, PR198 and PR208 descriptions below are historical checkpoints.
 
-Production is independently recorded at `fleet-hub` v6.7.4, commit `1740bbe7`, with core schema 10 and transcript-cache schema 2. The v6.7.5 candidate described here is not deployed: migration 011 would raise core schema to 11, and its package verification, snapshot, shadow, stop-write rollback rehearsal, matching-head CI, publication and deployment acceptance remain pending. Do not treat historical release checks or any local fixture result as evidence that schema 11 is running in production. Signed v6.7.4 AGF packages remain the published node-package baseline; per-node installation and upgrade acceptance are separate gates.
+Hub rollout does not update the separately distributed AGF package. The 2026-12-11 `mac-local` AGF v6.5.0/AGY 1.5.25 and `win-local` AGF v6.7.1 observations, plus the read-only AGY 1.5.27 handshake, are historical inventories. Installed login/logout, exact resume, permission/question/steer/cancel, real model turns, account/quota binding, Windows ACL/process-tree/stdio, actual self-upgrade and post-upgrade telemetry/operator turns remain pending direct evidence.
 
-Hub rollout does not update the separately distributed AGF node package. The 2026-12-11 telemetry observed `mac-local` on AGF `v6.5.0`, `win-local` on AGF `v6.7.1`, and macOS AGY `1.5.25`; these are dated observations, not a fresh installed inventory. A prior read-only `agy 1.5.27` initialize handshake is historical evidence only. Per-node installation and upgrade acceptance, user-driven Google/OAuth login/logout, exact native-session resume, native permission/question/active-steer/cancel flows, multiple real external-model turns, multi-account quota/account binding, native Windows ACL/process-tree/stdio acceptance, vendor-provider execution, and post-upgrade node health/telemetry plus a real operator turn remain pending until directly evidenced on the relevant node/account.
+## Current plan conformance and boundaries (2026-12-12)
 
-The PR210 rebase and earlier v6.7.4 release checks remain historical evidence. They do not close the v6.7.5 candidate gates. Do not use the historical PR198/CI485 or PR208/v6.7.1 checkpoints below as evidence for the current release; they remain historical context only.
+| Plan area | Conformance at main `f5a52837` | Candidate gap/status | Separate acceptance boundary |
+| --- | --- | --- | --- |
+| Task 1: API/migration contract | Routes and additive receipts/cursors are documented; main core 11/cache 2 is distinct from production core 10/cache 2. | Four corrections below remain **locally verified; candidate CI/release pending**. | Production snapshot, shadow and loss-safe rollback before schema-11 cutover. |
+| Tasks 2–3: DTO/ownership/application service | Public DTO allowlists, authenticated node ownership and narrow service/store/adapter split retain the existing HTTP surface. | No additional confirmed gap in this iteration. | Deployment/auth smoke checks cannot prove installed provider behavior. |
+| Task 4: durable append | Frozen execution options, atomic queue/command linkage, token replay and pre-send daemon capability rejection are in main. | Rejected queue head could starve later operations; red/green and focused queue tests pass, local candidate suite passed; matching-head candidate CI/release pending. | `dispatch_unknown` is not automatically retried; legacy `status` is not terminal receipt authority. |
+| Task 5: bounded history/cursors | Cursor/410/generation contracts and `agy-native` workspace separation are in main. | Native history could fall back across accounts or accept a fuzzy JSONL ID; focused selected-slot/exact-ID tests pass, local candidate suite passed; matching-head candidate CI/release pending. | Native storage layouts and exact legacy resume need installed-node evidence. |
+| Task 6: official ACP / low intrusion | Native TUI passthrough stays separate; controlled sessions use exact-ID, slot-pinned official ACP with no prompt failover. | Cancelled terminal-question input could answer the next question; focused CLI package `-count=10` is green, local candidate suite passed; matching-head candidate CI/release pending. | User-driven OAuth/native AGY interaction, model turns, platform process handling. |
+| Task 7: metadata/evidence | Observed timestamps/model/mode/usage and unknown/capture-quality fields retain provenance. | No new confirmed projection defect; full T3 parity is not inferred from emitted events. | Permission/question/file brokerage/capture remain partial; terminal broker unsupported. |
+| Task 8: platform tests | CI48891018727 passed Linux vet/race/cross-build, Windows Go, frontend build and Playwright on main. | Root-owned local full tests, touched-package race tests, frontend build/E2E and cross-builds pass; matching-head candidate CI remains open. | Installed binary and external-model acceptance remain separate. |
+| Task 9: release/recovery | Core 10→11 fixture migration, integrity/FK checks and old compatibility ceiling refusal are recorded. | Legacy binary redirect could escape unsigned URL authority; focused updater package `-count=10` is green, local candidate suite passed; matching-head candidate CI/release pending. | Package publication, stop-write rollback/later-write reconciliation, cutover and real node upgrade. |
 
-The earlier PR212 post-merge verification found and fixed one daemon lifecycle race: `Syncer.TriggerPostTurnAGYQuotaRefresh` could leave an untracked quota-refresh goroutine running after `Daemon.Run` returned, and that goroutine could recreate an AGY slot usage directory during temporary-directory cleanup. The root fix adds close admission and a wait group around accepted post-turn refreshes; `Syncer.Run` now waits for them before shutdown. At that historical checkpoint, the original daemon test passed 100 repetitions, focused agents/daemon race suites passed 20 repetitions each, and full `go test ./... -count=1`, `go vet ./...`, and `go test -race ./... -count=1` passed on macOS arm64 / Go 1.27.1. These results do not validate subsequent candidate edits.
+### New root-fix verification gates (2026-12-12)
+
+| Item | Focused candidate evidence | Status |
+| --- | --- | --- |
+| Queue rejection starvation | `TestDurableQueueContinuesAfterCapabilityRejectedCommand` red/green and focused queue/capability `-count=10`; local race passes. | **locally verified; candidate CI/release pending** |
+| Cross-account/fuzzy AGY history | `TestAGYNativeHistory` selected-slot, cross-slot rejection and exact-stem regressions pass. | **locally verified; candidate CI/release pending** |
+| Cancelled terminal input reuse | Cancellation/prefilled-input regressions and CLI focused package `-count=10` pass. | **locally verified; candidate CI/release pending** |
+| Legacy updater redirect authority | Redirect rejection, legacy/v2 authority and updater focused package `-count=10` pass. | **locally verified; candidate CI/release pending** |
+
+Exact commands and final evidence belong in [Testing](../../testing/README.md).
 
 ## Global Constraints
 
-- Original baseline was `0f1fae5b` (`v6.4.2`); the intermediate implementation baseline `f5b31554` (`v6.5.0`) is historical; the PR210 production runtime line is `5c2cd1f7` (`v6.7.2`); the PR212 runtime implementation checkpoint is `90a7c9d9`; and the current production/main release baseline is `1740bbe7` (`v6.7.4` / PR214). Re-check `origin/main` before any future implementation and rebase before merge.
+- Original baseline was `0f1fae5b` (`v6.4.2`); the intermediate implementation baseline `f5b31554` (`v6.5.0`) is historical; the PR210 production runtime line is `5c2cd1f7` (`v6.7.2`); the PR212 runtime implementation checkpoint is `90a7c9d9`; and the recorded production release baseline is `1740bbe7` (`v6.7.4` / PR214); GitHub `main` is `f5a52837b15f7e771b24c887b5a4410523bc49bc`. Re-check `origin/main` before any future implementation and rebase before merge.
 - Keep Hub -> application/use-case -> repository/store direction. `internal/protocol` owns the Hub/Node wire DTOs; HTTP handlers map to public DTOs; Node adapters own local Agent execution.
 - Browser authentication remains the existing operator/account identity. Node keys, signed-command credentials, and ingest transports never authorize browser operations.
 - The original backend workstream excluded `web/` product edits. The current candidate permits only the authorized SSE reconnect repair and its regression: refresh questions, approvals and queue snapshots alongside session/turn/history state. Preserve request shapes and additive response fields. Keep the existing `work_dir` response key as a deprecated, path-free project display alias while the current web client uses its presence for `@file` gating/location display; the value is never a Node path. The main frontend now persists message tokens and adopts cursor/410 recovery; it should migrate fully to `file_search_available` and `project` before the alias is removed. Preserve `native_id` only as a sanitized opaque native session reference.
@@ -157,7 +171,7 @@ Generation policy refinement: ordinary process restart preserves cache/directory
 
 Task 5 focused evidence recorded 2026-12-10 on macOS arm64, Go 1.27.1: `go test ./internal/hub/store ./internal/hub/session ./internal/hub/api -count=1` — passed after adding API tail/before/after, live-anchor stability, cold source continuation, cursor validation/expiry, directory snapshot, duplicate-source identity, migration rollback and damaged-current-schema tests. This is an intermediate Task 5 gate, not full-repository or cross-platform completion.
 
-The implementation worktree `/private/tmp/agent-fleet-review-origin-main`, branch `codex/v6-backend-adaptation-plan`, is a historical development workspace. Its intermediate baseline was fetched/rebased to `f5b31554`; the original `0f1fae5b` checkpoint and that workspace are historical. Later documentation baseline `661ccedb` and PR212 runtime checkpoint `90a7c9d9` are also historical. The current production/main baseline is `1740bbe7` / v6.7.4, core 10/cache 2.
+The implementation worktree `/private/tmp/agent-fleet-review-origin-main`, branch `codex/v6-backend-adaptation-plan`, is a historical development workspace. Its intermediate baseline was fetched/rebased to `f5b31554`; the original `0f1fae5b` checkpoint and that workspace are historical. Later documentation baseline `661ccedb` and PR212 runtime checkpoint `90a7c9d9` are also historical. The current production baseline is `1740bbe7` / v6.7.4, core 10/cache 2; GitHub `main` is `f5a52837b15f7e771b24c887b5a4410523bc49bc`.
 
 ---
 
@@ -537,9 +551,9 @@ Before any production rollout, use the production runbook and existing shadow/re
 
 ## 5. Historical development checklist and current candidate gates
 
-The checked items below record earlier backend development acceptance and the documented baseline. The current committed v6.7.5 candidate now has fresh local evidence for slot-presence and old-daemon compatibility, manifest compatibility, reconnect E2E, native-history routing, full/race/vet, frontend and cross-platform checks. Matching-head CI/security, schema-11 production snapshot/shadow/stop-write rollback rehearsal, publication and deployment acceptance remain open.
+The checked items below record earlier backend development acceptance. The source checkpoint through main `f5a52837` has CI48891018727; it does not cover the four new corrections in the current plan table. Matching-head candidate CI/security and schema-11 production snapshot/shadow/stop-write rollback, publication and deployment acceptance remain open.
 
-- [x] Code rebases cleanly onto current main/release baseline `1740bbe7`; the PR212 runtime checkpoint `90a7c9d9` and intermediate `f5b31554` baseline, API examples, and v5/v6.4.2 behavior are clearly historical where referenced.
+- [x] Code review identifies production baseline `1740bbe7` and GitHub `main` `f5a52837b15f7e771b24c887b5a4410523bc49bc` separately; the PR212 runtime checkpoint `90a7c9d9` and intermediate `f5b31554` baseline, API examples, and v5/v6.4.2 behavior are clearly historical where referenced.
 - [x] Every cursor names its ordering, identity, bound, snapshot behavior, and invalid/expired response.
 - [x] Every message retry path binds token to operator/session/operation/body and is transactionally single-effect.
 - [x] Every node receipt and transcript event is checked against authenticated node/session ownership.
@@ -549,9 +563,9 @@ The checked items below record earlier backend development acceptance and the do
 - [x] Linux race, Windows tests, macOS/Windows cross-builds, web contract, BOM, and diff checks are documented.
 - [x] Obsidian project entry and router link point back to this implementation plan without copying production secrets.
 
-### Fresh candidate verification (2026-12-12)
+### Earlier contract-fix verification checkpoint (2026-12-12; before the four new corrections)
 
-On macOS arm64 / Go 1.27.1, rebased at `1740bbe7`, the following commands were run after the final old-daemon state fix:
+For the contract work later merged as `3f9730eb`, the following commands were recorded on macOS arm64 / Go 1.27.1 over production base `1740bbe7`. These results and main CI48891018727 do not validate the four new corrections:
 
 ```text
 go test ./... -count=1                         PASS

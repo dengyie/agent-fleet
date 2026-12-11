@@ -155,6 +155,55 @@ func TestManifestSignatureRolloutCompatibility(t *testing.T) {
 	}
 }
 
+func TestLegacyManifestRejectsCrossOriginBinaryRedirect(t *testing.T) {
+	pub, priv, err := protocol.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("valid-binary")
+	sum := sha256.Sum256(payload)
+	digest := hex.EncodeToString(sum[:])
+	target := updater.DefaultTarget()
+	attackerHit := make(chan struct{}, 1)
+	attacker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attackerHit <- struct{}{}
+		_, _ = w.Write(payload)
+	}))
+	defer attacker.Close()
+
+	path := "/api/v1/releases/agf/" + target + "/binary"
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == path {
+			http.Redirect(w, r, attacker.URL+"/binary", http.StatusFound)
+			return
+		}
+		manifest := protocol.ReleaseManifest{
+			Version:     "1.0.0",
+			Target:      target,
+			SHA256:      digest,
+			DownloadURL: path,
+			Signature:   signManifest(priv, "1.0.0", target, digest, int64(len(payload)), path),
+			SizeBytes:   int64(len(payload)),
+			PublishedAt: time.Now().UTC(),
+		}
+		_ = json.NewEncoder(w).Encode(manifest)
+	}))
+	defer hub.Close()
+
+	_, tmpPath, err := updater.VerifyAndDownload(context.Background(), hub.Client(), hub.URL, pub, target)
+	if err == nil {
+		t.Fatal("cross-origin legacy binary redirect was accepted")
+	}
+	if tmpPath != "" {
+		t.Fatalf("failed download returned temp path %q", tmpPath)
+	}
+	select {
+	case <-attackerHit:
+		t.Fatal("legacy binary download followed redirect to attacker origin")
+	default:
+	}
+}
+
 func TestUpdaterRejectsSHA256Mismatch(t *testing.T) {
 	hubPub, hubPriv, err := protocol.GenerateKeyPair()
 	if err != nil {

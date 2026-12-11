@@ -4,7 +4,7 @@
 - **Scope**: Go v6.5 T3 capability ledger, bidirectional control, immutable turn timeline, P0 node ownership guards, and Windows AGY slot hardening
 - **Supersedes (for Go v6)**: Pre-v6 Python review findings in [`2026-12-10-agf-agy-t3code-cli-review.md`](2026-12-10-agf-agy-t3code-cli-review.md) remain pinned to Python commit `a3418517f2b44c83bc52bf8463797466afa45441` and do not apply to the Go v6 mainline.
 
-> **Current status (2026-12-12)**: Recorded production/main is `1740bbe7` / **v6.7.4** (PR214), **core 10/cache 2**. PR212 `90a7c9d9` is the earlier ACP runtime checkpoint. This ledger describes adapter contracts, not proof of installed-vendor acceptance. The current committed candidate targets **v6.7.5/core 11/cache 2** and has not been deployed; local slot-presence/daemon compatibility, additive manifest signing, reconnect recovery and native-history tests pass, while matching-head CI, package publication and release gates remain open. See [Native Session API](../native-session-api.md) for candidate contracts and [Testing](../testing/README.md) for dated evidence. The v6.5 title records the ledger's origin.
+> **Current status (2026-12-12):** GitHub `main` is `f5a52837`, including `3f9730eb` contract fixes and Windows SQLite path separation; source supports **core 11/cache 2**. [CI48891018727](https://github.com/dengyie/agent-fleet/actions/runs/48891018727) passed all four product jobs. Recorded production remains **v6.7.4/`1740bbe7`, core 10/cache 2**; the target v6.7.5 release is not deployed. Four additional candidate fixes are **locally verified; candidate CI/release pending**: queue rejection continuation, account-bound/exact history lookup, cancelled terminal input, and legacy updater redirects. Focused tests are green; final candidate suite/CI and release acceptance remain open. See [the plan comparison](../superpowers/plans/2026-12-10-v6-backend-adaptation.md#current-plan-conformance-and-boundaries-2026-12-12) and [Testing](../testing/README.md). The v6.5 title records the ledger's origin.
 
 ---
 
@@ -36,7 +36,7 @@ The versions below are dated observations, not a fresh installed-version invento
 
 ## 3. Full 17-Dimension T3 Capability Ledger
 
-The statuses below reflect the exact `adapter_contract` emitted by `BuildEngineCapabilityEntry` (`internal/node/agents/capabilities.go`) when the corresponding engine CLI binary is installed on the node.
+The statuses below reflect the `adapter_contract` emitted by `BuildEngineCapabilityEntry` (`internal/node/agents/capabilities.go`) when the corresponding engine CLI binary is installed on the node.
 
 ### 3.1 Summary Matrix (`supported` / `partial` / `unsupported`)
 
@@ -59,6 +59,8 @@ The statuses below reflect the exact `adapter_contract` emitted by `BuildEngineC
 | 15 | `file_broker` | `partial` | `unsupported` | `unsupported` | `unsupported` | `unsupported` | `unsupported` |
 | 16 | `terminal_broker` | `unsupported` | `unsupported` | `unsupported` | `unsupported` | `unsupported` | `unsupported` |
 | 17 | `capture_quality` | `partial` | `partial` | `partial` | `partial` | `partial` | `unsupported` |
+
+The AGY column has 12 `supported`, 4 `partial`, and 1 `unsupported` dimensions at the adapter-contract level. This supports the low-intrusion T3-alignment direction, but it is not a percentage of real T3 product parity: native TUI control stays separate, permission/question and capture quality remain partial, managed terminal brokerage is unsupported, and installed-vendor behavior requires direct evidence.
 
 ### 3.2 Source & Boundary Notes per Dimension
 
