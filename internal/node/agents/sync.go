@@ -174,6 +174,8 @@ type Syncer struct {
 	postTurnDebounce  time.Duration
 	postTurnLastAt    map[int]time.Time
 	postTurnInFlight  map[int]bool
+	postTurnClosed    bool
+	postTurnWG        sync.WaitGroup
 	periodicInFlight  bool
 	agyAvailableFn    func() bool
 	refreshAGYQuotaFn func(context.Context, int) ([]protocol.AGYSlotSummary, error)
@@ -213,6 +215,7 @@ func (s *Syncer) SetInterval(d time.Duration) {
 func (s *Syncer) Run(ctx context.Context) error {
 	s.mu.Lock()
 	s.runCtx = ctx
+	s.postTurnClosed = false
 	interval := s.interval
 	qInterval := s.quotaInterval
 	s.mu.Unlock()
@@ -221,8 +224,10 @@ func (s *Syncer) Run(ctx context.Context) error {
 		s.mu.Lock()
 		if s.runCtx == ctx {
 			s.runCtx = nil
+			s.postTurnClosed = true
 		}
 		s.mu.Unlock()
+		s.postTurnWG.Wait()
 	}()
 
 	s.SyncOnce(ctx)
@@ -322,6 +327,10 @@ func (s *Syncer) TriggerPostTurnAGYQuotaRefresh(slot int) {
 		s.mu.Unlock()
 		return
 	}
+	if s.postTurnClosed {
+		s.mu.Unlock()
+		return
+	}
 	if last, ok := s.postTurnLastAt[slot]; ok && now.Sub(last) < debounce {
 		s.mu.Unlock()
 		return
@@ -332,6 +341,7 @@ func (s *Syncer) TriggerPostTurnAGYQuotaRefresh(slot int) {
 	}
 	s.postTurnLastAt[slot] = now
 	s.postTurnInFlight[slot] = true
+	s.postTurnWG.Add(1)
 	baseCtx := s.runCtx
 	s.mu.Unlock()
 
@@ -340,6 +350,7 @@ func (s *Syncer) TriggerPostTurnAGYQuotaRefresh(slot int) {
 	}
 
 	go func() {
+		defer s.postTurnWG.Done()
 		defer func() {
 			s.mu.Lock()
 			delete(s.postTurnInFlight, slot)

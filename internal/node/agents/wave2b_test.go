@@ -620,3 +620,61 @@ func TestSyncerPeriodicAndPostTurnAGYQuotaRefresh(t *testing.T) {
 		t.Fatalf("expected second TriggerPostTurnAGYQuotaRefresh within 30s to be debounced, got %d", calls.Load())
 	}
 }
+
+func TestSyncerWaitsForPostTurnQuotaRefreshOnShutdown(t *testing.T) {
+	syncer := NewSyncer(nil, "node-sync-shutdown", nil)
+	syncer.SetInterval(time.Hour)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var refreshCalls atomic.Int32
+	syncer.agyAvailableFn = func() bool { return true }
+	syncer.refreshAGYQuotaFn = func(ctx context.Context, slot int) ([]protocol.AGYSlotSummary, error) {
+		refreshCalls.Add(1)
+		close(started)
+		<-release
+		return nil, nil
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- syncer.Run(runCtx) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		syncer.mu.Lock()
+		running := syncer.runCtx == runCtx
+		syncer.mu.Unlock()
+		if running || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	syncer.TriggerPostTurnAGYQuotaRefresh(1)
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("post-turn quota refresh did not start")
+	}
+
+	cancel()
+	select {
+	case err := <-runDone:
+		t.Fatalf("Syncer.Run returned before post-turn refresh drained: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("Syncer.Run returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Syncer.Run did not return after post-turn refresh was released")
+	}
+	syncer.TriggerPostTurnAGYQuotaRefresh(1)
+	time.Sleep(50 * time.Millisecond)
+	if got := refreshCalls.Load(); got != 1 {
+		t.Fatalf("post-turn trigger after Syncer shutdown started a new refresh: calls=%d", got)
+	}
+}
