@@ -882,7 +882,10 @@ func ValidateAntigravityLoginResponse(pending AGYAuthorizationURL, response stri
 }
 
 // retireAntigravityRuntimeTempDirs mirrors t3code's AntigravitySessionFiles.ts:
-// moves stale per-launch runtime temp directories aside and removes older retired folders asynchronously.
+// moves stale per-launch runtime temp directories aside and removes older retired
+// folders before returning. Keeping cleanup synchronous prevents a short-lived
+// daemon/test process from retaining handles or recreating files after its
+// profile root has been removed.
 func retireAntigravityRuntimeTempDirs(tempDir string) {
 	if strings.TrimSpace(tempDir) == "" {
 		return
@@ -908,11 +911,9 @@ func retireAntigravityRuntimeTempDirs(tempDir string) {
 		}
 	}
 	if len(stale) > 0 {
-		go func(dirs []string) {
-			for _, d := range dirs {
-				_ = os.RemoveAll(d)
-			}
-		}(stale)
+		for _, d := range stale {
+			_ = os.RemoveAll(d)
+		}
 	}
 }
 
