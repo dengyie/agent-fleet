@@ -2,7 +2,7 @@
 
 - 维护日期：2026-12-10
 - Review 对象：Python AGF/AGY 基线 `a3418517f2b44c83bc52bf8463797466afa45441`
-- 当前主线：Go v6 `origin/main` / `76abd917`
+- 当前主线（本文撰写时的历史快照）：Go v6 `origin/main` / `76abd917`
 
 本文记录 v6 clean-slate 迁移前 Python AGF/AGY 实现的代码 review，以及将 T3 Code 能力映射到当前 Go v6 主线时的差距和验收标准。Python findings 只针对上述固定 commit，不应直接当作 Go v6 的代码缺陷。当前主线是另一套实现；本次仅检查其 README、架构文档和 AGY 源码，没有运行 Go tests，也没有验证线上部署版本。本文不代表真实 AGY、Google OAuth 或外部模型已通过发布验收。
 
@@ -165,9 +165,11 @@ ACP profile 会注入禁止自动打开浏览器的 shell；native environment �
 
 拒绝或损坏的 Python result spool evidence 有助于诊断，但该基线没有全局 quota 或自动 pruning。Go v6 使用不同存储和执行路径，本项不应直接移植为其缺陷；应在 Go v6 的存储审查中单独核对保留与容量策略。
 
-## 当前 Go v6 主线：T3 能力迁移对照
+## 历史 Go v6 快照（`76abd917`）：T3 能力迁移对照
 
-当前 GitHub `main` 在本次记录时为 `76abd917a6776a5bcb1850e5e13af26475753a1f`。Python review commit 是 v6 clean-slate 迁移前的旧基线；`c61ccfa6` 转换为 Go v6 并删除了 Python AGF/AGY 和旧架构文档。以下结论按当前 Go v6 README、[`docs/ARCHITECTURE.md`](https://github.com/dengyie/agent-fleet/blob/76abd917a6776a5bcb1850e5e13af26475753a1f/docs/ARCHITECTURE.md) 及 AGY 源码做只读检查。本轮没有运行 Go tests，也没有核实实际生产部署版本或真实 vendor acceptance。
+本节只描述本文撰写时的 Go v6 快照 `76abd917`，不是当前主线验收。当前 Go v6 以 [`Go v6.5 T3 Capability Matrix & Evidence Ledger`](2026-12-10-go-v6-t3-capability-matrix.md) 和 [`Architecture`](../ARCHITECTURE.md) 为准：当前 main/release 基线为 `8b13ae78`，PR212 runtime implementation checkpoint 为 `90a7c9d9`，AGY interactive path 使用 node-owned official ACP。下文的旧 `no ACP`、`stream-json` 和旧能力结论仅保留为历史迁移记录。
+
+当前 GitHub `main` 在本次记录时为历史快照 `76abd917a6776a5bcb1850e5e13af26475753a1f`。Python review commit 是 v6 clean-slate 迁移前的旧基线；`c61ccfa6` 转换为 Go v6 并删除了 Python AGF/AGY 和旧架构文档。以下结论按该历史快照的 README、[`docs/ARCHITECTURE.md`](https://github.com/dengyie/agent-fleet/blob/76abd917a6776a5bcb1850e5e13af26475753a1f/docs/ARCHITECTURE.md) 及 AGY 源码做只读检查。本轮没有运行 Go tests，也没有核实线上部署版本或真实 vendor acceptance。
 
 Go v6 的 AGY 集成不是 ACP，但已不是只有原生终端 passthrough。当前源码显示它有受监督的 stream-json 执行和 Fleet session 控制：
 
