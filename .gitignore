@@ -6,6 +6,7 @@
 /bin/
 /dist/
 /.package/
+/package-out/
 *.exe
 *.test
 *.out
