@@ -232,15 +232,20 @@ func antigravityPermissionDisposition(runtimeMode, cwd string, req acpRequestPer
 	if isAntigravityUserInputRequest(req) {
 		return "ask"
 	}
+	kind := strings.ToLower(strings.TrimSpace(req.ToolCall.Kind))
+	if req.Subject != nil && strings.EqualFold(strings.TrimSpace(req.Subject.Type), "command") {
+		kind = "execute"
+	}
 	switch normalizeAGYRuntimeMode(runtimeMode) {
 	case "full-access":
 		return "allow"
 	case "auto-accept-edits":
-		kind := strings.ToLower(strings.TrimSpace(req.ToolCall.Kind))
-		if kind == "read" || kind == "search" {
+		// t3code clientPolicy.ts: read/search/think never ask; file mutations stay
+		// in the workspace are auto-accepted; all other kinds fall back to ask.
+		if kind == "read" || kind == "search" || kind == "think" {
 			return "allow"
 		}
-		if kind == "edit" {
+		if kind == "edit" || kind == "delete" || kind == "move" {
 			if agyToolCallPathsWithinRoot(req.ToolCall, cwd) {
 				return "allow"
 			}
