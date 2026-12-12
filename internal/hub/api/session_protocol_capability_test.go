@@ -367,3 +367,39 @@ func TestDurableQueueContinuesAfterCapabilityRejectedCommand(t *testing.T) {
 		t.Fatalf("later durable receipt did not dispatch: %+v", secondReplay)
 	}
 }
+
+func TestDisabledQueuedOperatorPublishesRejectedQueueUpdate(t *testing.T) {
+	env := newTestEnv(t)
+	nodeID, _, sendFrame, events := setupAdminAndNodeWS(t, env)
+	ctx := context.Background()
+	sess, err := env.app.Store().UpsertSession(ctx, store.SessionRecord{
+		ID: "disabled-queue-sse-session", NodeID: nodeID, Source: protocol.SourceNativeAgent,
+		Engine: protocol.EngineClaudeCode, Title: "disabled queue sse", Status: protocol.StatusRunning,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	messageURL := env.srv.URL + "/api/v1/sessions/" + sess.ID + "/messages"
+	resp, body := doJSONReq(t, env.client, http.MethodPost, messageURL, map[string]any{
+		"text": "queued before disable", "client_token": "disabled-queue-sse-token",
+	}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("queue message: %d %s", resp.StatusCode, body)
+	}
+	admin, err := env.app.Store().GetUserByUsername(ctx, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.app.Store().SetUserDisabled(ctx, admin.ID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	sendFrame(protocol.FrameStreamEvent, "disabled-queue-idle", protocol.TranscriptEvent{
+		EventID: "disabled-queue-idle", SessionID: sess.ID, Seq: 1,
+		Kind: "status", Payload: json.RawMessage(`{"status":"idle"}`), EmittedAt: time.Now().UTC(),
+	})
+	event := waitForSSE(t, events, "queue.updated", `"status":"rejected"`)
+	if !strings.Contains(event, "queued before disable") {
+		t.Fatalf("rejected queue update did not identify the queue item: %s", event)
+	}
+}

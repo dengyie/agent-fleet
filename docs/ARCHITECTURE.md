@@ -4,9 +4,9 @@ This document is the canonical architectural reference for **AgentFleet v6** (`g
 
 For the pre-v6 Python AGF/AGY review and migration handoff, see [`AGF / AGY CLI: Python ACP Review and v6 T3 Capability Handoff`](reviews/2026-12-10-agf-agy-t3code-cli-review.md). Its findings are pinned to historical commits. The current adapter contract is in [`Go v6.5 T3 Capability Matrix & Evidence Ledger`](reviews/2026-12-10-go-v6-t3-capability-matrix.md); its filename records the ledger's origin, not the current release.
 
-As of 2026-12-12, GitHub `main` is `f5a52837`, containing the AGY contract fixes from `3f9730eb` and the Windows core/cache SQLite path fix. Matching-head [CI48891018727](https://github.com/dengyie/agent-fleet/actions/runs/48891018727) passed all four product jobs. This source includes migration 011 and supports core schema 11/cache schema 2.
+As of 2026-12-12, GitHub `main` is `826e59ae`, merged from PR #215. Matching-head [CI48902808551](https://github.com/dengyie/agent-fleet/actions/runs/48902808551) passed all four product jobs. This source includes migration 011 and supports core schema 11/cache schema 2.
 
-Recorded production remains **v6.7.4 at `1740bbe7`**, **core 10/cache 2**. The target **v6.7.5** release has not been deployed. The latest acceptance found queue continuation, native-history identity, cancelled terminal input, and legacy updater redirect gaps; their candidate fixes have focused regression evidence and remain **locally verified; candidate CI/release pending** local suite passed; matching-head candidate CI/release pending. See [the plan comparison](superpowers/plans/2026-12-10-v6-backend-adaptation.md#current-plan-conformance-and-boundaries-2026-12-12) and [Testing](testing/README.md) for evidence and release gates. PR212 `90a7c9d9` remains a historical ACP runtime checkpoint.
+Recorded production remains **v6.7.4 at `1740bbe7`**, **core 10/cache 2**. The target **v6.7.5** release has not been deployed. The latest acceptance found queue continuation, native-history identity, cancelled terminal input, and legacy updater redirect gaps; PR #215 fixes all four and matching-head CI48902808551 is green. The four merged fixes have completed their repository CI gates; the post-merge state and release-boundary fixes remain candidate-CI pending. Schema-11 shadow/stop-write rollback, package publication, production cutover and installed-vendor acceptance remain separate release gates. See [the plan comparison](superpowers/plans/2026-12-10-v6-backend-adaptation.md#current-plan-conformance-and-boundaries-2026-12-12) and [Testing](testing/README.md) for evidence and release gates. PR212 `90a7c9d9` remains a historical ACP runtime checkpoint.
 
 ---
 
@@ -45,7 +45,9 @@ PR214 preserves the node-owned ACP runtime developed through PR210–PR212. Work
 
 PR214 also preserves the low-intrusion local CLI split: `agf agy` launches the native TUI through the existing passthrough path, while controlled chat uses the official T3-style ACP path. Fleet does not inject remote control into the native TUI. Profile `0` shares the user's native AGY state; only profiles `1`–`10` receive Fleet isolation.
 
-Main `3f9730eb` preserves explicit `account_slot: 0` across create/send/runtime updates, durable queues and replay, restart and assistant dispatch. Its compatibility contract uses `HelloPayload.ProtocolCapabilities["session_account_slot_presence"]` from the authenticated daemon connection. An explicit-zero command must be rejected before sending when that connection has not advertised support; AGY vendor version strings are not a substitute. Main capability/reconnect regressions are covered by CI48891018727. The additional candidate queue fix restores idle, publishes the lifecycle update, and resumes draining after a deterministic pre-send rejection; it is locally verified; candidate CI/release remains open.
+Main `3f9730eb` preserves explicit `account_slot: 0` across create/send/runtime updates, durable queues and replay, restart and assistant dispatch. Its compatibility contract uses `HelloPayload.ProtocolCapabilities["session_account_slot_presence"]` from the authenticated daemon connection. An explicit-zero command must be rejected before sending when that connection has not advertised support; AGY vendor version strings are not a substitute. PR #215 adds the queue fix that restores idle, publishes the lifecycle update, and resumes draining after a deterministic pre-send rejection; focused, repository and matching-head CI gates pass.
+
+The post-merge boundary audit also preserves `waiting_input` during native-session discovery and resolves a queued operation whose operator was disabled after acceptance. The rejected queue head is marked with a terminal `rejected` receipt and published as a `queue.updated` event before the next queued operation is selected, so it cannot starve later work or remain stale in browser snapshots.
 
 ### Truthful T3 Capability Ledger, Bidirectional Control & Slot Hardening (introduced in v6.5)
 
@@ -61,7 +63,7 @@ Main `3f9730eb` preserves explicit `account_slot: 0` across create/send/runtime 
 - **Default Working Directory**: Sessions execute directly in the **original project directory** (`ProjectRef.Path`) so existing toolchains, caches, and dirty trees work naturally, with optional `git worktree` isolation (`use_worktree: true`). AGY ACP filesystem tools additionally enforce canonical workspace containment and reject symlink/reparse escapes.
 - **Lean Sandbox (`internal/node/sandbox`)**: Executes bounded node commands with workdir validation, configurable `Timeout` (default `5m`), `MaxOutputBytes` caps (default `256 KiB`), secret redaction on captured output, and OS-level process isolation (`sandbox_linux.go` / `sandbox_windows.go`).
 
-Main `3f9730eb` treats the `agy-native` discovery marker plus an exact native ID as a route to the owning node's native history reader. It clears the supplied workspace for that read. The marker is not a project allowlist entry or workspace authorization; file search, new execution and ACP filesystem access keep their existing workspace checks. The additional candidate fix confines history reads to the selected account slot and requires an exact JSONL filename stem; it is locally verified; candidate CI/release remains open. Discovery may enumerate slots, but a history read may not fall back to another account. Installed-vendor acceptance remains separate.
+Main `3f9730eb` treats the `agy-native` discovery marker plus an exact native ID as a route to the owning node's native history reader. It clears the supplied workspace for that read. The marker is not a project allowlist entry or workspace authorization; file search, new execution and ACP filesystem access keep their existing workspace checks. PR #215 confines history reads to the selected account slot and requires an exact JSONL filename stem. Discovery may enumerate slots, but a history read may not fall back to another account. Installed-vendor acceptance remains separate.
 
 ### Node CLI, OS Service Installer & Signed Upgrade
 
@@ -73,7 +75,7 @@ Main `3f9730eb` treats the `agy-native` discovery marker plus an exact native ID
   - Supports `--dry-run` across all targets for safe previewing.
 - **Signed Self-Upgrade (`agf upgrade`)**: Fetches `/api/v1/releases/agf/{target}/manifest.json` and binary from `releases_dir`, verifies Hub Ed25519 signature and SHA-256 digest before replacing the `agf` executable (`internal/node/updater`). On Windows the running process copies itself to a detached `agf` helper with the hidden `__upgrade-helper` command; the helper waits for the parent to exit, performs the `.prev` backup and replacement, and removes the helper. A one-shot `agf upgrade` exits after installation; only a daemon invocation is relaunched, leaving ordinary daemon supervisors to own its lifecycle. A real installed Windows upgrade remains an operational acceptance gate.
 
-Main `3f9730eb` adds `signature_v2`, which binds `download_url`, while retaining the existing `signature` and its canonical bytes so installed older AGF nodes can upgrade. New verification must use v2 when present and must not fall back after v2 failure. A manifest with only the legacy signature can download only from the configured Hub's binary endpoint. The additional candidate fix rejects redirects for legacy-only binary downloads so the configured endpoint cannot grant unsigned authority through HTTP redirection. Focused and repository-wide local tests pass; candidate CI, package publication and installed upgrade acceptance remain open.
+Main `3f9730eb` adds `signature_v2`, which binds `download_url`, while retaining the existing `signature` and its canonical bytes so installed older AGF nodes can upgrade. New verification must use v2 when present and must not fall back after v2 failure. PR #215 rejects redirects for legacy-only binary downloads so the configured endpoint cannot grant unsigned authority through HTTP redirection. Focused, repository and matching-head CI gates pass; package publication and installed upgrade acceptance remain separate.
 
 ### Explicitly Dropped from v6
 
@@ -99,11 +101,12 @@ Hub storage inside `data_dir` separates authoritative state, bounded hot cache, 
 <data_dir>/
 ├── fleet.db               # Authoritative SQLite DB (WAL: nodes, sessions, workflows, assistant, monitor, usage, users)
 ├── transcript_cache.db    # Disposable SQLite cache + FTS5 search index (bounded & evictable)
-├── releases/              # Optional releases_dir: signed agf release manifests & binaries
+├── releases/              # Optional releases_dir: fixed-name agf binaries; manifests are dynamic
 └── artifacts/             # Optional artifacts_dir: content-addressed <sha256> immutable blobs
 ```
 
 - **Schema baseline and candidate**: Published v6.7.4 uses core 10/cache 2. Candidate migration `011_session_account_slot_presence.sql` adds durable `sessions.account_slot_explicit`; existing non-zero slots are explicit, while historical zero retains the legacy unspecified meaning. Cache remains 2. This migration has not been deployed.
+- **Release staging**: `releases_dir` contains only the five fixed-name AGF binaries (`agf-linux-amd64`, `agf-linux-arm64`, `agf-darwin-arm64`, `agf-darwin-amd64`, and `agf-windows-amd64.exe`). `GET /api/v1/releases/agf/{target}/manifest.json` computes size, SHA-256, and v1/v2 signatures dynamically from the staged file; a hand-written `manifest.json` is neither read nor trusted. `deploy/release_stage.py --self-check` validates the fixed target set, while normal mode atomically stages a new sibling directory and verifies live manifests/binaries. It never switches the active `releases_dir`; cutover is a separate operator step.
 - **Schema-11 rollback boundary**: The schema-10 binary rejects schema 11. A rollback must stop writes, preserve the migrated database and any later writes, and restore a verified, controlled pre-upgrade snapshot only after those later writes have a safe recovery/reconciliation path. Do not run the old binary on schema 11, lower `user_version`, or discard post-snapshot writes. Snapshot, shadow and rollback rehearsal are pending for this candidate.
 - **Bounded `transcript_cache.db`**: Defaults to `cache_retention_days: 3`, `cache_max_events_per_session: 100`, `cache_max_bytes: 268435456` (256 MiB), with SQLite `FTS5` search.
 - **Schema v6 Immutable Per-Turn Timeline (`006_v65_t3_turn_timeline.sql`)**: `turn_results` enforces `(session_id, command_id)` uniqueness (`idx_turn_results_session_command`, returning the existing immutable row on duplicate uploads) and stores `native_turn_id`, `model`, `account_slot`, `capture_state`, `plan_json`, `test_summary_json`, and `subagents_json`.
@@ -148,7 +151,7 @@ Session API compatibility, safe public DTOs, bounded history cursors, durable re
 
 The allowlisted session DTO keeps a deprecated `work_dir` JSON alias containing only the safe project display label, so the current web client's `@file` gate continues to work without receiving the node path. A follow-up frontend change should switch to `file_search_available` and `project`, then the alias can be removed. The current web client persists pending message tokens in `sessionStorage`, consumes directory/event cursors, and handles `410 cursor_expired`; live operator validation of the alias-removal migration remains a separate release gate.
 
-Main `3f9730eb` added the scoped SSE reconnect repair under `web/`: invalidate questions, approvals and queue snapshots along with existing session/turn/history refreshes so REST restores state missed outside the replay ring. This reconnect E2E is covered by main CI48891018727. The current four-fix iteration changes no frontend product code; live acceptance remains separate.
+Main `3f9730eb` added the scoped SSE reconnect repair under `web/`: invalidate questions, approvals and queue snapshots along with existing session/turn/history refreshes so REST restores state missed outside the replay ring. This reconnect E2E is covered by main CI48902808551. The current four-fix iteration changes no frontend product code; live acceptance remains separate.
 
 The `web/` SPA (`React 19` + `TypeScript` + `awesome-ui`) organizes operator workflows into five top-level pillars:
 1. **Workspace**: Live multi-session supervision, FTS5 transcript search, cold history pagination, review comments/queueing, diff & artifact preview, and engine/worktree launcher.
@@ -160,6 +163,8 @@ The `web/` SPA (`React 19` + `TypeScript` + `awesome-ui`) organizes operator wor
 ### Historical v5-to-v6 Shadow Cutover (`deploy/shadow-cutover.sh` & `deploy/rollback.sh`)
 
 This describes the original v5-to-v6 transition. It is not a schema-11 downgrade procedure; use the candidate rollback boundary above and the operator runbook for a future v6.7.5 release.
+
+These scripts do not implement the v6.7.5 schema-11 release gates: they do not snapshot or restore `fleet.db`, verify WAL/headroom or later-write reconciliation, validate signed node packages, or call `InvalidateCursorsAfterRestore`. Those checks remain a manual/operator-runbook gate; `rollback.sh` only switches the Nginx upstream and optionally stops the v6 service.
 
 1. **Stage & Migrate**: `deploy/shadow-cutover.sh` stages `/opt/agent-fleet-v6`, runs `fleet-hub migrate-v5 --dry-run` followed by live import from the v5 database.
 2. **Shadow Bring-Up**: Deploys `fleet-hub-v6.service` (`MemoryMax=512M`) on `127.0.0.1:8791` alongside legacy v5 (`:8790`) and verifies `/healthz`, SPA `/`, and process RSS.

@@ -1,6 +1,6 @@
 # AgentFleet Testing Entry Points
 
-This is the test command index for the Go v6 repository. The review baseline is GitHub `main` **`f5a52837`**, which includes `3f9730eb` contract fixes and Windows SQLite core/cache path separation. Main supports **core 11/cache 2**. Matching-head [CI48891018727](https://github.com/dengyie/agent-fleet/actions/runs/48891018727) passed Backend Test & Cross-Build, Windows Go Test, Frontend Typecheck & Build, and Playwright E2E.
+This is the test command index for the Go v6 repository. The review baseline is GitHub `main` **`826e59ae`** after PR #215, which includes `3f9730eb` contract fixes and Windows SQLite core/cache path separation. Main supports **core 11/cache 2**. Matching-head [CI48902808551](https://github.com/dengyie/agent-fleet/actions/runs/48902808551) passed Backend Test & Cross-Build, Windows Go Test, Frontend Typecheck & Build, and Playwright E2E.
 
 ## Current production baseline (2026-12-12)
 
@@ -12,14 +12,17 @@ Installed AGY OAuth/login/logout, exact resume, permission/question/steer/cancel
 
 ## Current root-fix verification ledger (2026-12-12)
 
-The four corrections below were found after main CI48891018727. Root-owned focused and repository-wide checks on the current worktree are green; each remains **locally verified; candidate CI/release pending** because matching-head CI, package publication, migration/rollback rehearsal and deployment are separate gates. The older full-suite, web and cross-build results near the end of this file belong to the earlier contract-fix checkpoint; the current worktree evidence is recorded immediately below.
+The seven corrections below were merged or completed after the prior main check. Root-owned focused and repository-wide checks on the current worktree are green, and matching-head CI48902808551 is green for the four PR #215 fixes. The three post-merge state/release-boundary fixes require a fresh candidate CI after this worktree is published. Package publication, schema-11 migration/rollback rehearsal and production deployment remain separate gates. The older full-suite, web and cross-build results near the end of this file belong to the earlier contract-fix checkpoint; the current worktree evidence is recorded immediately below.
 
 | Root-fix item | Focused candidate evidence | Status |
 | --- | --- | --- |
-| Durable queue starvation after pre-send capability rejection | Same-session first explicit-zero rejection and next numbered-slot dispatch; red/green failure was a 4-second socket timeout. Frozen args, rejected command/receipt and idle SSE are asserted. Queue/capability focused `-count=10` and local race are green. | **locally verified; candidate CI/release pending** |
-| AGY native-history cross-account fallback / fuzzy JSONL identity | `TestAGYNativeHistoryDoesNotFallBackAcrossAccountSlots`, `TestAGYNativeHistoryReadsOnlySelectedAccountSlot`, and `TestAGYNativeHistoryRequiresExactJSONLNativeID` pass. | **locally verified; candidate CI/release pending** |
-| Terminal input reuse after cancelled question | Cancellation and prefilled-input regressions pass; focused CLI package `-count=10` is green. | **locally verified; candidate CI/release pending** |
-| Legacy updater redirect authority | `TestLegacyManifestRejectsCrossOriginBinaryRedirect`, legacy/v2 signature compatibility and endpoint-authority regressions pass; focused updater package `-count=10` is green. | **locally verified; candidate CI/release pending** |
+| Durable queue starvation after pre-send capability rejection | Same-session first explicit-zero rejection and next numbered-slot dispatch; frozen args, rejected command/receipt and idle SSE are asserted. Queue/capability focused `-count=10`, local race and CI48902808551 are green. | **merged and CI-verified; release gate open** |
+| AGY native-history cross-account fallback / fuzzy JSONL identity | `TestAGYNativeHistoryDoesNotFallBackAcrossAccountSlots`, `TestAGYNativeHistoryReadsOnlySelectedAccountSlot`, and `TestAGYNativeHistoryRequiresExactJSONLNativeID` pass in the merged main CI path. | **merged and CI-verified; release gate open** |
+| Terminal input reuse after cancelled question | Cancellation and prefilled-input regressions pass; focused CLI package `-count=10`, race and CI48902808551 are green. | **merged and CI-verified; release gate open** |
+| Legacy updater redirect authority | `TestLegacyManifestRejectsCrossOriginBinaryRedirect`, legacy/v2 signature compatibility and endpoint-authority regressions pass; focused updater package `-count=10` and CI48902808551 are green. | **merged and CI-verified; release gate open** |
+| Native discovery preserves `waiting_input` | `TestUpsertDiscoveredSessionPreservesWaitingInput` passes in focused and store package tests. | **locally verified; candidate CI pending** |
+| Disabled queued operator cannot starve later work | `TestPopNextQueuedPromptRejectsDisabledHeadAndDrainsNext` atomically rejects the head receipt/row and returns the next enabled operation; focused and race tests pass. | **locally verified; candidate CI pending** |
+| Disabled queue rejection is observable | `TestDisabledQueuedOperatorPublishesRejectedQueueUpdate` proves the API publishes a terminal `queue.updated` event after the durable head rejection. | **locally verified; candidate CI pending** |
 
 Focused verification entry points:
 
@@ -28,13 +31,14 @@ go test ./internal/hub/api -run 'Test(DurableQueueContinuesAfterCapabilityReject
 go test -race ./internal/hub/api -run 'Test(DurableQueueContinuesAfterCapabilityRejectedCommand|DurableQueuedNumberedSlotUsesFrozenOptionsAfterSessionSlotChanges|ReconnectReplayContinuesAfterCapabilityRejectedCommand|OldNodeRejectsExplicitDefaultSlotBeforeWrite)$' -count=1
 go test ./internal/node/agents -run TestAGYNativeHistory -count=1
 go test ./internal/node/cli ./internal/node/updater -count=10
+go test ./internal/hub/store ./internal/hub/api -run 'Test(PopNextQueuedPromptRejectsDisabledHeadAndDrainsNext|DisabledQueuedOperatorPublishesRejectedQueueUpdate)$' -count=1
 ```
 
 Final candidate verification must record exact revision and actual results for `go test ./... -count=1`, `go vet ./...`, `go test -race ./... -count=1`, platform builds and matching GitHub checks. Candidate package signing/download, schema-11 release/rollback and deployment results are recorded separately. A successful Hub rollout does not update a separately installed node binary.
 
 ### Root-owned current worktree verification (2026-12-12)
 
-The current worktree was verified after all four fixes were applied. The commands below ran against the same candidate tree prepared for the next candidate CI run:
+The current worktree was verified after the four PR #215 fixes and the three post-merge state/release-boundary fixes were applied. The commands below ran against this candidate tree; the matching-head CI listed above covers the four merged fixes, while the three post-merge changes still require fresh candidate CI:
 
 ```text
 go test ./... -count=1                                                        PASS
@@ -49,7 +53,7 @@ python3 .local/bin/doc-check --quick (Obsidian vault)                           
 git diff --check; UTF-8/no-BOM scan                                                   PASS
 ```
 
-The full race command covers the touched Hub and node packages; the matching-head workflow still must rerun against this candidate. The online service remains v6.7.4/core 10/cache 2, and no schema-11 production migration or package publication was performed.
+The full race command covers the touched Hub and node packages; matching-head CI48902808551 independently passed the repository jobs. The online service remains v6.7.4/core 10/cache 2, and no schema-11 production migration or package publication was performed.
 
 ## Historical PR212 corrective verification (2026-12-11)
 
@@ -79,7 +83,29 @@ npm run build
 npm run test:e2e
 ```
 
-The checked-in CI is `.github/workflows/ci.yml`: Linux `go vet`, `go test -race ./...`, Linux/macOS/Windows cross-builds, Windows `go test ./...`, frontend typecheck/build, and Playwright E2E.
+The checked-in CI is `.github/workflows/ci.yml`: an Ubuntu runner performs `go vet`, `go test -race ./...`, and Linux/Darwin/Windows target builds; a separate native Windows runner performs `go test ./...`; frontend typecheck/build and Playwright E2E run in their own jobs. GitGuardian/security scanning and deployment or schema rollback rehearsal are external/manual gates when present, not jobs defined by this workflow.
+
+### v6.7.5 release artifact gate
+
+The release allowlist in `internal/hub/api/release_handlers.go` requires exactly five AGF files: `agf-linux-amd64`, `agf-linux-arm64`, `agf-darwin-arm64`, `agf-darwin-amd64`, and `agf-windows-amd64.exe`. Build from a clean checkout with all metadata explicitly injected; a `dev/none/unknown` binary is not a release artifact:
+
+```bash
+VERSION=v6.7.5
+COMMIT=$(git rev-parse HEAD)
+BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+LDFLAGS="-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT} -X main.BuildDate=${BUILD_DATE}"
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/agf-linux-amd64 ./cmd/agf
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/agf-linux-arm64 ./cmd/agf
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/agf-darwin-arm64 ./cmd/agf
+CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/agf-darwin-amd64 ./cmd/agf
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/agf-windows-amd64.exe ./cmd/agf
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/fleet-hub-linux-amd64 ./cmd/fleet-hub
+python3 deploy/release_stage.py --dist-dir dist --staging-dir /opt/agent-fleet-v6/data/releases-v6.7.5 --version "${VERSION}" --commit "${COMMIT}"
+# After a shadow Hub is configured with that staging directory:
+python3 deploy/release_stage.py --staging-dir /opt/agent-fleet-v6/data/releases-v6.7.5 --hub-url https://fleet-shadow.example.com --hub-public-key "${HUB_PUBLIC_KEY}" --version "${VERSION}" --commit "${COMMIT}" --verify-live-hub
+```
+
+Run those commands from a clean checkout of the exact commit named by `COMMIT`; set `BUILD_DATE` explicitly in CI/release automation when byte-for-byte reproducibility is required. `--self-check --commit "${COMMIT}"` checks the five fixed filenames and each `dist-dir` binary's clean-tree `vcs.revision`/`vcs.modified` metadata before network access. Normal mode creates a new sibling staging directory and atomically renames its same-filesystem temporary directory into place. `--verify-live-hub` is a separate second step for a Hub already configured to serve that staging directory; it validates the existing `staging-dir` and does not require or read `dist-dir`. Pointing it at the active Hub validates the active release and does not validate a new staging directory. It refuses to overwrite an existing directory and, in live mode, fetches each manifest and binary with redirects disabled. It verifies `signature_v2` when present, otherwise the legacy `signature`, plus the expected version/target, byte size, and SHA-256; legacy v1-only manifests must use the configured Hub's fixed binary endpoint. Local staging and verification hash files in bounded chunks up to 512 MiB. The Hub computes manifests dynamically from staged binaries; it does not read hand-written manifest files. The script leaves the active `releases_dir` unchanged; a successful run is a staging/manifest gate, not a production deployment.
 
 ## Native-session adaptation focused checks
 
@@ -156,9 +182,9 @@ Keep these checks visible in the release report as separate gates: the published
 
 | Platform | Automated evidence | Separate native acceptance |
 | --- | --- | --- |
-| Linux Hub | `go vet ./...`; `go test -race ./...`; Hub cross-build | Staged deployment and recovery rehearsal before any production rollout |
+| Linux Hub | `go vet ./...`; `go test -race ./...`; Linux runner target build | Staged deployment and recovery rehearsal before any production rollout |
 | macOS node | `GOOS=darwin` build; shared node tests | Native process cancellation/cleanup, installed `agy acp` handshake/resume, user-driven login state and exact selected account |
-| Windows node | Windows CI `go test ./...`; Windows cross-build | Native process-tree cleanup, profile path/ACL handling, installed `agy acp` handshake/resume, user-driven login state and exact selected account |
+| Windows node | Windows CI `go test ./...`; Ubuntu runner Windows target build | Native process-tree cleanup, profile path/ACL handling, installed `agy acp` handshake/resume, user-driven login state and exact selected account |
 | Web contract | Typecheck/build/E2E against the Hub API; cursor/token/410 recovery in main | Live operator validation before removing the deprecated display-only `work_dir` alias |
 
 ## Evidence reporting
@@ -174,9 +200,9 @@ go test ./internal/hub/api -run 'TestNativeObservation|TestNodeQuestionRequires|
 go test ./internal/hub/store -run 'TestDiscoveredObservation|TestObservationMigration|TestMigrationRollbackAtEveryDDLAndCopyBoundary' -count=1
 ```
 
-The ACP helper peer validates independent literal JSON-RPC over pipes and a real owned helper child. It covers frame/pending/write bounds, UTF-8, partial EOF, strict IDs, exact resume/no sibling, negotiated model/mode, saturated stderr, command-bound permission choice, stale incarnation/replay, cancellation, account exclusion, and no print fallback. `TestAGYAdapterPinsSelectedAccountWithoutPromptFailover` proves a new session may resolve a selected group once, but a quota refusal cannot replay its prompt on another slot; an unbound existing native ID fails before any profile is selected. The daemon fixture uses signed WSS turn/answer commands. No fixture runs an installed Agent, login, or model. These tests do not prove vendor compatibility or production deployment.
+The ACP helper peer validates independent literal JSON-RPC over pipes and a real owned helper child. It covers frame/pending/write bounds, UTF-8, partial EOF, strict IDs, exact resume/no sibling, negotiated model/mode, saturated stderr, command-bound permission choice, stale incarnation/replay, cancellation, account exclusion, and no print fallback. `TestAGYAdapterPinsSelectedAccountWithoutPromptFailover` proves a new session may resolve a selected group once, but a quota refusal cannot replay its prompt on another slot; an unbound existing native ID fails before any profile is selected. The daemon fixture uses signed WSS turn/answer commands. No fixture runs an installed Agent, login, or model. These tests do not prove vendor compatibility or production deployment. Every focused `-run` expression must match at least one existing test; a Go exit code of 0 with `[no tests to run]` is not release evidence.
 
-Metadata tests cover all five JSONL parsers, observed timestamps/evidence, unknown preservation, DTO privacy and native-duration computation. Migration tests use the production transaction runner with injected faults at each checked-in SQL boundary for core 7/8/9 and cache 2; original schema/version/FTS and later normal upgrade are checked.
+Metadata tests cover all five JSONL parsers, observed timestamps/evidence, unknown preservation, DTO privacy and native-duration computation. Migration tests use the production transaction runner with injected faults at each checked-in SQL boundary for core 7/8/9/10/11 and cache 2; the schema-11 account-slot backfill, original schema/version/FTS state and later normal upgrade are checked.
 
 macOS local frontend E2E checkpoint: 15 passed using existing cached Chromium 1248 via `PLAYWRIGHT_BROWSERS_PATH=/Users/mango/Library/Caches/ms-playwright npm run test:e2e`. An earlier attempt failed before browser startup because expected cache 1255 was absent; no browser was downloaded. CI must still use its matching Playwright browser. Local cross-builds do not replace native Windows process/ACL/stdio tests or branch CI.
 
@@ -216,13 +242,13 @@ Historical code acceptance: `29b591bd161379f3b5a5598948d396a79c68a671` passed [C
 
 ## Earlier contract-fix checkpoint: `3f9730eb` (2026-12-12)
 
-The following work was based on PR214 `1740bbe7` and merged as `3f9730eb`; main `f5a52837` adds the Windows SQLite path fix and passed CI48891018727. This is earlier evidence and does not cover the four additional regressions in the current ledger:
+The following work was based on PR214 `1740bbe7` and merged as `3f9730eb`; the historical main `f5a52837` added the Windows SQLite path fix and passed CI48891018727. This is earlier evidence and does not cover the four additional regressions in the current ledger:
 
 - `account_slot: 0` explicitly selects the shared native/default AGY profile; only slots 1–10 are isolated. Presence must survive create, direct send, runtime patch, assistant dispatch, queue drain, replay, restart, discovery, and node protocol JSON. Schema 11 persists `account_slot_explicit`; omitted slot requests retain legacy default behavior and an omitted/explicit mismatch returns `409 idempotency_conflict`. Old-daemon compatibility is gated by the authenticated Hello `session_account_slot_presence` capability before WSS send, including reconnect/replay paths; AGY vendor versions cannot authorize it.
 - Release manifests retain the legacy `signature` canonical for old nodes and add `signature_v2` covering `download_url`. New verification prefers v2; legacy manifests are restricted to the configured Hub binary endpoint.
 - SSE reconnect invalidates durable questions, approvals, and queue snapshots in addition to sessions, turns, and history. The reconnect regression must verify recovery after the replay ring is missed.
 - AGY native history with native identity and the `agy-native` discovery marker reads only node-owned native storage; it clears the supplied workspace before entering the adapter. Workspace file search and new execution containment remain unchanged.
 
-Recorded local evidence for that earlier checkpoint on 2026-12-12: full Go tests, `go vet`, and whole-repository race tests passed; focused capability/reconnect/claim-rollback tests passed at `-count=10`; the schema-10-to-11 isolated copy passed integrity and foreign-key checks and the old compatibility ceiling rejected schema 11 without mutation; updater/API manifest compatibility tests passed; `npm run build --prefix web` passed; Playwright passed 32/32; and all three requested cross-builds passed. Main CI48891018727 subsequently passed. New candidate verification, package publication, production snapshot/shadow/stop-write rollback rehearsal and deployment remain separate gates. Fixture and fake-peer results cannot prove installed AGY OAuth, external-model behavior, or node-upgrade acceptance.
+Recorded local evidence for that earlier checkpoint on 2026-12-12: full Go tests, `go vet`, and whole-repository race tests passed; focused capability/reconnect/claim-rollback tests passed at `-count=10`; the schema-10-to-11 isolated copy passed integrity and foreign-key checks and the old compatibility ceiling rejected schema 11 without mutation; updater/API manifest compatibility tests passed; `npm run build --prefix web` passed; Playwright passed 32/32; and all three requested cross-builds passed. Main CI48902808551 subsequently passed. New candidate verification, package publication, production snapshot/shadow/stop-write rollback rehearsal and deployment remain separate gates. Fixture and fake-peer results cannot prove installed AGY OAuth, external-model behavior, or node-upgrade acceptance.
 
 The unstripped local candidate artifacts were written outside the repository to `/tmp/agf-v675-build`: `agf-darwin-arm64` (19,342,290 bytes, SHA-256 `9a5348bc43d817d72133d30fcb40e2b34df2341fe3e5b47a0884ad430bd5997f`), `agf-windows-amd64.exe` (20,676,608 bytes, SHA-256 `a8c8df0af7e340c15f1aa85864a8e06bf32e811d7ecfcc9448174f1476033da5`), and `fleet-hub-linux-amd64` (22,575,317 bytes, SHA-256 `ef7002524b590961b472bf16e250a701da855de43ef22ae38a5678cf03a73bc5`). These are earlier checkpoint verification artifacts only; they do not contain the four new corrections and are not current release artifacts. No release manifest or package was published at that checkpoint.

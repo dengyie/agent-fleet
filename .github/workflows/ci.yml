@@ -36,10 +36,26 @@ jobs:
       - name: Build binaries
         run: |
           mkdir -p dist
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/fleet-hub-linux-amd64 ./cmd/fleet-hub
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/agf-linux-amd64 ./cmd/agf
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/agf-darwin-arm64 ./cmd/agf
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/agf-windows-amd64.exe ./cmd/agf
+          RELEASE_VERSION="${RELEASE_VERSION:-ci-${GITHUB_SHA::12}}"
+          RELEASE_COMMIT="${GITHUB_SHA}"
+          RELEASE_BUILD_DATE="${RELEASE_BUILD_DATE:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
+          AGF_LDFLAGS="-s -w -X main.Version=${RELEASE_VERSION} -X main.Commit=${RELEASE_COMMIT} -X main.BuildDate=${RELEASE_BUILD_DATE}"
+          HUB_LDFLAGS="-s -w -X main.Version=${RELEASE_VERSION} -X main.Commit=${RELEASE_COMMIT} -X main.BuildDate=${RELEASE_BUILD_DATE}"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="${HUB_LDFLAGS}" -o dist/fleet-hub-linux-amd64 ./cmd/fleet-hub
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="${AGF_LDFLAGS}" -o dist/agf-linux-amd64 ./cmd/agf
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="${AGF_LDFLAGS}" -o dist/agf-linux-arm64 ./cmd/agf
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="${AGF_LDFLAGS}" -o dist/agf-darwin-arm64 ./cmd/agf
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="${AGF_LDFLAGS}" -o dist/agf-darwin-amd64 ./cmd/agf
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="${AGF_LDFLAGS}" -o dist/agf-windows-amd64.exe ./cmd/agf
+
+          for binary in dist/agf-*; do
+            case "$binary" in
+              dist/agf-linux-amd64|dist/agf-linux-arm64|dist/agf-darwin-amd64|dist/agf-darwin-arm64|dist/agf-windows-amd64.exe) ;;
+              *) echo "unexpected AGF release binary: $binary" >&2; exit 1 ;;
+            esac
+          done
+          test "$(find dist -maxdepth 1 -type f -name 'agf-*' | wc -l)" -eq 5
+          python3 deploy/release_stage.py --self-check --dist-dir dist --version "${RELEASE_VERSION}" --commit "${RELEASE_COMMIT}"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

@@ -10,7 +10,9 @@ data_dir: "/opt/agent-fleet-v6/data"
 # Built React frontend static files directory (served by fleet-hub)
 web_dir: "/opt/agent-fleet-v6/web/dist"
 
-# Signed agf release binaries & manifests directory (defaults to <data_dir>/releases)
+# Fixed-name AGF release binaries directory (the Hub signs dynamic manifest responses;
+# do not place hand-written manifest.json files here; stage a new sibling directory,
+# verify it through a shadow Hub, then switch this active path; defaults to <data_dir>/releases)
 releases_dir: "/opt/agent-fleet-v6/data/releases"
 
 # Content-addressed immutable artifacts directory (<artifacts_dir>/<sha256>, defaults to <data_dir>/artifacts)

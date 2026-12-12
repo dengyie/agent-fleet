@@ -333,7 +333,7 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 	existing, scanErr := scanSession(row)
 	if scanErr == nil {
 		nextStatus := existing.Status
-		if existing.Status != protocol.StatusRunning && existing.Status != protocol.StatusWaitingApproval {
+		if existing.Status != protocol.StatusRunning && existing.Status != protocol.StatusWaitingApproval && existing.Status != protocol.StatusWaitingInput {
 			if status != "" {
 				nextStatus = status
 			}
@@ -1337,6 +1337,33 @@ func (s *Store) DeletePromptQueueItem(ctx context.Context, sessionID, id string)
 // PopNextQueuedPrompt atomically selects the earliest queued prompt for sessionID, marks it dispatched,
 // and returns it. Returns (PromptQueueItem{}, false, nil) when no queued prompts exist.
 func (s *Store) PopNextQueuedPrompt(ctx context.Context, sessionID string) (PromptQueueItem, bool, error) {
+	item, ok, _, err := s.PopNextQueuedPromptWithRejected(ctx, sessionID)
+	return item, ok, err
+}
+
+// PopNextQueuedPromptWithRejected is PopNextQueuedPrompt with the durable queue
+// items rejected while skipping undispatchable heads. Callers that publish queue
+// state changes must use this variant so a rejected head is not left stale in
+// browser snapshots.
+func (s *Store) PopNextQueuedPromptWithRejected(ctx context.Context, sessionID string) (PromptQueueItem, bool, []PromptQueueItem, error) {
+	var rejected []PromptQueueItem
+	for {
+		item, ok, err := s.popNextQueuedPromptOnce(ctx, sessionID)
+		if err != nil {
+			return PromptQueueItem{}, false, rejected, err
+		}
+		if ok {
+			return item, true, rejected, nil
+		}
+		if item.Status == "rejected" {
+			rejected = append(rejected, item)
+			continue
+		}
+		return PromptQueueItem{}, false, rejected, nil
+	}
+}
+
+func (s *Store) popNextQueuedPromptOnce(ctx context.Context, sessionID string) (PromptQueueItem, bool, error) {
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
 		return PromptQueueItem{}, false, fmt.Errorf("begin pop next queued prompt: %w", err)
@@ -1390,6 +1417,24 @@ func (s *Store) PopNextQueuedPrompt(ctx context.Context, sessionID string) (Prom
 			item.Command = &command
 		} else {
 			command, err := createQueuedSessionMessageCommandTx(ctx, tx, item)
+			if errors.Is(err, ErrOperatorUnauthorized) {
+				// The operation was accepted while the operator was enabled, but
+				// became undispatchable before its queued turn reached the node.
+				// Resolve this head item before selecting the next one so a disabled
+				// operator cannot permanently starve later queued operations.
+				now := formatTime(time.Now().UTC())
+				if _, updateErr := tx.ExecContext(ctx, `UPDATE session_message_operations SET receipt_state='rejected', updated_at=? WHERE operation_id=? AND receipt_state='queued'`, now, item.OperationID); updateErr != nil {
+					return PromptQueueItem{}, false, fmt.Errorf("reject disabled queued operation: %w", updateErr)
+				}
+				if _, updateErr := tx.ExecContext(ctx, `UPDATE prompt_queue SET status='rejected', updated_at=? WHERE id=? AND status='queued'`, now, item.ID); updateErr != nil {
+					return PromptQueueItem{}, false, fmt.Errorf("mark disabled queued prompt rejected: %w", updateErr)
+				}
+				if commitErr := tx.Commit(); commitErr != nil {
+					return PromptQueueItem{}, false, fmt.Errorf("commit disabled queued prompt rejection: %w", commitErr)
+				}
+				item.Status = "rejected"
+				return item, false, nil
+			}
 			if err != nil {
 				return PromptQueueItem{}, false, fmt.Errorf("create durable queued command: %w", err)
 			}
