@@ -94,7 +94,7 @@ jobs:
           python3 deploy/build_test_package.py \
             --dist-dir dist \
             --web-dist-dir web/dist \
-            --output-dir .package \
+            --output-dir package-out \
             --version "$PACKAGE_VERSION" \
             --commit "$(git rev-parse HEAD)" \
             --build-date "$(git show -s --format=%cI HEAD)" \
@@ -105,6 +105,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: agent-fleet-test-packages-${{ steps.packaged.outputs.commit }}
-          path: .package/
+          path: package-out/
           if-no-files-found: error
           retention-days: 14
