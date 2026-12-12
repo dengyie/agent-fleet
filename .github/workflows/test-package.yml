@@ -1,0 +1,110 @@
+name: Test Package
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Exact branch, tag, or commit to package"
+        required: true
+        default: "main"
+        type: string
+      version:
+        description: "Test version label (for example ci-test-20261212)"
+        required: true
+        default: "ci-test"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Build downloadable test packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PACKAGE_REF: ${{ inputs.ref }}
+      PACKAGE_VERSION: ${{ inputs.version }}
+    steps:
+      - name: Checkout exact requested ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Validate package metadata
+        run: |
+          python3 - "$PACKAGE_VERSION" <<'PY'
+          import re
+          import sys
+          version = sys.argv[1]
+          if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+~-]{0,63}", version) or ".." in version:
+              raise SystemExit(f"invalid package version: {version!r}")
+          PY
+          test -n "$PACKAGE_REF"
+
+      - name: Resolve packaged commit
+        id: packaged
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Build fixed cross-platform binaries
+        run: |
+          set -eu
+          mkdir -p dist
+          RELEASE_VERSION="$PACKAGE_VERSION"
+          RELEASE_COMMIT="$(git rev-parse HEAD)"
+          RELEASE_BUILD_DATE="$(git show -s --format=%cI HEAD)"
+          AGF_LDFLAGS="-s -w -X main.Version=${RELEASE_VERSION} -X main.Commit=${RELEASE_COMMIT} -X main.BuildDate=${RELEASE_BUILD_DATE}"
+          HUB_LDFLAGS="-s -w -X main.Version=${RELEASE_VERSION} -X main.Commit=${RELEASE_COMMIT} -X main.BuildDate=${RELEASE_BUILD_DATE}"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="$HUB_LDFLAGS" -o dist/fleet-hub-linux-amd64 ./cmd/fleet-hub
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="$AGF_LDFLAGS" -o dist/agf-linux-amd64 ./cmd/agf
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="$AGF_LDFLAGS" -o dist/agf-linux-arm64 ./cmd/agf
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="$AGF_LDFLAGS" -o dist/agf-darwin-arm64 ./cmd/agf
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="$AGF_LDFLAGS" -o dist/agf-darwin-amd64 ./cmd/agf
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="$AGF_LDFLAGS" -o dist/agf-windows-amd64.exe ./cmd/agf
+          python3 deploy/release_stage.py --self-check --dist-dir dist --version "$RELEASE_VERSION" --commit "$RELEASE_COMMIT"
+          printf 'commit=%s\nbuild_date=%s\nversion=%s\n' "$RELEASE_COMMIT" "$RELEASE_BUILD_DATE" "$RELEASE_VERSION" > dist/build-provenance.txt
+
+      - name: Build frontend
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Linux smoke checks
+        run: |
+          ./dist/agf-linux-amd64 version
+          ./dist/fleet-hub-linux-amd64 version
+
+      - name: Build deterministic archives and checksums
+        run: |
+          python3 deploy/build_test_package.py \
+            --dist-dir dist \
+            --web-dist-dir web/dist \
+            --output-dir .package \
+            --version "$PACKAGE_VERSION" \
+            --commit "$(git rev-parse HEAD)" \
+            --build-date "$(git show -s --format=%cI HEAD)" \
+            --workflow "$GITHUB_WORKFLOW" \
+            --run-id "$GITHUB_RUN_ID"
+
+      - name: Upload downloadable test packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-fleet-test-packages-${{ steps.packaged.outputs.commit }}
+          path: .package/
+          if-no-files-found: error
+          retention-days: 14

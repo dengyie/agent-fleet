@@ -88,6 +88,32 @@ npm run test:e2e
 
 The checked-in CI is `.github/workflows/ci.yml`: an Ubuntu runner performs `go vet`, `go test -race ./...`, and Linux/Darwin/Windows target builds; a separate native Windows runner performs `go test ./...`; frontend typecheck/build and Playwright E2E run in their own jobs. GitGuardian/security scanning and deployment or schema rollback rehearsal are external/manual gates when present, not jobs defined by this workflow.
 
+## CI artifact provenance and downloadable test packages
+
+The normal CI `Backend Test & Cross-Build` job uploads `agent-fleet-binaries` for 7 days. It contains five AGF target binaries and `fleet-hub-linux-amd64` as loose files. The default CI build date is the run time, so a rerun of the same commit is traceable to the commit but is not byte-for-byte reproducible. `web/dist` is built in a separate job and is not in that artifact; the loose artifact is therefore not a complete Hub deployment bundle and is not a signed release.
+
+For a package that can be downloaded to a test computer, manually run [Test Package](../../.github/workflows/test-package.yml) with an exact branch, tag, or commit and a safe version label. The workflow builds the five AGF targets and Linux Hub with a commit-derived build date, builds `web/dist`, runs the AGF release self-check and Linux version smoke checks, then uploads `agent-fleet-test-packages-<commit>` for 14 days. Each platform archive contains `bin/`, `build-info.json`, `manifest.json`, `SHA256SUMS`, `README.txt`, and `LICENSE`; the Hub archive also contains `web/` and the example config. Use `gh run download <run-id> -n agent-fleet-test-packages-<commit>` or the Actions UI, then verify the archive `.sha256` and the package `SHA256SUMS` before extracting.
+
+These are unsigned CI test bundles. They do not publish a release, change `releases_dir`, or replace the user bootstrap requirement to obtain a binary and its signed Hub manifest from a controlled release channel. `release_stage.py` gates only the five AGF node targets; `fleet-hub` and `web/dist` are a separate Hub deployment bundle and need their own version, checksum, configuration, and `/healthz` checks.
+
+## Installed-node acceptance (macOS and Windows)
+
+Run this checklist on a dedicated test account and workspace. Record `PASS`, `FAIL`, `BLOCKED`, or `N/A` for every gate; missing installed `agy`, OAuth access, or an external model is `BLOCKED`, not `PASS`. CI, fake peers, and fixtures do not close vendor acceptance.
+
+| Gate | Exact action | Evidence to retain |
+| --- | --- | --- |
+| Artifact provenance | Download the target archive, verify its `.sha256` and `SHA256SUMS`, then run `agf version` | run URL, archive name, target, version, commit, build date, size/SHA-256 |
+| Bootstrap and doctor | Put the raw `agf`/`agf.exe` in a user-controlled PATH directory; run `agf doctor --config ...`; run `agf node init --hub ... --token ... --name ...`; retain the old executable/config/key/profile | exact commands, redacted output, node ID, credential/config paths |
+| User service | Run `agf node install --dry-run`, then install; check `launchctl print gui/$UID/com.agentfleet.agf` on macOS, `schtasks /Query /TN AgentFleetDaemon /V` on Windows | service definition, process/log path, Hub `/healthz`, node capability telemetry |
+| AGY account lifecycle | Run real OAuth login/logout and `agf agy accounts --json` for the selected test accounts | AGY version/ACP initialize version, account and profile/slot map, redacted logs |
+| Slot isolation | Exercise explicit slot 0 and slots 1/2, then inspect profile roots and account binding | session IDs, selected slots, profile paths, no cross-account contamination |
+| ACP interaction | Test new session, exact resume, permission/question answer, active steer, cancellation, and terminal cleanup | request/turn IDs, timestamps, child-process check, PASS/FAIL per operation |
+| Model and quota | Run a real model turn and exhaust one account's quota; verify the prompt is not replayed on another account | provider/model, quota response, account binding, redacted transcript |
+| Upgrade and rollback | Run `agf upgrade --check`, then `agf upgrade`; restart the user service and verify the running executable version; exercise rollback with the retained `.prev` | before/after versions, telemetry commit/capabilities, service reconnect, rollback health |
+| Post-upgrade operation | Perform a real operator turn after reconnect and confirm telemetry, history, and controls remain healthy | operator/session IDs, Hub health, exact commands, log paths and redaction status |
+
+An evidence record should include: `run_url`, workflow, commit, artifact name and retention, target, version, build date, SHA-256, size, `vcs.revision`, `vcs.modified`, host OS/build, AGF/AGY versions, slot/profile, test timestamp, exact commands, log paths, redaction status, and the gate result. `agf node install` installs a user service; it does not prove daemon health or AGY compatibility.
+
 ### v6.7.5 release artifact gate
 
 The release allowlist in `internal/hub/api/release_handlers.go` requires exactly five AGF files: `agf-linux-amd64`, `agf-linux-arm64`, `agf-darwin-arm64`, `agf-darwin-amd64`, and `agf-windows-amd64.exe`. Build from a clean checkout with all metadata explicitly injected; a `dev/none/unknown` binary is not a release artifact:

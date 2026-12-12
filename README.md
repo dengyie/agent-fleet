@@ -60,7 +60,7 @@ PR #216 merged the implementation at `2969f74b7028549bdee7f48970b4f7506f3df446`;
 - **Read-Only MCP & Usage Analytics**: JSON-RPC 2.0 (`2024-11-05`) read-only MCP endpoint (`POST /api/v1/mcp`), external MCP connector management/probing, and token/session usage aggregation (`/api/v1/usage/summary`).
 - **Lifecycle, Upgrade & Migration**: Zero-trust Ed25519-signed node self-upgrade (`agf upgrade` via `releases_dir`), cross-platform user-service installer (`agf node install` / `agf node uninstall`), and Shadow Instance v5 migration (`fleet-hub migrate-v5` + `deploy/shadow-cutover.sh` + `deploy/rollback.sh`).
 
-For a v6.7.5 candidate, build all five allowlisted AGF targets with explicit metadata, then stage and verify them against a live Hub before changing `releases_dir`:
+For a v6.7.5 candidate, build all five allowlisted AGF targets with explicit metadata, then stage and verify them against a live Hub before changing `releases_dir`. The `release_stage.py` gate covers only those five node binaries; `fleet-hub` and `web/dist` are a separate Hub deployment bundle and must be versioned, checksummed, configured, and health-checked independently:
 
 ```bash
 VERSION=v6.7.5
@@ -128,6 +128,8 @@ agf heartbeat --once
 agf upgrade --check
 agf upgrade
 ```
+
+The [CI test package workflow](.github/workflows/test-package.yml) provides raw, per-target binaries and a Linux Hub+web bundle for computer testing. Verify the archive checksum and package `SHA256SUMS` before extraction; the package is not a `.pkg`/`.msi`/`.deb` installer or a signed production release. For first bootstrap, obtain the binary and its signed manifest/public key from a controlled release channel, keep the previous executable plus `node.yaml`, node key, and AGY profiles for rollback, then run `agf version`, `agf doctor`, `agf node init`, and `agf heartbeat --once`. `agf node install --dry-run` previews a user service; after installation, verify the macOS LaunchAgent or Windows Task Scheduler entry and Hub node telemetry. See the [installed-node acceptance checklist](docs/testing/README.md#installed-node-acceptance-macos-and-windows) for the exact AGY OAuth, slot, ACP, interaction, upgrade, and evidence gates. Hub cutover does not update already-installed nodes: publish and verify the package, complete shadow/rollback checks, upgrade one canary node, verify telemetry and a real operator turn, then roll out to the fleet.
 
 ### 4. Production Deployment & Shadow Cutover / 生产部署与影子迁移
 
