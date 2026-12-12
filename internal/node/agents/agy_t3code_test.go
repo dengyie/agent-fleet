@@ -830,6 +830,22 @@ func TestAGYT3CodeAutoAcceptEditsWorkspaceContainmentAndClientFileErrors(t *test
 		t.Fatalf("expected pathless edit to ask, got %q", got)
 	}
 
+	// t3code clientPolicy.ts: read/search/think never ask; command subjects are "execute" and must ask.
+	if got := antigravityPermissionDisposition("auto-accept-edits", ws, acpRequestPermissionParams{
+		SessionID: "s1", ToolCall: acpPermissionToolCall{ToolCallID: "think", Kind: "think"},
+	}); got != "allow" {
+		t.Fatalf("expected think to be auto-allowed, got %q", got)
+	}
+	if got := antigravityPermissionDisposition("auto-accept-edits", ws, acpRequestPermissionParams{
+		SessionID: "s1", ToolCall: acpPermissionToolCall{ToolCallID: "cmd", Title: "run"},
+		Subject: &struct {
+			Type    string `json:"type,omitempty"`
+			Command string `json:"command,omitempty"`
+		}{Type: "command", Command: "echo hi"},
+	}); got != "ask" {
+		t.Fatalf("expected command subject to ask, got %q", got)
+	}
+
 	// 5. fs/read_text_file error codes: missing inside workspace -> -32002; outside -> -32602.
 	_, errMissing := readAntigravityClientTextFile(ws, []string{ws}, acpReadTextFileParams{Path: "does-not-exist.txt"})
 	var rpcErr *acpRPCError

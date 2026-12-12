@@ -236,7 +236,7 @@ func parseAGYChatArgs(args []string) (agyChatCLIOpts, error) {
 			opts.effort = strings.TrimSpace(strings.TrimPrefix(arg, "--effort="))
 		case arg == "--json":
 			opts.asJSON = true
-		case strings.HasPrefix(arg, "-"):
+		case strings.HasPrefix(arg, "--"):
 			return opts, fmt.Errorf("unknown flag %q for agy chat", arg)
 		default:
 			promptParts = append(promptParts, arg)
@@ -370,6 +370,9 @@ func newAgyChatCmd() *cobra.Command {
 				}
 			})
 			if err != nil {
+				if opts.asJSON {
+					fmt.Fprintln(cmd.ErrOrStderr(), "agf: agy chat --json has no interactive approver; permission/question requests fail closed")
+				}
 				return err
 			}
 			if opts.asJSON {
@@ -410,7 +413,10 @@ type terminalQuestionReadResult struct {
 // may finish the discarded read and must be entered again for the next question.
 func newTerminalQuestionPrompter(in io.Reader, out io.Writer) func(ctx context.Context, req protocol.QuestionRequestPayload) (protocol.QuestionAnswerArgs, error) {
 	var startOnce sync.Once
-	var promptMu sync.Mutex
+	// admission is a ctx-aware queue: a second concurrent prompt whose own ctx is
+	// canceled never blocks behind an in-flight prompt (t3code fail-closed semantics).
+	admission := make(chan struct{}, 1)
+	admission <- struct{}{}
 	requests := make(chan *terminalQuestionPromptState)
 	readerDone := make(chan struct{})
 
@@ -438,8 +444,12 @@ func newTerminalQuestionPrompter(in io.Reader, out io.Writer) func(ctx context.C
 	}
 
 	return func(ctx context.Context, req protocol.QuestionRequestPayload) (protocol.QuestionAnswerArgs, error) {
-		promptMu.Lock()
-		defer promptMu.Unlock()
+		select {
+		case <-admission:
+			defer func() { admission <- struct{}{} }()
+		case <-ctx.Done():
+			return protocol.QuestionAnswerArgs{SessionID: req.SessionID, RequestID: req.RequestID, CommandID: req.CommandID, Dismissed: true}, ctx.Err()
+		}
 		if err := ctx.Err(); err != nil {
 			return protocol.QuestionAnswerArgs{SessionID: req.SessionID, RequestID: req.RequestID, CommandID: req.CommandID, Dismissed: true}, err
 		}

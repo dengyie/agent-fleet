@@ -991,3 +991,60 @@ func TestTerminalQuestionPromptConsumesPrefilledInput(t *testing.T) {
 		t.Fatalf("prefilled prompt answer = %+v; want selected allow", answer)
 	}
 }
+
+func TestAGYChatPromptParsingDashPrefixedText(t *testing.T) {
+	// A leading single-dash token that is not a known flag must remain prompt text
+	// (e.g. asking math " -1 plus 1"), while unknown long flags still fail fast.
+	// Numeric -N remains slot shorthand; other single-dash tokens are prompt text.
+	opts, err := parseAGYChatArgs([]string{"-2", "-minus", "one"})
+	if err != nil {
+		t.Fatalf("dash-prefixed prompt text rejected: %v", err)
+	}
+	if opts.prompt != "-minus one" || opts.slot != 2 {
+		t.Fatalf("unexpected chat opts: %+v", opts)
+	}
+	if _, err := parseAGYChatArgs([]string{"--invented-flag", "hi"}); err == nil {
+		t.Fatal("expected unknown long flag to be rejected")
+	}
+}
+
+func TestTerminalQuestionPromptCanceledWaitDoesNotBlockAdmission(t *testing.T) {
+	// Hold the single reader busy with a blocked pipe read.
+	pipeReader, writer := io.Pipe()
+	defer pipeReader.Close()
+	defer writer.Close()
+	prompt := newTerminalQuestionPrompter(pipeReader, io.Discard)
+
+	firstCtx, firstCancel := context.WithCancel(context.Background())
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		_, _ = prompt(firstCtx, protocol.QuestionRequestPayload{
+			SessionID: "s", RequestID: "first", Options: []protocol.QuestionOption{{ID: "a", Label: "A"}},
+		})
+	}()
+	time.Sleep(20 * time.Millisecond) // ensure first owns admission and is blocked reading
+
+	// A second prompt with its own already-expired context must return immediately
+	// instead of blocking behind uncancelable sync.Mutex admission.
+	secondCtx, secondCancel := context.WithCancel(context.Background())
+	secondCancel()
+	secondDone := make(chan struct{})
+	go func() {
+		defer close(secondDone)
+		_, _ = prompt(secondCtx, protocol.QuestionRequestPayload{
+			SessionID: "s", RequestID: "second", Options: []protocol.QuestionOption{{ID: "b", Label: "B"}},
+		})
+	}()
+	select {
+	case <-secondDone:
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("second prompt blocked behind canceled first prompt (uncancelable admission)")
+	}
+	firstCancel()
+	select {
+	case <-firstDone:
+	case <-time.After(time.Second):
+		t.Fatal("first prompt did not release after cancellation")
+	}
+}
