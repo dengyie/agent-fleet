@@ -1,6 +1,6 @@
 # Native Session API and Backend Evolution Contract
 
-Status (2026-12-12): GitHub `main` is `826e59ae`, merged as PR #215. Main supports **core schema 11/cache schema 2**; [CI48902808551](https://github.com/dengyie/agent-fleet/actions/runs/48902808551) passed all four product jobs on that exact commit. Recorded production remains **v6.7.4/`1740bbe7`, core 10/cache 2**. The target v6.7.5 release is not deployed.
+Status (2026-12-12): GitHub `main` is `826e59ae`, merged as PR #215. Main supports **core schema 11/cache schema 2**; [CI48902808551](https://github.com/dengyie/agent-fleet/actions/runs/48902808551) passed all four product jobs on that exact commit. The follow-up candidate is `e1cd5416e242d4081d9a01eec5aaf2742b0df7b9`; candidate CI [48919521466](https://github.com/dengyie/agent-fleet/actions/runs/48919521466) passed all four product jobs on that exact SHA. Recorded production remains **v6.7.4/`1740bbe7`, core 10/cache 2**. The target v6.7.5 release is not deployed, and the candidate is not merged into `main`.
 
 PR #215 fixes queue rejection continuation, selected-account/exact AGY history, cancelled terminal input, and legacy updater redirects. Focused, repository-wide and matching-head CI evidence is recorded in [Testing](testing/README.md); package publication, schema-11 migration/rollback, production cutover and installed-vendor acceptance remain separate gates. PR212 `90a7c9d9` and the earlier v6.4.2/PR198 checkpoints are historical.
 
@@ -232,7 +232,7 @@ Published core migrations 006–010 remain unchanged. Migration 010 adds durable
 
 ## Mainline v6.7.5 contracts and candidate corrections (2026-12-12; not deployed)
 
-The contract additions below landed in main `3f9730eb`; PR #215 is merged at `826e59ae` with the Windows SQLite path and four root-fix corrections, covered by CI48902808551. The candidate follow-up adds discovery/wait-state protection, disabled-queue terminal publication, and bounded release staging verification; these require fresh candidate CI. Schema-11 production snapshot/shadow/stop-write rollback rehearsal, package publication, deployment and post-upgrade acceptance remain separate release gates.
+The contract additions below landed in main `3f9730eb`; PR #215 is merged at `826e59ae` with the Windows SQLite path and four root-fix corrections, covered by CI48902808551. The follow-up candidate `e1cd5416e242d4081d9a01eec5aaf2742b0df7b9` adds discovery/wait-state protection, disabled-queue terminal publication, and bounded release staging verification; candidate CI [48919521466](https://github.com/dengyie/agent-fleet/actions/runs/48919521466) passed all four product jobs on that exact SHA. The candidate is not merged into `main`. Schema-11 production snapshot/shadow/stop-write rollback rehearsal, package publication, deployment and post-upgrade acceptance remain separate release gates.
 
 ### Explicit AGY account-slot presence and old-daemon compatibility
 

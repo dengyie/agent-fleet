@@ -2,6 +2,8 @@
 
 This is the test command index for the Go v6 repository. The review baseline is GitHub `main` **`826e59ae`** after PR #215, which includes `3f9730eb` contract fixes and Windows SQLite core/cache path separation. Main supports **core 11/cache 2**. Matching-head [CI48902808551](https://github.com/dengyie/agent-fleet/actions/runs/48902808551) passed Backend Test & Cross-Build, Windows Go Test, Frontend Typecheck & Build, and Playwright E2E.
 
+The current follow-up candidate is **`e1cd5416e242d4081d9a01eec5aaf2742b0df7b9`** on `codex/agf-agy-t3-review`, one commit ahead of `main`. Candidate [CI48919521466](https://github.com/dengyie/agent-fleet/actions/runs/48919521466) passed all four product jobs for that exact SHA. The candidate is not merged, published, or deployed; production remains on the baseline recorded below.
+
 ## Current production baseline (2026-12-12)
 
 Recorded production remains **v6.7.4/`1740bbe7`, core 10/cache 2**. The published v6.7.4 AGF package, Hub deployment, and installed-node inventory are distinct records. Target release **v6.7.5** is not deployed. A local or CI schema-11 database is not evidence of a production migration.
@@ -12,7 +14,7 @@ Installed AGY OAuth/login/logout, exact resume, permission/question/steer/cancel
 
 ## Current root-fix verification ledger (2026-12-12)
 
-The seven corrections below were merged or completed after the prior main check. Root-owned focused and repository-wide checks on the current worktree are green, and matching-head CI48902808551 is green for the four PR #215 fixes. The three post-merge state/release-boundary fixes require a fresh candidate CI after this worktree is published. Package publication, schema-11 migration/rollback rehearsal and production deployment remain separate gates. The older full-suite, web and cross-build results near the end of this file belong to the earlier contract-fix checkpoint; the current worktree evidence is recorded immediately below.
+The seven corrections below were merged or completed after the prior main check. Root-owned focused and repository-wide checks on the current worktree are green. Main CI48902808551 is green for the four PR #215 fixes, and candidate CI48919521466 is green for all four product jobs on `e1cd5416e242d4081d9a01eec5aaf2742b0df7b9`, including the three post-merge state/release-boundary fixes. Package publication, schema-11 migration/rollback rehearsal and production deployment remain separate gates. The older full-suite, web and cross-build results near the end of this file belong to the earlier contract-fix checkpoint; the current worktree evidence is recorded immediately below.
 
 | Root-fix item | Focused candidate evidence | Status |
 | --- | --- | --- |
@@ -20,9 +22,9 @@ The seven corrections below were merged or completed after the prior main check.
 | AGY native-history cross-account fallback / fuzzy JSONL identity | `TestAGYNativeHistoryDoesNotFallBackAcrossAccountSlots`, `TestAGYNativeHistoryReadsOnlySelectedAccountSlot`, and `TestAGYNativeHistoryRequiresExactJSONLNativeID` pass in the merged main CI path. | **merged and CI-verified; release gate open** |
 | Terminal input reuse after cancelled question | Cancellation and prefilled-input regressions pass; focused CLI package `-count=10`, race and CI48902808551 are green. | **merged and CI-verified; release gate open** |
 | Legacy updater redirect authority | `TestLegacyManifestRejectsCrossOriginBinaryRedirect`, legacy/v2 signature compatibility and endpoint-authority regressions pass; focused updater package `-count=10` and CI48902808551 are green. | **merged and CI-verified; release gate open** |
-| Native discovery preserves `waiting_input` | `TestUpsertDiscoveredSessionPreservesWaitingInput` passes in focused and store package tests. | **locally verified; candidate CI pending** |
-| Disabled queued operator cannot starve later work | `TestPopNextQueuedPromptRejectsDisabledHeadAndDrainsNext` atomically rejects the head receipt/row and returns the next enabled operation; focused and race tests pass. | **locally verified; candidate CI pending** |
-| Disabled queue rejection is observable | `TestDisabledQueuedOperatorPublishesRejectedQueueUpdate` proves the API publishes a terminal `queue.updated` event after the durable head rejection. | **locally verified; candidate CI pending** |
+| Native discovery preserves `waiting_input` | `TestUpsertDiscoveredSessionPreservesWaitingInput` passes in focused and store package tests; candidate CI48919521466 includes the repository test job. | **candidate CI-verified; release gate open** |
+| Disabled queued operator cannot starve later work | `TestPopNextQueuedPromptRejectsDisabledHeadAndDrainsNext` atomically rejects the head receipt/row and returns the next enabled operation; focused/race tests pass and candidate CI48919521466 is green. | **candidate CI-verified; release gate open** |
+| Disabled queue rejection is observable | `TestDisabledQueuedOperatorPublishesRejectedQueueUpdate` proves the API publishes a terminal `queue.updated` event after the durable head rejection; candidate CI48919521466 is green. | **candidate CI-verified; release gate open** |
 
 Focused verification entry points:
 
@@ -34,11 +36,11 @@ go test ./internal/node/cli ./internal/node/updater -count=10
 go test ./internal/hub/store ./internal/hub/api -run 'Test(PopNextQueuedPromptRejectsDisabledHeadAndDrainsNext|DisabledQueuedOperatorPublishesRejectedQueueUpdate)$' -count=1
 ```
 
-Final candidate verification must record exact revision and actual results for `go test ./... -count=1`, `go vet ./...`, `go test -race ./... -count=1`, platform builds and matching GitHub checks. Candidate package signing/download, schema-11 release/rollback and deployment results are recorded separately. A successful Hub rollout does not update a separately installed node binary.
+Final candidate verification must record exact revision and actual results for `go test ./... -count=1`, `go vet ./...`, `go test -race ./... -count=1`, platform builds and matching GitHub checks. Candidate SHA `e1cd5416e242d4081d9a01eec5aaf2742b0df7b9` has matching candidate CI48919521466 with all four product jobs passed. Candidate package signing/download, schema-11 release/rollback and deployment results are recorded separately. A successful Hub rollout does not update a separately installed node binary.
 
 ### Root-owned current worktree verification (2026-12-12)
 
-The current worktree was verified after the four PR #215 fixes and the three post-merge state/release-boundary fixes were applied. The commands below ran against this candidate tree; the matching-head CI listed above covers the four merged fixes, while the three post-merge changes still require fresh candidate CI:
+The current worktree was verified after the four PR #215 fixes and the three post-merge state/release-boundary fixes were applied. The commands below ran against candidate SHA `e1cd5416e242d4081d9a01eec5aaf2742b0df7b9`; candidate CI48919521466 independently passed all four product jobs for this exact SHA:
 
 ```text
 go test ./... -count=1                                                        PASS
@@ -53,7 +55,7 @@ python3 .local/bin/doc-check --quick (Obsidian vault)                           
 git diff --check; UTF-8/no-BOM scan                                                   PASS
 ```
 
-The full race command covers the touched Hub and node packages; matching-head CI48902808551 independently passed the repository jobs. The online service remains v6.7.4/core 10/cache 2, and no schema-11 production migration or package publication was performed.
+The full race command covers the touched Hub and node packages; candidate CI48919521466 independently passed the repository jobs for the exact candidate SHA. The online service remains v6.7.4/core 10/cache 2, and no schema-11 production migration, package publication, active release cutover, or installed-node deployment was performed.
 
 ## Historical PR212 corrective verification (2026-12-11)
 

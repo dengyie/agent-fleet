@@ -5,7 +5,7 @@
 - 本次 Go 验收基线：GitHub `main` `826e59ae`（PR #215），包含 `3f9730eb` 合同修复、Windows SQLite core/cache 路径修复及四项根因修复；[CI48902808551](https://github.com/dengyie/agent-fleet/actions/runs/48902808551) 四项全绿，源码支持 core 11/cache 2。
 - 生产记录：v6.7.4/`1740bbe7`，core 10/cache 2；目标 v6.7.5 尚未部署。
 
-本文保留 Python review 和早期 Go 快照的历史证据，并以当前 Go 计划、能力账本和测试入口接续验收。历史章节中的“没有运行 Go tests”只描述 2026-12-10 的初次只读审查；当前 main 的四项根因修复已在 PR #215 合并，并由 CI48902808551 验证。真实 AGY、Google OAuth、外部模型及生产部署仍分别记录。
+本文保留 Python review 和早期 Go 快照的历史证据，并以当前 Go 计划、能力账本和测试入口接续验收。历史章节中的“没有运行 Go tests”只描述 2026-12-10 的初次只读审查；当前 main 的四项根因修复已在 PR #215 合并，并由 CI48902808551 验证。候选分支 `codex/agf-agy-t3-review` 的三项边界修复提交为 `e1cd5416e242d4081d9a01eec5aaf2742b0df7b9`，候选 CI [48919521466](https://github.com/dengyie/agent-fleet/actions/runs/48919521466) 四项全绿，但尚未合并或部署。真实 AGY、Google OAuth、外部模型及生产部署仍分别记录。
 
 ## 当前阅读入口（2026-12-12）
 

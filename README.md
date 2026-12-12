@@ -16,6 +16,8 @@ GitHub `main` and this review baseline are `826e59ae2767e99a1547306c085887a8c663
 
 The current review tracks four contract regressions fixed in PR #215: queue continuation after capability rejection, slot-bound/exact AGY native-history lookup, terminal input isolation after cancellation, and legacy-manifest redirect authority. The post-merge boundary pass also preserves `waiting_input`, drains disabled queue heads, and publishes their terminal queue updates. Their repository-wide CI and release-gate status is recorded in [Testing](docs/testing/README.md); production remains on v6.7.4 until the v6.7.5 shadow, rollback and cutover gates pass.
 
+The follow-up candidate is `e1cd5416e242d4081d9a01eec5aaf2742b0df7b9` on `codex/agf-agy-t3-review`, one commit ahead of `main`. Candidate CI [48919521466](https://github.com/dengyie/agent-fleet/actions/runs/48919521466) passed all four product jobs for that exact SHA. It is not merged into `main`, published as a release package, migrated in production, or deployed; schema-11 shadow/rollback, package publication, active release cutover, and installed AGY/vendor acceptance remain open.
+
 ## Architecture & Capabilities / 架构与核心能力
 
 ```text

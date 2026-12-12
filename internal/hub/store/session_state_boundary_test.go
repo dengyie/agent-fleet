@@ -66,9 +66,12 @@ func TestPopNextQueuedPromptRejectsDisabledHeadAndDrainsNext(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	item, ok, err := st.PopNextQueuedPrompt(ctx, "session-running")
+	item, ok, rejected, err := st.PopNextQueuedPromptWithRejected(ctx, "session-running")
 	if err != nil || !ok {
 		t.Fatalf("pop after disabled head = item=%+v ok=%v err=%v", item, ok, err)
+	}
+	if len(rejected) != 1 || rejected[0].ID != first.QueueItemID || rejected[0].Status != "rejected" || rejected[0].UpdatedAt.IsZero() {
+		t.Fatalf("disabled head rejection=%+v, want one terminal item with updated_at", rejected)
 	}
 	if item.ID != second.QueueItemID || item.Prompt != "second" {
 		t.Fatalf("disabled head blocked later queue item: %+v", item)

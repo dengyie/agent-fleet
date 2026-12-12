@@ -1422,17 +1422,18 @@ func (s *Store) popNextQueuedPromptOnce(ctx context.Context, sessionID string) (
 				// became undispatchable before its queued turn reached the node.
 				// Resolve this head item before selecting the next one so a disabled
 				// operator cannot permanently starve later queued operations.
-				now := formatTime(time.Now().UTC())
-				if _, updateErr := tx.ExecContext(ctx, `UPDATE session_message_operations SET receipt_state='rejected', updated_at=? WHERE operation_id=? AND receipt_state='queued'`, now, item.OperationID); updateErr != nil {
+				now := time.Now().UTC()
+				if _, updateErr := tx.ExecContext(ctx, `UPDATE session_message_operations SET receipt_state='rejected', updated_at=? WHERE operation_id=? AND receipt_state='queued'`, formatTime(now), item.OperationID); updateErr != nil {
 					return PromptQueueItem{}, false, fmt.Errorf("reject disabled queued operation: %w", updateErr)
 				}
-				if _, updateErr := tx.ExecContext(ctx, `UPDATE prompt_queue SET status='rejected', updated_at=? WHERE id=? AND status='queued'`, now, item.ID); updateErr != nil {
+				if _, updateErr := tx.ExecContext(ctx, `UPDATE prompt_queue SET status='rejected', updated_at=? WHERE id=? AND status='queued'`, formatTime(now), item.ID); updateErr != nil {
 					return PromptQueueItem{}, false, fmt.Errorf("mark disabled queued prompt rejected: %w", updateErr)
 				}
 				if commitErr := tx.Commit(); commitErr != nil {
 					return PromptQueueItem{}, false, fmt.Errorf("commit disabled queued prompt rejection: %w", commitErr)
 				}
 				item.Status = "rejected"
+				item.UpdatedAt = now
 				return item, false, nil
 			}
 			if err != nil {
