@@ -1,0 +1,411 @@
+// Checked awesome-ui v3.19.0 registry (no xterm terminal emulator); using MIT @xterm/xterm in lazy Vite chunk with UiIcon/Tag/StatusIndicator
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { FitAddon } from "@xterm/addon-fit";
+import { Terminal } from "@xterm/xterm";
+import "@xterm/xterm/css/xterm.css";
+import { api } from "../../api/client";
+import { subscribeTerminalEvents } from "../../api/sse";
+import type { TerminalOpenResponse } from "../../api/types";
+import { StatusIndicator, type StatusType } from "../ui/StatusIndicator";
+import { Tag } from "../ui/Tag";
+import { UiIcon } from "../ui/UiIcon";
+
+export interface SessionTerminalPaneProps {
+  sessionId: string;
+  onClose: () => void;
+}
+
+function decodeBase64ToBytes(b64: string): Uint8Array {
+  if (!b64) return new Uint8Array(0);
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function encodeUtf8ToBase64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
+  sessionId,
+  onClose,
+}) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const terminalRef = useRef<Terminal | null>(null);
+  const fitAddonRef = useRef<FitAddon | null>(null);
+  const activeIdRef = useRef<string | null>(null);
+  const lastSeqRef = useRef<number>(0);
+  const inputChainRef = useRef<Promise<void>>(Promise.resolve());
+  const utf8DecoderRef = useRef<TextDecoder>(new TextDecoder("utf-8"));
+
+  const [meta, setMeta] = useState<TerminalOpenResponse | null>(null);
+  const [connState, setConnState] = useState<
+    "connecting" | "running" | "exited" | "error"
+  >("connecting");
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [exitNotice, setExitNotice] = useState<string | null>(null);
+  const [xtermFallback, setXtermFallback] = useState(false);
+  const [fallbackLog, setFallbackLog] = useState("");
+  const [fallbackInput, setFallbackInput] = useState("");
+  const [closing, setClosing] = useState(false);
+
+  const appendBytes = useCallback((bytes: Uint8Array) => {
+    if (bytes.length === 0) return;
+    const term = terminalRef.current;
+    if (term) {
+      term.write(bytes);
+    } else {
+      const text = utf8DecoderRef.current.decode(bytes, { stream: true });
+      setFallbackLog((prev) => (prev + text).slice(-32_000));
+    }
+  }, []);
+
+  const sendInputChunk = useCallback((text: string) => {
+    const tid = activeIdRef.current;
+    if (!tid || !text) return;
+    const data_b64 = encodeUtf8ToBase64(text);
+    inputChainRef.current = inputChainRef.current
+      .then(() => api.sendTerminalInput(tid, { data_b64 }))
+      .then(() => undefined)
+      .catch((err) => {
+        setErrorMsg(err instanceof Error ? err.message : "终端输入发送失败");
+      });
+  }, []);
+
+  const refreshSnapshot = useCallback(
+    async (tid: string) => {
+      try {
+        const snap = await api.getTerminalSnapshot(tid);
+        if (activeIdRef.current !== tid) return;
+        if (snap.data_b64 && snap.seq > lastSeqRef.current) {
+          lastSeqRef.current = snap.seq;
+          appendBytes(decodeBase64ToBytes(snap.data_b64));
+        } else if (snap.seq > lastSeqRef.current) {
+          lastSeqRef.current = snap.seq;
+        }
+        if (!snap.running) {
+          setConnState("exited");
+          if (typeof snap.exit_code === "number") {
+            setExitNotice(`进程已退出 (exit_code=${snap.exit_code})`);
+          }
+        }
+      } catch {
+        // Snapshot is best-effort; live SSE output continues.
+      }
+    },
+    [appendBytes]
+  );
+
+  // Initialize xterm instance + open backend PTY session
+  useEffect(() => {
+    let cancelled = false;
+    activeIdRef.current = null;
+    lastSeqRef.current = 0;
+    setMeta(null);
+    setConnState("connecting");
+    setErrorMsg(null);
+    setExitNotice(null);
+    setFallbackLog("");
+
+    let term: Terminal | null = null;
+    let fitAddon: FitAddon | null = null;
+    let resizeObserver: ResizeObserver | null = null;
+    let resizeTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastCols = 0;
+    let lastRows = 0;
+
+    if (containerRef.current) {
+      try {
+        term = new Terminal({
+          convertEol: false,
+          cursorBlink: true,
+          fontSize: 12,
+          lineHeight: 1.25,
+          fontFamily:
+            'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
+          theme: {
+            background: "#09090b",
+            foreground: "#e4e4e7",
+            cursor: "#818cf8",
+          },
+        });
+        fitAddon = new FitAddon();
+        term.loadAddon(fitAddon);
+        term.open(containerRef.current);
+        fitAddon.fit();
+        lastCols = term.cols;
+        lastRows = term.rows;
+        terminalRef.current = term;
+        fitAddonRef.current = fitAddon;
+        setXtermFallback(false);
+
+        term.onData((data) => {
+          sendInputChunk(data);
+        });
+      } catch {
+        term = null;
+        fitAddon = null;
+        terminalRef.current = null;
+        fitAddonRef.current = null;
+        setXtermFallback(true);
+      }
+    }
+
+    const scheduleResize = () => {
+      const tid = activeIdRef.current;
+      const curTerm = terminalRef.current;
+      const curFit = fitAddonRef.current;
+      if (!curTerm || !curFit) return;
+      try {
+        curFit.fit();
+      } catch {
+        return;
+      }
+      if (!tid || (curTerm.cols === lastCols && curTerm.rows === lastRows)) {
+        return;
+      }
+      lastCols = curTerm.cols;
+      lastRows = curTerm.rows;
+      if (resizeTimer) clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        void api.resizeTerminal(tid, lastCols, lastRows).catch(() => {
+          // Ignore transient resize errors
+        });
+      }, 150);
+    };
+
+    if (containerRef.current && typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver(() => {
+        scheduleResize();
+      });
+      resizeObserver.observe(containerRef.current);
+    }
+
+    const initCols = term?.cols || 100;
+    const initRows = term?.rows || 24;
+
+    void api
+      .openSessionTerminal(sessionId, { cols: initCols, rows: initRows })
+      .then((opened) => {
+        if (cancelled) {
+          void api.closeTerminal(opened.terminal_id).catch(() => undefined);
+          return;
+        }
+        activeIdRef.current = opened.terminal_id;
+        setMeta(opened);
+        setConnState("running");
+        terminalRef.current?.focus();
+        void refreshSnapshot(opened.terminal_id);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setConnState("error");
+        setErrorMsg(
+          err instanceof Error ? err.message : "启动交互终端失败"
+        );
+      });
+
+    return () => {
+      cancelled = true;
+      if (resizeTimer) clearTimeout(resizeTimer);
+      resizeObserver?.disconnect();
+      if (term) {
+        try {
+          term.dispose();
+        } catch {
+          // Ignore dispose errors
+        }
+      }
+      terminalRef.current = null;
+      fitAddonRef.current = null;
+      const tidToClose = activeIdRef.current;
+      activeIdRef.current = null;
+      if (tidToClose) {
+        void api.closeTerminal(tidToClose).catch(() => undefined);
+      }
+    };
+  }, [sessionId, refreshSnapshot, sendInputChunk]);
+
+  // Subscribe to SSE terminal.output & terminal.exit frames for active terminal
+  useEffect(() => {
+    const tid = meta?.terminal_id;
+    if (!tid) return;
+    return subscribeTerminalEvents((ev) => {
+      if (ev.event.terminal_id !== tid) return;
+      if (ev.type === "output") {
+        if (ev.event.seq > 0 && ev.event.seq <= lastSeqRef.current) {
+          return;
+        }
+        if (ev.event.seq > lastSeqRef.current) {
+          lastSeqRef.current = ev.event.seq;
+        }
+        try {
+          appendBytes(decodeBase64ToBytes(ev.event.data_b64));
+        } catch {
+          // Ignore malformed base64 frames
+        }
+      } else if (ev.type === "exit") {
+        setConnState("exited");
+        const reasonPart = ev.event.reason ? ` (${ev.event.reason})` : "";
+        const msg = `终端会话已退出: code=${ev.event.exit_code}${reasonPart}`;
+        setExitNotice(msg);
+        appendBytes(new TextEncoder().encode(`\r\n[${msg}]\r\n`));
+      }
+    });
+  }, [meta?.terminal_id, appendBytes]);
+
+  const handleCloseClick = async () => {
+    const tid = activeIdRef.current;
+    setClosing(true);
+    activeIdRef.current = null;
+    if (tid) {
+      try {
+        await api.closeTerminal(tid);
+      } catch {
+        // Best-effort close
+      }
+    }
+    setClosing(false);
+    onClose();
+  };
+
+  const indicatorStatus: StatusType =
+    connState === "running"
+      ? "online"
+      : connState === "connecting"
+        ? "connecting"
+        : connState === "error"
+          ? "error"
+          : "offline";
+
+  const statusLabel =
+    connState === "running"
+      ? "已连接"
+      : connState === "connecting"
+        ? "连接中"
+        : connState === "error"
+          ? "错误"
+          : "已退出";
+
+  return (
+    <section
+      aria-label="交互式终端"
+      className="flex flex-col border-b border-zinc-200 dark:border-zinc-800 bg-zinc-950 text-zinc-100 shrink-0"
+    >
+      {/* Terminal Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <UiIcon name="terminal" size={13} className="text-indigo-400 shrink-0" />
+          <span className="font-semibold text-zinc-100">交互终端</span>
+          <StatusIndicator status={indicatorStatus} label={statusLabel} />
+          {meta?.shell && <Tag size="sm" tone="sky" label={meta.shell} />}
+          {meta?.pty_mode && (
+            <Tag size="sm" tone="indigo" label={meta.pty_mode} />
+          )}
+          {meta?.cwd_label && (
+            <span className="font-mono text-[10.5px] text-zinc-400 truncate max-w-[200px]">
+              {meta.cwd_label}
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          {meta?.terminal_id && (
+            <button
+              type="button"
+              onClick={() => void refreshSnapshot(meta.terminal_id)}
+              title="重新拉取终端缓冲区快照"
+              className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 px-2 py-1 text-[10.5px] text-zinc-300 hover:bg-zinc-700"
+            >
+              <UiIcon name="refresh" size={11} />
+              <span>快照</span>
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={closing}
+            onClick={() => void handleCloseClick()}
+            aria-label="关闭终端"
+            className="inline-flex items-center gap-1 rounded-lg border border-rose-800/70 bg-rose-950/50 px-2 py-1 text-[10.5px] font-medium text-rose-300 hover:bg-rose-900/60 disabled:opacity-50"
+          >
+            <UiIcon name="x" size={11} />
+            <span>关闭终端</span>
+          </button>
+        </div>
+      </div>
+
+      {errorMsg && (
+        <div
+          role="alert"
+          className="flex items-center gap-2 border-b border-rose-900/60 bg-rose-950/40 px-3 py-1.5 text-[11px] text-rose-300"
+        >
+          <UiIcon name="alert-triangle" size={12} className="shrink-0" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
+
+      {exitNotice && (
+        <div
+          role="status"
+          className="flex items-center gap-2 border-b border-amber-900/50 bg-amber-950/30 px-3 py-1 text-[11px] text-amber-300"
+        >
+          <UiIcon name="info" size={12} className="shrink-0" />
+          <span>{exitNotice}</span>
+        </div>
+      )}
+
+      {/* Terminal Viewport */}
+      {xtermFallback ? (
+        <div className="flex flex-col h-56 bg-zinc-950">
+          <pre
+            data-testid="terminal-fallback-log"
+            className="flex-1 overflow-auto p-3 font-mono text-xs text-zinc-200 whitespace-pre-wrap"
+          >
+            {fallbackLog || "等待终端输出..."}
+          </pre>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!fallbackInput) return;
+              sendInputChunk(`${fallbackInput}\n`);
+              setFallbackInput("");
+            }}
+            className="flex items-center gap-2 border-t border-zinc-800 px-3 py-1.5"
+          >
+            <input
+              type="text"
+              value={fallbackInput}
+              onChange={(e) => setFallbackInput(e.target.value)}
+              placeholder="输入命令并回车发送..."
+              className="flex-1 bg-transparent font-mono text-xs text-zinc-100 focus:outline-none"
+            />
+            <button
+              type="submit"
+              className="rounded bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white"
+            >
+              发送
+            </button>
+          </form>
+        </div>
+      ) : (
+        <div
+          ref={containerRef}
+          data-testid="session-terminal-container"
+          aria-label="交互终端画布"
+          onClick={() => terminalRef.current?.focus()}
+          className="h-56 w-full overflow-hidden bg-zinc-950 px-2 py-1"
+        />
+      )}
+    </section>
+  );
+};
+
+export default SessionTerminalPane;

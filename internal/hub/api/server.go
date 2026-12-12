@@ -96,6 +96,8 @@ type Server struct {
 	pendingApprovals map[string]map[string]protocol.ApprovalRequestPayload
 	questionsMu      sync.RWMutex
 	pendingQuestions map[string]map[string]pendingQuestion
+	terminalsMu      sync.RWMutex
+	activeTerminals  map[string]activeTerminalMeta
 	notifierMu       sync.RWMutex
 }
 
@@ -195,6 +197,7 @@ func NewServer(deps ServerDependencies) (*Server, error) {
 		securityTelemetryAt: make(map[string]time.Time),
 		pendingApprovals:    make(map[string]map[string]protocol.ApprovalRequestPayload),
 		pendingQuestions:    make(map[string]map[string]pendingQuestion),
+		activeTerminals:     make(map[string]activeTerminalMeta),
 	}
 	if err := s.restorePendingQuestions(context.Background()); err != nil {
 		return nil, fmt.Errorf("restore pending questions: %w", err)
@@ -739,6 +742,8 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/v1/nodes/{id}/agy/login/respond", authWrap(s.handleRespondNodeAGYLogin))
 	s.mux.Handle("POST /api/v1/nodes/{id}/agy/login/cancel", authWrap(s.handleCancelNodeAGYLogin))
 	s.mux.Handle("POST /api/v1/nodes/{id}/agy/logout", authWrap(s.handleLogoutNodeAGY))
+	s.mux.Handle("POST /api/v1/nodes/{id}/agy/slot-config", authWrap(s.handleSetNodeAGYSlotConfig))
+	s.mux.Handle("PUT /api/v1/nodes/{id}/agy/policy", authWrap(s.handleSetNodeAGYPolicy))
 	s.mux.Handle("DELETE /api/v1/nodes/{id}", adminWrap(s.handleDeleteNode))
 
 	// Operator command status endpoint.
@@ -770,6 +775,22 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/v1/sessions/{id}/approve", authWrap(s.handleApproveSession))
 	s.mux.Handle("GET /api/v1/sessions/{id}/questions", authWrap(s.handleListSessionQuestions))
 	s.mux.Handle("POST /api/v1/sessions/{id}/answer", authWrap(s.handleAnswerSessionQuestion))
+
+	// Session Git workbench & checkpoint revert endpoints.
+	s.mux.Handle("GET /api/v1/sessions/{id}/git/status", authWrap(s.handleSessionGitStatus))
+	s.mux.Handle("POST /api/v1/sessions/{id}/git/checkout", authWrap(s.handleSessionGitCheckout))
+	s.mux.Handle("POST /api/v1/sessions/{id}/git/commit", authWrap(s.handleSessionGitCommit))
+	s.mux.Handle("POST /api/v1/sessions/{id}/git/push", authWrap(s.handleSessionGitPush))
+	s.mux.Handle("POST /api/v1/sessions/{id}/turns/{turnId}/revert", authWrap(s.handleRevertSessionTurn))
+	s.mux.Handle("POST /api/v1/sessions/{id}/git/revert-ref", authWrap(s.handleSessionGitRevertRef))
+
+	// Session interactive terminal broker endpoints.
+	s.mux.Handle("POST /api/v1/sessions/{id}/terminals", authWrap(s.handleOpenSessionTerminal))
+	s.mux.Handle("GET /api/v1/sessions/{id}/terminals", authWrap(s.handleListSessionTerminals))
+	s.mux.Handle("GET /api/v1/terminals/{tid}/snapshot", authWrap(s.handleGetTerminalSnapshot))
+	s.mux.Handle("POST /api/v1/terminals/{tid}/input", authWrap(s.handleTerminalInput))
+	s.mux.Handle("POST /api/v1/terminals/{tid}/resize", authWrap(s.handleTerminalResize))
+	s.mux.Handle("DELETE /api/v1/terminals/{tid}", authWrap(s.handleCloseTerminal))
 
 	// Provider account management (admin-only).
 	s.mux.Handle("GET /api/v1/provider-accounts", adminWrap(s.handleListProviderAccounts))

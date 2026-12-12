@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+
+	"github.com/dengyie/agent-fleet/internal/protocol"
 )
 
 func TestSaveLoadAndDefaults(t *testing.T) {
@@ -228,3 +230,105 @@ func TestGetSetProjectsValidationAndConcurrency(t *testing.T) {
 		t.Fatalf("expected non-empty saved projects after concurrent Save")
 	}
 }
+
+func TestAGYPolicyAndTerminalBrokerConfig(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "node.yaml")
+
+	cfg := &NodeConfig{
+		HubURL:    "https://hub.example.com",
+		ProxyMode: ProxyModeAuto,
+	}
+	cfg.ApplyDefaults()
+
+	gotPolicy := cfg.GetAGYPolicy()
+	if !gotPolicy.AutoQuotaProbe ||
+		gotPolicy.QuotaProbeIntervalMinutes != DefaultQuotaProbeIntervalMinutes ||
+		gotPolicy.QuotaProbeJitterSeconds != DefaultQuotaProbeJitterSeconds ||
+		gotPolicy.MaxConcurrentActiveSlots != DefaultMaxConcurrentActiveSlots {
+		t.Fatalf("unexpected default AGYPolicy: %+v", gotPolicy)
+	}
+	if !cfg.TerminalBrokerEnabled() {
+		t.Fatalf("expected TerminalBrokerEnabled to default to true")
+	}
+
+	// Update policy and verify Clone isolates pointer fields.
+	falseVal := false
+	zeroVal := 0
+	thirtyVal := 30
+	fourVal := 4
+	if err := cfg.SetAGYPolicy(protocol.AGYSetPolicyArgs{
+		AutoQuotaProbe:            &falseVal,
+		QuotaProbeIntervalMinutes: &thirtyVal,
+		QuotaProbeJitterSeconds:   &zeroVal,
+		MaxConcurrentActiveSlots:  &fourVal,
+	}); err != nil {
+		t.Fatalf("SetAGYPolicy valid failed: %v", err)
+	}
+	cfg.EnableTerminalBroker = &falseVal
+
+	cloned := cfg.Clone()
+	trueVal := true
+	tenVal := 10
+	if err := cloned.SetAGYPolicy(protocol.AGYSetPolicyArgs{
+		AutoQuotaProbe:           &trueVal,
+		MaxConcurrentActiveSlots: &tenVal,
+	}); err != nil {
+		t.Fatalf("SetAGYPolicy on clone failed: %v", err)
+	}
+	cloned.EnableTerminalBroker = &trueVal
+
+	origPolicy := cfg.GetAGYPolicy()
+	if origPolicy.AutoQuotaProbe || origPolicy.QuotaProbeIntervalMinutes != 30 || origPolicy.QuotaProbeJitterSeconds != 0 || origPolicy.MaxConcurrentActiveSlots != 4 {
+		t.Fatalf("clone mutation leaked into original policy: %+v", origPolicy)
+	}
+	if cfg.TerminalBrokerEnabled() {
+		t.Fatalf("clone mutation leaked into original TerminalBrokerEnabled")
+	}
+
+	// Save & Load round-trip preserves explicit false and custom policy values.
+	fifteenVal := 15
+	if err := cfg.SetAGYPolicy(protocol.AGYSetPolicyArgs{QuotaProbeJitterSeconds: &fifteenVal}); err != nil {
+		t.Fatalf("SetAGYPolicy jitter=15 failed: %v", err)
+	}
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	loadedPolicy := loaded.GetAGYPolicy()
+	if loadedPolicy.AutoQuotaProbe || loadedPolicy.QuotaProbeIntervalMinutes != 30 || loadedPolicy.QuotaProbeJitterSeconds != 15 || loadedPolicy.MaxConcurrentActiveSlots != 4 {
+		t.Fatalf("unexpected round-tripped policy: %+v", loadedPolicy)
+	}
+	if loaded.TerminalBrokerEnabled() {
+		t.Fatalf("expected round-tripped TerminalBrokerEnabled=false")
+	}
+
+	// Validation bounds on SetAGYPolicy and Validate/Save.
+	for _, bad := range []protocol.AGYSetPolicyArgs{
+		{QuotaProbeIntervalMinutes: intPtr(0)},
+		{QuotaProbeIntervalMinutes: intPtr(1441)},
+		{QuotaProbeJitterSeconds: intPtr(-1)},
+		{QuotaProbeJitterSeconds: intPtr(121)},
+		{MaxConcurrentActiveSlots: intPtr(0)},
+		{MaxConcurrentActiveSlots: intPtr(11)},
+	} {
+		if err := cfg.SetAGYPolicy(bad); err == nil {
+			t.Fatalf("expected SetAGYPolicy error for %+v", bad)
+		}
+	}
+
+	for _, badCfg := range []*NodeConfig{
+		{HubURL: "https://hub.example.com", ProxyMode: ProxyModeAuto, AGYPolicy: AGYPolicyConfig{QuotaProbeJitterSeconds: 121}},
+		{HubURL: "https://hub.example.com", ProxyMode: ProxyModeAuto, AGYPolicy: AGYPolicyConfig{MaxConcurrentActiveSlots: 11}},
+		{HubURL: "https://hub.example.com", ProxyMode: ProxyModeAuto, AGYPolicy: AGYPolicyConfig{QuotaProbeIntervalMinutes: 1441}},
+	} {
+		if err := Save(filepath.Join(dir, "bad-policy.yaml"), badCfg); err == nil {
+			t.Fatalf("expected Save to reject out-of-bounds policy %+v", badCfg.AGYPolicy)
+		}
+	}
+}
+
+func intPtr(v int) *int { return &v }

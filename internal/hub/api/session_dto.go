@@ -291,6 +291,9 @@ func publicTurnResult(sess store.SessionRecord, rec store.TurnResultRecord) map[
 	rec.NativeTurnID = truncatePublicUTF8(rec.NativeTurnID, 128)
 	rec.Model = truncatePublicUTF8(rec.Model, 128)
 	rec.CaptureState = truncatePublicUTF8(rec.CaptureState, 64)
+	rec.CheckpointRef = truncatePublicUTF8(rec.CheckpointRef, 256)
+	rec.CheckpointTree = truncatePublicUTF8(rec.CheckpointTree, 128)
+	rec.CheckpointState = truncatePublicUTF8(rec.CheckpointState, 64)
 	rec.DiffStatJSON = json.RawMessage(`null`)
 	rec.PlanJSON = json.RawMessage(`null`)
 	rec.TestSummaryJSON = json.RawMessage(`null`)
@@ -315,7 +318,7 @@ func publicTurnResult(sess store.SessionRecord, rec store.TurnResultRecord) map[
 }
 
 func turnResultPublicMap(rec store.TurnResultRecord) map[string]any {
-	return map[string]any{
+	out := map[string]any{
 		"id":                rec.ID,
 		"turn_id":           rec.ID,
 		"session_id":        rec.SessionID,
@@ -337,6 +340,16 @@ func turnResultPublicMap(rec store.TurnResultRecord) map[string]any {
 		"subagents_json":    rec.SubagentsJSON,
 		"created_at":        rec.CreatedAt,
 	}
+	if rec.CheckpointRef != "" {
+		out["checkpoint_ref"] = rec.CheckpointRef
+	}
+	if rec.CheckpointTree != "" {
+		out["checkpoint_tree"] = rec.CheckpointTree
+	}
+	if rec.CheckpointState != "" {
+		out["checkpoint_state"] = rec.CheckpointState
+	}
+	return out
 }
 
 func sanitizeTurnResult(sess store.SessionRecord, rec store.TurnResultRecord) store.TurnResultRecord {
@@ -352,6 +365,9 @@ func sanitizeTurnResult(sess store.SessionRecord, rec store.TurnResultRecord) st
 	rec.NativeTurnID = clean(publicIdentifier(rec.NativeTurnID), 256)
 	rec.Model = clean(rec.Model, 512)
 	rec.CaptureState = clean(rec.CaptureState, 128)
+	rec.CheckpointRef = clean(rec.CheckpointRef, 256)
+	rec.CheckpointTree = clean(rec.CheckpointTree, 128)
+	rec.CheckpointState = clean(rec.CheckpointState, 64)
 
 	encode := func(value any, maxBytes int) json.RawMessage {
 		data, err := json.Marshal(value)

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"math/rand/v2"
 	"os"
 	"sort"
 	"strings"
@@ -258,11 +259,16 @@ func (s *Syncer) Run(ctx context.Context) error {
 		qInterval = defaultAGYQuotaInterval
 	}
 
+	var quotaWG sync.WaitGroup
+	quotaWG.Add(1)
+	go func() {
+		defer quotaWG.Done()
+		s.agyQuotaLoop(ctx, qInterval)
+	}()
+	defer quotaWG.Wait()
+
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-
-	quotaTicker := time.NewTicker(qInterval)
-	defer quotaTicker.Stop()
 
 	for {
 		select {
@@ -270,8 +276,62 @@ func (s *Syncer) Run(ctx context.Context) error {
 			return nil
 		case <-ticker.C:
 			s.SyncOnce(ctx)
-		case <-quotaTicker.C:
-			s.refreshPeriodicAGYQuotas(ctx)
+		}
+	}
+}
+
+func (s *Syncer) agyPolicy() protocol.AGYPolicySummary {
+	if s != nil && s.manager != nil && s.manager.cfg != nil {
+		return s.manager.cfg.GetAGYPolicy()
+	}
+	var nilCfg *config.NodeConfig
+	return nilCfg.GetAGYPolicy()
+}
+
+func initialAGYQuotaDelay() time.Duration {
+	// Jitter initial delay between 60s and 120s (90s +/- 30s) to avoid synchronized startup probes.
+	return 60*time.Second + time.Duration(rand.IntN(61))*time.Second
+}
+
+func jitteredAGYQuotaInterval(base time.Duration) time.Duration {
+	if base <= 0 {
+		base = defaultAGYQuotaInterval
+	}
+	// Uniform +/-20% jitter: multiplier in [0.80, 1.20).
+	factor := 0.8 + rand.Float64()*0.4
+	d := time.Duration(float64(base) * factor)
+	if d < time.Millisecond {
+		return base
+	}
+	return d
+}
+
+func (s *Syncer) agyQuotaLoop(ctx context.Context, customInterval time.Duration) {
+	delay := initialAGYQuotaDelay()
+	if customInterval > 0 && customInterval < time.Minute {
+		delay = customInterval
+	}
+
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			policy := s.agyPolicy()
+			if policy.AutoQuotaProbe {
+				s.refreshPeriodicAGYQuotas(ctx)
+			}
+			base := time.Duration(policy.QuotaProbeIntervalMinutes) * time.Minute
+			if base <= 0 {
+				base = defaultAGYQuotaInterval
+			}
+			if customInterval > 0 && customInterval < time.Minute {
+				base = customInterval
+			}
+			timer.Reset(jitteredAGYQuotaInterval(base))
 		}
 	}
 }
@@ -280,6 +340,15 @@ func (s *Syncer) refreshPeriodicAGYQuotas(ctx context.Context) {
 	if ctx != nil && ctx.Err() != nil {
 		return
 	}
+	policy := s.agyPolicy()
+	if !policy.AutoQuotaProbe {
+		return
+	}
+	if s != nil && s.manager != nil && s.manager.cfg != nil && s.manager.cfg.AGYPolicy.AutoQuotaProbe != nil {
+		SetAGYQuotaProbeJitterSeconds(policy.QuotaProbeJitterSeconds)
+		SetAGYMaxConcurrentActiveSlots(policy.MaxConcurrentActiveSlots)
+	}
+
 	s.mu.Lock()
 	if s.periodicInFlight {
 		s.mu.Unlock()
@@ -314,7 +383,7 @@ func (s *Syncer) refreshPeriodicAGYQuotas(ctx context.Context) {
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
-	rctx, cancel := context.WithTimeout(baseCtx, 30*time.Second)
+	rctx, cancel := context.WithTimeout(baseCtx, 5*time.Minute)
 	defer cancel()
 	if _, err := refreshFn(rctx, 0); err == nil {
 		s.SyncOnce(baseCtx)
@@ -426,26 +495,38 @@ func (s *Syncer) SyncOnce(ctx context.Context) bool {
 }
 
 type slotFingerprint struct {
-	Slot          int                    `json:"slot"`
-	HomeDir       string                 `json:"home_dir"`
-	GeminiDir     string                 `json:"gemini_dir,omitempty"`
-	RotationGroup string                 `json:"rotation_group,omitempty"`
-	LoggedIn      bool                   `json:"logged_in"`
-	AccountHint   string                 `json:"account_hint"`
-	Quota         *protocol.AGYSlotQuota `json:"quota,omitempty"`
+	Slot            int                    `json:"slot"`
+	HomeDir         string                 `json:"home_dir"`
+	GeminiDir       string                 `json:"gemini_dir,omitempty"`
+	RotationGroup   string                 `json:"rotation_group,omitempty"`
+	LoggedIn        bool                   `json:"logged_in"`
+	AccountHint     string                 `json:"account_hint"`
+	AuthMethod      string                 `json:"auth_method,omitempty"`
+	HasAPIKey       bool                   `json:"has_api_key,omitempty"`
+	GCPProject      string                 `json:"gcp_project,omitempty"`
+	GCPLocation     string                 `json:"gcp_location,omitempty"`
+	ProxyConfigured bool                   `json:"proxy_configured,omitempty"`
+	ProxyRedacted   string                 `json:"proxy_redacted,omitempty"`
+	Quota           *protocol.AGYSlotQuota `json:"quota,omitempty"`
 }
 
 func fingerprintSyncState(nodeID string, sessions []protocol.SessionSyncEntry, slots []protocol.AGYSlotSummary) string {
 	stableSlots := make([]slotFingerprint, 0, len(slots))
 	for _, sl := range slots {
 		stableSlots = append(stableSlots, slotFingerprint{
-			Slot:          sl.Slot,
-			HomeDir:       sl.HomeDir,
-			GeminiDir:     sl.GeminiDir,
-			RotationGroup: sl.RotationGroup,
-			LoggedIn:      sl.LoggedIn,
-			AccountHint:   sl.AccountHint,
-			Quota:         sl.Quota,
+			Slot:            sl.Slot,
+			HomeDir:         sl.HomeDir,
+			GeminiDir:       sl.GeminiDir,
+			RotationGroup:   sl.RotationGroup,
+			LoggedIn:        sl.LoggedIn,
+			AccountHint:     sl.AccountHint,
+			AuthMethod:      sl.AuthMethod,
+			HasAPIKey:       sl.HasAPIKey,
+			GCPProject:      sl.GCPProject,
+			GCPLocation:     sl.GCPLocation,
+			ProxyConfigured: sl.ProxyConfigured,
+			ProxyRedacted:   sl.ProxyRedacted,
+			Quota:           sl.Quota,
 		})
 	}
 	blob, _ := json.Marshal(struct {

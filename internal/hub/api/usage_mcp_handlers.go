@@ -4,13 +4,39 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/dengyie/agent-fleet/internal/hub/auth"
 	"github.com/dengyie/agent-fleet/internal/hub/mcp"
 	"github.com/dengyie/agent-fleet/internal/hub/store"
+	"github.com/dengyie/agent-fleet/internal/protocol"
 )
+
+type nodeAGYSlotQuotaDTO struct {
+	Slot            int                    `json:"slot"`
+	RotationGroup   string                 `json:"rotation_group,omitempty"`
+	LoggedIn        bool                   `json:"logged_in"`
+	AccountHint     string                 `json:"account_hint,omitempty"`
+	AuthMethod      string                 `json:"auth_method,omitempty"`
+	HasAPIKey       bool                   `json:"has_api_key,omitempty"`
+	GCPProject      string                 `json:"gcp_project,omitempty"`
+	GCPLocation     string                 `json:"gcp_location,omitempty"`
+	ProxyConfigured bool                   `json:"proxy_configured,omitempty"`
+	ProxyRedacted   string                 `json:"proxy_redacted,omitempty"`
+	Quota           *protocol.AGYSlotQuota `json:"quota,omitempty"`
+	LastCheckedAt   time.Time              `json:"last_checked_at"`
+}
+
+type nodeEngineQuotaDTO struct {
+	NodeID       string                                          `json:"node_id"`
+	NodeName     string                                          `json:"node_name"`
+	Status       string                                          `json:"status"`
+	EngineQuotas map[protocol.Engine]protocol.EngineQuotaSummary `json:"engine_quotas,omitempty"`
+	AGYSlots     []nodeAGYSlotQuotaDTO                           `json:"agy_slots,omitempty"`
+}
 
 func (s *Server) handleGetUsageSummary(w http.ResponseWriter, r *http.Request) {
 	days := 30
@@ -31,9 +57,96 @@ func (s *Server) handleGetUsageSummary(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to query usage summary")
 		return
 	}
+	nodes, err := s.store.ListNodes(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to query node engine quotas")
+		return
+	}
+	nodeQuotas := make([]nodeEngineQuotaDTO, 0, len(nodes))
+	for _, n := range nodes {
+		nodeQuotas = append(nodeQuotas, buildNodeEngineQuotaDTO(n, s.nodeHub.IsOnline(n.ID)))
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"summary": summary,
+		"summary":            summary,
+		"node_engine_quotas": nodeQuotas,
 	})
+}
+
+func buildNodeEngineQuotaDTO(n store.NodeRecord, online bool) nodeEngineQuotaDTO {
+	status := n.Status
+	if online {
+		status = "online"
+	} else if status == "" {
+		status = "offline"
+	}
+
+	var quotas map[protocol.Engine]protocol.EngineQuotaSummary
+	if len(n.Telemetry.EngineQuotas) > 0 {
+		quotas = make(map[protocol.Engine]protocol.EngineQuotaSummary, len(n.Telemetry.EngineQuotas))
+		for eng, q := range n.Telemetry.EngineQuotas {
+			q.AccountHint = sanitizePublicText(q.AccountHint, "")
+			q.Message = sanitizePublicText(q.Message, "")
+			quotas[eng] = q
+		}
+	}
+
+	var slots []nodeAGYSlotQuotaDTO
+	if len(n.Telemetry.AGYSlots) > 0 {
+		slots = make([]nodeAGYSlotQuotaDTO, 0, len(n.Telemetry.AGYSlots))
+		for _, sl := range n.Telemetry.AGYSlots {
+			var quotaCopy *protocol.AGYSlotQuota
+			if sl.Quota != nil {
+				qc := *sl.Quota
+				qc.Message = sanitizePublicText(qc.Message, "")
+				quotaCopy = &qc
+			}
+			slots = append(slots, nodeAGYSlotQuotaDTO{
+				Slot:            sl.Slot,
+				RotationGroup:   sl.RotationGroup,
+				LoggedIn:        sl.LoggedIn,
+				AccountHint:     sanitizePublicText(sl.AccountHint, ""),
+				AuthMethod:      sl.AuthMethod,
+				HasAPIKey:       sl.HasAPIKey,
+				GCPProject:      sl.GCPProject,
+				GCPLocation:     sl.GCPLocation,
+				ProxyConfigured: sl.ProxyConfigured,
+				ProxyRedacted:   sanitizeProxyDisplay(sl.ProxyRedacted),
+				Quota:           quotaCopy,
+				LastCheckedAt:   sl.LastCheckedAt,
+			})
+		}
+	}
+
+	return nodeEngineQuotaDTO{
+		NodeID:       n.ID,
+		NodeName:     n.Name,
+		Status:       status,
+		EngineQuotas: quotas,
+		AGYSlots:     slots,
+	}
+}
+
+func sanitizeProxyDisplay(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if u, err := url.Parse(trimmed); err == nil && u.User != nil {
+		if _, hasPass := u.User.Password(); hasPass {
+			user := u.User.Username()
+			u.User = nil
+			base := u.String()
+			prefix := "***@"
+			if user != "" {
+				prefix = user + ":***@"
+			}
+			if idx := strings.Index(base, "://"); idx >= 0 {
+				return base[:idx+3] + prefix + base[idx+3:]
+			}
+			return prefix + base
+		}
+	}
+	return sanitizePublicText(trimmed, "")
 }
 
 func (s *Server) handleListMCPConnectors(w http.ResponseWriter, r *http.Request) {

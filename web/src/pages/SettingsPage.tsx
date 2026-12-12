@@ -39,6 +39,7 @@ import TokenCostBreakdown, {
 } from "../components/ui/TokenCostBreakdown";
 import { UiIcon } from "../components/ui/UiIcon";
 import { AGYControlMatrix } from "../components/agy/AGYControlMatrix";
+import { NodeEngineQuotaBoard } from "../components/usage/NodeEngineQuotaBoard";
 import {
   formatBytes,
   formatEngine,
@@ -1024,27 +1025,30 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
     queryFn: () => api.getUsageSummary(usageDays),
   });
 
-  const usageReport = usageQuery.data;
+  const usageReport = usageQuery.data?.summary;
+  const nodeEngineQuotas = useMemo(
+    () => usageQuery.data?.node_engine_quotas ?? [],
+    [usageQuery.data?.node_engine_quotas]
+  );
 
   const costSegments = useMemo<TokenCostSegment[]>(() => {
     if (!usageReport) return [];
-    const source =
-      usageReport.by_provider.length > 0
-        ? usageReport.by_provider
-        : usageReport.by_model;
+    const byProvider = usageReport.by_provider ?? [];
+    const byModel = usageReport.by_model ?? [];
+    const source = byProvider.length > 0 ? byProvider : byModel;
     return source.map((b) => ({
       id: b.key || "unknown",
       label: b.key || "(unknown)",
-      amountUsd: b.cost_usd,
+      amountUsd: b.cost_usd ?? 0,
     }));
   }, [usageReport]);
 
   const tokenUsageRows = useMemo<TokenUsageRow[]>(() => {
     if (!usageReport) return [];
     const totalTokens =
-      usageReport.total_tokens_in + usageReport.total_tokens_out;
-    return usageReport.by_model.slice(0, 8).map((b) => {
-      const tokens = b.tokens_in + b.tokens_out;
+      (usageReport.total_tokens_in ?? 0) + (usageReport.total_tokens_out ?? 0);
+    return (usageReport.by_model ?? []).slice(0, 8).map((b) => {
+      const tokens = (b.tokens_in ?? 0) + (b.tokens_out ?? 0);
       const percent =
         totalTokens > 0 ? Math.round((tokens / totalTokens) * 100) : 0;
       return {
@@ -1155,37 +1159,37 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
             id: "hub-version",
             label: "Hub 版本",
             description: sys ? `Commit ${sys.commit || "dev"}` : "正在获取版本信息...",
-            value: sys ? `${sys.version}` : "-",
+            value: sys?.version ? `${sys.version}` : "-",
             actionText: "刷新",
           },
           {
             id: "session-count",
             label: "已缓存会话数",
-            value: sys ? `${sys.cache_stats.session_count}` : "-",
+            value: sys?.cache_stats ? `${sys.cache_stats.session_count}` : "-",
           },
           {
             id: "event-count",
             label: "已缓存事件条数",
-            value: sys ? `${sys.cache_stats.event_count.toLocaleString()}` : "-",
+            value: sys?.cache_stats ? `${sys.cache_stats.event_count.toLocaleString()}` : "-",
           },
           {
             id: "db-bytes",
             label: "热缓存数据库占用",
-            description: sys
+            description: sys?.cache_policy
               ? `配额上限 ${formatBytes(sys.cache_policy.max_bytes)}`
               : undefined,
-            value: sys ? formatBytes(sys.cache_stats.db_bytes) : "-",
+            value: sys?.cache_stats ? formatBytes(sys.cache_stats.db_bytes) : "-",
           },
           {
             id: "retention-days",
             label: "热缓存保留周期",
             description: "超过保留天数的历史事件将按需从节点冷源拉取",
-            value: sys ? `${sys.cache_policy.retention_days} 天` : "-",
+            value: sys?.cache_policy ? `${sys.cache_policy.retention_days} 天` : "-",
           },
           {
             id: "max-events",
             label: "单会话热事件上限",
-            value: sys ? `${sys.cache_policy.max_events_per_session} 条` : "-",
+            value: sys?.cache_policy ? `${sys.cache_policy.max_events_per_session} 条` : "-",
           },
         ],
       },
@@ -3033,7 +3037,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
                 label={`总请求数 (${usageDays}d)`}
                 value={
                   usageReport
-                    ? usageReport.total_requests.toLocaleString("en-US")
+                    ? (usageReport.total_requests ?? 0).toLocaleString("en-US")
                     : "-"
                 }
                 icon="zap"
@@ -3043,7 +3047,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
                 label={`输入 Tokens (${usageDays}d)`}
                 value={
                   usageReport
-                    ? usageReport.total_tokens_in.toLocaleString("en-US")
+                    ? (usageReport.total_tokens_in ?? 0).toLocaleString("en-US")
                     : "-"
                 }
                 icon="arrow-up"
@@ -3052,7 +3056,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
                 label={`输出 Tokens (${usageDays}d)`}
                 value={
                   usageReport
-                    ? usageReport.total_tokens_out.toLocaleString("en-US")
+                    ? (usageReport.total_tokens_out ?? 0).toLocaleString("en-US")
                     : "-"
                 }
                 icon="arrow-down"
@@ -3060,12 +3064,15 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
               <StatCard
                 label={`总估算费用 (${usageDays}d)`}
                 value={
-                  usageReport ? formatUsd(usageReport.total_cost_usd) : "-"
+                  usageReport ? formatUsd(usageReport.total_cost_usd ?? 0) : "-"
                 }
                 icon="credit-card"
                 trend={dailyCostTrend.length > 1 ? dailyCostTrend : undefined}
               />
             </div>
+
+            {/* Multi-Engine Local Quotas & Usage */}
+            <NodeEngineQuotaBoard nodeQuotas={nodeEngineQuotas} />
 
             {/* TokenCostBreakdown */}
             <TokenCostBreakdown

@@ -171,19 +171,28 @@ func buildAGYDefaultSlotEnv() ([]string, string, error) {
 }
 
 // ListAGYSlots inspects default Slot 0 (~/.gemini) and isolated native AGY slots 1..10,
-// reporting login status, rotation group, and cached quota.
+// reporting login status, auth/proxy config (redacted), rotation group, and cached quota.
 func ListAGYSlots() []protocol.AGYSlotSummary {
 	now := time.Now().UTC()
 	groups := LoadRotationGroups()
 	quotas := LoadQuotaCache()
+	slotCfgs := LoadAGYSlotConfigs()
 	out := make([]protocol.AGYSlotSummary, 0, agyMaxSlot+1)
 
 	defaultHome := agyDefaultUserHome()
 	defaultGemini := ""
+	defaultGeminiExists := false
 	if defaultHome != "" {
 		defaultGemini = filepath.Join(defaultHome, ".gemini")
+		if info, err := os.Stat(defaultGemini); err == nil && info.IsDir() {
+			defaultGeminiExists = true
+		}
 	}
 	logged0, hint0 := inspectAGYSlot0Auth(defaultHome, quotas[0])
+	var quota0 *protocol.AGYSlotQuota
+	if logged0 || defaultGeminiExists {
+		quota0 = quotas[0]
+	}
 	out = append(out, protocol.AGYSlotSummary{
 		Slot:          0,
 		HomeDir:       defaultHome,
@@ -191,29 +200,80 @@ func ListAGYSlots() []protocol.AGYSlotSummary {
 		RotationGroup: "",
 		LoggedIn:      logged0,
 		AccountHint:   protocol.RedactText(hint0),
-		Quota:         quotas[0],
+		AuthMethod:    string(AGYAuthOAuthPersonal),
+		Quota:         quota0,
 		LastCheckedAt: now,
 	})
 
+	var staleLoggedOutSlots []int
 	for slot := agyMinSlot; slot <= agyMaxSlot; slot++ {
 		homeDir, err := agySlotHomeDir(slot)
 		if err != nil {
 			continue
 		}
 		geminiDir, _ := AGYSlotGeminiDir(slot)
-		loggedIn, hint := inspectAGYSlotAuth(homeDir)
+		cfg, ok := slotCfgs[slot]
+		if !ok || cfg.AuthMethod == "" {
+			cfg.AuthMethod = string(AGYAuthOAuthPersonal)
+		}
+
+		var loggedIn bool
+		var hint string
+		if cfg.AuthMethod == string(AGYAuthGeminiAPIKey) || cfg.AuthMethod == string(AGYAuthAgentPlatform) {
+			if cfg.APIKey != "" {
+				loggedIn = true
+				hint = formatAGYConfigAccountHint(cfg)
+			}
+		} else {
+			loggedIn, hint = inspectAGYSlotAuth(homeDir)
+		}
+
+		var slotQuota *protocol.AGYSlotQuota
+		if loggedIn {
+			slotQuota = quotas[slot]
+		} else if quotas[slot] != nil {
+			staleLoggedOutSlots = append(staleLoggedOutSlots, slot)
+		}
+
 		out = append(out, protocol.AGYSlotSummary{
-			Slot:          slot,
-			HomeDir:       homeDir,
-			GeminiDir:     geminiDir,
-			RotationGroup: groups[slot],
-			LoggedIn:      loggedIn,
-			AccountHint:   protocol.RedactText(hint),
-			Quota:         quotas[slot],
-			LastCheckedAt: now,
+			Slot:            slot,
+			HomeDir:         homeDir,
+			GeminiDir:       geminiDir,
+			RotationGroup:   groups[slot],
+			LoggedIn:        loggedIn,
+			AccountHint:     protocol.RedactText(hint),
+			AuthMethod:      cfg.AuthMethod,
+			HasAPIKey:       cfg.APIKey != "",
+			GCPProject:      cfg.GCPProject,
+			GCPLocation:     cfg.GCPLocation,
+			ProxyConfigured: cfg.ProxyURL != "",
+			ProxyRedacted:   RedactProxyURL(cfg.ProxyURL),
+			Quota:           slotQuota,
+			LastCheckedAt:   now,
 		})
 	}
+	if len(staleLoggedOutSlots) > 0 {
+		agyQuotaCacheMu.Lock()
+		cache := loadQuotaCacheLocked()
+		if pruneQuotaCacheSlotsLocked(cache, staleLoggedOutSlots) {
+			_ = saveQuotaCacheLocked(cache)
+		}
+		agyQuotaCacheMu.Unlock()
+	}
 	return out
+}
+
+func slotFromAGYHomeDir(homeDir string) int {
+	if strings.TrimSpace(homeDir) == "" {
+		return 0
+	}
+	for slot := agyMinSlot; slot <= agyMaxSlot; slot++ {
+		expected, err := agySlotHomeDir(slot)
+		if err == nil && pathsEquivalent(homeDir, expected) {
+			return slot
+		}
+	}
+	return 0
 }
 
 func inspectAGYSlot0Auth(userHomeDir string, quota0 *protocol.AGYSlotQuota) (bool, string) {
@@ -238,6 +298,15 @@ func inspectAGYSlot0Auth(userHomeDir string, quota0 *protocol.AGYSlotQuota) (boo
 }
 
 func inspectAGYSlotAuth(homeDir string) (bool, string) {
+	if slot := slotFromAGYHomeDir(homeDir); slot > 0 {
+		cfg := GetAGYSlotConfig(slot)
+		if cfg.AuthMethod == string(AGYAuthGeminiAPIKey) || cfg.AuthMethod == string(AGYAuthAgentPlatform) {
+			if cfg.APIKey != "" {
+				return true, formatAGYConfigAccountHint(cfg)
+			}
+			return false, ""
+		}
+	}
 	if _, err := os.Stat(homeDir); err != nil {
 		return false, ""
 	}
@@ -405,6 +474,12 @@ func (a *AGYAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit Even
 		slot = 1
 	}
 
+	releaseSlot, err := acquireActiveAGYSlot(slot)
+	if err != nil {
+		return RunResult{AccountSlot: slot}, err
+	}
+	defer releaseSlot()
+
 	currentOpts := opts
 	// Persist the resolved profile into the turn options. The rotation group is
 	// only an initial selector; it must never be consulted after this ACP turn
@@ -534,6 +609,9 @@ func (a *AGYAdapter) DiscoverSessions(ctx context.Context, projects []config.Pro
 				break
 			}
 			base := filepath.Base(path)
+			if strings.EqualFold(base, "history.jsonl") {
+				continue
+			}
 			ext := strings.ToLower(filepath.Ext(base))
 			stem := strings.TrimSuffix(base, filepath.Ext(base))
 
@@ -663,6 +741,10 @@ func parseAGYJSONLSummary(path string, slot int, projects []config.ProjectConfig
 	if title == "" {
 		title = "AGY session " + nativeID
 	}
+	recent := tailEvents(events, 10)
+	for i := range recent {
+		recent[i].SessionID = nativeID
+	}
 	return protocol.SessionSyncEntry{
 		NativeID:       nativeID,
 		Engine:         protocol.EngineAGY,
@@ -681,7 +763,7 @@ func parseAGYJSONLSummary(path string, slot int, projects []config.ProjectConfig
 			DiffReview: true,
 		},
 		UpdatedAt:    updatedAt,
-		RecentEvents: tailEvents(events, 10),
+		RecentEvents: recent,
 	}, true
 }
 

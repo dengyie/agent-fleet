@@ -957,6 +957,11 @@ func (m *Manager) RunTurn(ctx context.Context, opts RunOptions, emit EventEmitte
 		files, patch, diffSummary, captureState := CaptureTurnDiffWithState(diffCtx, res.WorkDir)
 		diffCancel()
 
+		turnID := uuid.NewString()
+		ckptCtx, ckptCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ckpt := CreateTurnCheckpoint(ckptCtx, res.WorkDir, resolvedOpts.SessionID, turnID)
+		ckptCancel()
+
 		summary := res.Summary
 		if summary == "" {
 			summary = diffSummary
@@ -973,25 +978,28 @@ func (m *Manager) RunTurn(ctx context.Context, opts RunOptions, emit EventEmitte
 
 		snap := collector.snapshot(res.NativeTurnID)
 		onTurn(protocol.TurnDiffPayload{
-			TurnID:       uuid.NewString(),
-			NativeTurnID: snap.nativeTurnID,
-			SessionID:    resolvedOpts.SessionID,
-			CommandID:    resolvedOpts.CommandID,
-			TurnIndex:    turnIdx,
-			Status:       status,
-			CaptureState: captureState,
-			Summary:      protocol.RedactText(summary),
-			Files:        files,
-			DiffPatch:    protocol.RedactText(patch),
-			TokensIn:     res.TokensIn,
-			TokensOut:    res.TokensOut,
-			CostUSD:      res.CostUSD,
-			Model:        res.Model,
-			AccountSlot:  res.AccountSlot,
-			Plan:         snap.plan,
-			TestSummary:  snap.testSummary,
-			Subagents:    snap.subagents,
-			CreatedAt:    time.Now().UTC(),
+			TurnID:          turnID,
+			NativeTurnID:    snap.nativeTurnID,
+			SessionID:       resolvedOpts.SessionID,
+			CommandID:       resolvedOpts.CommandID,
+			TurnIndex:       turnIdx,
+			Status:          status,
+			CaptureState:    captureState,
+			Summary:         protocol.RedactText(summary),
+			Files:           files,
+			DiffPatch:       protocol.RedactText(patch),
+			TokensIn:        res.TokensIn,
+			TokensOut:       res.TokensOut,
+			CostUSD:         res.CostUSD,
+			Model:           res.Model,
+			AccountSlot:     res.AccountSlot,
+			Plan:            snap.plan,
+			TestSummary:     snap.testSummary,
+			Subagents:       snap.subagents,
+			CheckpointRef:   ckpt.Ref,
+			CheckpointTree:  ckpt.Tree,
+			CheckpointState: ckpt.State,
+			CreatedAt:       time.Now().UTC(),
 		})
 	}
 
@@ -2537,6 +2545,15 @@ func truncateTitle(s string, maxLen int) string {
 		return string(runes[:maxLen])
 	}
 	return string(runes[:maxLen-3]) + "..."
+}
+
+func normalizeSyncedEventSessionIDs(events []protocol.TranscriptEvent, nativeID string) {
+	if nativeID == "" || len(events) == 0 {
+		return
+	}
+	for i := range events {
+		events[i].SessionID = nativeID
+	}
 }
 
 func tailEvents(events []protocol.TranscriptEvent, n int) []protocol.TranscriptEvent {

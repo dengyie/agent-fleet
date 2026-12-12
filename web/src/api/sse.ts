@@ -6,6 +6,8 @@ import type {
   CommandUpdateEvent,
   QuestionRequest,
   SessionEventsResponse,
+  TerminalExitEvent,
+  TerminalOutputEvent,
   TranscriptEvent,
   WorkflowStepLog,
 } from "./types";
@@ -14,11 +16,16 @@ export type AssistantEventListener = (event: TranscriptEvent) => void;
 export type AGYLoginEventListener = (event: AGYLoginEvent) => void;
 export type CommandUpdateListener = (event: CommandUpdateEvent) => void;
 export type WorkflowStepLogListener = (log: WorkflowStepLog) => void;
+export type TerminalStreamEvent =
+  | { type: "output"; event: TerminalOutputEvent }
+  | { type: "exit"; event: TerminalExitEvent };
+export type TerminalEventListener = (ev: TerminalStreamEvent) => void;
 
 const assistantEventListeners = new Set<AssistantEventListener>();
 const agyLoginListeners = new Set<AGYLoginEventListener>();
 const commandUpdateListeners = new Set<CommandUpdateListener>();
 const workflowStepLogListeners = new Set<WorkflowStepLogListener>();
+const terminalEventListeners = new Set<TerminalEventListener>();
 
 export function subscribeAssistantEvents(listener: AssistantEventListener): () => void {
   assistantEventListeners.add(listener);
@@ -45,6 +52,13 @@ export function subscribeWorkflowStepLogs(listener: WorkflowStepLogListener): ()
   workflowStepLogListeners.add(listener);
   return () => {
     workflowStepLogListeners.delete(listener);
+  };
+}
+
+export function subscribeTerminalEvents(listener: TerminalEventListener): () => void {
+  terminalEventListeners.add(listener);
+  return () => {
+    terminalEventListeners.delete(listener);
   };
 }
 
@@ -525,6 +539,54 @@ export function useFleetSSE(enabled: boolean): StatusType {
       void queryClient.invalidateQueries({ queryKey: ["services"] });
     };
 
+    const onAGYPolicyUpdated = () => {
+      void queryClient.invalidateQueries({ queryKey: ["nodes"] });
+    };
+
+    const onTerminalOutput = (ev: MessageEvent<string>) => {
+      let parsed: Partial<TerminalOutputEvent> | null = null;
+      try {
+        parsed = JSON.parse(ev.data) as Partial<TerminalOutputEvent>;
+      } catch {
+        parsed = null;
+      }
+      if (!parsed || typeof parsed.terminal_id !== "string" || typeof parsed.data_b64 !== "string") {
+        return;
+      }
+      const outEv: TerminalOutputEvent = {
+        terminal_id: parsed.terminal_id,
+        session_id: typeof parsed.session_id === "string" ? parsed.session_id : undefined,
+        node_id: typeof parsed.node_id === "string" ? parsed.node_id : undefined,
+        seq: typeof parsed.seq === "number" ? parsed.seq : 0,
+        data_b64: parsed.data_b64,
+      };
+      for (const listener of terminalEventListeners) {
+        listener({ type: "output", event: outEv });
+      }
+    };
+
+    const onTerminalExit = (ev: MessageEvent<string>) => {
+      let parsed: Partial<TerminalExitEvent> | null = null;
+      try {
+        parsed = JSON.parse(ev.data) as Partial<TerminalExitEvent>;
+      } catch {
+        parsed = null;
+      }
+      if (!parsed || typeof parsed.terminal_id !== "string") {
+        return;
+      }
+      const exitEv: TerminalExitEvent = {
+        terminal_id: parsed.terminal_id,
+        session_id: typeof parsed.session_id === "string" ? parsed.session_id : undefined,
+        node_id: typeof parsed.node_id === "string" ? parsed.node_id : undefined,
+        exit_code: typeof parsed.exit_code === "number" ? parsed.exit_code : -1,
+        reason: typeof parsed.reason === "string" ? parsed.reason : undefined,
+      };
+      for (const listener of terminalEventListeners) {
+        listener({ type: "exit", event: exitEv });
+      }
+    };
+
     source.addEventListener("open", onOpen);
     source.addEventListener("error", onError);
     source.addEventListener("node.updated", onNodeUpdated as EventListener);
@@ -546,6 +608,9 @@ export function useFleetSSE(enabled: boolean): StatusType {
     source.addEventListener("muse.updated", onMuseUpdated as EventListener);
     source.addEventListener("service.updated", onServiceUpdated as EventListener);
     source.addEventListener("incident.updated", onIncidentUpdated as EventListener);
+    source.addEventListener("agy.policy.updated", onAGYPolicyUpdated as EventListener);
+    source.addEventListener("terminal.output", onTerminalOutput as EventListener);
+    source.addEventListener("terminal.exit", onTerminalExit as EventListener);
 
     return () => {
       closed = true;
@@ -574,6 +639,9 @@ export function useFleetSSE(enabled: boolean): StatusType {
       source.removeEventListener("muse.updated", onMuseUpdated as EventListener);
       source.removeEventListener("service.updated", onServiceUpdated as EventListener);
       source.removeEventListener("incident.updated", onIncidentUpdated as EventListener);
+      source.removeEventListener("agy.policy.updated", onAGYPolicyUpdated as EventListener);
+      source.removeEventListener("terminal.output", onTerminalOutput as EventListener);
+      source.removeEventListener("terminal.exit", onTerminalExit as EventListener);
       source.close();
     };
   }, [enabled, queryClient]);

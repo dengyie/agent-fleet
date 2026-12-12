@@ -356,6 +356,8 @@ func parseClaudeSessionFile(path string, projects []config.ProjectConfig) (proto
 		title = "Claude session " + nativeID
 	}
 
+	normalizeSyncedEventSessionIDs(events, nativeID)
+
 	return protocol.SessionSyncEntry{
 		NativeID:       nativeID,
 		Engine:         protocol.EngineClaudeCode,

@@ -2,10 +2,18 @@ import React, { useEffect, useMemo, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../api/client";
 import { subscribeAGYLoginEvents } from "../../api/sse";
-import type { AGYQuotaBucket, AGYSlotSummary, NodeRecord } from "../../api/types";
+import type {
+  AGYPolicySummary,
+  AGYQuotaBucket,
+  AGYSetPolicyRequest,
+  AGYSetSlotConfigRequest,
+  AGYSlotSummary,
+  NodeRecord,
+} from "../../api/types";
 import { formatRelativeTime } from "../../utils/format";
 import { StatusIndicator } from "../ui/StatusIndicator";
 import { Tag } from "../ui/Tag";
+import { ToggleSwitch } from "../ui/ToggleSwitch";
 import { UiIcon } from "../ui/UiIcon";
 import {
   AGY_ALL_SLOTS,
@@ -204,6 +212,46 @@ interface LoginModalState {
   remainingSec: number;
 }
 
+interface SlotConfigModalState {
+  nodeId: string;
+  nodeName: string;
+  slot: number;
+  authMethod: string;
+  apiKey: string;
+  clearApiKey: boolean;
+  hasExistingApiKey: boolean;
+  gcpProject: string;
+  gcpLocation: string;
+  proxyUrl: string;
+  clearProxy: boolean;
+  existingProxyRedacted: string;
+  submitError: string | null;
+}
+
+const AUTH_METHOD_OPTIONS = [
+  { value: "oauth-personal", label: "oauth-personal (Google 个人 OAuth)" },
+  { value: "oauth-business", label: "oauth-business (Google 企业 OAuth)" },
+  { value: "gemini-api-key", label: "gemini-api-key (Gemini API Key)" },
+  { value: "agent-platform", label: "agent-platform (Vertex / GCP)" },
+] as const;
+
+interface NodePolicyDraft {
+  auto_quota_probe: boolean;
+  max_concurrent_active_slots: number;
+}
+
+function getEffectivePolicy(policy?: AGYPolicySummary): AGYPolicySummary {
+  return {
+    auto_quota_probe: policy?.auto_quota_probe ?? false,
+    quota_probe_interval_minutes: policy?.quota_probe_interval_minutes ?? 30,
+    quota_probe_jitter_seconds: policy?.quota_probe_jitter_seconds ?? 15,
+    max_concurrent_active_slots:
+      policy?.max_concurrent_active_slots && policy.max_concurrent_active_slots > 0
+        ? policy.max_concurrent_active_slots
+        : 2,
+  };
+}
+
 function isSafeHttpUrl(raw?: string): boolean {
   if (!raw) return false;
   return /^https?:\/\//i.test(raw.trim());
@@ -218,6 +266,9 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loginModal, setLoginModal] = useState<LoginModalState | null>(null);
+  const [slotConfigModal, setSlotConfigModal] = useState<SlotConfigModalState | null>(null);
+  const [policyDrafts, setPolicyDrafts] = useState<Record<string, NodePolicyDraft>>({});
+  const [savingPolicyNodeId, setSavingPolicyNodeId] = useState<string | null>(null);
 
   const sortedNodes = useMemo(() => {
     return [...nodes].sort((a, b) => {
@@ -293,6 +344,44 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
     },
     onSettled: () => {
       setLoggingOutKey(null);
+    },
+  });
+
+  const setPolicyMutation = useMutation({
+    mutationFn: ({ nodeId, policy }: { nodeId: string; policy: AGYSetPolicyRequest }) => {
+      setSavingPolicyNodeId(nodeId);
+      return api.setNodeAGYPolicy(nodeId, policy);
+    },
+    onSuccess: (_res, vars) => {
+      setError(null);
+      setNotice("已保存节点防风控与探测策略");
+      setPolicyDrafts((prev) => {
+        const next = { ...prev };
+        delete next[vars.nodeId];
+        return next;
+      });
+      void queryClient.invalidateQueries({ queryKey: ["nodes"] });
+    },
+    onError: (err) => {
+      setError(err instanceof Error ? err.message : "保存 AGY 探测策略失败");
+    },
+    onSettled: () => {
+      setSavingPolicyNodeId(null);
+    },
+  });
+
+  const setSlotConfigMutation = useMutation({
+    mutationFn: ({ nodeId, config }: { nodeId: string; config: AGYSetSlotConfigRequest }) =>
+      api.setNodeAGYSlotConfig(nodeId, config),
+    onSuccess: (_res, vars) => {
+      setError(null);
+      setNotice(`已派发 Slot #${vars.config.slot} 认证与代理配置`);
+      setSlotConfigModal(null);
+      void queryClient.invalidateQueries({ queryKey: ["nodes"] });
+    },
+    onError: (err) => {
+      const msg = err instanceof Error ? err.message : "保存槽位认证与代理配置失败";
+      setSlotConfigModal((prev) => (prev ? { ...prev, submitError: msg } : prev));
     },
   });
 
@@ -441,6 +530,47 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
     setLoginModal(null);
   };
 
+  const openSlotConfigModal = (node: NodeRecord, slotNum: number, slot?: AGYSlotSummary) => {
+    setSlotConfigModal({
+      nodeId: node.id,
+      nodeName: node.name,
+      slot: slotNum,
+      authMethod: slot?.auth_method || "oauth-personal",
+      apiKey: "",
+      clearApiKey: false,
+      hasExistingApiKey: Boolean(slot?.has_api_key),
+      gcpProject: slot?.gcp_project || "",
+      gcpLocation: slot?.gcp_location || "",
+      proxyUrl: "",
+      clearProxy: false,
+      existingProxyRedacted: slot?.proxy_redacted || "",
+      submitError: null,
+    });
+  };
+
+  const handleSaveSlotConfig = () => {
+    const active = slotConfigModal;
+    if (!active) return;
+    const payload: AGYSetSlotConfigRequest = {
+      slot: active.slot,
+      auth_method: active.authMethod || undefined,
+      gcp_project: active.gcpProject.trim() || undefined,
+      gcp_location: active.gcpLocation.trim() || undefined,
+    };
+    if (active.clearApiKey) {
+      payload.clear_api_key = true;
+    } else if (active.apiKey.trim()) {
+      payload.api_key = active.apiKey.trim();
+    }
+    if (active.clearProxy) {
+      payload.clear_proxy = true;
+    } else if (active.proxyUrl.trim()) {
+      payload.proxy_url = active.proxyUrl.trim();
+    }
+    setSlotConfigModal((prev) => (prev ? { ...prev, submitError: null } : prev));
+    setSlotConfigMutation.mutate({ nodeId: active.nodeId, config: payload });
+  };
+
   const handleCopy = (key: string, command: string) => {
     void navigator.clipboard.writeText(command);
     setCopiedKey(key);
@@ -505,6 +635,12 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
         const groupStats = getAvailableRotationGroups(slots);
         const nodeGroupNames = groupStats.map((g) => g.group);
         const isRefreshingAll = refreshingKey === `${node.id}:all`;
+        const effectivePolicy = getEffectivePolicy(node.telemetry?.agy_policy);
+        const policyDraft = policyDrafts[node.id] ?? {
+          auto_quota_probe: effectivePolicy.auto_quota_probe,
+          max_concurrent_active_slots: effectivePolicy.max_concurrent_active_slots,
+        };
+        const isSavingPolicy = savingPolicyNodeId === node.id;
 
         return (
           <div
@@ -552,6 +688,92 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
                   className={isRefreshingAll ? "animate-spin" : ""}
                 />
                 <span>{isRefreshingAll ? "刷新中..." : "刷新全部额度"}</span>
+              </button>
+            </div>
+
+            {/* Anti-Ban & Quota Probe Policy Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-100 dark:border-zinc-800/80 bg-zinc-50/40 dark:bg-zinc-950/25 px-4 py-2.5 text-xs">
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-zinc-700 dark:text-zinc-200">
+                  <UiIcon name="lock" size={13} className="text-indigo-500" />
+                  <span>防风控与探测策略</span>
+                </span>
+                <ToggleSwitch
+                  size="sm"
+                  checked={policyDraft.auto_quota_probe}
+                  disabled={!isOnline || isSavingPolicy}
+                  label="后台自动探测额度"
+                  onChange={(nextChecked) =>
+                    setPolicyDrafts((prev) => ({
+                      ...prev,
+                      [node.id]: {
+                        ...policyDraft,
+                        auto_quota_probe: nextChecked,
+                      },
+                    }))
+                  }
+                />
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-600 dark:text-zinc-300">
+                  <span>同时活跃槽位上限</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={10}
+                    value={policyDraft.max_concurrent_active_slots}
+                    disabled={!isOnline || isSavingPolicy}
+                    aria-label="同时活跃槽位上限"
+                    onChange={(e) => {
+                      const raw = Number.parseInt(e.target.value, 10);
+                      const clamped = Number.isNaN(raw)
+                        ? 2
+                        : Math.min(10, Math.max(1, raw));
+                      setPolicyDrafts((prev) => ({
+                        ...prev,
+                        [node.id]: {
+                          ...policyDraft,
+                          max_concurrent_active_slots: clamped,
+                        },
+                      }));
+                    }}
+                    className="w-14 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-1 text-center font-mono text-[11px] text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none disabled:opacity-50"
+                  />
+                </label>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Tag
+                    size="sm"
+                    tone="neutral"
+                    icon="clock"
+                    label={`探测间隔 ${effectivePolicy.quota_probe_interval_minutes} min`}
+                  />
+                  <Tag
+                    size="sm"
+                    tone="neutral"
+                    label={`槽位随机抖动 ${effectivePolicy.quota_probe_jitter_seconds} sec`}
+                  />
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={!isOnline || isSavingPolicy}
+                onClick={() =>
+                  setPolicyMutation.mutate({
+                    nodeId: node.id,
+                    policy: {
+                      auto_quota_probe: policyDraft.auto_quota_probe,
+                      max_concurrent_active_slots:
+                        policyDraft.max_concurrent_active_slots,
+                    },
+                  })
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1 text-[11px] font-semibold text-zinc-700 dark:text-zinc-200 hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-300 disabled:opacity-45"
+              >
+                {isSavingPolicy ? (
+                  <UiIcon name="loader" size={11} className="animate-spin" />
+                ) : (
+                  <UiIcon name="check" size={11} />
+                )}
+                <span>保存策略</span>
               </button>
             </div>
 
@@ -653,6 +875,28 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
                             {quota.message}
                           </div>
                         )}
+
+                        {!isDefaultHostSlot &&
+                          (slot?.auth_method ||
+                            slot?.has_api_key ||
+                            slot?.proxy_configured ||
+                            slot?.proxy_redacted) && (
+                            <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                              {slot.auth_method && (
+                                <Tag size="sm" tone="sky" label={slot.auth_method} />
+                              )}
+                              {slot.has_api_key && (
+                                <Tag size="sm" tone="emerald" label="API Key 已配置" />
+                              )}
+                              {(slot.proxy_configured || slot.proxy_redacted) && (
+                                <Tag
+                                  size="sm"
+                                  tone="indigo"
+                                  label={slot.proxy_redacted || "代理已配置"}
+                                />
+                              )}
+                            </div>
+                          )}
                       </div>
                     </div>
 
@@ -723,6 +967,17 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
 
                       {!isDefaultHostSlot && (
                         <>
+                          <button
+                            type="button"
+                            disabled={!isOnline}
+                            onClick={() => openSlotConfigModal(node, slotNum, slot)}
+                            title={`配置 Slot #${slotNum} 认证方式与出口代理`}
+                            className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-1 text-[11px] font-medium text-zinc-700 dark:text-zinc-300 hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-300 disabled:opacity-40"
+                          >
+                            <UiIcon name="sliders" size={11} />
+                            <span>认证与代理</span>
+                          </button>
+
                           <button
                             type="button"
                             disabled={!isOnline}
@@ -986,6 +1241,229 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
                 loginModal.status === "cancelled"
                   ? "完成"
                   : "取消授权"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* AGY Slot Auth & Proxy Config Modal */}
+      {slotConfigModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-xs p-4"
+          onClick={() => setSlotConfigModal(null)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="AGY 槽位认证与代理配置"
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="rounded-xl bg-indigo-50 dark:bg-indigo-950/50 p-2 text-indigo-600 dark:text-indigo-400">
+                  <UiIcon name="sliders" size={18} />
+                </div>
+                <div>
+                  <h2 className="text-sm font-bold text-zinc-900 dark:text-zinc-100">
+                    Slot #{slotConfigModal.slot} 认证与代理配置
+                  </h2>
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                    节点：{slotConfigModal.nodeName}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSlotConfigModal(null)}
+                aria-label="关闭认证与代理弹窗"
+                className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700"
+              >
+                <UiIcon name="x" size={16} />
+              </button>
+            </div>
+
+            {slotConfigModal.submitError && (
+              <div className="rounded-xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+                {slotConfigModal.submitError}
+              </div>
+            )}
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                  认证方式 (auth_method)
+                </label>
+                <select
+                  aria-label="认证方式"
+                  value={slotConfigModal.authMethod}
+                  onChange={(e) =>
+                    setSlotConfigModal((prev) =>
+                      prev ? { ...prev, authMethod: e.target.value } : prev
+                    )
+                  }
+                  className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 text-xs text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                >
+                  {AUTH_METHOD_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="text-[11px] font-medium text-zinc-600 dark:text-zinc-400">
+                    API Key（只写不回显）
+                  </label>
+                  {slotConfigModal.hasExistingApiKey && (
+                    <Tag size="sm" tone="emerald" label="已配置" />
+                  )}
+                </div>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={slotConfigModal.apiKey}
+                  disabled={slotConfigModal.clearApiKey}
+                  onChange={(e) =>
+                    setSlotConfigModal((prev) =>
+                      prev ? { ...prev, apiKey: e.target.value } : prev
+                    )
+                  }
+                  placeholder={
+                    slotConfigModal.hasExistingApiKey
+                      ? "已配置密钥，留空保持不变或输入新密钥"
+                      : "输入 Gemini / Platform API Key"
+                  }
+                  className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none disabled:opacity-50"
+                />
+                {slotConfigModal.hasExistingApiKey && (
+                  <label className="mt-1.5 inline-flex items-center gap-2 text-[11px] text-rose-600 dark:text-rose-400 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={slotConfigModal.clearApiKey}
+                      onChange={(e) =>
+                        setSlotConfigModal((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                clearApiKey: e.target.checked,
+                                apiKey: e.target.checked ? "" : prev.apiKey,
+                              }
+                            : prev
+                        )
+                      }
+                      className="h-3.5 w-3.5 rounded border-zinc-300 text-rose-600"
+                    />
+                    <span>清除 API Key</span>
+                  </label>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                    GCP Project
+                  </label>
+                  <input
+                    type="text"
+                    value={slotConfigModal.gcpProject}
+                    onChange={(e) =>
+                      setSlotConfigModal((prev) =>
+                        prev ? { ...prev, gcpProject: e.target.value } : prev
+                      )
+                    }
+                    placeholder="my-gcp-project"
+                    className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                    GCP Location
+                  </label>
+                  <input
+                    type="text"
+                    value={slotConfigModal.gcpLocation}
+                    onChange={(e) =>
+                      setSlotConfigModal((prev) =>
+                        prev ? { ...prev, gcpLocation: e.target.value } : prev
+                      )
+                    }
+                    placeholder="us-central1"
+                    className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="text-[11px] font-medium text-zinc-600 dark:text-zinc-400">
+                    出口代理 Proxy URL (可选)
+                  </label>
+                  {slotConfigModal.existingProxyRedacted && (
+                    <Tag
+                      size="sm"
+                      tone="indigo"
+                      label={slotConfigModal.existingProxyRedacted}
+                    />
+                  )}
+                </div>
+                <input
+                  type="text"
+                  value={slotConfigModal.proxyUrl}
+                  disabled={slotConfigModal.clearProxy}
+                  onChange={(e) =>
+                    setSlotConfigModal((prev) =>
+                      prev ? { ...prev, proxyUrl: e.target.value } : prev
+                    )
+                  }
+                  placeholder="http://127.0.0.1:7890"
+                  className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none disabled:opacity-50"
+                />
+                {slotConfigModal.existingProxyRedacted && (
+                  <label className="mt-1.5 inline-flex items-center gap-2 text-[11px] text-rose-600 dark:text-rose-400 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={slotConfigModal.clearProxy}
+                      onChange={(e) =>
+                        setSlotConfigModal((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                clearProxy: e.target.checked,
+                                proxyUrl: e.target.checked ? "" : prev.proxyUrl,
+                              }
+                            : prev
+                        )
+                      }
+                      className="h-3.5 w-3.5 rounded border-zinc-300 text-rose-600"
+                    />
+                    <span>清除代理</span>
+                  </label>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-zinc-100 dark:border-zinc-800">
+              <button
+                type="button"
+                onClick={() => setSlotConfigModal(null)}
+                className="rounded-xl border border-zinc-200 dark:border-zinc-700 px-3.5 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={setSlotConfigMutation.isPending}
+                onClick={handleSaveSlotConfig}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-4 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
+              >
+                {setSlotConfigMutation.isPending && (
+                  <UiIcon name="loader" size={12} className="animate-spin" />
+                )}
+                <span>保存配置</span>
               </button>
             </div>
           </div>

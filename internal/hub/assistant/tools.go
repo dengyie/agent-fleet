@@ -236,15 +236,15 @@ func (b *ToolBroker) execListNodes(ctx context.Context, argsBytes []byte) (strin
 	}
 
 	type nodeView struct {
-		ID         string                  `json:"id"`
-		Name       string                  `json:"name"`
-		Status     string                  `json:"status"`
-		Hostname   string                  `json:"hostname,omitempty"`
-		OS         string                  `json:"os,omitempty"`
-		Arch       string                  `json:"arch,omitempty"`
+		ID         string                   `json:"id"`
+		Name       string                   `json:"name"`
+		Status     string                   `json:"status"`
+		Hostname   string                   `json:"hostname,omitempty"`
+		OS         string                   `json:"os,omitempty"`
+		Arch       string                   `json:"arch,omitempty"`
 		Engines    map[protocol.Engine]bool `json:"engines,omitempty"`
-		Projects   []string                `json:"projects,omitempty"`
-		LastSeenAt any                     `json:"last_seen_at,omitempty"`
+		Projects   []string                 `json:"projects,omitempty"`
+		LastSeenAt any                      `json:"last_seen_at,omitempty"`
 	}
 
 	statusFilter := strings.ToLower(strings.TrimSpace(args.Status))

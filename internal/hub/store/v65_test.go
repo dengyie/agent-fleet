@@ -152,7 +152,7 @@ func TestCurrentHubPreservesAdditiveObjectsAndRejectsUnsupportedSchema(t *testin
 		_ = db.Close()
 		t.Fatalf("add next-version additive table: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, `PRAGMA user_version = 11`); err != nil {
+	if _, err := db.ExecContext(ctx, `PRAGMA user_version = 12`); err != nil {
 		_ = db.Close()
 		t.Fatalf("advance to next schema version: %v", err)
 	}
@@ -162,10 +162,10 @@ func TestCurrentHubPreservesAdditiveObjectsAndRejectsUnsupportedSchema(t *testin
 
 	rollback, err := Open(dataDir)
 	if err != nil {
-		t.Fatalf("rollback Hub rejected additive schema 11: %v", err)
+		t.Fatalf("rollback Hub rejected additive schema 12: %v", err)
 	}
 	var version int
-	if err := rollback.reader.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != 11 {
+	if err := rollback.reader.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != 12 {
 		t.Fatalf("rollback Hub changed future schema version: got %d, err=%v", version, err)
 	}
 	var tableCount int
@@ -181,7 +181,7 @@ func TestCurrentHubPreservesAdditiveObjectsAndRejectsUnsupportedSchema(t *testin
 	if err != nil {
 		t.Fatalf("reopen future schema: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, `PRAGMA user_version = 12`); err != nil {
+	if _, err := db.ExecContext(ctx, `PRAGMA user_version = 13`); err != nil {
 		_ = db.Close()
 		t.Fatalf("advance beyond compatibility ceiling: %v", err)
 	}

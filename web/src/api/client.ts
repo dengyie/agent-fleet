@@ -1,4 +1,6 @@
 import type {
+  AGYSetPolicyRequest,
+  AGYSetSlotConfigRequest,
   AGYSlotSummary,
   APIKeyInfo,
   ArtifactPreviewResponse,
@@ -14,6 +16,11 @@ import type {
   EnrollTokenResponse,
   FSListDirResponse,
   FSSearchFilesResponse,
+  GitCheckoutResponse,
+  GitCommitResponse,
+  GitPushResponse,
+  GitRevertResponse,
+  GitStatusResponse,
   IncidentRecord,
   KomariConfig,
   KomariSummary,
@@ -25,6 +32,7 @@ import type {
   MuseHistoryPage,
   MuseSession,
   NodeCapabilitiesResponse,
+  NodeEngineQuotaRecord,
   NodeRecord,
   NodeUpgradeResponse,
   NotificationSettings,
@@ -44,8 +52,11 @@ import type {
   SessionDirectoryPage,
   SessionSummary,
   SystemInfoResponse,
+  TerminalOpenResponse,
+  TerminalSnapshotResponse,
   TurnResult,
   UsageSummaryReport,
+  UsageSummaryResponse,
   UserInfo,
   WorkflowJob,
   WorkflowStep,
@@ -251,6 +262,24 @@ export const api = {
     }>(`/api/v1/nodes/${encodeURIComponent(nodeId)}/agy/logout`, {
       method: "POST",
       body: JSON.stringify({ slot }),
+    }),
+
+  setNodeAGYSlotConfig: (nodeId: string, body: AGYSetSlotConfigRequest) =>
+    apiFetch<{
+      command_id: string;
+      status: string;
+    }>(`/api/v1/nodes/${encodeURIComponent(nodeId)}/agy/slot-config`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  setNodeAGYPolicy: (nodeId: string, body: AGYSetPolicyRequest) =>
+    apiFetch<{
+      command_id: string;
+      status: string;
+    }>(`/api/v1/nodes/${encodeURIComponent(nodeId)}/agy/policy`, {
+      method: "PUT",
+      body: JSON.stringify(body),
     }),
 
   getCommand: (id: string) =>
@@ -462,6 +491,134 @@ export const api = {
   listTurns: (id: string) =>
     apiFetch<{ turns: TurnResult[] }>(
       `/api/v1/sessions/${encodeURIComponent(id)}/turns`
+    ),
+
+  // --- Session Git Workbench & Checkpoint Revert ---
+  getSessionGitStatus: (sessionId: string) =>
+    apiFetch<GitStatusResponse>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/git/status`
+    ),
+
+  checkoutSessionBranch: (
+    sessionId: string,
+    body: { branch: string; create?: boolean }
+  ) =>
+    apiFetch<GitCheckoutResponse>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/git/checkout`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
+    ),
+
+  commitSessionGit: (
+    sessionId: string,
+    body: { message: string; files?: string[] }
+  ) =>
+    apiFetch<GitCommitResponse>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/git/commit`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
+    ),
+
+  pushSessionGit: (
+    sessionId: string,
+    body: {
+      remote?: string;
+      branch?: string;
+      expected_branch: string;
+      confirm_push: boolean;
+    }
+  ) =>
+    apiFetch<GitPushResponse>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/git/push`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
+    ),
+
+  revertSessionTurn: (
+    sessionId: string,
+    turnId: string,
+    confirmRevert = true
+  ) =>
+    apiFetch<GitRevertResponse>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/turns/${encodeURIComponent(turnId)}/revert`,
+      {
+        method: "POST",
+        body: JSON.stringify({ confirm_revert: confirmRevert }),
+      }
+    ),
+
+  revertSessionGitRef: (
+    sessionId: string,
+    targetRef: string,
+    confirmRevert = true
+  ) =>
+    apiFetch<GitRevertResponse>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/git/revert-ref`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          target_ref: targetRef,
+          confirm_revert: confirmRevert,
+        }),
+      }
+    ),
+
+  // --- Session Interactive Terminal Broker ---
+  openSessionTerminal: (
+    sessionId: string,
+    body?: { cols?: number; rows?: number }
+  ) =>
+    apiFetch<TerminalOpenResponse>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/terminals`,
+      {
+        method: "POST",
+        body: JSON.stringify(body ?? {}),
+      }
+    ),
+
+  listSessionTerminals: (sessionId: string) =>
+    apiFetch<{ terminals: TerminalOpenResponse[] }>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/terminals`
+    ),
+
+  getTerminalSnapshot: (terminalId: string) =>
+    apiFetch<TerminalSnapshotResponse>(
+      `/api/v1/terminals/${encodeURIComponent(terminalId)}/snapshot`
+    ),
+
+  sendTerminalInput: (
+    terminalId: string,
+    body: { data_b64?: string; data?: string }
+  ) =>
+    apiFetch<{ ok: boolean }>(
+      `/api/v1/terminals/${encodeURIComponent(terminalId)}/input`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
+    ),
+
+  resizeTerminal: (terminalId: string, cols: number, rows: number) =>
+    apiFetch<{ ok: boolean; cols: number; rows: number }>(
+      `/api/v1/terminals/${encodeURIComponent(terminalId)}/resize`,
+      {
+        method: "POST",
+        body: JSON.stringify({ cols, rows }),
+      }
+    ),
+
+  closeTerminal: (terminalId: string) =>
+    apiFetch<{ ok: boolean }>(
+      `/api/v1/terminals/${encodeURIComponent(terminalId)}`,
+      {
+        method: "DELETE",
+      }
     ),
 
   listComments: (id: string, status?: string) => {
@@ -1085,13 +1242,32 @@ export const api = {
       }
     ),
 
-  getUsageSummary: async (days = 30): Promise<UsageSummaryReport> => {
+  getUsageSummary: async (days = 30): Promise<UsageSummaryResponse> => {
     const res = await apiFetch<
-      UsageSummaryReport | { summary?: UsageSummaryReport; report?: UsageSummaryReport }
+      | UsageSummaryResponse
+      | {
+          summary?: UsageSummaryReport;
+          report?: UsageSummaryReport;
+          node_engine_quotas?: NodeEngineQuotaRecord[];
+        }
+      | UsageSummaryReport
     >(`/api/v1/usage/summary?days=${encodeURIComponent(String(days))}`);
-    if ("summary" in res && res.summary) return res.summary;
-    if ("report" in res && res.report) return res.report;
-    return res as UsageSummaryReport;
+    if ("summary" in res && res.summary) {
+      return {
+        summary: res.summary,
+        node_engine_quotas: res.node_engine_quotas ?? [],
+      };
+    }
+    if ("report" in res && res.report) {
+      return {
+        summary: res.report,
+        node_engine_quotas: res.node_engine_quotas ?? [],
+      };
+    }
+    return {
+      summary: res as UsageSummaryReport,
+      node_engine_quotas: [],
+    };
   },
 
   // --- Provider Accounts (Admin) ---

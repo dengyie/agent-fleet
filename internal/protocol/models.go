@@ -111,23 +111,26 @@ type NodeProjectsUpdateArgs struct {
 }
 
 type NodeTelemetry struct {
-	OS                 string                           `json:"os"`
-	Arch               string                           `json:"arch"`
-	Hostname           string                           `json:"hostname"`
-	CPUCores           int                              `json:"cpu_cores"`
-	MemTotalBytes      uint64                           `json:"mem_total_bytes"`
-	MemUsedBytes       uint64                           `json:"mem_used_bytes"`
-	DiskTotalBytes     uint64                           `json:"disk_total_bytes"`
-	DiskUsedBytes      uint64                           `json:"disk_used_bytes"`
-	Engines            map[Engine]bool                  `json:"engines"`
-	EngineCapabilities map[Engine]EngineCapabilityEntry `json:"engine_capabilities,omitempty"`
-	Projects           []string                         `json:"projects"`
-	ProjectRoots       []ProjectRoot                    `json:"project_roots,omitempty"`
-	AGYSlots           []AGYSlotSummary                 `json:"agy_slots,omitempty"`
-	GHStatus           *GHAuthStatus                    `json:"gh_status,omitempty"`
-	AgentVersion       string                           `json:"agent_version"`
-	UptimeSeconds      int64                            `json:"uptime_seconds"`
-	CollectedAt        time.Time                        `json:"collected_at"`
+	OS                    string                           `json:"os"`
+	Arch                  string                           `json:"arch"`
+	Hostname              string                           `json:"hostname"`
+	CPUCores              int                              `json:"cpu_cores"`
+	MemTotalBytes         uint64                           `json:"mem_total_bytes"`
+	MemUsedBytes          uint64                           `json:"mem_used_bytes"`
+	DiskTotalBytes        uint64                           `json:"disk_total_bytes"`
+	DiskUsedBytes         uint64                           `json:"disk_used_bytes"`
+	Engines               map[Engine]bool                  `json:"engines"`
+	EngineCapabilities    map[Engine]EngineCapabilityEntry `json:"engine_capabilities,omitempty"`
+	Projects              []string                         `json:"projects"`
+	ProjectRoots          []ProjectRoot                    `json:"project_roots,omitempty"`
+	AGYSlots              []AGYSlotSummary                 `json:"agy_slots,omitempty"`
+	AGYPolicy             *AGYPolicySummary                `json:"agy_policy,omitempty"`
+	EngineQuotas          map[Engine]EngineQuotaSummary    `json:"engine_quotas,omitempty"`
+	TerminalBrokerEnabled bool                             `json:"terminal_broker_enabled,omitempty"`
+	GHStatus              *GHAuthStatus                    `json:"gh_status,omitempty"`
+	AgentVersion          string                           `json:"agent_version"`
+	UptimeSeconds         int64                            `json:"uptime_seconds"`
+	CollectedAt           time.Time                        `json:"collected_at"`
 }
 
 type SessionSummary struct {
@@ -425,6 +428,54 @@ type AGYLogoutArgs struct {
 	Slot int `json:"slot"`
 }
 
+type AGYPolicySummary struct {
+	AutoQuotaProbe            bool `json:"auto_quota_probe"`
+	QuotaProbeIntervalMinutes int  `json:"quota_probe_interval_minutes"`
+	QuotaProbeJitterSeconds   int  `json:"quota_probe_jitter_seconds"`
+	MaxConcurrentActiveSlots  int  `json:"max_concurrent_active_slots"`
+}
+
+type AGYSetSlotConfigArgs struct {
+	Slot        int    `json:"slot"`
+	AuthMethod  string `json:"auth_method,omitempty"`
+	APIKey      string `json:"api_key,omitempty"`
+	ClearAPIKey bool   `json:"clear_api_key,omitempty"`
+	GCPProject  string `json:"gcp_project,omitempty"`
+	GCPLocation string `json:"gcp_location,omitempty"`
+	ProxyURL    string `json:"proxy_url,omitempty"`
+	ClearProxy  bool   `json:"clear_proxy,omitempty"`
+}
+
+type AGYSetPolicyArgs struct {
+	AutoQuotaProbe            *bool `json:"auto_quota_probe,omitempty"`
+	QuotaProbeIntervalMinutes *int  `json:"quota_probe_interval_minutes,omitempty"`
+	QuotaProbeJitterSeconds   *int  `json:"quota_probe_jitter_seconds,omitempty"`
+	MaxConcurrentActiveSlots  *int  `json:"max_concurrent_active_slots,omitempty"`
+}
+
+type EngineQuotaWindow struct {
+	Label        string `json:"label"`
+	RemainingPct *int   `json:"remaining_pct,omitempty"`
+	UsedPct      *int   `json:"used_pct,omitempty"`
+	ResetTime    string `json:"reset_time,omitempty"`
+}
+
+type EngineQuotaSummary struct {
+	Engine          Engine             `json:"engine"`
+	Source          string             `json:"source"`
+	Status          string             `json:"status"`
+	AccountHint     string             `json:"account_hint,omitempty"`
+	PrimaryWindow   *EngineQuotaWindow `json:"primary_window,omitempty"`
+	SecondaryWindow *EngineQuotaWindow `json:"secondary_window,omitempty"`
+	Tokens24h       int64              `json:"tokens_24h,omitempty"`
+	Tokens7d        int64              `json:"tokens_7d,omitempty"`
+	Requests24h     int                `json:"requests_24h,omitempty"`
+	Requests7d      int                `json:"requests_7d,omitempty"`
+	Cost7dUSD       float64            `json:"cost_7d_usd,omitempty"`
+	Message         string             `json:"message,omitempty"`
+	UpdatedAt       time.Time          `json:"updated_at"`
+}
+
 type AGYLoginEventPayload struct {
 	NodeID       string           `json:"node_id,omitempty"`
 	Slot         int              `json:"slot"`
@@ -456,14 +507,20 @@ type WorkflowStepLogPayload struct {
 }
 
 type AGYSlotSummary struct {
-	Slot          int           `json:"slot"`
-	HomeDir       string        `json:"home_dir,omitempty"`
-	GeminiDir     string        `json:"gemini_dir,omitempty"`
-	RotationGroup string        `json:"rotation_group,omitempty"`
-	LoggedIn      bool          `json:"logged_in"`
-	AccountHint   string        `json:"account_hint,omitempty"`
-	Quota         *AGYSlotQuota `json:"quota,omitempty"`
-	LastCheckedAt time.Time     `json:"last_checked_at"`
+	Slot            int           `json:"slot"`
+	HomeDir         string        `json:"home_dir,omitempty"`
+	GeminiDir       string        `json:"gemini_dir,omitempty"`
+	RotationGroup   string        `json:"rotation_group,omitempty"`
+	LoggedIn        bool          `json:"logged_in"`
+	AccountHint     string        `json:"account_hint,omitempty"`
+	AuthMethod      string        `json:"auth_method,omitempty"`
+	HasAPIKey       bool          `json:"has_api_key,omitempty"`
+	GCPProject      string        `json:"gcp_project,omitempty"`
+	GCPLocation     string        `json:"gcp_location,omitempty"`
+	ProxyConfigured bool          `json:"proxy_configured,omitempty"`
+	ProxyRedacted   string        `json:"proxy_redacted,omitempty"`
+	Quota           *AGYSlotQuota `json:"quota,omitempty"`
+	LastCheckedAt   time.Time     `json:"last_checked_at"`
 }
 
 type GHAuthStatus struct {
@@ -511,25 +568,28 @@ type TurnSubagentItem struct {
 }
 
 type TurnDiffPayload struct {
-	TurnID       string             `json:"turn_id"`
-	NativeTurnID string             `json:"native_turn_id,omitempty"`
-	SessionID    string             `json:"session_id"`
-	CommandID    string             `json:"command_id,omitempty"`
-	TurnIndex    int                `json:"turn_index"`
-	Status       string             `json:"status"`
-	CaptureState string             `json:"capture_state,omitempty"`
-	Summary      string             `json:"summary,omitempty"`
-	Files        []DiffFileStat     `json:"files,omitempty"`
-	DiffPatch    string             `json:"diff_patch,omitempty"`
-	TokensIn     int64              `json:"tokens_in,omitempty"`
-	TokensOut    int64              `json:"tokens_out,omitempty"`
-	CostUSD      float64            `json:"cost_usd,omitempty"`
-	Model        string             `json:"model,omitempty"`
-	AccountSlot  int                `json:"account_slot,omitempty"`
-	Plan         []TurnPlanItem     `json:"plan,omitempty"`
-	TestSummary  *TurnTestSummary   `json:"test_summary,omitempty"`
-	Subagents    []TurnSubagentItem `json:"subagents,omitempty"`
-	CreatedAt    time.Time          `json:"created_at"`
+	TurnID          string             `json:"turn_id"`
+	NativeTurnID    string             `json:"native_turn_id,omitempty"`
+	SessionID       string             `json:"session_id"`
+	CommandID       string             `json:"command_id,omitempty"`
+	TurnIndex       int                `json:"turn_index"`
+	Status          string             `json:"status"`
+	CaptureState    string             `json:"capture_state,omitempty"`
+	Summary         string             `json:"summary,omitempty"`
+	Files           []DiffFileStat     `json:"files,omitempty"`
+	DiffPatch       string             `json:"diff_patch,omitempty"`
+	TokensIn        int64              `json:"tokens_in,omitempty"`
+	TokensOut       int64              `json:"tokens_out,omitempty"`
+	CostUSD         float64            `json:"cost_usd,omitempty"`
+	Model           string             `json:"model,omitempty"`
+	AccountSlot     int                `json:"account_slot,omitempty"`
+	Plan            []TurnPlanItem     `json:"plan,omitempty"`
+	TestSummary     *TurnTestSummary   `json:"test_summary,omitempty"`
+	Subagents       []TurnSubagentItem `json:"subagents,omitempty"`
+	CheckpointRef   string             `json:"checkpoint_ref,omitempty"`
+	CheckpointTree  string             `json:"checkpoint_tree,omitempty"`
+	CheckpointState string             `json:"checkpoint_state,omitempty"`
+	CreatedAt       time.Time          `json:"created_at"`
 }
 
 // TurnResultPayload aliases TurnDiffPayload for FrameTurnResult consumers.
@@ -598,4 +658,159 @@ type ReleaseManifest struct {
 	SignatureV2 string    `json:"signature_v2,omitempty"`
 	SizeBytes   int64     `json:"size_bytes"`
 	PublishedAt time.Time `json:"published_at"`
+}
+
+type GitFileChange struct {
+	Path   string `json:"path"`
+	Status string `json:"status"`
+}
+
+type GitCommitInfo struct {
+	SHA         string `json:"sha"`
+	ShortSHA    string `json:"short_sha"`
+	Subject     string `json:"subject"`
+	Author      string `json:"author,omitempty"`
+	CommittedAt string `json:"committed_at,omitempty"`
+}
+
+type GitBackupRef struct {
+	Ref         string `json:"ref"`
+	ShortCommit string `json:"short_commit"`
+	CreatedAt   string `json:"created_at,omitempty"`
+}
+
+type GitStatusRequest struct {
+	SessionID string `json:"session_id,omitempty"`
+	WorkDir   string `json:"work_dir,omitempty"`
+}
+
+type GitStatusResponse struct {
+	IsGitRepo     bool            `json:"is_git_repo"`
+	Branch        string          `json:"branch,omitempty"`
+	HeadSHA       string          `json:"head_sha,omitempty"`
+	Detached      bool            `json:"detached,omitempty"`
+	Ahead         int             `json:"ahead,omitempty"`
+	Behind        int             `json:"behind,omitempty"`
+	Staged        []GitFileChange `json:"staged,omitempty"`
+	Unstaged      []GitFileChange `json:"unstaged,omitempty"`
+	Untracked     []string        `json:"untracked,omitempty"`
+	RecentCommits []GitCommitInfo `json:"recent_commits,omitempty"`
+	SafetyBackups []GitBackupRef  `json:"safety_backups,omitempty"`
+	RemoteNames   []string        `json:"remote_names,omitempty"`
+	Branches      []string        `json:"branches,omitempty"`
+}
+
+type GitCheckoutRequest struct {
+	SessionID string `json:"session_id,omitempty"`
+	WorkDir   string `json:"work_dir,omitempty"`
+	Branch    string `json:"branch"`
+	Create    bool   `json:"create,omitempty"`
+}
+
+type GitCheckoutResponse struct {
+	Branch  string `json:"branch"`
+	HeadSHA string `json:"head_sha"`
+}
+
+type GitCommitRequest struct {
+	SessionID string   `json:"session_id,omitempty"`
+	WorkDir   string   `json:"work_dir,omitempty"`
+	Message   string   `json:"message"`
+	Files     []string `json:"files,omitempty"`
+}
+
+type GitCommitResponse struct {
+	CommitSHA string `json:"commit_sha"`
+	ShortSHA  string `json:"short_sha"`
+	Branch    string `json:"branch"`
+	Message   string `json:"message"`
+}
+
+type GitPushRequest struct {
+	SessionID      string `json:"session_id,omitempty"`
+	WorkDir        string `json:"work_dir,omitempty"`
+	Remote         string `json:"remote,omitempty"`
+	Branch         string `json:"branch,omitempty"`
+	ExpectedBranch string `json:"expected_branch,omitempty"`
+	ConfirmPush    bool   `json:"confirm_push"`
+}
+
+type GitPushResponse struct {
+	Remote string `json:"remote"`
+	Branch string `json:"branch"`
+	Output string `json:"output,omitempty"`
+}
+
+type GitRevertRequest struct {
+	SessionID     string `json:"session_id,omitempty"`
+	WorkDir       string `json:"work_dir,omitempty"`
+	TargetRef     string `json:"target_ref"`
+	ConfirmRevert bool   `json:"confirm_revert"`
+}
+
+type GitRevertResponse struct {
+	RevertedToRef   string `json:"reverted_to_ref"`
+	SafetyBackupRef string `json:"safety_backup_ref,omitempty"`
+	RestoredCount   int    `json:"restored_count,omitempty"`
+}
+
+type TerminalOpenRequest struct {
+	SessionID string `json:"session_id,omitempty"`
+	WorkDir   string `json:"work_dir,omitempty"`
+	Cols      int    `json:"cols,omitempty"`
+	Rows      int    `json:"rows,omitempty"`
+}
+
+type TerminalOpenResponse struct {
+	TerminalID string `json:"terminal_id"`
+	SessionID  string `json:"session_id,omitempty"`
+	CwdLabel   string `json:"cwd_label,omitempty"`
+	Cols       int    `json:"cols"`
+	Rows       int    `json:"rows"`
+	Shell      string `json:"shell,omitempty"`
+	PTYMode    string `json:"pty_mode,omitempty"`
+}
+
+type TerminalInputRequest struct {
+	TerminalID string `json:"terminal_id"`
+	DataB64    string `json:"data_b64"`
+}
+
+type TerminalResizeRequest struct {
+	TerminalID string `json:"terminal_id"`
+	Cols       int    `json:"cols"`
+	Rows       int    `json:"rows"`
+}
+
+type TerminalCloseRequest struct {
+	TerminalID string `json:"terminal_id"`
+}
+
+type TerminalSnapshotRequest struct {
+	TerminalID string `json:"terminal_id"`
+}
+
+type TerminalSnapshotResponse struct {
+	TerminalID string `json:"terminal_id"`
+	SessionID  string `json:"session_id,omitempty"`
+	DataB64    string `json:"data_b64,omitempty"`
+	Seq        int64  `json:"seq"`
+	Cols       int    `json:"cols"`
+	Rows       int    `json:"rows"`
+	Running    bool   `json:"running"`
+	ExitCode   *int   `json:"exit_code,omitempty"`
+}
+
+type TerminalOutputPayload struct {
+	TerminalID string `json:"terminal_id"`
+	SessionID  string `json:"session_id,omitempty"`
+	Seq        int64  `json:"seq"`
+	DataB64    string `json:"data_b64"`
+}
+
+type TerminalExitPayload struct {
+	TerminalID string `json:"terminal_id"`
+	SessionID  string `json:"session_id,omitempty"`
+	ExitCode   int    `json:"exit_code"`
+	Reason     string `json:"reason,omitempty"`
 }

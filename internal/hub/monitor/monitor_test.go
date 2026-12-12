@@ -496,13 +496,13 @@ func TestKomariReadOnlySummary(t *testing.T) {
 				"status": "success",
 				"data": []map[string]any{
 					{
-						"uuid":           "km-1",
-						"name":           "tokyo-1",
-						"region":         "JP",
-						"os":             "linux",
-						"online":         true,
-						"cpu_usage":      23.5,
-						"mem_used_bytes": 1024,
+						"uuid":            "km-1",
+						"name":            "tokyo-1",
+						"region":          "JP",
+						"os":              "linux",
+						"online":          true,
+						"cpu_usage":       23.5,
+						"mem_used_bytes":  1024,
 						"mem_total_bytes": 4096,
 					},
 					{
