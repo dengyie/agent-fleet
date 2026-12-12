@@ -12,9 +12,11 @@ AgentFleet v6 provides a lightweight, zero-trust control plane for supervising a
 
 ## Main and production status (2026-12-12)
 
-GitHub `main` and this review baseline are `f5a52837b15f7e771b24c887b5a4410523bc49bc`; matching-head CI [48891018727](https://github.com/dengyie/agent-fleet/actions/runs/48891018727) is green across all four jobs. The recorded production baseline remains `fleet-hub` **v6.7.4** at `1740bbe7`, with core schema 10 and transcript-cache schema 2. Main already contains migration 011 and the contract fixes from `3f9730eb`, plus the Windows SQLite path fix from `f5a52837`; these target **v6.7.5/core 11/cache 2**, which is not deployed.
+GitHub `main` and this review baseline are `826e59ae2767e99a1547306c085887a8c66383af`; PR #215 and matching-head CI [48902808551](https://github.com/dengyie/agent-fleet/actions/runs/48902808551) are green across all four jobs. The recorded production baseline remains `fleet-hub` **v6.7.4** at `1740bbe7`, with core schema 10 and transcript-cache schema 2. Main contains migration 011 and the AGF/AGY contract fixes; these target the **v6.7.5/core 11/cache 2** release, which remains pending production shadow/cutover acceptance.
 
-The current review tracks four additional contract regressions with focused candidate tests: queue continuation after capability rejection, slot-bound/exact AGY native-history lookup, terminal input isolation after cancellation, and legacy-manifest redirect authority. Their final repository-wide and release-gate status is recorded in [Testing](docs/testing/README.md).
+The current review tracks four contract regressions fixed in PR #215: queue continuation after capability rejection, slot-bound/exact AGY native-history lookup, terminal input isolation after cancellation, and legacy-manifest redirect authority. The post-merge boundary pass also preserves `waiting_input`, drains disabled queue heads, and publishes their terminal queue updates. Their repository-wide CI and release-gate status is recorded in [Testing](docs/testing/README.md); production remains on v6.7.4 until the v6.7.5 shadow, rollback and cutover gates pass.
+
+The follow-up implementation tip is `80a953760488966b4aa882ed363ffff61b9bd3e6` on `codex/agf-agy-t3-review`; it also aligns optional manifest signature null handling with the Go updater and adds focused verifier tests. The branch also carries documentation synchronization commits. Candidate CI [48926210988](https://github.com/dengyie/agent-fleet/actions/runs/48926210988) passed all four product jobs for that exact implementation tip. It is not merged into `main`, published as a release package, migrated in production, or deployed; schema-11 shadow/rollback, package publication, active release cutover, and installed AGY/vendor acceptance remain open.
 
 ## Architecture & Capabilities / 架构与核心能力
 
@@ -57,6 +59,30 @@ The current review tracks four additional contract regressions with focused cand
 - **4D Service Monitoring & Alerts**: Evaluates `host_reachability`, `process_state`, `application_health`, and `external_availability`, manages incidents with configurable thresholds, exposes read-only Komari summaries, and dispatches encrypted alert notifications.
 - **Read-Only MCP & Usage Analytics**: JSON-RPC 2.0 (`2024-11-05`) read-only MCP endpoint (`POST /api/v1/mcp`), external MCP connector management/probing, and token/session usage aggregation (`/api/v1/usage/summary`).
 - **Lifecycle, Upgrade & Migration**: Zero-trust Ed25519-signed node self-upgrade (`agf upgrade` via `releases_dir`), cross-platform user-service installer (`agf node install` / `agf node uninstall`), and Shadow Instance v5 migration (`fleet-hub migrate-v5` + `deploy/shadow-cutover.sh` + `deploy/rollback.sh`).
+
+For a v6.7.5 candidate, build all five allowlisted AGF targets with explicit metadata, then stage and verify them against a live Hub before changing `releases_dir`:
+
+```bash
+VERSION=v6.7.5
+COMMIT=$(git rev-parse HEAD)
+BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+LDFLAGS="-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT} -X main.BuildDate=${BUILD_DATE}"
+mkdir -p dist
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/agf-linux-amd64 ./cmd/agf
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/agf-linux-arm64 ./cmd/agf
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/agf-darwin-arm64 ./cmd/agf
+CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/agf-darwin-amd64 ./cmd/agf
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/agf-windows-amd64.exe ./cmd/agf
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/fleet-hub-linux-amd64 ./cmd/fleet-hub
+python3 deploy/release_stage.py --dist-dir dist --staging-dir /opt/agent-fleet-v6/data/releases-v6.7.5 \
+  --version "${VERSION}" --commit "${COMMIT}"
+# After a shadow Hub is configured with that staging directory:
+python3 deploy/release_stage.py --staging-dir /opt/agent-fleet-v6/data/releases-v6.7.5 \
+  --hub-url https://fleet-shadow.example.com --hub-public-key "${HUB_PUBLIC_KEY}" \
+  --version "${VERSION}" --commit "${COMMIT}" --verify-live-hub
+```
+
+The script first stages only the five fixed-name binaries. `--commit` additionally checks each binary's clean-tree `vcs.revision`/`vcs.modified` metadata; normal/self-check mode checks `dist-dir`, while live verification checks the existing `staging-dir`. `--verify-live-hub` is a separate second step and must point to a Hub already configured to serve that staging directory (normally a shadow Hub); running it against the active Hub will correctly validate whatever the active Hub currently serves. The script refuses to replace an existing directory, atomically renames a same-filesystem temporary directory into place, and in live-verification mode checks each manifest's v2 Ed25519 signature when present, otherwise its legacy v1 signature, version, target, size, SHA-256, and binary response without following redirects. Legacy v1-only manifests are restricted to the configured Hub's fixed binary endpoint. Manifest bodies are bounded to 1 MiB, and local files are hashed and marker-scanned in bounded chunks up to 512 MiB. Use `--self-check` as the no-network fixed-target and build-metadata preflight. The Hub computes manifests dynamically from the five fixed-name binaries in `releases_dir`; it does not read hand-written manifest files. Neither mode changes the active `releases_dir`; perform the documented cutover only after shadow verification succeeds. The Python `cryptography` package is required for live signature verification.
 
 ---
 
@@ -111,6 +137,7 @@ Reference templates and SOP scripts are provided in `deploy/`:
 - [`deploy/nginx.conf.example`](deploy/nginx.conf.example) — Nginx TLS reverse proxy (upstream `:8791`, SSE `proxy_buffering off`, WSS upgrade headers)
 - [`deploy/shadow-cutover.sh`](deploy/shadow-cutover.sh) — repeatable side-by-side cutover script (`migrate-v5 --dry-run`, live import, `:8791` health + SPA `/` + RSS check, atomic Nginx switch)
 - [`deploy/rollback.sh`](deploy/rollback.sh) — instant Nginx rollback (`:8791` -> `:8790`) with `:8790` health verification
+- [`deploy/release_stage.py`](deploy/release_stage.py) — v6.7.5 staging gate for all five fixed-name AGF targets; atomically stages a new directory and verifies live Hub manifests, signatures, sizes, and SHA-256 values. It does not switch the active `releases_dir`.
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full architectural specification and subsystem details.
 

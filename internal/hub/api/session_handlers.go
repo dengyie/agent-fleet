@@ -876,8 +876,17 @@ func (s *Server) drainPromptQueueOnce(ctx context.Context, sessionID string) (st
 		return "", false
 	}
 
-	item, ok, err := s.store.PopNextQueuedPrompt(ctx, sessionID)
-	if err != nil || !ok {
+	item, ok, rejected, err := s.store.PopNextQueuedPromptWithRejected(ctx, sessionID)
+	if err != nil {
+		return "", false
+	}
+	for _, rejectedItem := range rejected {
+		s.broker.Publish("queue.updated", map[string]any{
+			"session_id": sessionID,
+			"item":       rejectedItem,
+		})
+	}
+	if !ok {
 		return "", false
 	}
 	if item.OperationID == "" && sess.Engine == protocol.EngineAGY && sess.AccountSlot == 0 && sess.AccountSlotExplicit &&
