@@ -157,13 +157,17 @@ func TestTerminalLifecycleEchoResizeSnapshotClose(t *testing.T) {
 		t.Fatalf("expected shell and pty_mode populated, got %+v", resp)
 	}
 
+	if runtime.GOOS == "windows" {
+		// Wait best-effort for PowerShell/ConPTY prompt initialization on slower CI VMs.
+		_, _ = out.waitContains(">", 20*time.Second)
+	}
 	// Use \r so interactive ConPTY / PSReadLine and Unix PTY both submit cleanly.
 	cmdInput := "echo agf-term-ok\r"
 	if err := mgr.WriteInput(resp.TerminalID, base64.StdEncoding.EncodeToString([]byte(cmdInput))); err != nil {
 		t.Fatalf("WriteInput failed: %v", err)
 	}
 
-	text, ok := out.waitContains("agf-term-ok", 8*time.Second)
+	text, ok := out.waitContains("agf-term-ok", 30*time.Second)
 	if !ok {
 		t.Fatalf("expected output to contain agf-term-ok, got %q", text)
 	}
@@ -371,6 +375,8 @@ func TestTerminalEnvSanitization(t *testing.T) {
 
 	var probeCmd string
 	if runtime.GOOS == "windows" {
+		// Wait best-effort for PowerShell/ConPTY prompt initialization on slower CI VMs.
+		_, _ = out.waitContains(">", 20*time.Second)
 		probeCmd = "Write-Output \"ENV_CHECK:$($env:TERM):$($env:AGF_LEAK_TEST):$($env:HUB_SECRET):$($env:NODE_PRIVATE_KEY):DONE\"\r"
 	} else {
 		probeCmd = "printf 'ENV_CHECK:%s:%s:%s:%s:DONE\\n' \"$TERM\" \"$AGF_LEAK_TEST\" \"$HUB_SECRET\" \"$NODE_PRIVATE_KEY\"\r"
@@ -380,7 +386,7 @@ func TestTerminalEnvSanitization(t *testing.T) {
 	}
 
 	expectedMarker := fmt.Sprintf("ENV_CHECK:%s::::DONE", "xterm-256color")
-	text, ok := out.waitContains(expectedMarker, 8*time.Second)
+	text, ok := out.waitContains(expectedMarker, 30*time.Second)
 	if !ok {
 		t.Fatalf("expected sanitized env output %q, got %q", expectedMarker, text)
 	}
