@@ -392,22 +392,42 @@ func newAgyChatCmd() *cobra.Command {
 	}
 }
 
+type terminalQuestionPromptState struct {
+	result chan terminalQuestionReadResult
+	done   chan struct{}
+}
+
+type terminalQuestionReadResult struct {
+	line string
+	err  error
+}
+
 // newTerminalQuestionPrompter uses a single serialized reader goroutine so concurrent or
 // sequential prompts never race on bufio.Reader and canceled waits never leak unbounded goroutines.
+// Each read is assigned to the prompt that requested it. If cancellation happens while a
+// read is in flight, its result is dropped and cannot become a later prompt's answer.
+// A generic io.Reader cannot interrupt that read, so after cancellation the next line
+// may finish the discarded read and must be entered again for the next question.
 func newTerminalQuestionPrompter(in io.Reader, out io.Writer) func(ctx context.Context, req protocol.QuestionRequestPayload) (protocol.QuestionAnswerArgs, error) {
-	lines := make(chan string, 1)
 	var startOnce sync.Once
 	var promptMu sync.Mutex
+	requests := make(chan *terminalQuestionPromptState)
+	readerDone := make(chan struct{})
 
 	startReader := func() {
 		startOnce.Do(func() {
 			go func() {
-				defer close(lines)
+				defer close(readerDone)
 				reader := bufio.NewReader(in)
-				for {
+				for state := range requests {
 					line, err := reader.ReadString('\n')
 					if len(line) > 0 {
-						lines <- strings.TrimSpace(line)
+						line = strings.TrimSpace(line)
+					}
+					result := terminalQuestionReadResult{line: line, err: err}
+					select {
+					case state.result <- result:
+					case <-state.done:
 					}
 					if err != nil {
 						return
@@ -420,7 +440,16 @@ func newTerminalQuestionPrompter(in io.Reader, out io.Writer) func(ctx context.C
 	return func(ctx context.Context, req protocol.QuestionRequestPayload) (protocol.QuestionAnswerArgs, error) {
 		promptMu.Lock()
 		defer promptMu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return protocol.QuestionAnswerArgs{SessionID: req.SessionID, RequestID: req.RequestID, CommandID: req.CommandID, Dismissed: true}, err
+		}
+
+		current := &terminalQuestionPromptState{
+			result: make(chan terminalQuestionReadResult),
+			done:   make(chan struct{}),
+		}
 		startReader()
+		defer close(current.done)
 
 		fmt.Fprintf(out, "\n[%s] %s\n", req.Header, req.Prompt)
 		for i, opt := range req.Options {
@@ -435,11 +464,27 @@ func newTerminalQuestionPrompter(in io.Reader, out io.Writer) func(ctx context.C
 		} else {
 			fmt.Fprint(out, "Choose option number (empty to cancel): ")
 		}
+
+		select {
+		case requests <- current:
+		case <-ctx.Done():
+			return protocol.QuestionAnswerArgs{SessionID: req.SessionID, RequestID: req.RequestID, CommandID: req.CommandID, Dismissed: true}, ctx.Err()
+		case <-readerDone:
+			return protocol.QuestionAnswerArgs{SessionID: req.SessionID, RequestID: req.RequestID, CommandID: req.CommandID, Dismissed: true}, io.EOF
+		}
+
 		select {
 		case <-ctx.Done():
 			return protocol.QuestionAnswerArgs{SessionID: req.SessionID, RequestID: req.RequestID, CommandID: req.CommandID, Dismissed: true}, ctx.Err()
-		case ans, ok := <-lines:
-			if !ok || ans == "" {
+		case read := <-current.result:
+			if err := ctx.Err(); err != nil {
+				return protocol.QuestionAnswerArgs{SessionID: req.SessionID, RequestID: req.RequestID, CommandID: req.CommandID, Dismissed: true}, err
+			}
+			if read.err != nil && read.line == "" {
+				return protocol.QuestionAnswerArgs{SessionID: req.SessionID, RequestID: req.RequestID, CommandID: req.CommandID, Dismissed: true}, read.err
+			}
+			ans := read.line
+			if ans == "" {
 				return protocol.QuestionAnswerArgs{SessionID: req.SessionID, RequestID: req.RequestID, CommandID: req.CommandID, Dismissed: true}, nil
 			}
 			if idx, err := strconv.Atoi(ans); err == nil && idx >= 1 && idx <= len(req.Options) {

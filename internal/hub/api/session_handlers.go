@@ -964,7 +964,17 @@ func (s *Server) drainPromptQueueOnce(ctx context.Context, sessionID string) (st
 					s.logger.Warn("failed to preserve rejected legacy queue prompt", "queue_item_id", item.ID, "err", err)
 				}
 			}
-			_ = s.store.UpdateSessionStatus(context.WithoutCancel(ctx), sess.ID, protocol.StatusIdle, sess.LastSeq)
+			idleCtx := context.WithoutCancel(ctx)
+			if err := s.store.UpdateSessionStatus(idleCtx, sess.ID, protocol.StatusIdle, sess.LastSeq); err != nil {
+				s.logger.Warn("failed to restore idle session after capability rejection", "session_id", sess.ID, "err", err)
+			} else if updated, getErr := s.store.GetSession(idleCtx, sess.ID); getErr == nil {
+				s.broker.Publish("session.updated", toSessionDTO(updated))
+			}
+			// The rejected command was deliberately never written to the node, so
+			// no command_result or stream-idle event will trigger the next drain.
+			// Start another drain after this invocation releases its per-session
+			// lock so later durable queue entries cannot starve behind this one.
+			go s.drainPromptQueue(idleCtx, sess.ID)
 			return "", false
 		}
 		if item.OperationID != "" {

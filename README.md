@@ -10,6 +10,12 @@ AgentFleet v6 provides a lightweight, zero-trust control plane for supervising a
 
 ---
 
+## Main and production status (2026-12-12)
+
+GitHub `main` and this review baseline are `f5a52837b15f7e771b24c887b5a4410523bc49bc`; matching-head CI [48891018727](https://github.com/dengyie/agent-fleet/actions/runs/48891018727) is green across all four jobs. The recorded production baseline remains `fleet-hub` **v6.7.4** at `1740bbe7`, with core schema 10 and transcript-cache schema 2. Main already contains migration 011 and the contract fixes from `3f9730eb`, plus the Windows SQLite path fix from `f5a52837`; these target **v6.7.5/core 11/cache 2**, which is not deployed.
+
+The current review tracks four additional contract regressions with focused candidate tests: queue continuation after capability rejection, slot-bound/exact AGY native-history lookup, terminal input isolation after cancellation, and legacy-manifest redirect authority. Their final repository-wide and release-gate status is recorded in [Testing](docs/testing/README.md).
+
 ## Architecture & Capabilities / 架构与核心能力
 
 ```text

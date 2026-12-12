@@ -187,6 +187,16 @@ func downloadAndVerifyBinary(
 	}
 
 	client := ensureHTTPClient(httpClient)
+	if manifest.SignatureV2 == "" {
+		// The legacy signature authenticates only the binary metadata and the
+		// configured endpoint. Do not let an HTTP redirect turn that endpoint
+		// into an unsigned cross-origin download (or any other URL).
+		legacyClient := *client
+		legacyClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+			return errors.New("legacy release binary redirects are not allowed")
+		}
+		client = &legacyClient
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
 	if err != nil {
 		return "", fmt.Errorf("build download request: %w", err)
