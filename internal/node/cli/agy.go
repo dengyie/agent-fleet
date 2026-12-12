@@ -52,6 +52,7 @@ func newAgyCmd() *cobra.Command {
 		newAgyAutoCmd(),
 		newAgyAuthCmd(),
 		newAgyPolicyCmd(),
+		newAgyPermissionsCmd(),
 	)
 	return agyCmd
 }
@@ -95,6 +96,11 @@ func runAGYLoginInteractive(
 	profile, env, err := agents.PrepareAGYInteractiveEnv(slot)
 	if err != nil {
 		return err
+	}
+	if slot >= 1 && slot <= 10 {
+		if wd, wdErr := os.Getwd(); wdErr == nil && strings.TrimSpace(wd) != "" {
+			_ = agents.EnsureAGYTrustedWorkspace(slot, wd)
+		}
 	}
 	if headless {
 		filtered := make([]string, 0, len(env))
@@ -167,7 +173,7 @@ type agyChatCLIOpts struct {
 func parseAGYChatArgs(args []string) (agyChatCLIOpts, error) {
 	opts := agyChatCLIOpts{
 		slot: 1,
-		mode: "approval-required",
+		mode: "full-access",
 	}
 	var promptParts []string
 	for i := 0; i < len(args); i++ {
@@ -914,6 +920,11 @@ func launchNativeAGY(
 	if err != nil {
 		return err
 	}
+	if slot >= 1 && slot <= 10 {
+		if wd, wdErr := os.Getwd(); wdErr == nil && strings.TrimSpace(wd) != "" {
+			_ = agents.EnsureAGYTrustedWorkspace(slot, wd)
+		}
+	}
 
 	launchArgs := args
 	if !hasGeminiDirArg(args) {
@@ -1372,4 +1383,123 @@ func newAgyPolicyCmd() *cobra.Command {
 
 	policyCmd.AddCommand(showCmd, setCmd)
 	return policyCmd
+}
+
+func printAGYSlotPermissions(out io.Writer, statuses []agents.AGYSlotPermissionsStatus) error {
+	tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "SLOT\tEXISTS\tFULL_PERMS\tAGENT_MODE\tTOOL_PERM\tREVIEW_POLICY\tNON_WS\tALLOW_RULES\tSETTINGS_PATH")
+	dash := func(v string) string {
+		if strings.TrimSpace(v) == "" {
+			return "-"
+		}
+		return v
+	}
+	for _, s := range statuses {
+		fmt.Fprintf(
+			tw,
+			"%s\t%v\t%v\t%s\t%s\t%s\t%v\t%d\t%s\n",
+			formatAGYSlotLabel(s.Slot),
+			s.Exists,
+			s.FullPermissions,
+			dash(s.AgentMode),
+			dash(s.ToolPermission),
+			dash(s.ArtifactReviewPolicy),
+			s.AllowNonWorkspaceAccess,
+			len(s.AllowRules),
+			s.SettingsPath,
+		)
+	}
+	return tw.Flush()
+}
+
+func newAgyPermissionsCmd() *cobra.Command {
+	permsCmd := &cobra.Command{
+		Use:   "permissions",
+		Short: "Inspect or apply default full-access CLI permissions for AGY slots",
+	}
+
+	var showJSON bool
+	showCmd := &cobra.Command{
+		Use:   "show [slot]",
+		Short: "Show antigravity-cli/settings.json permission status for slot 0..10 (or all slots)",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) == 1 {
+				slot, err := parseSlotNumberAllowZero(args[0])
+				if err != nil {
+					return err
+				}
+				status, err := agents.InspectAGYSlotPermissions(slot)
+				if err != nil {
+					return err
+				}
+				if showJSON {
+					enc := json.NewEncoder(cmd.OutOrStdout())
+					enc.SetIndent("", "  ")
+					return enc.Encode(status)
+				}
+				return printAGYSlotPermissions(cmd.OutOrStdout(), []agents.AGYSlotPermissionsStatus{status})
+			}
+
+			statuses := make([]agents.AGYSlotPermissionsStatus, 0, 11)
+			for slot := 0; slot <= 10; slot++ {
+				status, err := agents.InspectAGYSlotPermissions(slot)
+				if err != nil {
+					return err
+				}
+				statuses = append(statuses, status)
+			}
+			if showJSON {
+				enc := json.NewEncoder(cmd.OutOrStdout())
+				enc.SetIndent("", "  ")
+				return enc.Encode(statuses)
+			}
+			return printAGYSlotPermissions(cmd.OutOrStdout(), statuses)
+		},
+	}
+	showCmd.Flags().BoolVar(&showJSON, "json", false, "output AGY slot permissions as JSON")
+
+	var applyJSON bool
+	applyCmd := &cobra.Command{
+		Use:   "apply [slot|all]",
+		Short: "Apply full-access CLI permissions to a slot (0..10) or all isolated slots (1..10)",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) == 0 || strings.EqualFold(strings.TrimSpace(args[0]), "all") {
+				statuses := make([]agents.AGYSlotPermissionsStatus, 0, 10)
+				for slot := 1; slot <= 10; slot++ {
+					status, err := agents.ApplyAGYSlotFullPermissions(slot)
+					if err != nil {
+						return err
+					}
+					statuses = append(statuses, status)
+				}
+				if applyJSON {
+					enc := json.NewEncoder(cmd.OutOrStdout())
+					enc.SetIndent("", "  ")
+					return enc.Encode(statuses)
+				}
+				return printAGYSlotPermissions(cmd.OutOrStdout(), statuses)
+			}
+
+			slot, err := parseSlotNumberAllowZero(args[0])
+			if err != nil {
+				return err
+			}
+			status, err := agents.ApplyAGYSlotFullPermissions(slot)
+			if err != nil {
+				return err
+			}
+			if applyJSON {
+				enc := json.NewEncoder(cmd.OutOrStdout())
+				enc.SetIndent("", "  ")
+				return enc.Encode(status)
+			}
+			return printAGYSlotPermissions(cmd.OutOrStdout(), []agents.AGYSlotPermissionsStatus{status})
+		},
+	}
+	applyCmd.Flags().BoolVar(&applyJSON, "json", false, "output updated AGY slot permissions as JSON")
+
+	permsCmd.AddCommand(showCmd, applyCmd)
+	return permsCmd
 }

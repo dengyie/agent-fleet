@@ -79,7 +79,12 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       const engines = chosen.telemetry?.engines ?? {};
       if (!engines[selectedEngine]) {
         const detected = SELECTABLE_ENGINES.find((e) => engines[e]);
-        if (detected) setSelectedEngine(detected);
+        if (detected) {
+          if ((selectedEngine === "agy") !== (detected === "agy")) {
+            setRunMode("");
+          }
+          setSelectedEngine(detected);
+        }
       }
     }
   }, [isOpen, nodes, nodeById, selectedNodeId, selectedProject, selectedEngine]);
@@ -391,6 +396,9 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                     type="button"
                     onClick={() => {
                       userPickedEngineRef.current = true;
+                      if ((selectedEngine === "agy") !== (engine === "agy")) {
+                        setRunMode("");
+                      }
                       setSelectedEngine(engine);
                     }}
                     className={`flex flex-col items-center justify-center rounded-xl border px-2 py-2 text-[11px] font-medium transition-all ${
@@ -704,11 +712,24 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                 onChange={(e) => setRunMode(e.target.value)}
                 className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-1.5 text-xs text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
               >
-                <option value="">默认</option>
-                <option value="code">code</option>
-                <option value="plan">plan</option>
-                <option value="ask">ask</option>
-                <option value="auto">auto</option>
+                {selectedEngine === "agy" ? (
+                  <>
+                    <option value="">默认（完全权限 full-access）</option>
+                    <option value="full-access">full-access（完全权限）</option>
+                    <option value="auto-accept-edits">auto-accept-edits（工作区内自动编辑）</option>
+                    <option value="approval-required">approval-required（工具需人工审批）</option>
+                    <option value="plan">plan（仅规划）</option>
+                    <option value="auto">auto（AGY 原生自动）</option>
+                  </>
+                ) : (
+                  <>
+                    <option value="">默认</option>
+                    <option value="code">code</option>
+                    <option value="plan">plan</option>
+                    <option value="ask">ask</option>
+                    <option value="auto">auto</option>
+                  </>
+                )}
               </select>
             </div>
           </div>

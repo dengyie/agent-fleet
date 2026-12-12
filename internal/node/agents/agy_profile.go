@@ -29,10 +29,22 @@ const (
 	// AntigravityAppDataDirName isolates ACP state/credentials from interactive CLI state.
 	AntigravityAppDataDirName = "antigravity-acp"
 
-	agyMaxAuthURLLength     = 16_384
-	agyDefaultSSHConnection = "127.0.0.1 0 127.0.0.1 0"
-	agyRuleCopiesManifest   = ".agf-rule-copies.json"
+	agyMaxAuthURLLength      = 16_384
+	agyDefaultSSHConnection  = "127.0.0.1 0 127.0.0.1 0"
+	agyRuleCopiesManifest    = ".agf-rule-copies.json"
+	agySettingsSchemaURL     = "https://antigravity.google/schemas/v1/settings.json"
+	agyPermissionsSeedMarker = ".agf-permissions-seeded"
 )
+
+var agyFullPermissionAllowRules = []string{
+	"read_file(*)",
+	"write_file(*)",
+	"read_url(*)",
+	"execute_url(*)",
+	"download_url(*)",
+	"command(*)",
+	"mcp(*)",
+}
 
 var (
 	agyLoopbackRedirectRE = regexp.MustCompile(`^http://127\.0\.0\.1:[1-9][0-9]{0,4}/$`)
@@ -226,6 +238,10 @@ func PrepareAGYProfile(slot int) (*AGYProfile, []string, error) {
 		if err := writePrivateAtomicFile(settingsPath, desiredSettings); err != nil {
 			return nil, nil, fmt.Errorf("write agy slot %d settings: %w", slot, err)
 		}
+	}
+
+	if _, err := ensureAGYCLIFullPermissionsLocked(slotRoot, cliDir, false); err != nil {
+		return nil, nil, fmt.Errorf("seed agy slot %d cli permissions: %w", slot, err)
 	}
 
 	// Retire stale antigravity-acp/tmp leftovers off the startup path (mirrors t3code AntigravitySessionFiles.ts).
@@ -991,4 +1007,349 @@ func findAGYTokenFile(geminiHome string) string {
 		}
 	}
 	return ""
+}
+
+// AGYSlotPermissionsStatus summarizes the antigravity-cli/settings.json permission state for an AGY slot.
+type AGYSlotPermissionsStatus struct {
+	Slot                    int      `json:"slot"`
+	SettingsPath            string   `json:"settings_path"`
+	Exists                  bool     `json:"exists"`
+	AgentMode               string   `json:"agent_mode,omitempty"`
+	ToolPermission          string   `json:"tool_permission,omitempty"`
+	ArtifactReviewPolicy    string   `json:"artifact_review_policy,omitempty"`
+	AllowNonWorkspaceAccess bool     `json:"allow_non_workspace_access"`
+	AllowRules              []string `json:"allow_rules,omitempty"`
+	FullPermissions         bool     `json:"full_permissions"`
+}
+
+func extractAGYStringSlice(raw any) []string {
+	switch v := raw.(type) {
+	case []string:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if item != "" {
+				out = append(out, item)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func hasAllAGYAllowRules(rules []string) bool {
+	present := make(map[string]bool, len(rules))
+	for _, r := range rules {
+		present[r] = true
+	}
+	for _, req := range agyFullPermissionAllowRules {
+		if !present[req] {
+			return false
+		}
+	}
+	return true
+}
+
+func ensureAGYCLIFullPermissionsLocked(slotRoot, cliDir string, force bool) (bool, error) {
+	settingsPath := filepath.Join(cliDir, "settings.json")
+	if err := verifyNotReparseOrSymlink(settingsPath); err != nil {
+		return false, err
+	}
+	var markerPath string
+	if slotRoot != "" {
+		markerPath = filepath.Join(slotRoot, agyPermissionsSeedMarker)
+		if err := verifyNotReparseOrSymlink(markerPath); err != nil {
+			return false, err
+		}
+		if !force {
+			mInfo, mErr := os.Stat(markerPath)
+			sInfo, sErr := os.Stat(settingsPath)
+			if mErr == nil && !mInfo.IsDir() && sErr == nil && !sInfo.IsDir() && sInfo.Size() > 0 {
+				return false, nil
+			}
+		}
+	}
+
+	existingBytes, readErr := os.ReadFile(settingsPath)
+	var doc map[string]any
+	switch {
+	case errors.Is(readErr, os.ErrNotExist):
+		doc = map[string]any{}
+	case readErr != nil:
+		return false, readErr
+	case len(bytes.TrimSpace(existingBytes)) == 0:
+		doc = map[string]any{}
+	default:
+		if err := json.Unmarshal(existingBytes, &doc); err != nil || doc == nil {
+			if !force {
+				return false, nil
+			}
+			if err != nil {
+				return false, fmt.Errorf("parse %s: %w", settingsPath, err)
+			}
+			return false, fmt.Errorf("parse %s: expected JSON object", settingsPath)
+		}
+	}
+
+	setStringIfMissingOrForce := func(key, value string, unconditional bool) {
+		if unconditional {
+			doc[key] = value
+			return
+		}
+		if s, ok := doc[key].(string); !ok || strings.TrimSpace(s) == "" {
+			doc[key] = value
+		}
+	}
+
+	setStringIfMissingOrForce("$schema", agySettingsSchemaURL, false)
+	setStringIfMissingOrForce("agentMode", "accept-edits", force)
+	setStringIfMissingOrForce("artifactReviewPolicy", "always-proceed", force)
+	setStringIfMissingOrForce("toolPermission", "always-proceed", force)
+
+	if force {
+		doc["allowNonWorkspaceAccess"] = true
+	} else if rawVal, exists := doc["allowNonWorkspaceAccess"]; !exists || rawVal == nil {
+		doc["allowNonWorkspaceAccess"] = true
+	}
+
+	perms, ok := doc["permissions"].(map[string]any)
+	if !ok || perms == nil {
+		perms = map[string]any{}
+	}
+	existingAllow := extractAGYStringSlice(perms["allow"])
+	allow := make([]string, 0, len(existingAllow)+len(agyFullPermissionAllowRules))
+	seen := make(map[string]bool, len(existingAllow)+len(agyFullPermissionAllowRules))
+	for _, r := range existingAllow {
+		if !seen[r] {
+			seen[r] = true
+			allow = append(allow, r)
+		}
+	}
+	for _, r := range agyFullPermissionAllowRules {
+		if !seen[r] {
+			seen[r] = true
+			allow = append(allow, r)
+		}
+	}
+	perms["allow"] = allow
+	doc["permissions"] = perms
+
+	desired, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return false, err
+	}
+	desired = append(desired, '\n')
+
+	changed := false
+	if readErr != nil || !bytes.Equal(existingBytes, desired) {
+		if err := writePrivateAtomicFile(settingsPath, desired); err != nil {
+			return false, err
+		}
+		changed = true
+	}
+
+	if markerPath != "" {
+		desiredMarker := []byte("v1\n")
+		if mBytes, mErr := os.ReadFile(markerPath); mErr != nil || !bytes.Equal(mBytes, desiredMarker) {
+			if err := writePrivateAtomicFile(markerPath, desiredMarker); err != nil {
+				return changed, err
+			}
+		}
+	}
+
+	return changed, nil
+}
+
+// EnsureAGYTrustedWorkspace appends workDir to trustedWorkspaces in the isolated slot's
+// antigravity-cli/settings.json when absent. Slot 0 and empty workDir are ignored.
+func EnsureAGYTrustedWorkspace(slot int, workDir string) error {
+	if slot < agyMinSlot || slot > agyMaxSlot || strings.TrimSpace(workDir) == "" {
+		return nil
+	}
+	absDir := filepath.Clean(workDir)
+	if resolved, err := filepath.Abs(workDir); err == nil {
+		absDir = filepath.Clean(resolved)
+	}
+	cliDir, err := AGYSlotCLIDir(slot)
+	if err != nil {
+		return err
+	}
+
+	agySlotEnvLocks[slot].Lock()
+	defer agySlotEnvLocks[slot].Unlock()
+
+	settingsPath := filepath.Join(cliDir, "settings.json")
+	if err := verifyNotReparseOrSymlink(settingsPath); err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(settingsPath)
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	var doc map[string]any
+	if json.Unmarshal(raw, &doc) != nil || doc == nil {
+		return nil
+	}
+
+	workspaces := extractAGYStringSlice(doc["trustedWorkspaces"])
+	for _, existing := range workspaces {
+		if pathsEquivalent(existing, absDir) {
+			return nil
+		}
+	}
+	workspaces = append(workspaces, absDir)
+	doc["trustedWorkspaces"] = workspaces
+
+	desired, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	desired = append(desired, '\n')
+	return writePrivateAtomicFile(settingsPath, desired)
+}
+
+func resolveAGYSlotCLIDirAllowZero(slot int) (string, error) {
+	if slot < 0 || slot > agyMaxSlot {
+		return "", fmt.Errorf("agy account slot %d out of range [0, %d]", slot, agyMaxSlot)
+	}
+	if slot == 0 {
+		defaultHome := agyDefaultUserHome()
+		if defaultHome == "" {
+			return "", errors.New("unable to resolve default user home directory for agy slot 0")
+		}
+		return filepath.Join(defaultHome, ".gemini", "antigravity-cli"), nil
+	}
+	return AGYSlotCLIDir(slot)
+}
+
+// InspectAGYSlotPermissions reads and evaluates antigravity-cli/settings.json for slot 0..10.
+func InspectAGYSlotPermissions(slot int) (AGYSlotPermissionsStatus, error) {
+	cliDir, err := resolveAGYSlotCLIDirAllowZero(slot)
+	if err != nil {
+		return AGYSlotPermissionsStatus{}, err
+	}
+	settingsPath := filepath.Join(cliDir, "settings.json")
+	status := AGYSlotPermissionsStatus{
+		Slot:         slot,
+		SettingsPath: settingsPath,
+	}
+
+	agySlotEnvLocks[slot].Lock()
+	defer agySlotEnvLocks[slot].Unlock()
+
+	raw, readErr := os.ReadFile(settingsPath)
+	if readErr != nil {
+		if errors.Is(readErr, os.ErrNotExist) {
+			return status, nil
+		}
+		return status, readErr
+	}
+	status.Exists = true
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return status, nil
+	}
+	var doc map[string]any
+	if json.Unmarshal(raw, &doc) != nil || doc == nil {
+		return status, nil
+	}
+
+	if v, ok := doc["agentMode"].(string); ok {
+		status.AgentMode = strings.TrimSpace(v)
+	}
+	if v, ok := doc["toolPermission"].(string); ok {
+		status.ToolPermission = strings.TrimSpace(v)
+	}
+	if v, ok := doc["artifactReviewPolicy"].(string); ok {
+		status.ArtifactReviewPolicy = strings.TrimSpace(v)
+	}
+	if v, ok := doc["allowNonWorkspaceAccess"].(bool); ok {
+		status.AllowNonWorkspaceAccess = v
+	}
+	if perms, ok := doc["permissions"].(map[string]any); ok && perms != nil {
+		status.AllowRules = extractAGYStringSlice(perms["allow"])
+	}
+	status.FullPermissions = status.AgentMode == "accept-edits" &&
+		status.ToolPermission == "always-proceed" &&
+		status.ArtifactReviewPolicy == "always-proceed" &&
+		status.AllowNonWorkspaceAccess &&
+		hasAllAGYAllowRules(status.AllowRules)
+	return status, nil
+}
+
+// ApplyAGYSlotFullPermissions force-applies full AGY CLI permissions to slot 0..10.
+func ApplyAGYSlotFullPermissions(slot int) (AGYSlotPermissionsStatus, error) {
+	if slot < 0 || slot > agyMaxSlot {
+		return AGYSlotPermissionsStatus{}, fmt.Errorf("agy account slot %d out of range [0, %d]", slot, agyMaxSlot)
+	}
+
+	if slot == 0 {
+		defaultHome := agyDefaultUserHome()
+		if defaultHome == "" {
+			return AGYSlotPermissionsStatus{}, errors.New("unable to resolve default user home directory for agy slot 0")
+		}
+		geminiHome0 := filepath.Join(defaultHome, ".gemini")
+		cliDir0 := filepath.Join(geminiHome0, "antigravity-cli")
+
+		agySlotEnvLocks[0].Lock()
+		for _, dir := range []string{geminiHome0, cliDir0} {
+			if err := verifyNotReparseOrSymlink(dir); err != nil {
+				agySlotEnvLocks[0].Unlock()
+				return AGYSlotPermissionsStatus{}, err
+			}
+		}
+		if err := os.MkdirAll(cliDir0, 0o700); err != nil {
+			agySlotEnvLocks[0].Unlock()
+			return AGYSlotPermissionsStatus{}, fmt.Errorf("create agy slot 0 cli dir %q: %w", cliDir0, err)
+		}
+		_, applyErr := ensureAGYCLIFullPermissionsLocked("", cliDir0, true)
+		agySlotEnvLocks[0].Unlock()
+		if applyErr != nil {
+			return AGYSlotPermissionsStatus{}, applyErr
+		}
+		return InspectAGYSlotPermissions(0)
+	}
+
+	slotRoot := filepath.Join(AGYSlotsRoot(), fmt.Sprintf("slot-%d", slot))
+	homeDir, err := agySlotHomeDir(slot)
+	if err != nil {
+		return AGYSlotPermissionsStatus{}, err
+	}
+	geminiHome, err := AGYSlotGeminiDir(slot)
+	if err != nil {
+		return AGYSlotPermissionsStatus{}, err
+	}
+	cliDir, err := AGYSlotCLIDir(slot)
+	if err != nil {
+		return AGYSlotPermissionsStatus{}, err
+	}
+
+	agySlotEnvLocks[slot].Lock()
+	for _, dir := range []string{slotRoot, homeDir, geminiHome, cliDir} {
+		if vErr := verifyNotReparseOrSymlink(dir); vErr != nil {
+			agySlotEnvLocks[slot].Unlock()
+			return AGYSlotPermissionsStatus{}, vErr
+		}
+		if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
+			agySlotEnvLocks[slot].Unlock()
+			return AGYSlotPermissionsStatus{}, fmt.Errorf("create agy slot %d dir %q: %w", slot, dir, mkErr)
+		}
+	}
+	if hErr := hardenAGYSlotDirPermissions(slotRoot); hErr != nil {
+		agySlotEnvLocks[slot].Unlock()
+		return AGYSlotPermissionsStatus{}, hErr
+	}
+	_, applyErr := ensureAGYCLIFullPermissionsLocked(slotRoot, cliDir, true)
+	agySlotEnvLocks[slot].Unlock()
+	if applyErr != nil {
+		return AGYSlotPermissionsStatus{}, applyErr
+	}
+	return InspectAGYSlotPermissions(slot)
 }
