@@ -126,7 +126,7 @@ func TestDaemonAGYACPExactResumePermissionAndSignedAnswer(t *testing.T) {
 			data, _ := protocol.EncodeFrame(frame)
 			return conn.Write(ctx, websocket.MessageText, data)
 		}
-		if err = send("turn-1", "session.send", protocol.SessionSendArgs{SessionID: "session-1", NativeID: "native-exact", Engine: protocol.EngineAGY, Project: "repo", AccountSlot: 2, Text: "hello", EnableBidirectionalControl: true}); err != nil {
+		if err = send("turn-1", "session.send", protocol.SessionSendArgs{SessionID: "session-1", NativeID: "native-exact", Engine: protocol.EngineAGY, Project: "repo", AccountSlot: 2, Mode: "approval-required", Text: "hello", EnableBidirectionalControl: true}); err != nil {
 			done <- err
 			return
 		}

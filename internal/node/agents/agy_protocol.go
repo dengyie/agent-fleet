@@ -157,10 +157,10 @@ func isAntigravitySignInRequiredError(err error) bool {
 // normalizeAGYRuntimeMode maps AgentFleet/T3 mode aliases into canonical runtime modes.
 func normalizeAGYRuntimeMode(mode string) string {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "", "default", "approval-required", "confirm", "ask":
-		return "approval-required"
-	case "yolo", "full-access", "full_access", "bypass":
+	case "", "yolo", "full-access", "full_access", "bypass":
 		return "full-access"
+	case "default", "approval-required", "confirm", "ask":
+		return "approval-required"
 	case "auto-accept-edits", "auto_accept_edits", "accept-edits", "accept_edits", "auto_edit", "code":
 		return "auto-accept-edits"
 	case "auto":

@@ -3,7 +3,9 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -160,5 +162,164 @@ func TestAgyPolicyShowAndSetCLI(t *testing.T) {
 	loadedPolicy := loaded.GetAGYPolicy()
 	if loadedPolicy != got {
 		t.Fatalf("persisted policy mismatch: got %+v, want %+v", loadedPolicy, got)
+	}
+}
+
+func TestAgyChatDefaultModeAndPermissionsCLIAndNativeTrustedWorkspace(t *testing.T) {
+	// 1. parseAGYChatArgs defaults to full-access while preserving explicit --mode.
+	optsDefault, err := parseAGYChatArgs([]string{"hello"})
+	if err != nil {
+		t.Fatalf("parseAGYChatArgs default: %v", err)
+	}
+	if optsDefault.mode != "full-access" {
+		t.Fatalf("default agy chat mode = %q, want full-access", optsDefault.mode)
+	}
+	optsExplicit, err := parseAGYChatArgs([]string{"--mode", "approval-required", "hello"})
+	if err != nil {
+		t.Fatalf("parseAGYChatArgs explicit: %v", err)
+	}
+	if optsExplicit.mode != "approval-required" {
+		t.Fatalf("explicit agy chat mode = %q, want approval-required", optsExplicit.mode)
+	}
+
+	// 2. agy permissions show / apply 2 / apply all
+	slotsRoot := filepath.Join(t.TempDir(), "agy-slots")
+	defaultHome := t.TempDir()
+	t.Setenv("AGF_AGY_SLOTS_DIR", slotsRoot)
+	t.Setenv("AGF_AGY_DEFAULT_HOME", defaultHome)
+
+	// Pre-populate slot 5 with custom settings to verify apply all preserves custom keys.
+	cliDir5, err := agents.AGYSlotCLIDir(5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cliDir5, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cliDir5, "settings.json"), []byte(`{"model":"gemini-3.8-pro","toolPermission":"ask"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// show --json returns 11 entries (0..10), all initially non-full.
+	root := newRootCmd(BuildInfo{Version: "test"})
+	var stdout bytes.Buffer
+	root.SetOut(&stdout)
+	root.SetErr(&stdout)
+	root.SetArgs([]string{"agy", "permissions", "show", "--json"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("agy permissions show --json: %v", err)
+	}
+	var shown []agents.AGYSlotPermissionsStatus
+	if err := json.Unmarshal(stdout.Bytes(), &shown); err != nil {
+		t.Fatalf("unmarshal permissions show: %v", err)
+	}
+	if len(shown) != 11 {
+		t.Fatalf("expected 11 slots in permissions show, got %d", len(shown))
+	}
+
+	// apply 2 --json applies slot 2 only.
+	stdout.Reset()
+	root = newRootCmd(BuildInfo{Version: "test"})
+	root.SetOut(&stdout)
+	root.SetErr(&stdout)
+	root.SetArgs([]string{"agy", "permissions", "apply", "2", "--json"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("agy permissions apply 2 --json: %v", err)
+	}
+	var applied2 agents.AGYSlotPermissionsStatus
+	if err := json.Unmarshal(stdout.Bytes(), &applied2); err != nil {
+		t.Fatalf("unmarshal apply 2: %v", err)
+	}
+	if applied2.Slot != 2 || !applied2.FullPermissions {
+		t.Fatalf("expected slot 2 FullPermissions=true, got %+v", applied2)
+	}
+
+	// apply all --json touches 1..10, preserves custom keys, and leaves slot 0 untouched.
+	stdout.Reset()
+	root = newRootCmd(BuildInfo{Version: "test"})
+	root.SetOut(&stdout)
+	root.SetErr(&stdout)
+	root.SetArgs([]string{"agy", "permissions", "apply", "all", "--json"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("agy permissions apply all --json: %v", err)
+	}
+	var appliedAll []agents.AGYSlotPermissionsStatus
+	if err := json.Unmarshal(stdout.Bytes(), &appliedAll); err != nil {
+		t.Fatalf("unmarshal apply all: %v", err)
+	}
+	if len(appliedAll) != 10 {
+		t.Fatalf("expected 10 slots from apply all, got %d", len(appliedAll))
+	}
+	for i, s := range appliedAll {
+		if s.Slot != i+1 || !s.FullPermissions {
+			t.Fatalf("slot %d not full permissions after apply all: %+v", i+1, s)
+		}
+	}
+	raw5, err := os.ReadFile(filepath.Join(cliDir5, "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc5 map[string]any
+	if err := json.Unmarshal(raw5, &doc5); err != nil {
+		t.Fatal(err)
+	}
+	if doc5["model"] != "gemini-3.8-pro" || doc5["toolPermission"] != "always-proceed" {
+		t.Fatalf("unexpected slot 5 settings after apply all: %+v", doc5)
+	}
+	slot0Settings := filepath.Join(defaultHome, ".gemini", "antigravity-cli", "settings.json")
+	if _, err := os.Stat(slot0Settings); !os.IsNotExist(err) {
+		t.Fatalf("apply all must NEVER touch slot 0 settings (%q), err=%v", slot0Settings, err)
+	}
+
+	// 3. launchNativeAGY for slot 3 adds cwd to trustedWorkspaces while preserving exact --gemini_dir args.
+	workDir := t.TempDir()
+	origWd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWd) })
+
+	t.Setenv("GO_WANT_CLI_HELPER_PROCESS", "1")
+	t.Setenv("AGF_CLI_TEST_NAME", "agy")
+	t.Setenv("AGF_AGY_BIN", os.Args[0])
+
+	stdout.Reset()
+	root = newRootCmd(BuildInfo{Version: "test"})
+	root.SetOut(&stdout)
+	root.SetErr(&stdout)
+	root.SetArgs([]string{"agy", "-3", "--model", "gemini-2.5-pro"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("agy -3 launchNativeAGY: %v", err)
+	}
+	var launched struct {
+		Args []string `json:"args"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &launched); err != nil {
+		t.Fatalf("unmarshal launch output %q: %v", stdout.String(), err)
+	}
+	wantGemini3, _ := agents.AGYSlotGeminiDir(3)
+	wantArgs := []string{"--gemini_dir", wantGemini3, "--model", "gemini-2.5-pro"}
+	if !reflect.DeepEqual(launched.Args, wantArgs) {
+		t.Fatalf("launchNativeAGY args = %v, want %v", launched.Args, wantArgs)
+	}
+
+	cliDir3, _ := agents.AGYSlotCLIDir(3)
+	raw3, err := os.ReadFile(filepath.Join(cliDir3, "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc3 map[string]any
+	if err := json.Unmarshal(raw3, &doc3); err != nil {
+		t.Fatal(err)
+	}
+	twRaw, _ := doc3["trustedWorkspaces"].([]any)
+	if len(twRaw) != 1 || filepath.Clean(twRaw[0].(string)) != filepath.Clean(workDir) {
+		// Compare case-insensitively on Windows in case TempDir casing differs from Getwd().
+		if len(twRaw) != 1 || !strings.EqualFold(filepath.Clean(twRaw[0].(string)), filepath.Clean(workDir)) {
+			t.Fatalf("expected %q in slot 3 trustedWorkspaces, got %v", workDir, doc3["trustedWorkspaces"])
+		}
 	}
 }

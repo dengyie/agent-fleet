@@ -811,4 +811,90 @@ test.describe("v6.8 Parity E2E", () => {
     await assertNoHorizontalOverflow(page);
     assertNoErrors();
   });
+
+  test("5. NewSessionModal shows AGY full-access default mode options when engine is agy", async ({
+    page,
+  }) => {
+    const assertNoErrors = attachErrorGuards(page);
+    await controlledStream(page);
+
+    await page.route("**/api/v1/**", async (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === "/api/v1/auth/me") {
+        return route.fulfill({
+          json: {
+            authenticated: true,
+            user: {
+              id: "u1",
+              username: "admin",
+              display_name: "Admin",
+              role: "admin",
+            },
+          },
+        });
+      }
+      if (path === "/api/v1/nodes") {
+        return route.fulfill({ json: { nodes: [baseNode] } });
+      }
+      if (path === "/api/v1/sessions") {
+        return route.fulfill({
+          json: { sessions: [baseSession], has_more: false, next_cursor: "" },
+        });
+      }
+      if (path === `/api/v1/sessions/${baseSession.id}`) {
+        return route.fulfill({ json: { session: baseSession } });
+      }
+      if (
+        path.endsWith("/events") ||
+        path.endsWith("/approvals") ||
+        path.endsWith("/questions") ||
+        path.endsWith("/queue") ||
+        path.endsWith("/comments")
+      ) {
+        return route.fulfill({
+          json: {
+            events: [],
+            approvals: [],
+            questions: [],
+            items: [],
+            comments: [],
+            has_more: false,
+          },
+        });
+      }
+      return route.fulfill({ json: {} });
+    });
+
+    await page.goto(`/workspace?session=${baseSession.id}`);
+    await page.getByRole("button", { name: "新建对话" }).first().click();
+
+    const dialog = page.getByRole("dialog", { name: "新建对话" });
+    await expect(dialog).toBeVisible();
+
+    await dialog.getByRole("button", { name: /Antigravity|AGY/i }).click();
+
+    const modeSelect = dialog
+      .locator("label", { hasText: "Mode（运行模式）" })
+      .locator("..")
+      .locator("select");
+    await expect(modeSelect).toBeVisible();
+    await expect(modeSelect).toHaveValue("");
+
+    const optionTexts = await modeSelect.locator("option").allTextContents();
+    expect(optionTexts).toContain("默认（完全权限 full-access）");
+    expect(optionTexts).toContain("full-access（完全权限）");
+    expect(optionTexts).toContain("approval-required（工具需人工审批）");
+
+    await modeSelect.selectOption("approval-required");
+    await expect(modeSelect).toHaveValue("approval-required");
+
+    // Switching back to a non-AGY engine resets runMode to "" and restores standard options.
+    await dialog.getByRole("button", { name: /Codex/i }).click();
+    await expect(modeSelect).toHaveValue("");
+    const nonAgyOptions = await modeSelect.locator("option").allTextContents();
+    expect(nonAgyOptions).toEqual(["默认", "code", "plan", "ask", "auto"]);
+
+    await assertNoHorizontalOverflow(page);
+    assertNoErrors();
+  });
 });
