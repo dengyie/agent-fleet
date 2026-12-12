@@ -1,6 +1,6 @@
 # AgentFleet Testing Entry Points
 
-This is the test command index for the Go v6 repository. The review baseline is GitHub `main` **`2969f74b`** after PR #216, which includes the `3f9730eb` contract fixes, Windows SQLite core/cache path separation, and the queue/release boundary fixes. Main supports **core 11/cache 2**. Matching-head [CI48927528600](https://github.com/dengyie/agent-fleet/actions/runs/48927528600) passed Backend Test & Cross-Build, Windows Go Test, Frontend Typecheck & Build, and Playwright E2E.
+This is the test command index for the Go v6 repository. The reviewed main code baseline is **`2969f74b`** after PR #216, which includes the `3f9730eb` contract fixes, Windows SQLite core/cache path separation, and the queue/release boundary fixes. Main supports **core 11/cache 2**. Matching-head [CI48927528600](https://github.com/dengyie/agent-fleet/actions/runs/48927528600) passed Backend Test & Cross-Build, Windows Go Test, Frontend Typecheck & Build, and Playwright E2E.
 
 PR #216 merged the implementation into `main` at **`2969f74b7028549bdee7f48970b4f7506f3df446`**. The implementation baseline is **`80a953760488966b4aa882ed363ffff61b9bd3e6`**; candidate [CI48926210988](https://github.com/dengyie/agent-fleet/actions/runs/48926210988) passed all four product jobs for that exact implementation tip, and matching main [CI48927528600](https://github.com/dengyie/agent-fleet/actions/runs/48927528600) passed all four product jobs after merge. The code is not published or deployed; production remains on the baseline recorded below.
 

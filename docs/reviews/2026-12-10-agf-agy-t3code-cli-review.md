@@ -2,7 +2,7 @@
 
 - 维护日期：2026-12-12
 - 历史 Review 对象：Python AGF/AGY 基线 `a3418517f2b44c83bc52bf8463797466afa45441`；初次 Go 只读快照为 `76abd917`。
-- 本次 Go 验收基线：GitHub `main` `2969f74b`（PR #216），包含 `3f9730eb` 合同修复、Windows SQLite core/cache 路径修复、队列/发布边界修复及 verifier 字段对齐；[CI48927528600](https://github.com/dengyie/agent-fleet/actions/runs/48927528600) 四项全绿，源码支持 core 11/cache 2。
+- 本次 Go 验收基线：reviewed main code baseline `2969f74b`（PR #216），包含 `3f9730eb` 合同修复、Windows SQLite core/cache 路径修复、队列/发布边界修复及 verifier 字段对齐；[CI48927528600](https://github.com/dengyie/agent-fleet/actions/runs/48927528600) 四项全绿，源码支持 core 11/cache 2。
 - 生产记录：v6.7.4/`1740bbe7`，core 10/cache 2；目标 v6.7.5 尚未部署。
 
 本文保留 Python review 和早期 Go 快照的历史证据，并以当前 Go 计划、能力账本和测试入口接续验收。历史章节中的“没有运行 Go tests”只描述 2026-12-10 的初次只读审查；当前 main 的四项根因修复及 PR #216 边界修复已合并，并由 CI48927528600 验证。候选分支 `codex/agf-agy-t3-review` 的四项边界修复及 verifier 签名字段对齐提交为 `80a953760488966b4aa882ed363ffff61b9bd3e6`，候选 CI [48926210988](https://github.com/dengyie/agent-fleet/actions/runs/48926210988) 四项全绿，已随 PR #216 合并到 `main`（合并提交 `2969f74b`），但尚未部署。真实 AGY、Google OAuth、外部模型及生产部署仍分别记录。
