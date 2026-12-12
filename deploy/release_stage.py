@@ -95,6 +95,12 @@ def manifest_signature_fields(manifest: dict, target: str) -> tuple[str, str]:
     """Return legacy/v2 signatures while matching the Go JSON string contract."""
     legacy = manifest.get("signature", "")
     signature_v2 = manifest.get("signature_v2", "")
+    # encoding/json treats JSON null as the zero value for a string field.
+    # Keep the staging verifier aligned with FetchManifest for optional fields.
+    if legacy is None:
+        legacy = ""
+    if signature_v2 is None:
+        signature_v2 = ""
     if not isinstance(legacy, str):
         fail(f"{target}: invalid signature field")
     if not isinstance(signature_v2, str):
