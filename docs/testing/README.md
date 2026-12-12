@@ -2,7 +2,7 @@
 
 This is the test command index for the Go v6 repository. The review baseline is GitHub `main` **`826e59ae`** after PR #215, which includes `3f9730eb` contract fixes and Windows SQLite core/cache path separation. Main supports **core 11/cache 2**. Matching-head [CI48902808551](https://github.com/dengyie/agent-fleet/actions/runs/48902808551) passed Backend Test & Cross-Build, Windows Go Test, Frontend Typecheck & Build, and Playwright E2E.
 
-The current follow-up candidate is **`e1cd5416e242d4081d9a01eec5aaf2742b0df7b9`** on `codex/agf-agy-t3-review`, one commit ahead of `main`. Candidate [CI48919521466](https://github.com/dengyie/agent-fleet/actions/runs/48919521466) passed all four product jobs for that exact SHA. The candidate is not merged, published, or deployed; production remains on the baseline recorded below.
+The current follow-up candidate is **`78d55d0b73be6c41563e75b77ff998df64329f00`** on `codex/agf-agy-t3-review`, three commits ahead of `main` (two documentation-only commits follow the implementation baseline). Candidate [CI48923196030](https://github.com/dengyie/agent-fleet/actions/runs/48923196030) passed all four product jobs for the implementation tip. The candidate is not merged, published, or deployed; production remains on the baseline recorded below.
 
 ## Current production baseline (2026-12-12)
 
@@ -14,7 +14,7 @@ Installed AGY OAuth/login/logout, exact resume, permission/question/steer/cancel
 
 ## Current root-fix verification ledger (2026-12-12)
 
-The seven corrections below were merged or completed after the prior main check. Root-owned focused and repository-wide checks on the current worktree are green. Main CI48902808551 is green for the four PR #215 fixes, and candidate CI48919521466 is green for all four product jobs on `e1cd5416e242d4081d9a01eec5aaf2742b0df7b9`, including the three post-merge state/release-boundary fixes. Package publication, schema-11 migration/rollback rehearsal and production deployment remain separate gates. The older full-suite, web and cross-build results near the end of this file belong to the earlier contract-fix checkpoint; the current worktree evidence is recorded immediately below.
+The eight corrections below were merged or completed after the prior main check. Root-owned focused and repository-wide checks on the current worktree are green. Main CI48902808551 is green for the four PR #215 fixes, and candidate CI48923196030 is green for all four product jobs on `78d55d0b73be6c41563e75b77ff998df64329f00`, including the four post-merge state/release-boundary fixes. Package publication, schema-11 migration/rollback rehearsal and production deployment remain separate gates. The older full-suite, web and cross-build results near the end of this file belong to the earlier contract-fix checkpoint; the current worktree evidence is recorded immediately below.
 
 | Root-fix item | Focused candidate evidence | Status |
 | --- | --- | --- |
@@ -22,9 +22,10 @@ The seven corrections below were merged or completed after the prior main check.
 | AGY native-history cross-account fallback / fuzzy JSONL identity | `TestAGYNativeHistoryDoesNotFallBackAcrossAccountSlots`, `TestAGYNativeHistoryReadsOnlySelectedAccountSlot`, and `TestAGYNativeHistoryRequiresExactJSONLNativeID` pass in the merged main CI path. | **merged and CI-verified; release gate open** |
 | Terminal input reuse after cancelled question | Cancellation and prefilled-input regressions pass; focused CLI package `-count=10`, race and CI48902808551 are green. | **merged and CI-verified; release gate open** |
 | Legacy updater redirect authority | `TestLegacyManifestRejectsCrossOriginBinaryRedirect`, legacy/v2 signature compatibility and endpoint-authority regressions pass; focused updater package `-count=10` and CI48902808551 are green. | **merged and CI-verified; release gate open** |
-| Native discovery preserves `waiting_input` | `TestUpsertDiscoveredSessionPreservesWaitingInput` passes in focused and store package tests; candidate CI48919521466 includes the repository test job. | **candidate CI-verified; release gate open** |
-| Disabled queued operator cannot starve later work | `TestPopNextQueuedPromptRejectsDisabledHeadAndDrainsNext` atomically rejects the head receipt/row and returns the next enabled operation; focused/race tests pass and candidate CI48919521466 is green. | **candidate CI-verified; release gate open** |
-| Disabled queue rejection is observable | `TestDisabledQueuedOperatorPublishesRejectedQueueUpdate` proves the API publishes a terminal `queue.updated` event after the durable head rejection; candidate CI48919521466 is green. | **candidate CI-verified; release gate open** |
+| Native discovery preserves `waiting_input` | `TestUpsertDiscoveredSessionPreservesWaitingInput` passes in focused and store package tests; candidate CI48923196030 includes the repository test job. | **candidate CI-verified; release gate open** |
+| Disabled queued operator cannot starve later work | `TestPopNextQueuedPromptRejectsDisabledHeadAndDrainsNext` atomically rejects the head receipt/row and returns the next enabled operation; focused/race tests pass and candidate CI48923196030 is green. | **candidate CI-verified; release gate open** |
+| Disabled queue rejection is observable | `TestDisabledQueuedOperatorPublishesRejectedQueueUpdate` proves the API publishes a terminal `queue.updated` event after the durable head rejection; candidate CI48923196030 is green. | **candidate CI-verified; release gate open** |
+| Release manifest verification stays bounded and matches the updater contract | `release_stage.py` prefers `signature_v2`, bounds manifest bodies to 1 MiB, rejects non-object/invalid typed metadata, and keeps legacy endpoint/redirect checks; `python3 -m py_compile` plus candidate CI48923196030 passed. | **candidate CI-verified; release gate open** |
 
 Focused verification entry points:
 
@@ -36,11 +37,11 @@ go test ./internal/node/cli ./internal/node/updater -count=10
 go test ./internal/hub/store ./internal/hub/api -run 'Test(PopNextQueuedPromptRejectsDisabledHeadAndDrainsNext|DisabledQueuedOperatorPublishesRejectedQueueUpdate)$' -count=1
 ```
 
-Final candidate verification must record exact revision and actual results for `go test ./... -count=1`, `go vet ./...`, `go test -race ./... -count=1`, platform builds and matching GitHub checks. Candidate SHA `e1cd5416e242d4081d9a01eec5aaf2742b0df7b9` has matching candidate CI48919521466 with all four product jobs passed. Candidate package signing/download, schema-11 release/rollback and deployment results are recorded separately. A successful Hub rollout does not update a separately installed node binary.
+Final candidate verification must record exact revision and actual results for `go test ./... -count=1`, `go vet ./...`, `go test -race ./... -count=1`, platform builds and matching GitHub checks. Candidate SHA `78d55d0b73be6c41563e75b77ff998df64329f00` has matching candidate CI48923196030 with all four product jobs passed. Candidate package signing/download, schema-11 release/rollback and deployment results are recorded separately. A successful Hub rollout does not update a separately installed node binary.
 
 ### Root-owned current worktree verification (2026-12-12)
 
-The current worktree was verified after the four PR #215 fixes and the three post-merge state/release-boundary fixes were applied. The commands below ran against candidate SHA `e1cd5416e242d4081d9a01eec5aaf2742b0df7b9`; candidate CI48919521466 independently passed all four product jobs for this exact SHA:
+The current worktree was verified after the four PR #215 fixes and the four post-merge state/release-boundary fixes were applied. The commands below ran against implementation tip `78d55d0b73be6c41563e75b77ff998df64329f00`; candidate CI48923196030 independently passed all four product jobs for that implementation tip:
 
 ```text
 go test ./... -count=1                                                        PASS
@@ -55,7 +56,7 @@ python3 .local/bin/doc-check --quick (Obsidian vault)                           
 git diff --check; UTF-8/no-BOM scan                                                   PASS
 ```
 
-The full race command covers the touched Hub and node packages; candidate CI48919521466 independently passed the repository jobs for the exact candidate SHA. The online service remains v6.7.4/core 10/cache 2, and no schema-11 production migration, package publication, active release cutover, or installed-node deployment was performed.
+The full race command covers the touched Hub and node packages; candidate CI48923196030 independently passed the repository jobs for the exact candidate SHA. The online service remains v6.7.4/core 10/cache 2, and no schema-11 production migration, package publication, active release cutover, or installed-node deployment was performed.
 
 ## Historical PR212 corrective verification (2026-12-11)
 
@@ -107,7 +108,7 @@ python3 deploy/release_stage.py --dist-dir dist --staging-dir /opt/agent-fleet-v
 python3 deploy/release_stage.py --staging-dir /opt/agent-fleet-v6/data/releases-v6.7.5 --hub-url https://fleet-shadow.example.com --hub-public-key "${HUB_PUBLIC_KEY}" --version "${VERSION}" --commit "${COMMIT}" --verify-live-hub
 ```
 
-Run those commands from a clean checkout of the exact commit named by `COMMIT`; set `BUILD_DATE` explicitly in CI/release automation when byte-for-byte reproducibility is required. `--self-check --commit "${COMMIT}"` checks the five fixed filenames and each `dist-dir` binary's clean-tree `vcs.revision`/`vcs.modified` metadata before network access. Normal mode creates a new sibling staging directory and atomically renames its same-filesystem temporary directory into place. `--verify-live-hub` is a separate second step for a Hub already configured to serve that staging directory; it validates the existing `staging-dir` and does not require or read `dist-dir`. Pointing it at the active Hub validates the active release and does not validate a new staging directory. It refuses to overwrite an existing directory and, in live mode, fetches each manifest and binary with redirects disabled. It verifies `signature_v2` when present, otherwise the legacy `signature`, plus the expected version/target, byte size, and SHA-256; legacy v1-only manifests must use the configured Hub's fixed binary endpoint. Local staging and verification hash files in bounded chunks up to 512 MiB. The Hub computes manifests dynamically from staged binaries; it does not read hand-written manifest files. The script leaves the active `releases_dir` unchanged; a successful run is a staging/manifest gate, not a production deployment.
+Run those commands from a clean checkout of the exact commit named by `COMMIT`; set `BUILD_DATE` explicitly in CI/release automation when byte-for-byte reproducibility is required. `--self-check --commit "${COMMIT}"` checks the five fixed filenames and each `dist-dir` binary's clean-tree `vcs.revision`/`vcs.modified` metadata before network access. Normal mode creates a new sibling staging directory and atomically renames its same-filesystem temporary directory into place. `--verify-live-hub` is a separate second step for a Hub already configured to serve that staging directory; it validates the existing `staging-dir` and does not require or read `dist-dir`. Pointing it at the active Hub validates the active release and does not validate a new staging directory. It refuses to overwrite an existing directory and, in live mode, fetches each manifest and binary with redirects disabled. It verifies `signature_v2` when present, otherwise the legacy `signature`, plus the expected version/target, byte size, and SHA-256; legacy v1-only manifests must use the configured Hub's fixed binary endpoint. Manifest bodies are bounded to 1 MiB, while local staging and verification hash files in bounded chunks up to 512 MiB. The Hub computes manifests dynamically from staged binaries; it does not read hand-written manifest files. The script leaves the active `releases_dir` unchanged; a successful run is a staging/manifest gate, not a production deployment.
 
 ## Native-session adaptation focused checks
 
