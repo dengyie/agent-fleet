@@ -2,7 +2,7 @@
 
 This is the test command index for the Go v6 repository. The review baseline is GitHub `main` **`826e59ae`** after PR #215, which includes `3f9730eb` contract fixes and Windows SQLite core/cache path separation. Main supports **core 11/cache 2**. Matching-head [CI48902808551](https://github.com/dengyie/agent-fleet/actions/runs/48902808551) passed Backend Test & Cross-Build, Windows Go Test, Frontend Typecheck & Build, and Playwright E2E.
 
-The current follow-up candidate is **`78d55d0b73be6c41563e75b77ff998df64329f00`** on `codex/agf-agy-t3-review`, three commits ahead of `main` (two documentation-only commits follow the implementation baseline). Candidate [CI48923196030](https://github.com/dengyie/agent-fleet/actions/runs/48923196030) passed all four product jobs for the implementation tip. The candidate is not merged, published, or deployed; production remains on the baseline recorded below.
+The current follow-up implementation tip is **`78d55d0b73be6c41563e75b77ff998df64329f00`** on `codex/agf-agy-t3-review`; the branch also carries documentation synchronization commits. Candidate [CI48923196030](https://github.com/dengyie/agent-fleet/actions/runs/48923196030) passed all four product jobs for that implementation tip. The candidate is not merged, published, or deployed; production remains on the baseline recorded below.
 
 ## Current production baseline (2026-12-12)
 
