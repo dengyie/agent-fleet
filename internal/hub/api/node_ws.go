@@ -147,6 +147,7 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 		cancel()
 		s.nodeHub.Unregister(node.ID, nc)
 		if !s.nodeHub.IsOnline(node.ID) {
+			s.cleanupNodeTerminals(node.ID, "node_disconnected")
 			setErr := s.store.SetNodeStatus(context.Background(), node.ID, "offline")
 			if setErr != nil && !errors.Is(setErr, store.ErrNotFound) {
 				s.logger.Warn("failed to mark node offline", "node_id", node.ID, "err", setErr)
@@ -430,12 +431,20 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 				}
 			}
 		}
-		if res.Status == "succeeded" && (cmd.Action == "agy.refresh_quota" || cmd.Action == "agy.set_group") && len(res.Output) > 0 {
+		if res.Status == "succeeded" && (cmd.Action == "agy.refresh_quota" || cmd.Action == "agy.set_group" || cmd.Action == "agy.set_slot_config" || cmd.Action == "agy.logout") && len(res.Output) > 0 {
 			var agyOut struct {
 				AGYSlots []protocol.AGYSlotSummary `json:"agy_slots"`
 			}
 			if json.Unmarshal(res.Output, &agyOut) == nil && agyOut.AGYSlots != nil {
 				s.updateNodeAGYSlots(ctx, nodeID, agyOut.AGYSlots)
+			}
+		}
+		if res.Status == "succeeded" && cmd.Action == "agy.set_policy" && len(res.Output) > 0 {
+			var policyOut struct {
+				AGYPolicy *protocol.AGYPolicySummary `json:"agy_policy"`
+			}
+			if json.Unmarshal(res.Output, &policyOut) == nil && policyOut.AGYPolicy != nil {
+				s.updateNodeAGYPolicy(ctx, nodeID, policyOut.AGYPolicy)
 			}
 		}
 		if res.Status == "succeeded" && cmd.Action == "node.update_projects" && len(res.Output) > 0 {
@@ -641,6 +650,9 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			PlanJSON:        planJSON,
 			TestSummaryJSON: testSummaryJSON,
 			SubagentsJSON:   subagentsJSON,
+			CheckpointRef:   turn.CheckpointRef,
+			CheckpointTree:  turn.CheckpointTree,
+			CheckpointState: turn.CheckpointState,
 			CreatedAt:       turn.CreatedAt,
 		}
 		turnRecord = sanitizeTurnResult(turnSession, turnRecord)
@@ -866,6 +878,59 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 		}
 		s.broker.Publish("agy.login.event", ev)
 
+	case protocol.FrameTerminalOutput:
+		payload, err := protocol.DecodePayload[protocol.TerminalOutputPayload](frame)
+		if err != nil {
+			s.logger.Warn("invalid terminal.output frame", "node_id", nodeID, "err", err)
+			return
+		}
+		s.terminalsMu.RLock()
+		meta, ok := s.activeTerminals[payload.TerminalID]
+		s.terminalsMu.RUnlock()
+		if !ok || meta.NodeID != nodeID || (payload.SessionID != "" && payload.SessionID != meta.SessionID) {
+			s.recordNodeBoundaryViolation(nodeID, "terminal_not_owned")
+			return
+		}
+		sessionID := payload.SessionID
+		if sessionID == "" {
+			sessionID = meta.SessionID
+		}
+		s.broker.Publish("terminal.output", map[string]any{
+			"terminal_id": payload.TerminalID,
+			"session_id":  sessionID,
+			"node_id":     nodeID,
+			"seq":         payload.Seq,
+			"data_b64":    payload.DataB64,
+		})
+
+	case protocol.FrameTerminalExit:
+		payload, err := protocol.DecodePayload[protocol.TerminalExitPayload](frame)
+		if err != nil {
+			s.logger.Warn("invalid terminal.exit frame", "node_id", nodeID, "err", err)
+			return
+		}
+		s.terminalsMu.Lock()
+		meta, ok := s.activeTerminals[payload.TerminalID]
+		if !ok || meta.NodeID != nodeID || (payload.SessionID != "" && payload.SessionID != meta.SessionID) {
+			s.terminalsMu.Unlock()
+			s.recordNodeBoundaryViolation(nodeID, "terminal_not_owned")
+			return
+		}
+		delete(s.activeTerminals, payload.TerminalID)
+		s.terminalsMu.Unlock()
+
+		sessionID := payload.SessionID
+		if sessionID == "" {
+			sessionID = meta.SessionID
+		}
+		s.broker.Publish("terminal.exit", map[string]any{
+			"terminal_id": payload.TerminalID,
+			"session_id":  sessionID,
+			"node_id":     nodeID,
+			"exit_code":   payload.ExitCode,
+			"reason":      protocol.RedactText(payload.Reason),
+		})
+
 	case protocol.FrameRPCResponse:
 		resp, err := protocol.DecodePayload[protocol.RPCResponse](frame)
 		if err != nil {
@@ -902,6 +967,29 @@ func (s *Server) updateNodeAGYSlots(ctx context.Context, nodeID string, slots []
 	}
 	if err := s.store.UpdateNodeHeartbeat(ctx, nodeID, status, telemetry, time.Now().UTC()); err != nil {
 		s.logger.Warn("failed to update agy_slots telemetry", "node_id", nodeID, "err", err)
+		return
+	}
+	s.publishNodeUpdated(nodeID)
+}
+
+func (s *Server) updateNodeAGYPolicy(ctx context.Context, nodeID string, policy *protocol.AGYPolicySummary) {
+	if policy == nil {
+		return
+	}
+	node, err := s.store.GetNode(ctx, nodeID)
+	if err != nil {
+		s.logger.Warn("failed to load node for agy_policy update", "node_id", nodeID, "err", err)
+		return
+	}
+	telemetry := node.Telemetry
+	policyCopy := *policy
+	telemetry.AGYPolicy = &policyCopy
+	status := node.Status
+	if status == "" {
+		status = "online"
+	}
+	if err := s.store.UpdateNodeHeartbeat(ctx, nodeID, status, telemetry, time.Now().UTC()); err != nil {
+		s.logger.Warn("failed to update agy_policy telemetry", "node_id", nodeID, "err", err)
 		return
 	}
 	s.publishNodeUpdated(nodeID)

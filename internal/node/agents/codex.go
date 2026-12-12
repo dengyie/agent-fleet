@@ -296,6 +296,8 @@ func parseCodexSessionFile(path string, projects []config.ProjectConfig) (protoc
 		title = "Codex session " + nativeID
 	}
 
+	normalizeSyncedEventSessionIDs(events, nativeID)
+
 	return protocol.SessionSyncEntry{
 		NativeID:       nativeID,
 		Engine:         protocol.EngineCodex,

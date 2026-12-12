@@ -25,6 +25,7 @@ import (
 	"github.com/dengyie/agent-fleet/internal/node/agents"
 	"github.com/dengyie/agent-fleet/internal/node/config"
 	"github.com/dengyie/agent-fleet/internal/node/sandbox"
+	"github.com/dengyie/agent-fleet/internal/node/terminal"
 	"github.com/dengyie/agent-fleet/internal/node/updater"
 	"github.com/dengyie/agent-fleet/internal/protocol"
 	"github.com/google/uuid"
@@ -59,6 +60,7 @@ type Daemon struct {
 	transport  *Transport
 	nonceCache *protocol.NonceCache
 	agentMgr   *agents.Manager
+	termMgr    *terminal.Manager
 	agyLogin   *agents.AGYLoginManager
 	syncer     *agents.Syncer
 	logger     *slog.Logger
@@ -110,6 +112,10 @@ func New(cfg *config.NodeConfig, agentVersion string) (*Daemon, error) {
 		return nil, fmt.Errorf("decode hub_public_key: %w", err)
 	}
 
+	initialPolicy := cfgCopy.GetAGYPolicy()
+	agents.SetAGYMaxConcurrentActiveSlots(initialPolicy.MaxConcurrentActiveSlots)
+	agents.SetAGYQuotaProbeJitterSeconds(initialPolicy.QuotaProbeJitterSeconds)
+
 	agentMgr := agents.NewManager(cfgCopy)
 	d := &Daemon{
 		cfg:              cfgCopy,
@@ -125,6 +131,7 @@ func New(cfg *config.NodeConfig, agentVersion string) (*Daemon, error) {
 		workflowCancels:  make(map[string]context.CancelFunc),
 		selfRestartDelay: 1500 * time.Millisecond,
 	}
+	d.termMgr = terminal.NewManager(cfgCopy, agents.ValidateContainedWorkDir, d.emitTerminalOutput, d.emitTerminalExit)
 	d.agyLogin.SetSlotEvictor(agentMgr.EvictAGYSlot)
 	d.syncer = agents.NewSyncer(agentMgr, cfgCopy.NodeID, d.emitSessionSync)
 	return d, nil
@@ -149,10 +156,15 @@ func (d *Daemon) SetSelfRestartHook(delay time.Duration, exitFn func(int)) {
 // on its normal shutdown path; callers that construct a daemon for a bounded
 // operation can use it as an idempotent cleanup guard as well.
 func (d *Daemon) Close() {
-	if d == nil || d.agentMgr == nil {
+	if d == nil {
 		return
 	}
-	d.agentMgr.Close()
+	if d.termMgr != nil {
+		d.termMgr.CloseAll()
+	}
+	if d.agentMgr != nil {
+		d.agentMgr.Close()
+	}
 }
 
 // Transport returns the daemon's proxy-aware transport.
@@ -481,6 +493,21 @@ func (d *Daemon) setActiveSession(ctx context.Context, sc *sessionConn) {
 }
 
 func (d *Daemon) emitSessionSync(payload protocol.SessionSyncPayload) {
+	if payload.NodeID == "" {
+		payload.NodeID = d.cfg.NodeID
+	}
+	d.emitActiveFrame(protocol.FrameSessionSync, payload, "session_sync")
+}
+
+func (d *Daemon) emitTerminalOutput(payload protocol.TerminalOutputPayload) {
+	d.emitActiveFrame(protocol.FrameTerminalOutput, payload, "terminal.output")
+}
+
+func (d *Daemon) emitTerminalExit(payload protocol.TerminalExitPayload) {
+	d.emitActiveFrame(protocol.FrameTerminalExit, payload, "terminal.exit")
+}
+
+func (d *Daemon) emitActiveFrame(frameType protocol.FrameType, payload any, label string) {
 	d.syncMu.Lock()
 	ctx := d.activeCtx
 	sc := d.activeConn
@@ -488,11 +515,8 @@ func (d *Daemon) emitSessionSync(payload protocol.SessionSyncPayload) {
 	if ctx == nil || sc == nil || ctx.Err() != nil {
 		return
 	}
-	if payload.NodeID == "" {
-		payload.NodeID = d.cfg.NodeID
-	}
-	if err := sc.sendFrame(ctx, protocol.FrameSessionSync, uuid.NewString(), payload); err != nil && ctx.Err() == nil {
-		d.logger.Warn("failed to send session_sync", "err", err)
+	if err := sc.sendFrame(ctx, frameType, uuid.NewString(), payload); err != nil && ctx.Err() == nil {
+		d.logger.Warn("failed to send "+label, "err", err)
 	}
 }
 
@@ -970,6 +994,45 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 			Status: "succeeded",
 			Output: out,
 		}
+	case "agy.set_slot_config":
+		var args protocol.AGYSetSlotConfigArgs
+		if len(cmd.Args) > 0 {
+			if err := json.Unmarshal(cmd.Args, &args); err != nil {
+				return invalidArgsResult("invalid agy.set_slot_config args", err)
+			}
+		}
+		if err := agents.ApplyAGYSlotConfig(args); err != nil {
+			return protocol.CommandResult{
+				Status:    "failed",
+				ErrorCode: "invalid_args",
+				Message:   protocol.RedactText(err.Error()),
+			}
+		}
+		if d.agentMgr != nil {
+			d.agentMgr.EvictAGYSlot(args.Slot)
+		}
+		slots := agents.ListAGYSlots()
+		d.publishAGYSlotSync(ctx, slots)
+		var slotSummary *protocol.AGYSlotSummary
+		for i := range slots {
+			if slots[i].Slot == args.Slot {
+				s := slots[i]
+				s.AccountHint = protocol.RedactText(s.AccountHint)
+				slotSummary = &s
+				break
+			}
+		}
+		out, _ := json.Marshal(map[string]any{
+			"slot":      args.Slot,
+			"slot_info": slotSummary,
+			"agy_slots": slots,
+		})
+		return protocol.CommandResult{
+			Status: "succeeded",
+			Output: out,
+		}
+	case "agy.set_policy":
+		return d.handleAGYSetPolicy(ctx, sc, cmd.Args)
 	default:
 		return protocol.CommandResult{
 			Status:    "failed",
@@ -1528,20 +1591,58 @@ func (d *Daemon) handleRPC(ctx context.Context, sc *sessionConn, frameID string,
 			resp = protocol.RPCResponse{OK: true, Result: protocol.RedactJSON(out)}
 		}
 	case "fs.search_files":
-		var args protocol.FSSearchFilesRequest
-		if len(req.Params) > 0 {
-			if err := json.Unmarshal(req.Params, &args); err != nil {
-				resp = protocol.RPCResponse{OK: false, Error: protocol.RedactText(err.Error())}
-				break
+		resp = handleJSONRPC(req.Params, func(args protocol.FSSearchFilesRequest) (protocol.FSSearchFilesResponse, error) {
+			return agents.SearchFiles(d.cfg, args)
+		})
+	case "git.status":
+		resp = handleJSONRPC(req.Params, func(args protocol.GitStatusRequest) (protocol.GitStatusResponse, error) {
+			return agents.GitStatus(ctx, d.cfg, args)
+		})
+	case "git.checkout":
+		resp = handleJSONRPC(req.Params, func(args protocol.GitCheckoutRequest) (protocol.GitCheckoutResponse, error) {
+			return agents.GitCheckout(ctx, d.cfg, args)
+		})
+	case "git.commit":
+		resp = handleJSONRPC(req.Params, func(args protocol.GitCommitRequest) (protocol.GitCommitResponse, error) {
+			return agents.GitCommit(ctx, d.cfg, args)
+		})
+	case "git.push":
+		resp = handleJSONRPC(req.Params, func(args protocol.GitPushRequest) (protocol.GitPushResponse, error) {
+			return agents.GitPush(ctx, d.cfg, args)
+		})
+	case "git.revert_checkpoint":
+		resp = handleJSONRPC(req.Params, func(args protocol.GitRevertRequest) (protocol.GitRevertResponse, error) {
+			return agents.RevertToCheckpoint(ctx, d.cfg, args.WorkDir, args.SessionID, args.TargetRef, args.ConfirmRevert)
+		})
+	case "terminal.open":
+		resp = handleJSONRPC(req.Params, func(args protocol.TerminalOpenRequest) (protocol.TerminalOpenResponse, error) {
+			return d.termMgr.Open(ctx, args)
+		})
+	case "terminal.input":
+		resp = handleJSONRPC(req.Params, func(args protocol.TerminalInputRequest) (map[string]any, error) {
+			if err := d.termMgr.WriteInput(args.TerminalID, args.DataB64); err != nil {
+				return nil, err
 			}
-		}
-		res, err := agents.SearchFiles(d.cfg, args)
-		if err != nil {
-			resp = protocol.RPCResponse{OK: false, Error: protocol.RedactText(err.Error())}
-		} else {
-			out, _ := json.Marshal(res)
-			resp = protocol.RPCResponse{OK: true, Result: protocol.RedactJSON(out)}
-		}
+			return map[string]any{"ok": true}, nil
+		})
+	case "terminal.resize":
+		resp = handleJSONRPC(req.Params, func(args protocol.TerminalResizeRequest) (map[string]any, error) {
+			if err := d.termMgr.Resize(args.TerminalID, args.Cols, args.Rows); err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true}, nil
+		})
+	case "terminal.close":
+		resp = handleJSONRPC(req.Params, func(args protocol.TerminalCloseRequest) (map[string]any, error) {
+			if err := d.termMgr.Close(args.TerminalID); err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true}, nil
+		})
+	case "terminal.snapshot":
+		resp = handleJSONRPC(req.Params, func(args protocol.TerminalSnapshotRequest) (protocol.TerminalSnapshotResponse, error) {
+			return d.termMgr.Snapshot(args.TerminalID)
+		})
 	default:
 		resp = protocol.RPCResponse{
 			OK:    false,
@@ -1824,4 +1925,74 @@ func (d *Daemon) publishAGYSlotSync(ctx context.Context, slots []protocol.AGYSlo
 		Sessions: sessions,
 		AGYSlots: slots,
 	})
+}
+
+func (d *Daemon) handleAGYSetPolicy(ctx context.Context, sc *sessionConn, rawArgs json.RawMessage) protocol.CommandResult {
+	var args protocol.AGYSetPolicyArgs
+	if len(rawArgs) > 0 {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return invalidArgsResult("invalid agy.set_policy args", err)
+		}
+	}
+
+	d.cfgMu.Lock()
+	prevPolicy := d.cfg.GetAGYPolicy()
+	if err := d.cfg.SetAGYPolicy(args); err != nil {
+		d.cfgMu.Unlock()
+		return invalidArgsResult("invalid agy.set_policy args", err)
+	}
+	if cfgPath := strings.TrimSpace(d.configPath); cfgPath != "" {
+		if err := config.Save(cfgPath, d.cfg); err != nil {
+			auto := prevPolicy.AutoQuotaProbe
+			interval := prevPolicy.QuotaProbeIntervalMinutes
+			jitter := prevPolicy.QuotaProbeJitterSeconds
+			maxSlots := prevPolicy.MaxConcurrentActiveSlots
+			_ = d.cfg.SetAGYPolicy(protocol.AGYSetPolicyArgs{
+				AutoQuotaProbe:            &auto,
+				QuotaProbeIntervalMinutes: &interval,
+				QuotaProbeJitterSeconds:   &jitter,
+				MaxConcurrentActiveSlots:  &maxSlots,
+			})
+			d.cfgMu.Unlock()
+			return protocol.CommandResult{
+				Status:    "failed",
+				ErrorCode: "config_save_failed",
+				Message:   fmt.Sprintf("save node config: %v", err),
+			}
+		}
+	}
+	policy := d.cfg.GetAGYPolicy()
+	d.cfgMu.Unlock()
+
+	agents.SetAGYMaxConcurrentActiveSlots(policy.MaxConcurrentActiveSlots)
+	agents.SetAGYQuotaProbeJitterSeconds(policy.QuotaProbeJitterSeconds)
+
+	if sc != nil {
+		if err := d.sendHeartbeat(ctx, sc); err != nil && ctx.Err() == nil {
+			d.logger.Warn("failed to send heartbeat after agy.set_policy", "err", err)
+		}
+	}
+
+	out, _ := json.Marshal(map[string]any{
+		"agy_policy": policy,
+	})
+	return protocol.CommandResult{
+		Status: "succeeded",
+		Output: out,
+	}
+}
+
+func handleJSONRPC[Req any, Resp any](raw json.RawMessage, fn func(Req) (Resp, error)) protocol.RPCResponse {
+	var req Req
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return protocol.RPCResponse{OK: false, Error: protocol.RedactText(err.Error())}
+		}
+	}
+	res, err := fn(req)
+	if err != nil {
+		return protocol.RPCResponse{OK: false, Error: protocol.RedactText(err.Error())}
+	}
+	out, _ := json.Marshal(res)
+	return protocol.RPCResponse{OK: true, Result: protocol.RedactJSON(out)}
 }

@@ -621,6 +621,8 @@ func parseZCodeRolloutFile(path string, projects []config.ProjectConfig) (protoc
 	if title == "" {
 		title = "ZCode session " + nativeID
 	}
+	normalizeSyncedEventSessionIDs(events, nativeID)
+
 	return protocol.SessionSyncEntry{
 		NativeID:       nativeID,
 		Engine:         protocol.EngineZCode,

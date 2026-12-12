@@ -17,14 +17,14 @@ const defaultSchedulerInterval = 30 * time.Second
 
 // CronExpr represents a parsed 5-field cron expression: minute hour dom month dow.
 type CronExpr struct {
-	minutes    [60]bool
-	hours      [24]bool
-	dom        [32]bool
-	months     [13]bool
-	dow        [7]bool
-	domWild    bool
-	dowWild    bool
-	raw        string
+	minutes [60]bool
+	hours   [24]bool
+	dom     [32]bool
+	months  [13]bool
+	dow     [7]bool
+	domWild bool
+	dowWild bool
+	raw     string
 }
 
 // ParseCron parses a standard 5-field cron expression ("minute hour dom month dow").

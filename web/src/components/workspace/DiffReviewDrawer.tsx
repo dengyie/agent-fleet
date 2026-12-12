@@ -13,10 +13,13 @@ import { parseUnifiedDiff } from "../../utils/diffParser";
 import { formatRelativeTime } from "../../utils/format";
 import { AgentTaskChecklist } from "../ui/AgentTaskChecklist";
 import { CommentThread, type CommentItem } from "../ui/CommentThread";
+import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { DiffViewer } from "../ui/DiffViewer";
 import { EmptyState } from "../ui/EmptyState";
+import { Tabs } from "../ui/Tabs";
 import { Tag, type TagTone } from "../ui/Tag";
 import { UiIcon } from "../ui/UiIcon";
+import { GitWorkbenchPanel } from "./GitWorkbenchPanel";
 
 export interface DiffReviewDrawerProps {
   sessionId: string;
@@ -128,11 +131,13 @@ export const DiffReviewDrawer: React.FC<DiffReviewDrawerProps> = ({
   onClose,
 }) => {
   const queryClient = useQueryClient();
+  const [activeTab, setActiveTab] = useState<"diff" | "git">("diff");
   const [selectedTurnId, setSelectedTurnId] = useState<string>("");
   const [filePath, setFilePath] = useState<string>("");
   const [lineStart, setLineStart] = useState<string>("1");
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [revertConfirmOpen, setRevertConfirmOpen] = useState(false);
 
   const turnsQuery = useQuery({
     queryKey: ["session-turns", sessionId],
@@ -243,6 +248,25 @@ export const DiffReviewDrawer: React.FC<DiffReviewDrawerProps> = ({
     },
   });
 
+  const revertTurnMutation = useMutation({
+    mutationFn: (turnId: string) => api.revertSessionTurn(sessionId, turnId, true),
+    onSuccess: (res) => {
+      setRevertConfirmOpen(false);
+      setActionError(null);
+      setActionNotice(
+        `已回滚工作区至 ${res.reverted_to_ref}${
+          res.safety_backup_ref ? ` · 安全备份: ${res.safety_backup_ref}` : ""
+        }`
+      );
+      void queryClient.invalidateQueries({ queryKey: ["session-turns", sessionId] });
+      void queryClient.invalidateQueries({ queryKey: ["session-git-status", sessionId] });
+    },
+    onError: (err) => {
+      setRevertConfirmOpen(false);
+      setActionError(err instanceof Error ? err.message : "回滚 Checkpoint 失败");
+    },
+  });
+
   const openCommentIds = useMemo(
     () => comments.filter((c) => c.status === "open").map((c) => c.id),
     [comments]
@@ -297,6 +321,28 @@ export const DiffReviewDrawer: React.FC<DiffReviewDrawerProps> = ({
         </button>
       </div>
 
+      {/* Drawer Tabs: 差异评审 vs Git 工作台 */}
+      <div className="border-b border-zinc-200 dark:border-zinc-800 px-4 pt-1 shrink-0 bg-zinc-50/40 dark:bg-zinc-950/30">
+        <Tabs
+          activeId={activeTab}
+          onChange={(id) => setActiveTab(id === "git" ? "git" : "diff")}
+          ariaLabel="Diff 与 Git 工作台切换"
+          tabs={[
+            { id: "diff", label: "差异评审", icon: "code" },
+            { id: "git", label: "Git 工作台", icon: "git-branch" },
+          ]}
+        />
+      </div>
+
+      {activeTab === "git" ? (
+        <div className="flex-1 overflow-y-auto px-4 py-3">
+          <GitWorkbenchPanel
+            sessionId={sessionId}
+            isActive={isOpen && activeTab === "git"}
+          />
+        </div>
+      ) : (
+        <>
       {/* Turn Selector */}
       <div className="border-b border-zinc-100 dark:border-zinc-800 px-4 py-2.5 space-y-2 shrink-0 bg-zinc-50/60 dark:bg-zinc-950/40">
         <div className="flex items-center gap-2">
@@ -343,20 +389,41 @@ export const DiffReviewDrawer: React.FC<DiffReviewDrawerProps> = ({
                 {typeof activeTurn.account_slot === "number" && activeTurn.account_slot > 0 && (
                   <Tag size="sm" tone="indigo" label={`#${activeTurn.account_slot}`} />
                 )}
-              </div>
-              <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
-                <span className="font-mono">
-                  tokens: {activeTurn.tokens_in} in / {activeTurn.tokens_out} out
-                </span>
-                {activeTurn.cost_usd > 0 && (
-                  <span className="font-mono text-emerald-600 dark:text-emerald-400">
-                    ${activeTurn.cost_usd.toFixed(4)}
-                  </span>
+                {activeTurn.checkpoint_ref && (
+                  <Tag
+                    size="sm"
+                    tone="emerald"
+                    icon="git-branch"
+                    label={`Checkpoint: ${activeTurn.checkpoint_ref}`}
+                  />
                 )}
-                {activeTurn.summary && (
-                  <span className="truncate max-w-full text-zinc-600 dark:text-zinc-300">
-                    · {activeTurn.summary}
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <span className="font-mono">
+                    tokens: {activeTurn.tokens_in} in / {activeTurn.tokens_out} out
                   </span>
+                  {activeTurn.cost_usd > 0 && (
+                    <span className="font-mono text-emerald-600 dark:text-emerald-400">
+                      ${activeTurn.cost_usd.toFixed(4)}
+                    </span>
+                  )}
+                  {activeTurn.summary && (
+                    <span className="truncate max-w-full text-zinc-600 dark:text-zinc-300">
+                      · {activeTurn.summary}
+                    </span>
+                  )}
+                </div>
+                {activeTurn.checkpoint_ref && (
+                  <button
+                    type="button"
+                    disabled={revertTurnMutation.isPending}
+                    onClick={() => setRevertConfirmOpen(true)}
+                    className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 px-2 py-1 text-[11px] font-semibold text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/50 disabled:opacity-45"
+                  >
+                    <UiIcon name="refresh" size={11} />
+                    <span>回滚到此轮</span>
+                  </button>
                 )}
               </div>
             </div>
@@ -567,6 +634,26 @@ export const DiffReviewDrawer: React.FC<DiffReviewDrawerProps> = ({
           />
         </div>
       </div>
+
+      <ConfirmDialog
+        isOpen={revertConfirmOpen}
+        tone="warning"
+        title="确认回滚到此轮 Checkpoint"
+        description={
+          activeTurn
+            ? `即将把工作区文件恢复到 Turn #${activeTurn.turn_index} 的 Checkpoint (${activeTurn.checkpoint_ref})。恢复前会自动为您创建一个安全备份引用（safety backup ref），确保当前更改不会丢失。`
+            : ""
+        }
+        confirmText="确认回滚"
+        cancelText="取消"
+        loading={revertTurnMutation.isPending}
+        onCancel={() => setRevertConfirmOpen(false)}
+        onConfirm={() => {
+          if (activeTurn) revertTurnMutation.mutate(activeTurn.id);
+        }}
+      />
+        </>
+      )}
     </aside>
   );
 };

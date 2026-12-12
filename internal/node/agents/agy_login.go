@@ -406,11 +406,7 @@ func (m *AGYLoginManager) Logout(ctx context.Context, slot int) error {
 	}
 
 	// Remove cached quota for the signed-out slot.
-	agyQuotaCacheMu.Lock()
-	cache := loadQuotaCacheLocked()
-	delete(cache, slot)
-	_ = saveQuotaCacheLocked(cache)
-	agyQuotaCacheMu.Unlock()
+	_ = DeleteSlotQuotaCache(slot)
 	return nil
 }
 

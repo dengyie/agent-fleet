@@ -457,7 +457,7 @@ func migratePlatformModels(ctx context.Context, v5Dir, platformDir string, db *s
 	for rows.Next() {
 		var (
 			ownerID, profileID, provider, model, secretRef, providerCfg sql.NullString
-			enabled                                                   sql.NullInt64
+			enabled                                                     sql.NullInt64
 		)
 		if err := rows.Scan(&ownerID, &profileID, &provider, &model, &secretRef, &providerCfg, &enabled); err != nil {
 			return fmt.Errorf("scan model_profile: %w", err)

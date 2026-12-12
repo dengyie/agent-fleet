@@ -27,6 +27,7 @@ import {
 } from "../components/agy/agyUtils";
 import { NodeCapabilityMatrix } from "../components/fleet/NodeCapabilityMatrix";
 import { NodeProjectsModal } from "../components/fleet/NodeProjectsModal";
+import { NodeEngineQuotaBoard } from "../components/usage/NodeEngineQuotaBoard";
 import {
   calcPercent,
   formatBytes,
@@ -1120,6 +1121,22 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
                   ]}
                   durationLabel="通过 SSE 事件流实时同步节点心跳"
                 />
+
+                {nodes.some(
+                  (n) =>
+                    n.telemetry?.engine_quotas &&
+                    Object.keys(n.telemetry.engine_quotas).length > 0
+                ) && (
+                  <NodeEngineQuotaBoard
+                    nodeQuotas={nodes.map((n) => ({
+                      node_id: n.id,
+                      node_name: n.name,
+                      status: n.status,
+                      engine_quotas: n.telemetry?.engine_quotas,
+                      agy_slots: n.telemetry?.agy_slots,
+                    }))}
+                  />
+                )}
               </>
             )}
 

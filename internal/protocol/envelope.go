@@ -27,6 +27,8 @@ const (
 	FrameQuestionRequest FrameType = "question_request"
 	FrameAGYLoginEvent   FrameType = "agy.login.event"
 	FrameWorkflowStepLog FrameType = "workflow.step_log"
+	FrameTerminalOutput  FrameType = "terminal.output"
+	FrameTerminalExit    FrameType = "terminal.exit"
 )
 
 type Frame struct {

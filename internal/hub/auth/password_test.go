@@ -135,17 +135,17 @@ func TestVerifyPasswordRejectsMalformedAndEmpty(t *testing.T) {
 		"scrypt:32768:8:1$$abcd",
 		"scrypt:32768:8:1$salt$nothex!",
 		"scrypt:0:8:1$salt$abcd",
-		"scrypt:12345:8:1$salt$abcd",     // N not power of 2
-		"scrypt:1048576:64:1$salt$abcd",  // excessive N*r memory
-		"scrypt:16:0:1$salt$abcd",        // r == 0
-		"scrypt:16:8:0$salt$abcd",        // p == 0
-		"scrypt:16:8$salt$abcd",          // wrong param count
-		"pbkdf2:md5:1000$salt$abcd",      // unsupported digest
-		"pbkdf2:sha256:0$salt$abcd",      // 0 iterations
-		"pbkdf2:sha256:99999999$s$abcd",  // excessive iterations
+		"scrypt:12345:8:1$salt$abcd",      // N not power of 2
+		"scrypt:1048576:64:1$salt$abcd",   // excessive N*r memory
+		"scrypt:16:0:1$salt$abcd",         // r == 0
+		"scrypt:16:8:0$salt$abcd",         // p == 0
+		"scrypt:16:8$salt$abcd",           // wrong param count
+		"pbkdf2:md5:1000$salt$abcd",       // unsupported digest
+		"pbkdf2:sha256:0$salt$abcd",       // 0 iterations
+		"pbkdf2:sha256:99999999$s$abcd",   // excessive iterations
 		"pbkdf2:sha256:100$salt$deadbeef", // wrong digest length
-		"argon2id$salt$abcd",             // unknown algorithm
-		"$2a$10$short",                   // truncated bcrypt
+		"argon2id$salt$abcd",              // unknown algorithm
+		"$2a$10$short",                    // truncated bcrypt
 	}
 
 	for _, h := range invalidHashes {

@@ -9,14 +9,18 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/dengyie/agent-fleet/internal/protocol"
 	"gopkg.in/yaml.v3"
 )
 
 const (
-	DefaultMaxParallelSessions = 4
-	ProxyModeAuto              = "auto"
-	ProxyModeDirect            = "direct"
-	ProxyModeSystem            = "system"
+	DefaultMaxParallelSessions       = 4
+	DefaultQuotaProbeIntervalMinutes = 15
+	DefaultQuotaProbeJitterSeconds   = 12
+	DefaultMaxConcurrentActiveSlots  = 2
+	ProxyModeAuto                    = "auto"
+	ProxyModeDirect                  = "direct"
+	ProxyModeSystem                  = "system"
 )
 
 var (
@@ -29,18 +33,27 @@ type ProjectConfig struct {
 	Path string `yaml:"path" json:"path"`
 }
 
+type AGYPolicyConfig struct {
+	AutoQuotaProbe            *bool `yaml:"auto_quota_probe,omitempty" json:"auto_quota_probe,omitempty"`
+	QuotaProbeIntervalMinutes int   `yaml:"quota_probe_interval_minutes,omitempty" json:"quota_probe_interval_minutes,omitempty"`
+	QuotaProbeJitterSeconds   int   `yaml:"quota_probe_jitter_seconds,omitempty" json:"quota_probe_jitter_seconds,omitempty"`
+	MaxConcurrentActiveSlots  int   `yaml:"max_concurrent_active_slots,omitempty" json:"max_concurrent_active_slots,omitempty"`
+}
+
 type NodeConfig struct {
 	mu sync.RWMutex `yaml:"-" json:"-"`
 
-	HubURL              string          `yaml:"hub_url" json:"hub_url"`
-	NodeID              string          `yaml:"node_id" json:"node_id"`
-	NodeName            string          `yaml:"node_name" json:"node_name"`
-	PrivateKeyPath      string          `yaml:"private_key_path" json:"private_key_path"`
-	HubPublicKey        string          `yaml:"hub_public_key" json:"hub_public_key"`
-	Projects            []ProjectConfig `yaml:"projects,omitempty" json:"projects,omitempty"`
-	MaxParallelSessions int             `yaml:"max_parallel_sessions" json:"max_parallel_sessions"`
-	ProxyMode           string          `yaml:"proxy_mode" json:"proxy_mode"`
-	DisableSelfRestart  bool            `yaml:"disable_self_restart,omitempty" json:"disable_self_restart,omitempty"`
+	HubURL               string          `yaml:"hub_url" json:"hub_url"`
+	NodeID               string          `yaml:"node_id" json:"node_id"`
+	NodeName             string          `yaml:"node_name" json:"node_name"`
+	PrivateKeyPath       string          `yaml:"private_key_path" json:"private_key_path"`
+	HubPublicKey         string          `yaml:"hub_public_key" json:"hub_public_key"`
+	Projects             []ProjectConfig `yaml:"projects,omitempty" json:"projects,omitempty"`
+	MaxParallelSessions  int             `yaml:"max_parallel_sessions" json:"max_parallel_sessions"`
+	ProxyMode            string          `yaml:"proxy_mode" json:"proxy_mode"`
+	DisableSelfRestart   bool            `yaml:"disable_self_restart,omitempty" json:"disable_self_restart,omitempty"`
+	AGYPolicy            AGYPolicyConfig `yaml:"agy_policy,omitempty" json:"agy_policy,omitempty"`
+	EnableTerminalBroker *bool           `yaml:"enable_terminal_broker,omitempty" json:"enable_terminal_broker,omitempty"`
 }
 
 // DefaultConfigDir returns the default ~/.config/agent-fleet directory.
@@ -154,6 +167,16 @@ func (c *NodeConfig) cloneSnapshot() *NodeConfig {
 		projectsCopy = make([]ProjectConfig, len(c.Projects))
 		copy(projectsCopy, c.Projects)
 	}
+	var autoQuotaProbeCopy *bool
+	if c.AGYPolicy.AutoQuotaProbe != nil {
+		v := *c.AGYPolicy.AutoQuotaProbe
+		autoQuotaProbeCopy = &v
+	}
+	var enableTerminalBrokerCopy *bool
+	if c.EnableTerminalBroker != nil {
+		v := *c.EnableTerminalBroker
+		enableTerminalBrokerCopy = &v
+	}
 	return &NodeConfig{
 		HubURL:              c.HubURL,
 		NodeID:              c.NodeID,
@@ -164,6 +187,13 @@ func (c *NodeConfig) cloneSnapshot() *NodeConfig {
 		MaxParallelSessions: c.MaxParallelSessions,
 		ProxyMode:           c.ProxyMode,
 		DisableSelfRestart:  c.DisableSelfRestart,
+		AGYPolicy: AGYPolicyConfig{
+			AutoQuotaProbe:            autoQuotaProbeCopy,
+			QuotaProbeIntervalMinutes: c.AGYPolicy.QuotaProbeIntervalMinutes,
+			QuotaProbeJitterSeconds:   c.AGYPolicy.QuotaProbeJitterSeconds,
+			MaxConcurrentActiveSlots:  c.AGYPolicy.MaxConcurrentActiveSlots,
+		},
+		EnableTerminalBroker: enableTerminalBrokerCopy,
 	}
 }
 
@@ -218,6 +248,122 @@ func (c *NodeConfig) ApplyDefaults() {
 	if c.ProxyMode == "" {
 		c.ProxyMode = ProxyModeAuto
 	}
+	c.applyAGYPolicyDefaultsLocked()
+	if c.EnableTerminalBroker == nil {
+		v := true
+		c.EnableTerminalBroker = &v
+	}
+}
+
+func (c *NodeConfig) applyAGYPolicyDefaultsLocked() {
+	if c.AGYPolicy.AutoQuotaProbe == nil {
+		v := true
+		c.AGYPolicy.AutoQuotaProbe = &v
+	}
+	if c.AGYPolicy.QuotaProbeIntervalMinutes <= 0 {
+		c.AGYPolicy.QuotaProbeIntervalMinutes = DefaultQuotaProbeIntervalMinutes
+	}
+	if c.AGYPolicy.QuotaProbeJitterSeconds <= 0 {
+		c.AGYPolicy.QuotaProbeJitterSeconds = DefaultQuotaProbeJitterSeconds
+	}
+	if c.AGYPolicy.MaxConcurrentActiveSlots <= 0 {
+		c.AGYPolicy.MaxConcurrentActiveSlots = DefaultMaxConcurrentActiveSlots
+	}
+}
+
+// GetAGYPolicy returns the effective AGY quota and concurrency policy snapshot.
+func (c *NodeConfig) GetAGYPolicy() protocol.AGYPolicySummary {
+	if c == nil {
+		return defaultAGYPolicySummary()
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	if c.AGYPolicy.AutoQuotaProbe == nil &&
+		c.AGYPolicy.QuotaProbeIntervalMinutes <= 0 &&
+		c.AGYPolicy.QuotaProbeJitterSeconds <= 0 &&
+		c.AGYPolicy.MaxConcurrentActiveSlots <= 0 {
+		return defaultAGYPolicySummary()
+	}
+
+	autoProbe := true
+	if c.AGYPolicy.AutoQuotaProbe != nil {
+		autoProbe = *c.AGYPolicy.AutoQuotaProbe
+	}
+	interval := c.AGYPolicy.QuotaProbeIntervalMinutes
+	if interval <= 0 {
+		interval = DefaultQuotaProbeIntervalMinutes
+	}
+	jitter := c.AGYPolicy.QuotaProbeJitterSeconds
+	if jitter < 0 {
+		jitter = DefaultQuotaProbeJitterSeconds
+	}
+	maxActive := c.AGYPolicy.MaxConcurrentActiveSlots
+	if maxActive <= 0 {
+		maxActive = DefaultMaxConcurrentActiveSlots
+	}
+	return protocol.AGYPolicySummary{
+		AutoQuotaProbe:            autoProbe,
+		QuotaProbeIntervalMinutes: interval,
+		QuotaProbeJitterSeconds:   jitter,
+		MaxConcurrentActiveSlots:  maxActive,
+	}
+}
+
+func defaultAGYPolicySummary() protocol.AGYPolicySummary {
+	return protocol.AGYPolicySummary{
+		AutoQuotaProbe:            true,
+		QuotaProbeIntervalMinutes: DefaultQuotaProbeIntervalMinutes,
+		QuotaProbeJitterSeconds:   DefaultQuotaProbeJitterSeconds,
+		MaxConcurrentActiveSlots:  DefaultMaxConcurrentActiveSlots,
+	}
+}
+
+// SetAGYPolicy validates and atomically updates AGY policy settings.
+func (c *NodeConfig) SetAGYPolicy(args protocol.AGYSetPolicyArgs) error {
+	if c == nil {
+		return fmt.Errorf("%w: nil config", ErrInvalidConfig)
+	}
+	if args.QuotaProbeIntervalMinutes != nil && (*args.QuotaProbeIntervalMinutes < 1 || *args.QuotaProbeIntervalMinutes > 1440) {
+		return fmt.Errorf("%w: quota_probe_interval_minutes must be between 1 and 1440", ErrInvalidConfig)
+	}
+	if args.QuotaProbeJitterSeconds != nil && (*args.QuotaProbeJitterSeconds < 0 || *args.QuotaProbeJitterSeconds > 120) {
+		return fmt.Errorf("%w: quota_probe_jitter_seconds must be between 0 and 120", ErrInvalidConfig)
+	}
+	if args.MaxConcurrentActiveSlots != nil && (*args.MaxConcurrentActiveSlots < 1 || *args.MaxConcurrentActiveSlots > 10) {
+		return fmt.Errorf("%w: max_concurrent_active_slots must be between 1 and 10", ErrInvalidConfig)
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.applyAGYPolicyDefaultsLocked()
+	if args.AutoQuotaProbe != nil {
+		v := *args.AutoQuotaProbe
+		c.AGYPolicy.AutoQuotaProbe = &v
+	}
+	if args.QuotaProbeIntervalMinutes != nil {
+		c.AGYPolicy.QuotaProbeIntervalMinutes = *args.QuotaProbeIntervalMinutes
+	}
+	if args.QuotaProbeJitterSeconds != nil {
+		c.AGYPolicy.QuotaProbeJitterSeconds = *args.QuotaProbeJitterSeconds
+	}
+	if args.MaxConcurrentActiveSlots != nil {
+		c.AGYPolicy.MaxConcurrentActiveSlots = *args.MaxConcurrentActiveSlots
+	}
+	return nil
+}
+
+// TerminalBrokerEnabled reports whether the node terminal broker is enabled.
+func (c *NodeConfig) TerminalBrokerEnabled() bool {
+	if c == nil {
+		return true
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.EnableTerminalBroker == nil {
+		return true
+	}
+	return *c.EnableTerminalBroker
 }
 
 // Validate checks static invariants of NodeConfig.
@@ -227,6 +373,7 @@ func (c *NodeConfig) Validate() error {
 	}
 	c.mu.RLock()
 	proxyMode := c.ProxyMode
+	agyPolicy := c.AGYPolicy
 	projects := make([]ProjectConfig, len(c.Projects))
 	copy(projects, c.Projects)
 	c.mu.RUnlock()
@@ -235,6 +382,15 @@ func (c *NodeConfig) Validate() error {
 	case ProxyModeAuto, ProxyModeDirect, ProxyModeSystem:
 	default:
 		return fmt.Errorf("%w: unsupported proxy_mode %q (expected auto, direct, or system)", ErrInvalidConfig, proxyMode)
+	}
+	if agyPolicy.QuotaProbeIntervalMinutes < 0 || agyPolicy.QuotaProbeIntervalMinutes > 1440 {
+		return fmt.Errorf("%w: quota_probe_interval_minutes %d out of range [0..1440]", ErrInvalidConfig, agyPolicy.QuotaProbeIntervalMinutes)
+	}
+	if agyPolicy.QuotaProbeJitterSeconds < 0 || agyPolicy.QuotaProbeJitterSeconds > 120 {
+		return fmt.Errorf("%w: quota_probe_jitter_seconds %d out of range [0..120]", ErrInvalidConfig, agyPolicy.QuotaProbeJitterSeconds)
+	}
+	if agyPolicy.MaxConcurrentActiveSlots < 0 || agyPolicy.MaxConcurrentActiveSlots > 10 {
+		return fmt.Errorf("%w: max_concurrent_active_slots %d out of range [0..10]", ErrInvalidConfig, agyPolicy.MaxConcurrentActiveSlots)
 	}
 	_, err := cleanAndValidateProjects(projects)
 	return err

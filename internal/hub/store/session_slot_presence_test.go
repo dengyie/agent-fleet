@@ -155,7 +155,7 @@ func TestSlotPresenceMigrationBackfillsOnlyNonzeroAndDefinesRollbackBoundary(t *
 			t.Fatal(err)
 		}
 	}
-	if err := applyMigrations(ctx, db, coreMigrations, false); err != nil {
+	if err := applyMigrations(ctx, db, coreMigrations[:11], false); err != nil {
 		t.Fatal(err)
 	}
 	for _, row := range []struct {

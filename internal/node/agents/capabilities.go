@@ -19,6 +19,7 @@ const (
 	capabilityMaxVersionLen  = 64
 
 	brokerDisabledReason = "Managed file/terminal capability broker is not enabled; execution delegates to local CLI sandbox"
+	brokerEnabledReason  = "Node-owned bounded interactive PTY broker enabled"
 	activeSteerReason    = "Live stdin steering supported on bidirectional stream-json turns; one-shot turns fall back to priority queue"
 	missingBinaryReason  = "CLI binary not detected on node"
 )
@@ -228,6 +229,12 @@ func engineWireProtocol(engine protocol.Engine) string {
 
 // BuildEngineCapabilityEntry constructs a truthful 17-dimension capability ledger entry for engine.
 func BuildEngineCapabilityEntry(engine protocol.Engine, installed bool, version string) protocol.EngineCapabilityEntry {
+	return BuildEngineCapabilityEntryWithBroker(engine, installed, version, false)
+}
+
+// BuildEngineCapabilityEntryWithBroker constructs a truthful 17-dimension capability ledger
+// entry for engine, reflecting whether the node-owned interactive terminal broker is enabled.
+func BuildEngineCapabilityEntryWithBroker(engine protocol.Engine, installed bool, version string, terminalBrokerEnabled bool) protocol.EngineCapabilityEntry {
 	caps := make(map[string]protocol.CapabilityEvidence, len(AllT3CapabilityDimensions))
 
 	if !installed {
@@ -266,7 +273,11 @@ func BuildEngineCapabilityEntry(engine protocol.Engine, installed bool, version 
 	}
 
 	setEvidence("file_broker", protocol.CapUnsupported, "adapter_contract", brokerDisabledReason)
-	setEvidence("terminal_broker", protocol.CapUnsupported, "adapter_contract", brokerDisabledReason)
+	if terminalBrokerEnabled {
+		setEvidence("terminal_broker", protocol.CapSupported, "adapter_contract", brokerEnabledReason)
+	} else {
+		setEvidence("terminal_broker", protocol.CapUnsupported, "adapter_contract", brokerDisabledReason)
+	}
 
 	switch engine {
 	case protocol.EngineAGY:

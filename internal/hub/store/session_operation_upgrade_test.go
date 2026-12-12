@@ -71,14 +71,14 @@ func TestSchema11PreservesSchema10OperationDigestAndReplay(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				// Open performs the real 10 -> 11 migration and schema validation.
+				// Open performs the real 10 -> 12 migration and schema validation.
 				st, err := Open(dir)
 				if err != nil {
 					t.Fatalf("open and migrate schema10 store: %v", err)
 				}
 				defer st.Close()
 				version, err := schemaVersion(ctx, st.reader)
-				if err != nil || version != 11 {
+				if err != nil || version != 12 {
 					t.Fatalf("upgraded schema=%d err=%v", version, err)
 				}
 				request := AcceptSessionMessageInput{OperatorID: "operator", SessionID: "session", ClientToken: token, Text: prompt}

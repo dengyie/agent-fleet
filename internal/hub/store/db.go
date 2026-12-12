@@ -22,7 +22,7 @@ var migrationsFS embed.FS
 const (
 	sqliteDriver                   = "sqlite"
 	timeFormat                     = "2006-01-02T15:04:05.000000000Z"
-	coreSchemaCompatibilityCeiling = 11
+	coreSchemaCompatibilityCeiling = 12
 )
 
 var (
@@ -51,6 +51,7 @@ var coreMigrations = []migration{
 	{version: 9, file: "migrations/009_session_observation_evidence.sql"},
 	{version: 10, file: "migrations/010_turn_receipt_recovery.sql"},
 	{version: 11, file: "migrations/011_session_account_slot_presence.sql"},
+	{version: 12, file: "migrations/012_turn_checkpoints.sql"},
 }
 
 var cacheMigrations = []migration{
@@ -232,12 +233,15 @@ func maxMigrationVersion(migrations []migration) int {
 
 func validateCoreSchema(ctx context.Context, db *sql.DB) error {
 	if err := requireSQLiteObjects(ctx, db, []string{
-		"table:sessions", "table:commands", "table:prompt_queue", "table:session_message_operations",
+		"table:sessions", "table:commands", "table:prompt_queue", "table:turn_results", "table:session_message_operations",
 		"table:session_directory", "table:directory_metadata", "table:pending_session_questions",
 	}); err != nil {
 		return err
 	}
 	if err := requireSQLiteColumns(ctx, db, "sessions", []string{"id", "node_id", "native_id", "work_dir", "updated_at", "client_version", "native_started_at", "native_ended_at", "evidence_json", "capture_quality", "account_slot_explicit"}); err != nil {
+		return err
+	}
+	if err := requireSQLiteColumns(ctx, db, "turn_results", []string{"checkpoint_ref", "checkpoint_tree", "checkpoint_state"}); err != nil {
 		return err
 	}
 	if err := requireSQLiteColumns(ctx, db, "session_message_operations", []string{"operation_id", "token_hash", "operator_id", "session_id", "request_digest", "receipt_state", "projection_pending"}); err != nil {

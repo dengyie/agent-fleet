@@ -100,6 +100,7 @@ type AGYProfile struct {
 	SettingsPath   string
 	BrowserCommand string
 	CABundlePath   string
+	ProxyURL       string
 	Auth           AGYAuthConfig
 }
 
@@ -142,6 +143,18 @@ func PrepareAGYProfile(slot int) (*AGYProfile, []string, error) {
 	}
 	if slot < agyMinSlot || slot > agyMaxSlot {
 		return nil, nil, fmt.Errorf("agy account slot %d out of range [%d, %d]", slot, agyMinSlot, agyMaxSlot)
+	}
+
+	slotCfg := GetAGYSlotConfig(slot)
+	method := AGYAuthMethod(slotCfg.AuthMethod)
+	if method == "" {
+		method = AGYAuthOAuthPersonal
+	}
+	auth = AGYAuthConfig{
+		AuthMethod:  method,
+		APIKey:      slotCfg.APIKey,
+		GCPProject:  slotCfg.GCPProject,
+		GCPLocation: slotCfg.GCPLocation,
 	}
 
 	homeDir, err := agySlotHomeDir(slot)
@@ -241,10 +254,11 @@ func PrepareAGYProfile(slot int) (*AGYProfile, []string, error) {
 		SettingsPath:   settingsPath,
 		BrowserCommand: browserCmd,
 		CABundlePath:   caBundle,
+		ProxyURL:       slotCfg.ProxyURL,
 		Auth:           auth,
 	}
 
-	env := buildAGYProfileEnvironment(profile, os.Environ(), true)
+	env := buildAGYProfileEnvironment(profile, os.Environ(), true, slotCfg.ProxyURL)
 	return profile, env, nil
 }
 
@@ -337,18 +351,19 @@ func prepareAGYDefaultProfile(auth AGYAuthConfig) (*AGYProfile, []string, error)
 		Auth:           auth,
 	}
 
-	env := buildAGYProfileEnvironment(profile, os.Environ(), overrideHome)
+	env := buildAGYProfileEnvironment(profile, os.Environ(), overrideHome, "")
 	return profile, env, nil
 }
 
 // buildAGYProfileEnvironment constructs a clean environment matching t3code's antigravityEnvironment().
 // When isolateHome is true (slots 1..10), HOME/USERPROFILE/XDG_*/SSH_CONNECTION/AGY_ACP_FORCE_FILE_STORAGE
 // are forced so agy 1.5 stores credentials in isolated files instead of the shared OS keyring.
-func buildAGYProfileEnvironment(profile *AGYProfile, baseEnv []string, isolateHome bool) []string {
+func buildAGYProfileEnvironment(profile *AGYProfile, baseEnv []string, isolateHome bool, proxyURL string) []string {
 	var existingSSH string
 	var hasSSLCertFile, hasSSLCertDir bool
 
-	env := make([]string, 0, len(baseEnv)+14)
+	proxyURL = strings.TrimSpace(proxyURL)
+	env := make([]string, 0, len(baseEnv)+20)
 	for _, kv := range baseEnv {
 		key, val, hasEq := strings.Cut(kv, "=")
 		if !hasEq {
@@ -365,6 +380,9 @@ func buildAGYProfileEnvironment(profile *AGYProfile, baseEnv []string, isolateHo
 			hasSSLCertDir = true
 		}
 		if _, drop := agyRemovedEnvKeys[upper]; drop {
+			continue
+		}
+		if proxyURL != "" && isProxyEnvKey(upper) {
 			continue
 		}
 		if strings.HasPrefix(upper, "GOOGLE_") ||
@@ -416,6 +434,10 @@ func buildAGYProfileEnvironment(profile *AGYProfile, baseEnv []string, isolateHo
 		}
 	}
 
+	if proxyURL != "" {
+		env = appendProxyEnvVars(env, proxyURL)
+	}
+
 	env = append(env,
 		"GEMINI_HOME="+profile.GeminiHome,
 		"AGY_CLI_DISABLE_AUTO_UPDATE=true",
@@ -429,11 +451,12 @@ func buildAGYProfileEnvironment(profile *AGYProfile, baseEnv []string, isolateHo
 
 // buildAGYUsageEnvironment mirrors t3code's antigravityUsageEnvironment().
 // `agy usage` ignores GEMINI_HOME and reads under $HOME/.gemini/antigravity-cli/antigravity-oauth-token.
-func buildAGYUsageEnvironment(baseEnv []string, usageHome string, forceFileStorage bool, caBundle string) []string {
+func buildAGYUsageEnvironment(baseEnv []string, usageHome string, forceFileStorage bool, caBundle string, proxyURL string) []string {
 	var existingSSH string
 	var hasSSLCertFile, hasSSLCertDir bool
 
-	env := make([]string, 0, len(baseEnv)+8)
+	proxyURL = strings.TrimSpace(proxyURL)
+	env := make([]string, 0, len(baseEnv)+14)
 	for _, kv := range baseEnv {
 		key, val, hasEq := strings.Cut(kv, "=")
 		if !hasEq {
@@ -450,6 +473,9 @@ func buildAGYUsageEnvironment(baseEnv []string, usageHome string, forceFileStora
 			hasSSLCertDir = true
 		}
 		if _, drop := agyRemovedEnvKeys[upper]; drop {
+			continue
+		}
+		if proxyURL != "" && isProxyEnvKey(upper) {
 			continue
 		}
 		if strings.HasPrefix(upper, "GOOGLE_") ||
@@ -489,11 +515,29 @@ func buildAGYUsageEnvironment(baseEnv []string, usageHome string, forceFileStora
 			"AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
 		)
 	}
+	if proxyURL != "" {
+		env = appendProxyEnvVars(env, proxyURL)
+	}
 	env = append(env,
 		"AGY_CLI_DISABLE_AUTO_UPDATE=true",
 		"TERM=dumb",
 	)
 	return env
+}
+
+func isProxyEnvKey(upperKey string) bool {
+	return upperKey == "HTTP_PROXY" || upperKey == "HTTPS_PROXY" || upperKey == "ALL_PROXY"
+}
+
+func appendProxyEnvVars(env []string, proxyURL string) []string {
+	return append(env,
+		"HTTP_PROXY="+proxyURL,
+		"HTTPS_PROXY="+proxyURL,
+		"ALL_PROXY="+proxyURL,
+		"http_proxy="+proxyURL,
+		"https_proxy="+proxyURL,
+		"all_proxy="+proxyURL,
+	)
 }
 
 // BuildAGYACPSpawnArgs builds the canonical t3code spawn args:

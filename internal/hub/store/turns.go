@@ -31,6 +31,9 @@ type TurnResultRecord struct {
 	PlanJSON        json.RawMessage `json:"plan_json,omitempty"`
 	TestSummaryJSON json.RawMessage `json:"test_summary_json,omitempty"`
 	SubagentsJSON   json.RawMessage `json:"subagents_json,omitempty"`
+	CheckpointRef   string          `json:"checkpoint_ref,omitempty"`
+	CheckpointTree  string          `json:"checkpoint_tree,omitempty"`
+	CheckpointState string          `json:"checkpoint_state,omitempty"`
 	CreatedAt       time.Time       `json:"created_at"`
 	EventState      string          `json:"-"`
 	EventClaimedAt  *time.Time      `json:"-"`
@@ -39,7 +42,9 @@ type TurnResultRecord struct {
 const turnResultSelectColumns = `id, session_id, command_id, turn_index, status, summary,
 	diff_stat_json, diff_patch, tokens_in, tokens_out, cost_usd,
 	native_turn_id, model, account_slot, capture_state,
-	plan_json, test_summary_json, subagents_json, created_at, event_state, event_claimed_at`
+	plan_json, test_summary_json, subagents_json,
+	checkpoint_ref, checkpoint_tree, checkpoint_state,
+	created_at, event_state, event_claimed_at`
 
 func normalizeJSONWithDefault(raw json.RawMessage, fallback string) json.RawMessage {
 	trimmed := strings.TrimSpace(string(raw))
@@ -169,12 +174,14 @@ func (s *Store) SaveTurnResultWithCreated(ctx context.Context, rec TurnResultRec
 		     id, session_id, command_id, turn_index, status, summary,
 		     diff_stat_json, diff_patch, tokens_in, tokens_out, cost_usd,
 		     native_turn_id, model, account_slot, capture_state,
-		     plan_json, test_summary_json, subagents_json, created_at
-		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		     plan_json, test_summary_json, subagents_json,
+		     checkpoint_ref, checkpoint_tree, checkpoint_state, created_at
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		rec.ID, rec.SessionID, nullString(rec.CommandID), rec.TurnIndex, rec.Status, rec.Summary,
 		normalizeJSON(rec.DiffStatJSON), rec.DiffPatch, rec.TokensIn, rec.TokensOut, rec.CostUSD,
 		rec.NativeTurnID, rec.Model, rec.AccountSlot, rec.CaptureState,
 		string(rec.PlanJSON), string(rec.TestSummaryJSON), string(rec.SubagentsJSON),
+		rec.CheckpointRef, rec.CheckpointTree, rec.CheckpointState,
 		formatTime(rec.CreatedAt),
 	)
 	if err != nil {
@@ -227,7 +234,9 @@ func scanTurnResult(row interface{ Scan(...any) error }) (TurnResultRecord, erro
 		&rec.ID, &rec.SessionID, &commandID, &rec.TurnIndex, &rec.Status, &rec.Summary,
 		&diffStatJSON, &rec.DiffPatch, &rec.TokensIn, &rec.TokensOut, &rec.CostUSD,
 		&rec.NativeTurnID, &rec.Model, &rec.AccountSlot, &rec.CaptureState,
-		&planJSON, &testSummaryJSON, &subagentsJSON, &createdAt, &rec.EventState, &eventClaimedAt,
+		&planJSON, &testSummaryJSON, &subagentsJSON,
+		&rec.CheckpointRef, &rec.CheckpointTree, &rec.CheckpointState,
+		&createdAt, &rec.EventState, &eventClaimedAt,
 	); err != nil {
 		return TurnResultRecord{}, err
 	}
@@ -395,12 +404,14 @@ func (s *Store) PersistTurnReceipt(ctx context.Context, rec TurnResultRecord, no
 	_, err = tx.ExecContext(ctx,
 		`INSERT INTO turn_results (
 		     id,session_id,command_id,turn_index,status,summary,diff_stat_json,diff_patch,tokens_in,tokens_out,cost_usd,
-		     native_turn_id,model,account_slot,capture_state,plan_json,test_summary_json,subagents_json,created_at,event_state,event_claimed_at
-		 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',NULL)`,
+		     native_turn_id,model,account_slot,capture_state,plan_json,test_summary_json,subagents_json,
+		     checkpoint_ref,checkpoint_tree,checkpoint_state,created_at,event_state,event_claimed_at
+		 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',NULL)`,
 		rec.ID, rec.SessionID, nullString(rec.CommandID), rec.TurnIndex, rec.Status, rec.Summary,
 		normalizeJSON(rec.DiffStatJSON), rec.DiffPatch, rec.TokensIn, rec.TokensOut, rec.CostUSD,
 		rec.NativeTurnID, rec.Model, rec.AccountSlot, rec.CaptureState, string(rec.PlanJSON),
-		string(rec.TestSummaryJSON), string(rec.SubagentsJSON), formatTime(rec.CreatedAt),
+		string(rec.TestSummaryJSON), string(rec.SubagentsJSON),
+		rec.CheckpointRef, rec.CheckpointTree, rec.CheckpointState, formatTime(rec.CreatedAt),
 	)
 	if err != nil {
 		if isUniqueConstraintErr(err) && rec.CommandID != "" {

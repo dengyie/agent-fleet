@@ -68,8 +68,70 @@ export interface AGYSlotSummary {
   rotation_group?: string;
   logged_in: boolean;
   account_hint?: string;
+  auth_method?: string;
+  has_api_key?: boolean;
+  gcp_project?: string;
+  gcp_location?: string;
+  proxy_configured?: boolean;
+  proxy_redacted?: string;
   quota?: AGYSlotQuota;
   last_checked_at: string;
+}
+
+export interface AGYPolicySummary {
+  auto_quota_probe: boolean;
+  quota_probe_interval_minutes: number;
+  quota_probe_jitter_seconds: number;
+  max_concurrent_active_slots: number;
+}
+
+export interface AGYSetSlotConfigRequest {
+  slot: number;
+  auth_method?: string;
+  api_key?: string;
+  clear_api_key?: boolean;
+  gcp_project?: string;
+  gcp_location?: string;
+  proxy_url?: string;
+  clear_proxy?: boolean;
+}
+
+export interface AGYSetPolicyRequest {
+  auto_quota_probe?: boolean;
+  quota_probe_interval_minutes?: number;
+  quota_probe_jitter_seconds?: number;
+  max_concurrent_active_slots?: number;
+}
+
+export interface EngineQuotaWindow {
+  label: string;
+  remaining_pct?: number;
+  used_pct?: number;
+  reset_time?: string;
+}
+
+export interface EngineQuotaSummary {
+  engine: Engine | string;
+  source: string;
+  status: string;
+  account_hint?: string;
+  primary_window?: EngineQuotaWindow;
+  secondary_window?: EngineQuotaWindow;
+  tokens_24h?: number;
+  tokens_7d?: number;
+  requests_24h?: number;
+  requests_7d?: number;
+  cost_7d_usd?: number;
+  message?: string;
+  updated_at: string;
+}
+
+export interface NodeEngineQuotaRecord {
+  node_id: string;
+  node_name: string;
+  status: string;
+  engine_quotas?: Record<string, EngineQuotaSummary>;
+  agy_slots?: AGYSlotSummary[];
 }
 
 export interface GHAuthStatus {
@@ -127,6 +189,9 @@ export interface NodeTelemetry {
   projects: string[];
   project_roots?: ProjectRoot[];
   agy_slots?: AGYSlotSummary[];
+  agy_policy?: AGYPolicySummary;
+  engine_quotas?: Record<string, EngineQuotaSummary>;
+  terminal_broker_enabled?: boolean;
   gh_status?: GHAuthStatus;
   agent_version: string;
   uptime_seconds?: number;
@@ -167,6 +232,7 @@ export interface SessionSummary {
   engine: Engine;
   project?: string;
   native_id?: string;
+  work_dir?: string;
   file_search_available?: boolean;
   client_version?: string | null;
   started_at?: string | null;
@@ -303,6 +369,9 @@ export interface TurnResult {
   test_summary_json?: unknown;
   subagents?: TurnSubagentItem[];
   subagents_json?: unknown;
+  checkpoint_ref?: string;
+  checkpoint_tree?: string;
+  checkpoint_state?: string;
   created_at: string;
 }
 
@@ -687,6 +756,11 @@ export interface UsageSummaryReport {
   by_model: UsageBucket[];
 }
 
+export interface UsageSummaryResponse {
+  summary: UsageSummaryReport;
+  node_engine_quotas?: NodeEngineQuotaRecord[];
+}
+
 export interface APIKeyInfo {
   id: string;
   user_id: string;
@@ -811,4 +885,105 @@ export interface ProviderAccountRecord {
   status: string;
   created_at: string;
   updated_at: string;
+}
+
+// --- Wave 4: Git Workbench, Checkpoint Revert & Interactive Terminal Broker ---
+
+export interface GitFileChange {
+  path: string;
+  status: string;
+}
+
+export interface GitCommitInfo {
+  sha: string;
+  short_sha: string;
+  subject: string;
+  author?: string;
+  committed_at?: string;
+}
+
+export interface GitBackupRef {
+  ref: string;
+  short_commit: string;
+  created_at?: string;
+}
+
+export interface GitStatusResponse {
+  is_git_repo: boolean;
+  branch?: string;
+  head_sha?: string;
+  detached?: boolean;
+  ahead?: number;
+  behind?: number;
+  staged?: GitFileChange[];
+  unstaged?: GitFileChange[];
+  untracked?: string[];
+  recent_commits?: GitCommitInfo[];
+  safety_backups?: GitBackupRef[];
+  remote_names?: string[];
+  branches?: string[];
+}
+
+export interface GitCheckoutResponse {
+  branch: string;
+  head_sha: string;
+}
+
+export interface GitCommitResponse {
+  commit_sha: string;
+  short_sha: string;
+  branch: string;
+  message: string;
+}
+
+export interface GitPushResponse {
+  remote: string;
+  branch: string;
+  output?: string;
+}
+
+export interface GitRevertResponse {
+  reverted_to_ref: string;
+  safety_backup_ref?: string;
+  restored_count?: number;
+}
+
+export interface TerminalOpenResponse {
+  terminal_id: string;
+  node_id?: string;
+  session_id?: string;
+  operator_id?: string;
+  cwd_label?: string;
+  cols: number;
+  rows: number;
+  shell?: string;
+  pty_mode?: string;
+  created_at?: string;
+}
+
+export interface TerminalSnapshotResponse {
+  terminal_id: string;
+  session_id?: string;
+  data_b64?: string;
+  seq: number;
+  cols: number;
+  rows: number;
+  running: boolean;
+  exit_code?: number;
+}
+
+export interface TerminalOutputEvent {
+  terminal_id: string;
+  session_id?: string;
+  node_id?: string;
+  seq: number;
+  data_b64: string;
+}
+
+export interface TerminalExitEvent {
+  terminal_id: string;
+  session_id?: string;
+  node_id?: string;
+  exit_code: number;
+  reason?: string;
 }

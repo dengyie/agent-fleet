@@ -212,6 +212,8 @@ func parseHermesSessionFile(path string, projects []config.ProjectConfig) (proto
 		title = "Hermes session " + nativeID
 	}
 
+	normalizeSyncedEventSessionIDs(events, nativeID)
+
 	return protocol.SessionSyncEntry{
 		NativeID:       nativeID,
 		Engine:         protocol.EngineHermes,

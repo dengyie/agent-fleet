@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -53,8 +54,9 @@ func ghCacheKey() string {
 	}, "\x00")
 }
 
-func enginesCacheKey() string {
+func enginesCacheKey(termEnabled bool) string {
 	return strings.Join([]string{
+		strconv.FormatBool(termEnabled),
 		os.Getenv("PATH"),
 		os.Getenv("AGF_CLAUDE_BIN"),
 		os.Getenv("AGF_CODEX_BIN"),
@@ -98,8 +100,9 @@ func (c *telemetryProbeCache) getGHStatus(ctx context.Context) *protocol.GHAuthS
 func (c *telemetryProbeCache) getEnginesAndCapabilities(
 	ctx context.Context,
 	cfg *config.NodeConfig,
+	termEnabled bool,
 ) (map[protocol.Engine]bool, map[protocol.Engine]protocol.EngineCapabilityEntry) {
-	key := enginesCacheKey()
+	key := enginesCacheKey(termEnabled)
 	now := time.Now()
 
 	c.mu.Lock()
@@ -133,7 +136,7 @@ func (c *telemetryProbeCache) getEnginesAndCapabilities(
 		go func(e protocol.Engine) {
 			defer wg.Done()
 			installed, version := agents.ProbeEngineVersion(probeCtx, e)
-			entry := agents.BuildEngineCapabilityEntry(e, installed, version)
+			entry := agents.BuildEngineCapabilityEntryWithBroker(e, installed, version, termEnabled)
 			capMu.Lock()
 			caps[e] = entry
 			if installed {
@@ -228,7 +231,10 @@ func CollectTelemetry(ctx context.Context, cfg *config.NodeConfig, agentVersion 
 	memTotal, memUsed := readMemoryStats()
 	diskTotal, diskUsed := readDiskStats(pickDiskProbePath(cfg))
 
-	engines, engineCaps := defaultTelemetryCache.getEnginesAndCapabilities(ctx, cfg)
+	termEnabled := cfg.TerminalBrokerEnabled()
+	engines, engineCaps := defaultTelemetryCache.getEnginesAndCapabilities(ctx, cfg, termEnabled)
+	policy := cfg.GetAGYPolicy()
+	engineQuotas := agents.CollectEngineUsageSummaries(ctx)
 
 	probeBase := ctx
 	if probeBase == nil {
@@ -239,23 +245,26 @@ func CollectTelemetry(ctx context.Context, cfg *config.NodeConfig, agentVersion 
 	ghStatus := defaultTelemetryCache.getGHStatus(probeCtx)
 
 	return protocol.NodeTelemetry{
-		OS:                 runtime.GOOS,
-		Arch:               runtime.GOARCH,
-		Hostname:           hostname,
-		CPUCores:           runtime.NumCPU(),
-		MemTotalBytes:      memTotal,
-		MemUsedBytes:       memUsed,
-		DiskTotalBytes:     diskTotal,
-		DiskUsedBytes:      diskUsed,
-		Engines:            engines,
-		EngineCapabilities: engineCaps,
-		Projects:           projects,
-		ProjectRoots:       projectRoots,
-		AGYSlots:           agents.ListAGYSlots(),
-		GHStatus:           ghStatus,
-		AgentVersion:       agentVersion,
-		UptimeSeconds:      uptime,
-		CollectedAt:        time.Now().UTC(),
+		OS:                    runtime.GOOS,
+		Arch:                  runtime.GOARCH,
+		Hostname:              hostname,
+		CPUCores:              runtime.NumCPU(),
+		MemTotalBytes:         memTotal,
+		MemUsedBytes:          memUsed,
+		DiskTotalBytes:        diskTotal,
+		DiskUsedBytes:         diskUsed,
+		Engines:               engines,
+		EngineCapabilities:    engineCaps,
+		Projects:              projects,
+		ProjectRoots:          projectRoots,
+		AGYSlots:              agents.ListAGYSlots(),
+		AGYPolicy:             &policy,
+		EngineQuotas:          engineQuotas,
+		TerminalBrokerEnabled: termEnabled,
+		GHStatus:              ghStatus,
+		AgentVersion:          agentVersion,
+		UptimeSeconds:         uptime,
+		CollectedAt:           time.Now().UTC(),
 	}
 }
 

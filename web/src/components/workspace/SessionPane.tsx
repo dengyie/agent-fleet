@@ -27,6 +27,8 @@ import { ToolCallBadge } from "../ui/ToolCallBadge";
 import { UiIcon } from "../ui/UiIcon";
 import { PromptQueueBar } from "./PromptQueueBar";
 
+const SessionTerminalPane = React.lazy(() => import("./SessionTerminalPane"));
+
 export interface SessionPaneProps {
   session: SessionSummary | null;
   operatorId: string;
@@ -582,6 +584,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   const [effortOverride, setEffortOverride] = useState("");
   const [modeOverride, setModeOverride] = useState("");
   const [runtimePanelOpen, setRuntimePanelOpen] = useState(false);
+  const [terminalOpen, setTerminalOpen] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
   const storageKey = pendingMessageKey(operatorId, sessionId ?? "");
   // The recovery slot belongs to the operator/session, not to a visual pane.
@@ -651,6 +654,10 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     setEffortOverride(session?.effort ?? "");
     setModeOverride(session?.mode ?? "");
   }, [sessionId, session?.model, session?.effort, session?.mode]);
+
+  useEffect(() => {
+    setTerminalOpen(false);
+  }, [sessionId]);
 
   const history = useSessionHistory(sessionId);
   const eventsQuery = history.query;
@@ -1282,6 +1289,12 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
 
   const sessionStatusInfo = mapSessionStatus(session.status);
   const isNativeTerminal = session.source === "native_agent" && Boolean(session.native_id);
+  const hasTerminalWorkspace = Boolean(
+    session.node_id &&
+      (session.work_dir || session.project || session.file_search_available)
+  );
+  const terminalBrokerDisabled =
+    node?.telemetry?.terminal_broker_enabled === false;
 
   return (
     <div
@@ -1405,6 +1418,33 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
             </select>
           )}
 
+          {hasTerminalWorkspace && (
+            <button
+              type="button"
+              disabled={terminalBrokerDisabled}
+              onClick={(e) => {
+                e.stopPropagation();
+                setTerminalOpen((v) => !v);
+              }}
+              title={
+                terminalBrokerDisabled
+                  ? "目标节点未启用交互终端 Broker"
+                  : terminalOpen
+                    ? "收起交互终端"
+                    : "打开交互终端"
+              }
+              aria-pressed={terminalOpen}
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                terminalOpen
+                  ? "border-indigo-500 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300"
+                  : "border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+              }`}
+            >
+              <UiIcon name="terminal" size={13} />
+              <span>终端</span>
+            </button>
+          )}
+
           {onToggleDiffDrawer && (
             <button
               type="button"
@@ -1449,6 +1489,23 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
             </span>
           </div>
         </div>
+      )}
+
+      {/* Lazy Interactive Terminal Pane (loads @xterm/xterm chunk on demand) */}
+      {terminalOpen && hasTerminalWorkspace && !terminalBrokerDisabled && (
+        <React.Suspense
+          fallback={
+            <div className="flex h-56 items-center justify-center gap-2 border-b border-zinc-200 dark:border-zinc-800 bg-zinc-950 text-xs text-zinc-400 shrink-0">
+              <UiIcon name="loader" size={14} className="animate-spin text-indigo-400" />
+              <span>正在加载交互终端...</span>
+            </div>
+          }
+        >
+          <SessionTerminalPane
+            sessionId={session.id}
+            onClose={() => setTerminalOpen(false)}
+          />
+        </React.Suspense>
       )}
 
       {/* Transcript Stream */}

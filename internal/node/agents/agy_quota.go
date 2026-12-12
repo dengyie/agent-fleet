@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,12 +22,69 @@ import (
 )
 
 const (
-	agyQuotaCacheFileName = "quota-cache.json"
-	agyQuotaProbeTimeout  = 30 * time.Second // Matches t3code antigravityUsageLimits.ts (30s for Windows unpack).
-	agyModelsPrefix       = "Models within this group:"
+	agyQuotaCacheFileName         = "quota-cache.json"
+	agyQuotaProbeTimeout          = 30 * time.Second // Matches t3code antigravityUsageLimits.ts (30s for Windows unpack).
+	agyModelsPrefix               = "Models within this group:"
+	defaultAGYQuotaProbeJitterSec = 12
+	maxAGYQuotaProbeJitterSec     = 120
 )
 
-var agyQuotaCacheMu sync.Mutex
+var (
+	agyQuotaCacheMu            sync.Mutex
+	agyQuotaProbeJitterMu      sync.Mutex
+	agyQuotaProbeJitterSeconds = defaultAGYQuotaProbeJitterSec
+	agyQuotaProbeJitterFn      = sleepAGYQuotaProbeJitter
+	agyProbeSlotQuotaFn        = ProbeAGYSlotQuota
+)
+
+// SetAGYQuotaProbeJitterSeconds configures the default inter-slot jitter upper bound in seconds
+// used by RefreshAGYQuota (0 disables jitter, <0 restores default 12s, clamped to [0, 120]).
+func SetAGYQuotaProbeJitterSeconds(n int) {
+	if n < 0 {
+		n = defaultAGYQuotaProbeJitterSec
+	} else if n > maxAGYQuotaProbeJitterSec {
+		n = maxAGYQuotaProbeJitterSec
+	}
+	agyQuotaProbeJitterMu.Lock()
+	agyQuotaProbeJitterSeconds = n
+	agyQuotaProbeJitterMu.Unlock()
+}
+
+// GetAGYQuotaProbeJitterSeconds returns the configured inter-slot quota probe jitter upper bound in seconds.
+func GetAGYQuotaProbeJitterSeconds() int {
+	agyQuotaProbeJitterMu.Lock()
+	defer agyQuotaProbeJitterMu.Unlock()
+	if agyQuotaProbeJitterSeconds < 0 {
+		return defaultAGYQuotaProbeJitterSec
+	}
+	return agyQuotaProbeJitterSeconds
+}
+
+func sleepAGYQuotaProbeJitter(ctx context.Context, jitterSeconds int) error {
+	if jitterSeconds <= 0 {
+		return nil
+	}
+	if jitterSeconds > maxAGYQuotaProbeJitterSec {
+		jitterSeconds = maxAGYQuotaProbeJitterSec
+	}
+	minSec := jitterSeconds / 2
+	spanMs := (jitterSeconds - minSec) * 1000
+	delay := time.Duration(minSec) * time.Second
+	if spanMs > 0 {
+		delay += time.Duration(rand.IntN(spanMs+1)) * time.Millisecond
+	}
+	if delay <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
 
 type rawAGYUsageEnvelope struct {
 	ConversationID string             `json:"conversation_id"`
@@ -307,8 +365,10 @@ func ProbeAGYSlotQuota(ctx context.Context, slot int) *protocol.AGYSlotQuota {
 	}
 
 	var usageHome string
+	var proxyURL string
 	forceFileStorage := slot > 0
 	if slot > 0 {
+		proxyURL = GetAGYSlotConfig(slot).ProxyURL
 		geminiHome, err := AGYSlotGeminiDir(slot)
 		if err != nil {
 			return &protocol.AGYSlotQuota{
@@ -346,7 +406,7 @@ func ProbeAGYSlotQuota(ctx context.Context, slot int) *protocol.AGYSlotQuota {
 	}
 
 	caBundle := resolveAntigravityCABundle(os.Environ())
-	probeEnv := buildAGYUsageEnvironment(os.Environ(), usageHome, forceFileStorage, caBundle)
+	probeEnv := buildAGYUsageEnvironment(os.Environ(), usageHome, forceFileStorage, caBundle, proxyURL)
 
 	probeCtx, cancel := context.WithTimeout(ctx, agyQuotaProbeTimeout)
 	defer cancel()
@@ -503,14 +563,77 @@ func saveQuotaCacheLocked(cache map[int]*protocol.AGYSlotQuota) error {
 	return writePrivateAtomicFile(agyQuotaCachePath(), data)
 }
 
-// RefreshAGYQuota probes quota for a single slot (1..10) or all logged-in slots (slot == 0),
-// persists the updated cache, and returns the updated ListAGYSlots() summary.
+// DeleteSlotQuotaCache removes any cached quota entry for slot (0..10) from quota-cache.json.
+func DeleteSlotQuotaCache(slot int) error {
+	if slot < 0 || slot > agyMaxSlot {
+		return fmt.Errorf("agy account slot %d out of range [0, %d]", slot, agyMaxSlot)
+	}
+	agyQuotaCacheMu.Lock()
+	defer agyQuotaCacheMu.Unlock()
+	cache := loadQuotaCacheLocked()
+	if _, exists := cache[slot]; !exists {
+		return nil
+	}
+	delete(cache, slot)
+	return saveQuotaCacheLocked(cache)
+}
+
+func pruneQuotaCacheSlotsLocked(cache map[int]*protocol.AGYSlotQuota, slotsToDelete []int) bool {
+	changed := false
+	for _, sl := range slotsToDelete {
+		if _, ok := cache[sl]; ok {
+			delete(cache, sl)
+			changed = true
+		}
+	}
+	return changed
+}
+
+func pruneLoggedOutSlotQuotas(slots []protocol.AGYSlotSummary) {
+	var stale []int
+	for _, s := range slots {
+		if s.Slot >= agyMinSlot && s.Slot <= agyMaxSlot && !s.LoggedIn {
+			stale = append(stale, s.Slot)
+		}
+	}
+	if len(stale) == 0 {
+		return
+	}
+	agyQuotaCacheMu.Lock()
+	defer agyQuotaCacheMu.Unlock()
+	cache := loadQuotaCacheLocked()
+	if pruneQuotaCacheSlotsLocked(cache, stale) {
+		_ = saveQuotaCacheLocked(cache)
+	}
+}
+
+// RefreshAGYQuota probes quota sequentially for a single slot (1..10) or all logged-in OAuth slots (slot == 0),
+// persists the updated cache, prunes stale logged-out isolated caches, and returns the updated ListAGYSlots() summary.
 func RefreshAGYQuota(ctx context.Context, slot int) ([]protocol.AGYSlotSummary, error) {
+	return RefreshAGYQuotaWithOptions(ctx, slot, GetAGYQuotaProbeJitterSeconds())
+}
+
+// RefreshAGYQuotaWithOptions probes quota sequentially with configurable inter-slot jitter seconds (clamped to [0, 120]).
+func RefreshAGYQuotaWithOptions(ctx context.Context, slot int, jitterSeconds int) ([]protocol.AGYSlotSummary, error) {
 	if slot != 0 && (slot < agyMinSlot || slot > agyMaxSlot) {
 		return nil, fmt.Errorf("agy account slot %d out of range [%d, %d]", slot, agyMinSlot, agyMaxSlot)
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if jitterSeconds < 0 {
+		jitterSeconds = GetAGYQuotaProbeJitterSeconds()
+	}
+	if jitterSeconds > maxAGYQuotaProbeJitterSec {
+		jitterSeconds = maxAGYQuotaProbeJitterSec
+	}
+
+	currentSlots := ListAGYSlots()
+	var staleSlots []int
+	for _, s := range currentSlots {
+		if s.Slot >= agyMinSlot && s.Slot <= agyMaxSlot && !s.LoggedIn {
+			staleSlots = append(staleSlots, s.Slot)
+		}
 	}
 
 	var targetSlots []int
@@ -518,7 +641,7 @@ func RefreshAGYQuota(ctx context.Context, slot int) ([]protocol.AGYSlotSummary, 
 		targetSlots = []int{slot}
 	} else {
 		agyAvailable := commandAvailable(ResolveAGYBinary())
-		for _, s := range ListAGYSlots() {
+		for _, s := range currentSlots {
 			if s.Slot == 0 {
 				defaultGeminiExists := false
 				if s.GeminiDir != "" {
@@ -531,49 +654,42 @@ func RefreshAGYQuota(ctx context.Context, slot int) ([]protocol.AGYSlotSummary, 
 				}
 				continue
 			}
-			if s.LoggedIn {
+			if s.LoggedIn && (s.AuthMethod == "" || s.AuthMethod == string(AGYAuthOAuthPersonal) || s.AuthMethod == string(AGYAuthOAuthBusiness)) {
 				targetSlots = append(targetSlots, s.Slot)
 			}
 		}
 	}
 
 	results := make(map[int]*protocol.AGYSlotQuota, len(targetSlots))
-	var resMu sync.Mutex
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 3)
-
-	for _, sl := range targetSlots {
+	for i, sl := range targetSlots {
 		if ctx.Err() != nil {
 			break
 		}
-		wg.Add(1)
-		go func(slotNum int) {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				return
+		if i > 0 && jitterSeconds > 0 && agyQuotaProbeJitterFn != nil {
+			if jErr := agyQuotaProbeJitterFn(ctx, jitterSeconds); jErr != nil {
+				break
 			}
-			q := ProbeAGYSlotQuota(ctx, slotNum)
-			resMu.Lock()
-			results[slotNum] = q
-			resMu.Unlock()
-		}(sl)
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		results[sl] = agyProbeSlotQuotaFn(ctx, sl)
 	}
-	wg.Wait()
 
-	if len(results) > 0 {
-		agyQuotaCacheMu.Lock()
-		cache := loadQuotaCacheLocked()
-		for sl, q := range results {
-			cache[sl] = q
-		}
-		err := saveQuotaCacheLocked(cache)
-		agyQuotaCacheMu.Unlock()
-		if err != nil {
-			return nil, err
-		}
+	agyQuotaCacheMu.Lock()
+	cache := loadQuotaCacheLocked()
+	changed := pruneQuotaCacheSlotsLocked(cache, staleSlots)
+	for sl, q := range results {
+		cache[sl] = q
+		changed = true
+	}
+	var saveErr error
+	if changed {
+		saveErr = saveQuotaCacheLocked(cache)
+	}
+	agyQuotaCacheMu.Unlock()
+	if saveErr != nil {
+		return nil, saveErr
 	}
 
 	return ListAGYSlots(), nil
