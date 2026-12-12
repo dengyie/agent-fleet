@@ -2,23 +2,23 @@
 
 - 维护日期：2026-12-12
 - 历史 Review 对象：Python AGF/AGY 基线 `a3418517f2b44c83bc52bf8463797466afa45441`；初次 Go 只读快照为 `76abd917`。
-- 本次 Go 验收基线：GitHub `main` `826e59ae`（PR #215），包含 `3f9730eb` 合同修复、Windows SQLite core/cache 路径修复及四项根因修复；[CI48902808551](https://github.com/dengyie/agent-fleet/actions/runs/48902808551) 四项全绿，源码支持 core 11/cache 2。
+- 本次 Go 验收基线：GitHub `main` `2969f74b`（PR #216），包含 `3f9730eb` 合同修复、Windows SQLite core/cache 路径修复、队列/发布边界修复及 verifier 字段对齐；[CI48927528600](https://github.com/dengyie/agent-fleet/actions/runs/48927528600) 四项全绿，源码支持 core 11/cache 2。
 - 生产记录：v6.7.4/`1740bbe7`，core 10/cache 2；目标 v6.7.5 尚未部署。
 
-本文保留 Python review 和早期 Go 快照的历史证据，并以当前 Go 计划、能力账本和测试入口接续验收。历史章节中的“没有运行 Go tests”只描述 2026-12-10 的初次只读审查；当前 main 的四项根因修复已在 PR #215 合并，并由 CI48902808551 验证。候选分支 `codex/agf-agy-t3-review` 的四项边界修复及 verifier 签名字段对齐提交为 `80a953760488966b4aa882ed363ffff61b9bd3e6`，候选 CI [48926210988](https://github.com/dengyie/agent-fleet/actions/runs/48926210988) 四项全绿，但尚未合并或部署。真实 AGY、Google OAuth、外部模型及生产部署仍分别记录。
+本文保留 Python review 和早期 Go 快照的历史证据，并以当前 Go 计划、能力账本和测试入口接续验收。历史章节中的“没有运行 Go tests”只描述 2026-12-10 的初次只读审查；当前 main 的四项根因修复及 PR #216 边界修复已合并，并由 CI48927528600 验证。候选分支 `codex/agf-agy-t3-review` 的四项边界修复及 verifier 签名字段对齐提交为 `80a953760488966b4aa882ed363ffff61b9bd3e6`，候选 CI [48926210988](https://github.com/dengyie/agent-fleet/actions/runs/48926210988) 四项全绿，已随 PR #216 合并到 `main`（合并提交 `2969f74b`），但尚未部署。真实 AGY、Google OAuth、外部模型及生产部署仍分别记录。
 
 ## 当前阅读入口（2026-12-12）
 
 本文正文保留 2026-12-10 Python 审查和 `76abd917` Go 快照的证据，包括当时的 stream-json/no-ACP 建议；这些旧建议不再作为当前实现计划。当前合同以 [Native Session API](../native-session-api.md)、[能力账本](2026-12-10-go-v6-t3-capability-matrix.md) 和 [后端计划](../superpowers/plans/2026-12-10-v6-backend-adaptation.md) 为准。
 
-PR214 保留 `agf agy` 原生 TUI passthrough，并通过官方 T3-style ACP 承载受管 chat。slot 0 是共享原生 profile，只有 1–10 隔离。main `3f9730eb` 已补充显式 slot presence 与 daemon Hello 能力门禁、兼容旧 signature 的 URL-bound `signature_v2`、SSE 重连状态恢复和 native-history 路由，不向原生 TUI 注入新的控制层。`agy-native` 仅为历史来源标记，不等于 workspace 授权。main 合并及 schema 11 源码支持不代表已部署或真实 vendor 验收通过。
+PR214 保留 `agf agy` 原生 TUI passthrough，并通过官方 T3-style ACP 承载受管 chat。slot 0 是共享原生 profile，只有 1–10 隔离。main `2969f74b` 已包含显式 slot presence 与 daemon Hello 能力门禁、兼容旧 signature 的 URL-bound `signature_v2`、SSE 重连状态恢复和 native-history 路由，不向原生 TUI 注入新的控制层。`agy-native` 仅为历史来源标记，不等于 workspace 授权。main 合并及 schema 11 源码支持不代表已部署或真实 vendor 验收通过。
 
 ## 当前 Go 计划符合性、缺口和实机边界（2026-12-12）
 
 | 范围 | 代码/自动化符合项 | 当前缺口或待验收项 | 证据边界 |
 | --- | --- | --- | --- |
-| 低侵入 CLI 与 Task 6 ACP | `agf agy` 保留原生 TUI passthrough；受管 chat 走 node-owned official ACP；slot 0 共享、1–10 隔离；exact resume 和账号 pinning 不猜测替代会话。 | 原生 TUI 不获得 Fleet live control；PR #215 已修复取消提问后的终端输入隔离，匹配主线 CI48902808551 通过。 | ACP peer/CLI fixture 不证明已安装 AGY 的 OAuth、resume 或真实模型行为。 |
-| Tasks 1–3 HTTP / 授权 / 分层 | Hub 负责 operator、DTO 和 receipt；Node 负责 native state/进程；无浏览器直连 Node 或 Hub 拉起 AGY。 | 无本轮确认的新分层缺口。 | main CI48902808551 支持代码验收。 |
+| 低侵入 CLI 与 Task 6 ACP | `agf agy` 保留原生 TUI passthrough；受管 chat 走 node-owned official ACP；slot 0 共享、1–10 隔离；exact resume 和账号 pinning 不猜测替代会话。 | 原生 TUI 不获得 Fleet live control；PR #215 已修复取消提问后的终端输入隔离，匹配主线 CI48927528600 通过。 | ACP peer/CLI fixture 不证明已安装 AGY 的 OAuth、resume 或真实模型行为。 |
+| Tasks 1–3 HTTP / 授权 / 分层 | Hub 负责 operator、DTO 和 receipt；Node 负责 native state/进程；无浏览器直连 Node 或 Hub 拉起 AGY。 | 无本轮确认的新分层缺口。 | merged main CI48927528600 支持代码验收。 |
 | Task 4 durable message / queue | 原子 operation/command 或 queue、冻结 options、token replay、terminal monotonicity、旧 daemon explicit-zero pre-send gate 已在 main。 | PR #215 已修复 capability rejection 后续队列饥饿；legacy `status` 必须由 `receipt_state` 解释。 | 同 session 首项拒绝、次项下发的红绿回归与 focused/race 已合并并由匹配主线 CI 验证。 |
 | Tasks 5、7 history / metadata | 有界 cursor、generation/410、观测来源和 unknown 保留；`agy-native` 不授权 workspace。 | PR #215 已禁止跨 slot fallback，并要求 JSONL native ID exact stem。 | 历史读取只读 fixture；真实本机存储布局和 legacy exact resume 独立验收。 |
 | T3 能力范围 | AGY adapter ledger 为 12 supported / 4 partial / 1 unsupported。 | permission/question、file broker 和 capture quality 部分；managed terminal broker 不支持。不能把状态计数直接当作功能覆盖百分比。 | 能力声明、binary probe、会话协商和真实调用是不同证据层。 |
