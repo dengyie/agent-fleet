@@ -5,6 +5,7 @@
 /agf.exe
 /bin/
 /dist/
+/.package/
 *.exe
 *.test
 *.out
@@ -23,11 +24,20 @@ cli-auth.json
 
 # Node / Frontend
 web/node_modules/
+web/node_modules
 web/dist/
 web/.vite/
 web/playwright-report/
 web/test-results/
 *.tsbuildinfo
+
+# Legacy Python caches and local runtime state
+__pycache__/
+*.py[cod]
+/.pytest_cache/
+/tests/__tmp_app_context/
+/state/
+/var/
 
 # OS / Editor
 .DS_Store
