@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/dengyie/agent-fleet/internal/node/procutil"
 	"github.com/dengyie/agent-fleet/internal/protocol"
 )
 
@@ -135,6 +136,7 @@ func ProbeEngineVersion(ctx context.Context, engine protocol.Engine) (installed 
 	defer cancel()
 
 	cmd := exec.CommandContext(probeCtx, resolvedPath, "--version")
+	procutil.HideConsoleWindow(cmd)
 	stdoutBuf := &cappedBuffer{limit: capabilityMaxOutputBytes}
 	stderrBuf := &cappedBuffer{limit: capabilityMaxOutputBytes}
 	cmd.Stdout = stdoutBuf

@@ -14,6 +14,7 @@ import (
 	"unicode/utf16"
 	"unsafe"
 
+	"github.com/dengyie/agent-fleet/internal/node/procutil"
 	"golang.org/x/sys/windows"
 )
 
@@ -394,6 +395,7 @@ func startPipePTY(workDir, shellName, shellPath string) (ptyProcess, error) {
 		args = []string{"-NoLogo", "-NoExit", "-Command", "-"}
 	}
 	cmd := exec.Command(shellPath, args...)
+	procutil.HideConsoleWindow(cmd)
 	cmd.Dir = workDir
 	cmd.Env = buildTerminalEnv(os.Environ())
 

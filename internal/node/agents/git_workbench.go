@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/dengyie/agent-fleet/internal/node/config"
+	"github.com/dengyie/agent-fleet/internal/node/procutil"
 	"github.com/dengyie/agent-fleet/internal/protocol"
 )
 
@@ -531,6 +532,7 @@ func gitCombinedOutput(ctx context.Context, dir string, args ...string) (string,
 		ctx = context.Background()
 	}
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	procutil.HideConsoleWindow(cmd)
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	var buf bytes.Buffer
 	cmd.Stdout = &buf

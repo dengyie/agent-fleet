@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dengyie/agent-fleet/internal/node/procutil"
 	"github.com/dengyie/agent-fleet/internal/protocol"
 )
 
@@ -134,6 +135,7 @@ func (m *AGYLoginManager) Start(
 	bin := resolveAGYLoginBinary()
 	loginArgs := append(BuildAGYACPSpawnArgs(profile.GeminiHome, ""), "--login")
 	cmd := exec.Command(bin, loginArgs...)
+	procutil.HideConsoleWindow(cmd)
 	cmd.Env = filteredEnv
 	setLoginProcessGroup(cmd)
 
@@ -337,6 +339,7 @@ func (m *AGYLoginManager) Logout(ctx context.Context, slot int) error {
 	bin := ResolveAGYBinary()
 	args := BuildAGYACPSpawnArgs(profile.GeminiHome, "")
 	cmd := exec.Command(bin, args...)
+	procutil.HideConsoleWindow(cmd)
 	cmd.WaitDelay = time.Second
 	cmd.Env = env
 	prepareACPProcess(cmd)

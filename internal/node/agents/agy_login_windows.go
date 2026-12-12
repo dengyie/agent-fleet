@@ -5,6 +5,8 @@ package agents
 import (
 	"os/exec"
 	"strconv"
+
+	"github.com/dengyie/agent-fleet/internal/node/procutil"
 )
 
 func setLoginProcessGroup(_ *exec.Cmd) {}
@@ -15,7 +17,9 @@ func killLoginProcessTree(cmd *exec.Cmd) {
 	}
 	pid := cmd.Process.Pid
 	if pid > 0 {
-		_ = exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(pid)).Run()
+		killCmd := exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(pid))
+		procutil.HideConsoleWindow(killCmd)
+		_ = killCmd.Run()
 	}
 	_ = cmd.Process.Kill()
 }

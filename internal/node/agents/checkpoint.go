@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/dengyie/agent-fleet/internal/node/config"
+	"github.com/dengyie/agent-fleet/internal/node/procutil"
 	"github.com/dengyie/agent-fleet/internal/protocol"
 )
 
@@ -411,6 +412,7 @@ func gitOutputWithEnv(ctx context.Context, dir string, extraEnv []string, args .
 		ctx = context.Background()
 	}
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	procutil.HideConsoleWindow(cmd)
 	overrides := make(map[string]struct{}, len(extraEnv)+1)
 	overrides["GIT_TERMINAL_PROMPT"] = struct{}{}
 	for _, kv := range extraEnv {

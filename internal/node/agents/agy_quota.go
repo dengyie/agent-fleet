@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dengyie/agent-fleet/internal/node/procutil"
 	"github.com/dengyie/agent-fleet/internal/protocol"
 )
 
@@ -413,6 +414,7 @@ func ProbeAGYSlotQuota(ctx context.Context, slot int) *protocol.AGYSlotQuota {
 
 	bin := ResolveAGYBinary()
 	cmd := exec.CommandContext(probeCtx, bin, "usage", "--json")
+	procutil.HideConsoleWindow(cmd)
 	if usageHome != "" {
 		cmd.Dir = usageHome
 	}

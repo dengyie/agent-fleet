@@ -13,7 +13,9 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"unicode/utf16"
 
+	"github.com/dengyie/agent-fleet/internal/node/procutil"
 	"github.com/spf13/cobra"
 )
 
@@ -21,6 +23,7 @@ const (
 	darwinLaunchdLabel   = "com.agentfleet.agf"
 	linuxSystemdUnitName = "agf-daemon.service"
 	windowsTaskName      = "AgentFleetDaemon"
+	windowsLauncherName  = "daemon-launcher.vbs"
 	darwinDefaultPathEnv = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 )
 
@@ -75,6 +78,7 @@ func defaultInstallDeps() installDeps {
 				ctx = context.Background()
 			}
 			cmd := exec.CommandContext(ctx, spec.Binary, spec.Args...)
+			procutil.HideConsoleWindow(cmd)
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				trimmed := strings.TrimSpace(string(out))
@@ -284,16 +288,23 @@ func BuildInstallSpec(opts InstallOptions) (ServiceSpec, error) {
 		}, nil
 
 	case "windows":
+		servicePath := joinOSPath(targetOS, homeDir, ".local", "share", "agent-fleet", windowsLauncherName)
 		logDir := joinOSPath(targetOS, homeDir, ".local", "share", "agent-fleet", "logs")
 		logPath := joinOSPath(targetOS, logDir, "daemon.log")
-		psScript, err := buildWindowsInstallTaskScript(exePath, cfgPath, logPath)
+		launcherContent, err := renderWindowsLauncherVBS(exePath, cfgPath, logPath)
+		if err != nil {
+			return ServiceSpec{}, err
+		}
+		psScript, err := buildWindowsInstallTaskScript(servicePath)
 		if err != nil {
 			return ServiceSpec{}, err
 		}
 		return ServiceSpec{
 			TargetOS:    targetOS,
 			ServiceName: windowsTaskName,
+			ServicePath: servicePath,
 			LogDir:      logDir,
+			FileContent: launcherContent,
 			Commands: []ServiceCommandSpec{
 				{
 					Binary: "powershell",
@@ -350,9 +361,11 @@ func BuildUninstallSpec(opts InstallOptions) (ServiceSpec, error) {
 		}, nil
 
 	case "windows":
+		servicePath := joinOSPath(targetOS, homeDir, ".local", "share", "agent-fleet", windowsLauncherName)
 		return ServiceSpec{
 			TargetOS:    targetOS,
 			ServiceName: windowsTaskName,
+			ServicePath: servicePath,
 			Commands: []ServiceCommandSpec{
 				{
 					Binary: "powershell",
@@ -534,15 +547,62 @@ func escapePowerShellSingleQuoted(s string) string {
 	return strings.ReplaceAll(s, "'", "''")
 }
 
-func buildWindowsInstallTaskScript(exePath, cfgPath, logPath string) (string, error) {
+func renderWindowsLauncherVBS(exePath, cfgPath, logPath string) (string, error) {
 	if strings.ContainsAny(exePath, "\r\n\x00\"") || strings.ContainsAny(cfgPath, "\r\n\x00\"") || strings.ContainsAny(logPath, "\r\n\x00\"") {
 		return "", fmt.Errorf("executable, config, and log paths must not contain quotes or control characters")
 	}
+	rawCmd := fmt.Sprintf("\"%s\" daemon --config \"%s\" --log-file \"%s\"", exePath, cfgPath, logPath)
+	var b strings.Builder
+	b.WriteString("Option Explicit\n")
+	b.WriteString("Dim shell, cmd, rc\n")
+	b.WriteString("Set shell = CreateObject(\"WScript.Shell\")\n")
+	b.WriteString("cmd = " + vbsStringExpr(rawCmd) + "\n")
+	b.WriteString("rc = shell.Run(cmd, 0, True)\n")
+	b.WriteString("WScript.Quit rc\n")
+	return b.String(), nil
+}
+
+func vbsStringExpr(s string) string {
+	if s == "" {
+		return `""`
+	}
+	var parts []string
+	var asciiBuf strings.Builder
+	flushASCII := func() {
+		if asciiBuf.Len() == 0 {
+			return
+		}
+		parts = append(parts, `"`+asciiBuf.String()+`"`)
+		asciiBuf.Reset()
+	}
+	for _, r := range s {
+		if r >= 32 && r <= 126 {
+			if r == '"' {
+				asciiBuf.WriteString(`""`)
+			} else {
+				asciiBuf.WriteRune(r)
+			}
+			continue
+		}
+		flushASCII()
+		if r > 0xFFFF {
+			r1, r2 := utf16.EncodeRune(r)
+			parts = append(parts, fmt.Sprintf("ChrW(%d)", r1), fmt.Sprintf("ChrW(%d)", r2))
+		} else {
+			parts = append(parts, fmt.Sprintf("ChrW(%d)", r))
+		}
+	}
+	flushASCII()
+	return strings.Join(parts, " & ")
+}
+
+func buildWindowsInstallTaskScript(vbsPath string) (string, error) {
+	if strings.TrimSpace(vbsPath) == "" || strings.ContainsAny(vbsPath, "\r\n\x00\"") {
+		return "", fmt.Errorf("windows launcher path must not be empty or contain quotes or control characters")
+	}
 	return fmt.Sprintf(
-		`$action = New-ScheduledTaskAction -Execute '%s' -Argument 'daemon --config "%s" --log-file "%s"'; $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited; $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew; Register-ScheduledTask -TaskName '%s' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null`,
-		escapePowerShellSingleQuoted(exePath),
-		escapePowerShellSingleQuoted(cfgPath),
-		escapePowerShellSingleQuoted(logPath),
+		`$wscript = Join-Path $env:SystemRoot 'System32\wscript.exe'; $action = New-ScheduledTaskAction -Execute $wscript -Argument '//B //Nologo "%s"'; $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited; $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew; Register-ScheduledTask -TaskName '%s' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null`,
+		escapePowerShellSingleQuoted(vbsPath),
 		escapePowerShellSingleQuoted(windowsTaskName),
 	), nil
 }
