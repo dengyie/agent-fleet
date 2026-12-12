@@ -38,6 +38,7 @@ TARGET_FILES = {
     "windows-amd64": "agf-windows-amd64.exe",
 }
 MAX_BINARY_BYTES = 512 * 1024 * 1024
+MAX_MANIFEST_BYTES = 1 * 1024 * 1024
 HASH_CHUNK_BYTES = 1024 * 1024
 
 
@@ -53,8 +54,14 @@ def fail(message: str) -> "NoReturn":
 def fetch_json(opener, url: str) -> dict:
     try:
         with opener.open(Request(url, headers={"Accept": "application/json"}), timeout=30) as response:
-            return json.load(response)
-    except (HTTPError, URLError, OSError, RuntimeError, json.JSONDecodeError) as exc:
+            raw = response.read(MAX_MANIFEST_BYTES + 1)
+            if len(raw) > MAX_MANIFEST_BYTES:
+                fail(f"manifest exceeds {MAX_MANIFEST_BYTES} bytes: {url}")
+            manifest = json.loads(raw)
+            if not isinstance(manifest, dict):
+                fail(f"manifest must be a JSON object: {url}")
+            return manifest
+    except (HTTPError, URLError, OSError, RuntimeError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         fail(f"fetch manifest {url}: {exc}")
 
 
@@ -92,11 +99,14 @@ def verify_manifest(opener, hub_url: str, public_key: Ed25519PublicKey, target: 
         fail(f"{target}: manifest version {version!r} != {expected_version!r}")
     if manifest.get("target") != target:
         fail(f"{target}: manifest target mismatch: {manifest.get('target')!r}")
-    digest = manifest.get("sha256", "").lower()
+    raw_digest = manifest.get("sha256", "")
+    if not isinstance(raw_digest, str):
+        fail(f"{target}: invalid manifest sha256")
+    digest = raw_digest.lower()
     size = manifest.get("size_bytes")
     if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
         fail(f"{target}: invalid manifest sha256")
-    if not isinstance(size, int) or size <= 0 or size > MAX_BINARY_BYTES:
+    if isinstance(size, bool) or not isinstance(size, int) or size <= 0 or size > MAX_BINARY_BYTES:
         fail(f"{target}: invalid manifest size_bytes: {size!r}")
 
     canonical = f"{version}|{target}|{digest}|{size}".encode()
