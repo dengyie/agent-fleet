@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/dengyie/agent-fleet/internal/node/procutil"
 	"github.com/dengyie/agent-fleet/internal/protocol"
 )
 
@@ -70,6 +71,7 @@ func ProbeGHAuthStatus(ctx context.Context) *protocol.GHAuthStatus {
 	defer cancel()
 
 	cmd := exec.CommandContext(probeCtx, resolvedBin, "auth", "status")
+	procutil.HideConsoleWindow(cmd)
 	cmd.Env = append(os.Environ(), "GH_PROMPT_DISABLED=1")
 
 	outBytes, runErr := cmd.CombinedOutput()
@@ -247,6 +249,7 @@ func runServiceAction(ctx context.Context, goos, action string, args ServiceActi
 	defer cancel()
 
 	cmd := exec.CommandContext(actionCtx, resolvedBin, cmdArgs...)
+	procutil.HideConsoleWindow(cmd)
 	if len(extraEnv) > 0 {
 		cmd.Env = append(os.Environ(), extraEnv...)
 	}

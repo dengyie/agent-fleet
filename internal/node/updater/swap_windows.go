@@ -11,12 +11,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 
+	"github.com/dengyie/agent-fleet/internal/node/procutil"
 	"golang.org/x/sys/windows"
 )
-
-const createNoWindow = 0x08000000
 
 // SwapExecutable hands the staged binary to a detached copy of agf. Windows
 // keeps the running executable image open, so the parent must exit before the
@@ -47,7 +45,7 @@ func SwapExecutable(exePath, newBinPath string) error {
 	}
 	args := windowsUpgradeHelperArgs(os.Getpid(), absExe, absNew, helperPath, restartArgsForProcess(os.Args[1:]))
 	cmd := exec.Command(helperPath, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
+	procutil.HideConsoleWindow(cmd)
 	if err := cmd.Start(); err != nil {
 		_ = os.Remove(helperPath)
 		return fmt.Errorf("start upgrade helper: %w", err)
@@ -177,7 +175,7 @@ func RunUpgradeHelper(args []string) error {
 	}
 	if len(cfg.restart) > 0 {
 		cmd := exec.Command(cfg.exePath, cfg.restart...)
-		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		procutil.HideConsoleWindow(cmd)
 		if err := cmd.Start(); err != nil {
 			return fmt.Errorf("restart upgraded executable: %w", err)
 		}

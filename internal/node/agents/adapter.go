@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/dengyie/agent-fleet/internal/node/config"
+	"github.com/dengyie/agent-fleet/internal/node/procutil"
 	"github.com/dengyie/agent-fleet/internal/protocol"
 	"github.com/google/uuid"
 )
@@ -1932,6 +1933,7 @@ func streamCLIWithLiveStdinInput(
 	onLine func(line []byte, stdin io.Writer),
 ) (string, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
+	procutil.HideConsoleWindow(cmd)
 	if workDir != "" {
 		cmd.Dir = workDir
 	}

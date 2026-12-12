@@ -15,6 +15,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/dengyie/agent-fleet/internal/node/procutil"
 	"github.com/dengyie/agent-fleet/internal/protocol"
 	"github.com/google/uuid"
 )
@@ -390,6 +391,7 @@ func spawnAGYSessionRuntime(ctx context.Context, slot int, opts RunOptions) (*ag
 	bin := ResolveAGYBinary()
 	args := BuildAGYACPSpawnArgs(profile.GeminiHome, logFile)
 	cmd := exec.Command(bin, args...)
+	procutil.HideConsoleWindow(cmd)
 	cmd.WaitDelay = time.Second
 	if strings.TrimSpace(opts.WorkDir) != "" {
 		cmd.Dir = opts.WorkDir

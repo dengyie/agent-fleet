@@ -9,6 +9,7 @@ import (
 	"sync"
 	"unsafe"
 
+	"github.com/dengyie/agent-fleet/internal/node/procutil"
 	"golang.org/x/sys/windows"
 )
 
@@ -25,6 +26,7 @@ func runOS(ctx context.Context, opts Options) (Result, error) {
 	defer closeJob()
 
 	cmd := exec.Command(opts.Command, opts.Args...)
+	procutil.HideConsoleWindow(cmd)
 	return executeCmd(ctx, cmd, opts, func(pid int) (string, func(), func()) {
 		if assignProcessToJob(job, pid) {
 			kill := func() {
@@ -85,5 +87,7 @@ func killTreeTaskkill(pid int) {
 	if pid <= 0 {
 		return
 	}
-	_ = exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(pid)).Run()
+	killCmd := exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(pid))
+	procutil.HideConsoleWindow(killCmd)
+	_ = killCmd.Run()
 }
