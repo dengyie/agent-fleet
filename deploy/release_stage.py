@@ -91,6 +91,17 @@ def hash_file(path: Path, marker: bytes | None = None) -> tuple[int, str, bool]:
     return size, hasher.hexdigest(), found_marker
 
 
+def manifest_signature_fields(manifest: dict, target: str) -> tuple[str, str]:
+    """Return legacy/v2 signatures while matching the Go JSON string contract."""
+    legacy = manifest.get("signature", "")
+    signature_v2 = manifest.get("signature_v2", "")
+    if not isinstance(legacy, str):
+        fail(f"{target}: invalid signature field")
+    if not isinstance(signature_v2, str):
+        fail(f"{target}: invalid signature_v2 field")
+    return legacy, signature_v2
+
+
 def verify_manifest(opener, hub_url: str, public_key: Ed25519PublicKey, target: str, expected_version: str, staged: Path) -> None:
     manifest_url = f"{hub_url.rstrip('/')}/api/v1/releases/agf/{target}/manifest.json"
     manifest = fetch_json(opener, manifest_url)
@@ -110,7 +121,7 @@ def verify_manifest(opener, hub_url: str, public_key: Ed25519PublicKey, target: 
         fail(f"{target}: invalid manifest size_bytes: {size!r}")
 
     canonical = f"{version}|{target}|{digest}|{size}".encode()
-    signature_v2 = manifest.get("signature_v2")
+    legacy_signature, signature_v2 = manifest_signature_fields(manifest, target)
     raw_download_field = manifest.get("download_url", "")
     if not isinstance(raw_download_field, str):
         fail(f"{target}: invalid download_url field")
@@ -118,7 +129,7 @@ def verify_manifest(opener, hub_url: str, public_key: Ed25519PublicKey, target: 
         if signature_v2:
             public_key.verify(base64.b64decode(signature_v2, validate=True), canonical + b"|" + raw_download_field.encode())
         else:
-            public_key.verify(base64.b64decode(manifest.get("signature", ""), validate=True), canonical)
+            public_key.verify(base64.b64decode(legacy_signature, validate=True), canonical)
     except Exception as exc:
         fail(f"{target}: manifest signature verification failed: {exc}")
 
