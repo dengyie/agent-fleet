@@ -513,3 +513,34 @@ func TestGitWorkbenchStatusCheckoutCommitPush(t *testing.T) {
 		t.Fatalf("bare remote ref mismatch: got=%q want=%q err=%v", strings.TrimSpace(remoteRef), commitResp.CommitSHA, err)
 	}
 }
+
+func TestCaptureTurnDiffWithStateCancelledContextAndUntrackedFiles(t *testing.T) {
+	repoDir := t.TempDir()
+	initTestGitRepo(t, repoDir)
+
+	// (a) Cancelled context inside a valid git repo must report "unknown", never "complete" or "no_git_repo".
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _, _, cancelledState := CaptureTurnDiffWithState(cancelledCtx, repoDir)
+	if cancelledState != "unknown" {
+		t.Fatalf("CaptureTurnDiffWithState with cancelled context = %q, want unknown", cancelledState)
+	}
+
+	// (b) Untracked-only files cleanly yield capture_state="complete" and accurate synthetic patch.
+	if err := os.WriteFile(filepath.Join(repoDir, "untracked-only.txt"), []byte("line one\nline two\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	files, patch, summary, state := CaptureTurnDiffWithState(context.Background(), repoDir)
+	if state != "complete" {
+		t.Fatalf("CaptureTurnDiffWithState untracked-only state = %q, want complete", state)
+	}
+	if len(files) != 1 || files[0].Path != "untracked-only.txt" || files[0].Additions != 2 || files[0].Status != "added" {
+		t.Fatalf("unexpected untracked files stat: %+v", files)
+	}
+	if !strings.Contains(patch, "+++ b/untracked-only.txt") || !strings.Contains(patch, "+line one\n+line two\n") {
+		t.Fatalf("unexpected untracked patch:\n%s", patch)
+	}
+	if summary != "1 file changed (+2/-0)" {
+		t.Fatalf("unexpected summary = %q", summary)
+	}
+}

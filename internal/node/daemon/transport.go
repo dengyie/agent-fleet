@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	defaultHTTPTimeout    = 30 * time.Second
-	maxErrorResponseBytes = 8192
+	defaultHTTPTimeout     = 30 * time.Second
+	defaultDownloadTimeout = 5 * time.Minute
+	maxErrorResponseBytes  = 8192
 )
 
 // HTTPError represents a non-2xx HTTP response returned by the Hub or an intermediary.
@@ -88,6 +89,25 @@ func (t *Transport) HTTPClient() *http.Client {
 		return t.systemHTTP
 	}
 	return t.directHTTP
+}
+
+// DownloadHTTPClient returns an *http.Client sharing the transport's active proxy
+// Transport with a streaming download timeout (defaulting to 5 minutes when timeout <= 0).
+func (t *Transport) DownloadHTTPClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = defaultDownloadTimeout
+	}
+	if t == nil {
+		return &http.Client{Timeout: timeout}
+	}
+	base := t.httpClientFor(t.EffectiveMode())
+	if base == nil {
+		return &http.Client{Timeout: timeout}
+	}
+	return &http.Client{
+		Transport: base.Transport,
+		Timeout:   timeout,
+	}
 }
 
 // EffectiveMode returns the currently preferred transport mode ("direct" or "system")

@@ -291,6 +291,12 @@ func (s *Store) UpsertSession(ctx context.Context, sess SessionRecord) (SessionR
 
 // UpsertDiscoveredSession deduplicates a node-discovered native session by (node_id, engine, native_id),
 // updating mutable discovery fields if present or inserting a new native_agent session otherwise.
+func isActiveSessionStatus(status protocol.SessionStatus) bool {
+	return status == protocol.StatusRunning ||
+		status == protocol.StatusWaitingApproval ||
+		status == protocol.StatusWaitingInput
+}
+
 func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entry DiscoveredSessionInput) (SessionRecord, bool, error) {
 	if strings.TrimSpace(nodeID) == "" {
 		return SessionRecord{}, false, errors.New("nodeID must not be empty")
@@ -344,12 +350,16 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 	}
 	if scanErr == nil {
 		nextStatus := existing.Status
-		if existing.Status != protocol.StatusRunning && existing.Status != protocol.StatusWaitingApproval && existing.Status != protocol.StatusWaitingInput {
-			if status != "" {
+		if !isActiveSessionStatus(existing.Status) {
+			if status != "" && (!isActiveSessionStatus(status) || updatedAt.After(existing.UpdatedAt)) {
 				nextStatus = status
 			}
-		} else if existing.Status == protocol.StatusRunning && status == protocol.StatusIdle && existing.UpdatedAt.Before(updatedAt.Add(-10*time.Minute)) {
+		} else if existing.Status == protocol.StatusRunning && status == protocol.StatusIdle && existing.UpdatedAt.Before(now.Add(-10*time.Minute)) {
 			nextStatus = protocol.StatusIdle
+		}
+		nextUpdatedAt := existing.UpdatedAt
+		if updatedAt.After(nextUpdatedAt) {
+			nextUpdatedAt = updatedAt
 		}
 		nextNativeID := firstNonEmpty(existing.NativeID, entry.NativeID)
 		nextTitle := firstNonEmpty(existing.Title, entry.Title)
@@ -397,7 +407,7 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 			 WHERE id = ?`,
 			nextNativeID, nextTitle, string(nextStatus), nextProject, nextWorkDir, nextSlot, boolInt(nextSlotExplicit),
 			nextRotGroup, incomingModel, nextEffort, incomingMode,
-			string(mergedCapsBytes), formatTime(updatedAt), existing.ID,
+			string(mergedCapsBytes), formatTime(nextUpdatedAt), existing.ID,
 		); err != nil {
 			return SessionRecord{}, false, fmt.Errorf("update discovered session: %w", err)
 		}
@@ -422,7 +432,7 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 		existing.Effort = nextEffort
 		existing.Mode = nextMode
 		existing.Capabilities = mergedCaps
-		existing.UpdatedAt = updatedAt
+		existing.UpdatedAt = nextUpdatedAt
 		return observed, false, nil
 	}
 	if !errors.Is(scanErr, sql.ErrNoRows) {

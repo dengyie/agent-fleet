@@ -1,19 +1,15 @@
 package agents
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"unicode"
-
-	"github.com/dengyie/agent-fleet/internal/node/procutil"
 )
 
 // WorktreesRoot returns the managed root directory for isolated session git worktrees.
@@ -117,17 +113,5 @@ func shortSessionID(sessionID string) string {
 }
 
 func gitOutput(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
-	procutil.HideConsoleWindow(cmd)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg != "" {
-			return "", fmt.Errorf("%w: %s", err, msg)
-		}
-		return "", err
-	}
-	return stdout.String(), nil
+	return gitOutputWithEnv(ctx, dir, nil, args...)
 }

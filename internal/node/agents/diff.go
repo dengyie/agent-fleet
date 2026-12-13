@@ -41,17 +41,30 @@ func CaptureTurnDiffWithState(ctx context.Context, workDir string) ([]protocol.D
 	hasHead := false
 	if _, err := gitOutput(ctx, workDir, "rev-parse", "--verify", "HEAD"); err == nil {
 		hasHead = true
+	} else if ctx != nil && ctx.Err() != nil {
+		return nil, "", "", "unknown"
 	}
 
-	var numstatOut, nameStatusOut, patchOut string
+	diffTarget := "--cached"
 	if hasHead {
-		numstatOut, _ = gitOutput(ctx, workDir, "diff", "--numstat", "HEAD")
-		nameStatusOut, _ = gitOutput(ctx, workDir, "diff", "--name-status", "HEAD")
-		patchOut, _ = gitOutput(ctx, workDir, "diff", "HEAD")
-	} else {
-		numstatOut, _ = gitOutput(ctx, workDir, "diff", "--numstat", "--cached")
-		nameStatusOut, _ = gitOutput(ctx, workDir, "diff", "--name-status", "--cached")
-		patchOut, _ = gitOutput(ctx, workDir, "diff", "--cached")
+		diffTarget = "HEAD"
+	}
+
+	numstatOut, err := gitOutput(ctx, workDir, "diff", "--numstat", diffTarget)
+	if err != nil {
+		return nil, "", "", "unknown"
+	}
+
+	var nameStatusOut, patchOut string
+	if strings.TrimSpace(numstatOut) != "" {
+		nameStatusOut, err = gitOutput(ctx, workDir, "diff", "--name-status", diffTarget)
+		if err != nil {
+			return nil, "", "", "unknown"
+		}
+		patchOut, err = gitOutput(ctx, workDir, "diff", diffTarget)
+		if err != nil {
+			return nil, "", "", "unknown"
+		}
 	}
 
 	statusByPath := parseNameStatus(nameStatusOut)
@@ -64,31 +77,32 @@ func CaptureTurnDiffWithState(ctx context.Context, workDir string) ([]protocol.D
 	}
 
 	untrackedOut, err := gitOutput(ctx, workDir, "ls-files", "--others", "--exclude-standard")
-	if err == nil {
-		for _, rawLine := range strings.Split(strings.ReplaceAll(untrackedOut, "\r\n", "\n"), "\n") {
-			relPath := strings.TrimSpace(rawLine)
-			if relPath == "" {
-				continue
-			}
-			additions, syntheticPatch, untrackedTruncated := inspectUntrackedFileWithTrunc(workDir, relPath)
-			if untrackedTruncated {
-				truncated = true
-			}
-			files = append(files, protocol.DiffFileStat{
-				Path:      filepath.ToSlash(relPath),
-				Additions: additions,
-				Deletions: 0,
-				Status:    "added",
-			})
-			if syntheticPatch != "" {
-				if patchBuf.Len() < MaxDiffPatchBytes {
-					if patchBuf.Len() > 0 && !strings.HasSuffix(patchBuf.String(), "\n") {
-						patchBuf.WriteByte('\n')
-					}
-					patchBuf.WriteString(protocol.RedactText(syntheticPatch))
-				} else {
-					truncated = true
+	if err != nil {
+		return files, capUTF8(protocol.RedactText(patchBuf.String()), MaxDiffPatchBytes), formatDiffSummary(files), "unknown"
+	}
+	for _, rawLine := range strings.Split(strings.ReplaceAll(untrackedOut, "\r\n", "\n"), "\n") {
+		relPath := strings.TrimSpace(rawLine)
+		if relPath == "" {
+			continue
+		}
+		additions, syntheticPatch, untrackedTruncated := inspectUntrackedFileWithTrunc(workDir, relPath)
+		if untrackedTruncated {
+			truncated = true
+		}
+		files = append(files, protocol.DiffFileStat{
+			Path:      filepath.ToSlash(relPath),
+			Additions: additions,
+			Deletions: 0,
+			Status:    "added",
+		})
+		if syntheticPatch != "" {
+			if patchBuf.Len() < MaxDiffPatchBytes {
+				if patchBuf.Len() > 0 && !strings.HasSuffix(patchBuf.String(), "\n") {
+					patchBuf.WriteByte('\n')
 				}
+				patchBuf.WriteString(protocol.RedactText(syntheticPatch))
+			} else {
+				truncated = true
 			}
 		}
 	}
