@@ -331,6 +331,17 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 		nodeID, string(entry.Engine), entry.NativeID,
 	)
 	existing, scanErr := scanSession(row)
+	if errors.Is(scanErr, sql.ErrNoRows) && strings.TrimSpace(entry.WorkDir) != "" {
+		existing, scanErr = scanSession(tx.QueryRowContext(ctx,
+			`SELECT `+sessionSelectColumns+`
+			 FROM sessions
+			 WHERE node_id = ? AND engine = ? AND native_id = '' AND work_dir = ?
+			   AND status IN ('running', 'waiting_approval', 'waiting_input')
+			 ORDER BY updated_at DESC
+			 LIMIT 1`,
+			nodeID, string(entry.Engine), entry.WorkDir,
+		))
+	}
 	if scanErr == nil {
 		nextStatus := existing.Status
 		if existing.Status != protocol.StatusRunning && existing.Status != protocol.StatusWaitingApproval && existing.Status != protocol.StatusWaitingInput {
@@ -340,6 +351,7 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 		} else if existing.Status == protocol.StatusRunning && status == protocol.StatusIdle && existing.UpdatedAt.Before(updatedAt.Add(-10*time.Minute)) {
 			nextStatus = protocol.StatusIdle
 		}
+		nextNativeID := firstNonEmpty(existing.NativeID, entry.NativeID)
 		nextTitle := firstNonEmpty(existing.Title, entry.Title)
 		nextWorkDir := firstNonEmpty(existing.WorkDir, entry.WorkDir)
 		nextProject := firstNonEmpty(existing.Project, entry.Project)
@@ -369,7 +381,8 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE sessions
-			 SET title = ?,
+			 SET native_id = ?,
+			     title = ?,
 			     status = ?,
 			     project = ?,
 			     work_dir = ?,
@@ -382,7 +395,7 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 			     capabilities_json = ?,
 			     updated_at = ?
 			 WHERE id = ?`,
-			nextTitle, string(nextStatus), nextProject, nextWorkDir, nextSlot, boolInt(nextSlotExplicit),
+			nextNativeID, nextTitle, string(nextStatus), nextProject, nextWorkDir, nextSlot, boolInt(nextSlotExplicit),
 			nextRotGroup, incomingModel, nextEffort, incomingMode,
 			string(mergedCapsBytes), formatTime(updatedAt), existing.ID,
 		); err != nil {
@@ -926,9 +939,77 @@ func (s *Store) ReconcileStaleRunningSessions(ctx context.Context, cutoff time.T
 
 // UpdateSessionNativeRef updates non-empty native_id and work_dir fields on an existing session.
 func (s *Store) UpdateSessionNativeRef(ctx context.Context, id, nativeID, workDir string) error {
+	return s.updateSessionNativeRefTx(ctx, id, "", false, nativeID, workDir)
+}
+
+// UpdateSessionNativeRefForNode changes native references only for their owning node.
+func (s *Store) UpdateSessionNativeRefForNode(ctx context.Context, id, nodeID, nativeID, workDir string) error {
+	return s.updateSessionNativeRefTx(ctx, id, nodeID, true, nativeID, workDir)
+}
+
+func (s *Store) updateSessionNativeRefTx(ctx context.Context, id, nodeID string, requireNode bool, nativeID, workDir string) error {
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin update session native ref: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	var row *sql.Row
+	if requireNode {
+		row = tx.QueryRowContext(ctx, `SELECT `+sessionSelectColumns+` FROM sessions WHERE id = ? AND node_id = ?`, id, nodeID)
+	} else {
+		row = tx.QueryRowContext(ctx, `SELECT `+sessionSelectColumns+` FROM sessions WHERE id = ?`, id)
+	}
+	target, err := scanSession(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("load session native ref target: %w", err)
+	}
+
+	now := formatTime(time.Now().UTC())
+	var absorbedDupID string
+
+	if nativeID != "" && target.NodeID != "" {
+		dup, dupErr := scanSession(tx.QueryRowContext(ctx,
+			`SELECT `+sessionSelectColumns+`
+			 FROM sessions
+			 WHERE node_id = ? AND engine = ? AND native_id = ? AND id != ?`,
+			target.NodeID, string(target.Engine), nativeID, target.ID,
+		))
+		if dupErr == nil {
+			absorbable, checkErr := isAbsorbableDiscoveredDuplicateTx(ctx, tx, dup)
+			if checkErr != nil {
+				return checkErr
+			}
+			if !absorbable {
+				if workDir != "" {
+					if _, uerr := tx.ExecContext(ctx,
+						`UPDATE sessions SET work_dir = ?, updated_at = ? WHERE id = ?`,
+						workDir, now, target.ID,
+					); uerr != nil {
+						return fmt.Errorf("update session work_dir on native_id conflict: %w", uerr)
+					}
+					if cerr := tx.Commit(); cerr != nil {
+						return fmt.Errorf("commit session work_dir on native_id conflict: %w", cerr)
+					}
+				}
+				return fmt.Errorf("%w: duplicate native_id", ErrConflict)
+			}
+			if _, derr := tx.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, dup.ID); derr != nil {
+				return fmt.Errorf("delete absorbable duplicate session %s: %w", dup.ID, derr)
+			}
+			absorbedDupID = dup.ID
+		} else if !errors.Is(dupErr, sql.ErrNoRows) {
+			return fmt.Errorf("lookup conflicting native_id session: %w", dupErr)
+		}
+	}
+
 	var sets []string
 	var args []any
-
 	if nativeID != "" {
 		sets = append(sets, "native_id = ?")
 		args = append(args, nativeID)
@@ -938,55 +1019,52 @@ func (s *Store) UpdateSessionNativeRef(ctx context.Context, id, nativeID, workDi
 		args = append(args, workDir)
 	}
 	sets = append(sets, "updated_at = ?")
-	args = append(args, formatTime(time.Now().UTC()), id)
+	args = append(args, now, target.ID)
 
-	query := "UPDATE sessions SET " + strings.Join(sets, ", ") + " WHERE id = ?"
-	res, err := s.writer.ExecContext(ctx, query, args...)
-	if err != nil {
+	if _, err := tx.ExecContext(ctx, "UPDATE sessions SET "+strings.Join(sets, ", ")+" WHERE id = ?", args...); err != nil {
 		if isUniqueConstraintErr(err) {
 			return fmt.Errorf("%w: duplicate native_id", ErrConflict)
 		}
 		return fmt.Errorf("update session native ref: %w", err)
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("update session native ref rows: %w", err)
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit session native ref: %w", err)
 	}
-	if n == 0 {
-		return ErrNotFound
+
+	if absorbedDupID != "" && s.cacheDB != nil {
+		_, _ = s.cacheDB.ExecContext(ctx, `DELETE FROM cached_events WHERE session_id = ?`, absorbedDupID)
 	}
 	return nil
 }
 
-// UpdateSessionNativeRefForNode changes native references only for their owning node.
-func (s *Store) UpdateSessionNativeRefForNode(ctx context.Context, id, nodeID, nativeID, workDir string) error {
-	var sets []string
-	var args []any
-	if nativeID != "" {
-		sets = append(sets, "native_id = ?")
-		args = append(args, nativeID)
+func isAbsorbableDiscoveredDuplicateTx(ctx context.Context, tx *sql.Tx, dup SessionRecord) (bool, error) {
+	if dup.Source != protocol.SourceNativeAgent || dup.UseWorktree {
+		return false, nil
 	}
-	if workDir != "" {
-		sets = append(sets, "work_dir = ?")
-		args = append(args, workDir)
+	referencingTables := []string{
+		"commands",
+		"turn_results",
+		"review_comments",
+		"prompt_queue",
+		"jobs",
+		"artifacts",
+		"assistant_messages",
+		"usage_ledger",
+		"session_message_operations",
+		"pending_session_questions",
 	}
-	sets = append(sets, "updated_at = ?")
-	args = append(args, formatTime(time.Now().UTC()), id, nodeID)
-	res, err := s.writer.ExecContext(ctx, "UPDATE sessions SET "+strings.Join(sets, ", ")+" WHERE id = ? AND node_id = ?", args...)
-	if err != nil {
-		if isUniqueConstraintErr(err) {
-			return fmt.Errorf("%w: duplicate native_id", ErrConflict)
+	for _, table := range referencingTables {
+		var exists int
+		err := tx.QueryRowContext(ctx, "SELECT 1 FROM "+table+" WHERE session_id = ? LIMIT 1", dup.ID).Scan(&exists)
+		if err == nil {
+			return false, nil
 		}
-		return fmt.Errorf("update node-owned session native ref: %w", err)
+		if !errors.Is(err, sql.ErrNoRows) {
+			return false, fmt.Errorf("check %s references for duplicate session %s: %w", table, dup.ID, err)
+		}
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("update node-owned session native ref rows: %w", err)
-	}
-	if n == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return true, nil
 }
 
 // UpdateSessionRuntimeMeta updates non-empty runtime metadata fields on an existing session.

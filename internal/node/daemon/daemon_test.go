@@ -14,6 +14,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -558,6 +560,49 @@ func runDaemonHelperProcess() {
 		time.Sleep(15 * time.Second)
 		os.Exit(0)
 	}
+	if os.Getenv("AGF_DAEMON_RECONNECT_HELPER") == "1" {
+		b, _ := json.Marshal(map[string]any{
+			"type":       "system",
+			"subtype":    "init",
+			"session_id": "reconnect-native-1",
+		})
+		_, _ = os.Stdout.Write(append(b, '\n'))
+		if started := os.Getenv("AGF_DAEMON_GATE_STARTED_FILE"); started != "" {
+			_ = os.WriteFile(started, []byte("started"), 0o600)
+		}
+		release := os.Getenv("AGF_DAEMON_GATE_RELEASE_FILE")
+		deadline := time.Now().Add(15 * time.Second)
+		for release != "" && time.Now().Before(deadline) {
+			if _, err := os.Stat(release); err == nil {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		for _, line := range []map[string]any{
+			{
+				"type": "assistant",
+				"message": map[string]any{
+					"model": "claude-sonnet-4-5",
+					"content": []any{
+						map[string]any{"type": "text", "text": "Survived reconnect"},
+					},
+					"usage": map[string]any{"input_tokens": 11, "output_tokens": 7},
+				},
+			},
+			{
+				"type":           "result",
+				"subtype":        "success",
+				"session_id":     "reconnect-native-1",
+				"result":         "Finished after reconnect",
+				"total_cost_usd": 0.001,
+				"usage":          map[string]any{"input_tokens": 11, "output_tokens": 7},
+			},
+		} {
+			lb, _ := json.Marshal(line)
+			_, _ = os.Stdout.Write(append(lb, '\n'))
+		}
+		os.Exit(0)
+	}
 	for i := 1; i < len(os.Args)-1; i++ {
 		if os.Args[i] == "usage" && os.Args[i+1] == "--json" {
 			_, _ = os.Stdout.WriteString(`{"conversation_id":"","status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini 4 Neon","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.80,"reset_time":"2026-12-12T21:54:13Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.90,"reset_time":"2026-12-07T16:57:22Z"}]},{"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":0.75,"reset_time":"2026-12-09T00:53:56Z"},{"id":"3p-5h","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}` + "\n")
@@ -881,5 +926,288 @@ func TestDaemonSessionStartStreamTurnAndSessionSync(t *testing.T) {
 	cancelRun()
 	if err := <-runErrCh; err != nil {
 		t.Fatalf("daemon.Run error: %v", err)
+	}
+}
+
+func TestDaemonCommandSurvivesWSReconnectAndFlushesResults(t *testing.T) {
+	for _, finishWhileDisconnected := range []bool{false, true} {
+		name := "completes_after_reconnect"
+		if finishWhileDisconnected {
+			name = "completes_while_disconnected_and_flushes"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			projDir := filepath.Join(dir, "repo")
+			if err := os.MkdirAll(projDir, 0o755); err != nil {
+				t.Fatalf("mkdir projDir: %v", err)
+			}
+			startedFile := filepath.Join(dir, "turn-started")
+			releaseFile := filepath.Join(dir, "turn-release")
+
+			t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+			t.Setenv("AGF_DAEMON_RECONNECT_HELPER", "1")
+			t.Setenv("AGF_DAEMON_GATE_STARTED_FILE", startedFile)
+			t.Setenv("AGF_DAEMON_GATE_RELEASE_FILE", releaseFile)
+			t.Setenv("AGF_CLAUDE_BIN", os.Args[0])
+			t.Setenv("AGF_CLAUDE_HOME", filepath.Join(dir, "claude-home"))
+			t.Setenv("AGF_CODEX_HOME", filepath.Join(dir, "codex-home"))
+			t.Setenv("AGF_HERMES_HOME", filepath.Join(dir, "hermes-home"))
+			t.Setenv("AGF_ZCODE_HOME", filepath.Join(dir, "zcode-home"))
+			t.Setenv("AGF_ZCODE_BRIDGE_FILE", filepath.Join(dir, "missing-bridge.json"))
+			t.Setenv("AGF_AGY_SLOTS_DIR", filepath.Join(dir, "agy-slots"))
+			t.Setenv("AGF_AGY_DEFAULT_HOME", filepath.Join(dir, "agy-default"))
+			t.Setenv("AGF_AGY_NATIVE_HOME", filepath.Join(dir, "agy-native"))
+
+			nodePub, nodePriv, err := protocol.GenerateKeyPair()
+			if err != nil {
+				t.Fatalf("GenerateKeyPair node: %v", err)
+			}
+			hubPub, hubPriv, err := protocol.GenerateKeyPair()
+			if err != nil {
+				t.Fatalf("GenerateKeyPair hub: %v", err)
+			}
+			keyPath := filepath.Join(dir, "node.key")
+			if err := protocol.SavePrivateKey(keyPath, nodePriv); err != nil {
+				t.Fatalf("SavePrivateKey: %v", err)
+			}
+
+			nonces := protocol.NewNonceCache(protocol.DefaultNonceTTL, protocol.DefaultMaxNonces)
+			var connSeq atomic.Int32
+			conn1Dropped := make(chan struct{})
+			conn2Done := make(chan error, 1)
+
+			var mu sync.Mutex
+			var conn2Order []protocol.FrameType
+
+			mux := http.NewServeMux()
+			mux.HandleFunc("/api/v1/node/ws", func(w http.ResponseWriter, r *http.Request) {
+				if err := verifyRequestHandshake(r, nodePub, "node-reconn-1", nonces); err != nil {
+					http.Error(w, err.Error(), http.StatusUnauthorized)
+					return
+				}
+				conn, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+
+				seq := connSeq.Add(1)
+				ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+				defer cancel()
+
+				// Both connections must open with FrameHello.
+				_, rawHello, err := conn.Read(ctx)
+				if err != nil {
+					conn.CloseNow()
+					if seq >= 2 {
+						conn2Done <- fmt.Errorf("conn2 read hello: %w", err)
+					}
+					return
+				}
+				helloFrame, err := protocol.DecodeFrame(rawHello)
+				if err != nil || helloFrame.Type != protocol.FrameHello {
+					conn.CloseNow()
+					if seq >= 2 {
+						conn2Done <- fmt.Errorf("conn2 expected FrameHello, got %+v (%v)", helloFrame.Type, err)
+					}
+					return
+				}
+
+				if seq == 1 {
+					defer conn.CloseNow()
+					startArgs, _ := json.Marshal(protocol.SessionStartArgs{
+						SessionID: "sess-reconn-1",
+						Engine:    protocol.EngineClaudeCode,
+						Project:   "repo",
+						Prompt:    "pause across ws drop",
+					})
+					signedStart, err := protocol.SignCommand(hubPriv, protocol.CommandPayload{
+						CommandID: "cmd-reconn-1",
+						NodeID:    "node-reconn-1",
+						SessionID: "sess-reconn-1",
+						Action:    "session.start",
+						Args:      startArgs,
+						Nonce:     "nonce-reconn-1",
+						IssuedAt:  time.Now().UTC(),
+						ExpiresAt: time.Now().UTC().Add(time.Minute),
+					})
+					if err != nil {
+						t.Errorf("SignCommand: %v", err)
+						return
+					}
+					startFrame, _ := protocol.NewFrame(protocol.FrameCommand, "f-reconn-1", signedStart)
+					startBytes, _ := protocol.EncodeFrame(startFrame)
+					if err := conn.Write(ctx, websocket.MessageText, startBytes); err != nil {
+						t.Errorf("write FrameCommand: %v", err)
+						return
+					}
+
+					// Wait for CommandAck on conn1 and helper process reaching paused gate.
+					gotAck := false
+					for !gotAck {
+						_, msg, err := conn.Read(ctx)
+						if err != nil {
+							t.Errorf("conn1 read waiting ack: %v", err)
+							return
+						}
+						f, err := protocol.DecodeFrame(msg)
+						if err != nil {
+							continue
+						}
+						if f.Type == protocol.FrameCommandAck {
+							ack, err := protocol.DecodePayload[protocol.CommandAck](f)
+							if err == nil && ack.CommandID == "cmd-reconn-1" && ack.Status == "accepted" {
+								gotAck = true
+							}
+						}
+					}
+
+					gateDeadline := time.Now().Add(4 * time.Second)
+					for time.Now().Before(gateDeadline) {
+						if _, err := os.Stat(startedFile); err == nil {
+							break
+						}
+						time.Sleep(15 * time.Millisecond)
+					}
+					if _, err := os.Stat(startedFile); err != nil {
+						t.Errorf("helper did not enter paused turn before conn1 close")
+						return
+					}
+
+					// Drop WS1 while turn is still running.
+					_ = conn.Close(websocket.StatusGoingAway, "simulated ws disconnect")
+					close(conn1Dropped)
+
+					if finishWhileDisconnected {
+						// Release turn immediately so TurnResult and CommandResult queue offline.
+						if err := os.WriteFile(releaseFile, []byte("release"), 0o600); err != nil {
+							t.Errorf("write releaseFile: %v", err)
+						}
+					}
+					return
+				}
+
+				// Second WS connection: if turn was still held, release now after reconnect.
+				defer conn.CloseNow()
+				if !finishWhileDisconnected {
+					if _, err := os.Stat(releaseFile); err == nil {
+						conn2Done <- fmt.Errorf("release file should not exist yet")
+						return
+					}
+					if err := os.WriteFile(releaseFile, []byte("release"), 0o600); err != nil {
+						conn2Done <- fmt.Errorf("write releaseFile on conn2: %w", err)
+						return
+					}
+				}
+
+				var gotTurn, gotCmdRes bool
+				for !gotTurn || !gotCmdRes {
+					_, msg, err := conn.Read(ctx)
+					if err != nil {
+						conn2Done <- fmt.Errorf("conn2 read: %w", err)
+						return
+					}
+					f, err := protocol.DecodeFrame(msg)
+					if err != nil {
+						conn2Done <- fmt.Errorf("conn2 decode: %w", err)
+						return
+					}
+					switch f.Type {
+					case protocol.FrameTurnResult:
+						turn, err := protocol.DecodePayload[protocol.TurnDiffPayload](f)
+						if err != nil {
+							conn2Done <- err
+							return
+						}
+						if turn.CommandID == "cmd-reconn-1" && turn.SessionID == "sess-reconn-1" {
+							if turn.Status != "succeeded" {
+								conn2Done <- fmt.Errorf("expected turn succeeded, got %+v", turn)
+								return
+							}
+							mu.Lock()
+							conn2Order = append(conn2Order, f.Type)
+							mu.Unlock()
+							gotTurn = true
+						}
+					case protocol.FrameCommandResult:
+						res, err := protocol.DecodePayload[protocol.CommandResult](f)
+						if err != nil {
+							conn2Done <- err
+							return
+						}
+						if res.CommandID == "cmd-reconn-1" {
+							if res.Status != "succeeded" {
+								conn2Done <- fmt.Errorf("expected command succeeded after reconnect, got %+v", res)
+								return
+							}
+							var out struct {
+								NativeID string `json:"native_id"`
+							}
+							if uerr := json.Unmarshal(res.Output, &out); uerr != nil || out.NativeID != "reconnect-native-1" {
+								conn2Done <- fmt.Errorf("unexpected command output on conn2: %s (%v)", string(res.Output), uerr)
+								return
+							}
+							mu.Lock()
+							conn2Order = append(conn2Order, f.Type)
+							mu.Unlock()
+							gotCmdRes = true
+						}
+					}
+				}
+				conn2Done <- nil
+			})
+
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+
+			cfg := &nodecfg.NodeConfig{
+				HubURL:         srv.URL,
+				NodeID:         "node-reconn-1",
+				NodeName:       "reconn-box",
+				PrivateKeyPath: keyPath,
+				HubPublicKey:   protocol.EncodePublicKey(hubPub),
+				Projects:       []nodecfg.ProjectConfig{{Name: "repo", Path: projDir}},
+				ProxyMode:      nodecfg.ProxyModeDirect,
+			}
+			d, err := daemon.New(cfg, "0.2.0-test")
+			if err != nil {
+				t.Fatalf("daemon.New: %v", err)
+			}
+
+			runCtx, cancelRun := context.WithCancel(context.Background())
+			runErrCh := make(chan error, 1)
+			go func() {
+				runErrCh <- d.Run(runCtx)
+			}()
+
+			select {
+			case <-conn1Dropped:
+			case <-time.After(6 * time.Second):
+				cancelRun()
+				t.Fatal("timed out waiting for conn1 drop")
+			}
+
+			select {
+			case err := <-conn2Done:
+				if err != nil {
+					cancelRun()
+					t.Fatalf("conn2 failed: %v", err)
+				}
+			case <-time.After(8 * time.Second):
+				cancelRun()
+				t.Fatal("timed out waiting for conn2 reconnect and flushed results")
+			}
+
+			mu.Lock()
+			gotOrder := append([]protocol.FrameType(nil), conn2Order...)
+			mu.Unlock()
+			if len(gotOrder) != 2 || gotOrder[0] != protocol.FrameTurnResult || gotOrder[1] != protocol.FrameCommandResult {
+				t.Fatalf("expected [turn_result, command_result] in order on conn2, got %v", gotOrder)
+			}
+
+			cancelRun()
+			if err := <-runErrCh; err != nil {
+				t.Fatalf("daemon.Run error: %v", err)
+			}
+		})
 	}
 }

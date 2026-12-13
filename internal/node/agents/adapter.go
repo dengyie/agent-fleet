@@ -334,7 +334,8 @@ type RunOptions struct {
 func (o RunOptions) shouldEnableStreamStdin() bool {
 	// Codex exec --json consumes piped stdin as additional prompt text and does
 	// not expose the stream-json input protocol used by the other adapters.
-	if o.Engine == protocol.EngineCodex {
+	// Hermes chat -Q --oneshot does not consume stream-json stdin either.
+	if o.Engine == protocol.EngineCodex || o.Engine == protocol.EngineHermes {
 		return false
 	}
 	if o.EnableBidirectionalControl {
@@ -390,19 +391,26 @@ type activeTurnHandle struct {
 	steerWG   sync.WaitGroup
 }
 
+type activeWorkDirEntry struct {
+	engine  protocol.Engine
+	workDir string
+	refs    int
+}
+
 // Manager coordinates concurrency, project allowlists, worktrees, diffs, and adapter dispatch.
 type Manager struct {
 	cfg      *config.NodeConfig
 	adapters map[protocol.Engine]Adapter
 	sem      chan struct{}
 
-	mu           sync.Mutex
-	sessionLocks map[string]*sessionLockEntry
-	cancels      map[string]context.CancelFunc
-	turnCounts   map[string]turnCountEntry
-	approvals    map[string]chan protocol.ApprovalDecisionArgs
-	questions    map[string]chan protocol.QuestionAnswerArgs
-	activeTurns  map[string]*activeTurnHandle
+	mu             sync.Mutex
+	sessionLocks   map[string]*sessionLockEntry
+	cancels        map[string]context.CancelFunc
+	turnCounts     map[string]turnCountEntry
+	approvals      map[string]chan protocol.ApprovalDecisionArgs
+	questions      map[string]chan protocol.QuestionAnswerArgs
+	activeTurns    map[string]*activeTurnHandle
+	activeWorkDirs map[string]activeWorkDirEntry
 }
 
 // NewManager creates a Manager registering adapters for claude_code, codex, zcode, hermes, and agy.
@@ -418,15 +426,16 @@ func NewManager(cfg *config.NodeConfig) *Manager {
 	}
 
 	m := &Manager{
-		cfg:          cfg,
-		adapters:     make(map[protocol.Engine]Adapter, 5),
-		sem:          make(chan struct{}, maxParallel),
-		sessionLocks: make(map[string]*sessionLockEntry),
-		cancels:      make(map[string]context.CancelFunc),
-		turnCounts:   make(map[string]turnCountEntry),
-		approvals:    make(map[string]chan protocol.ApprovalDecisionArgs),
-		questions:    make(map[string]chan protocol.QuestionAnswerArgs),
-		activeTurns:  make(map[string]*activeTurnHandle),
+		cfg:            cfg,
+		adapters:       make(map[protocol.Engine]Adapter, 5),
+		sem:            make(chan struct{}, maxParallel),
+		sessionLocks:   make(map[string]*sessionLockEntry),
+		cancels:        make(map[string]context.CancelFunc),
+		turnCounts:     make(map[string]turnCountEntry),
+		approvals:      make(map[string]chan protocol.ApprovalDecisionArgs),
+		questions:      make(map[string]chan protocol.QuestionAnswerArgs),
+		activeTurns:    make(map[string]*activeTurnHandle),
+		activeWorkDirs: make(map[string]activeWorkDirEntry),
 	}
 
 	for _, a := range []Adapter{
@@ -689,6 +698,11 @@ func (m *Manager) RunTurn(ctx context.Context, opts RunOptions, emit EventEmitte
 	resolvedOpts, err := m.resolveRunWorkDir(ctx, opts)
 	if err != nil {
 		return RunResult{}, err
+	}
+
+	if strings.TrimSpace(resolvedOpts.WorkDir) != "" {
+		m.registerActiveWorkDir(resolvedOpts.SessionID, resolvedOpts.Engine, resolvedOpts.WorkDir)
+		defer m.unregisterActiveWorkDir(resolvedOpts.SessionID)
 	}
 
 	lockEntry := m.acquireSessionLock(resolvedOpts.SessionID)
@@ -1005,6 +1019,103 @@ func (m *Manager) RunTurn(ctx context.Context, opts RunOptions, emit EventEmitte
 	}
 
 	return res, runErr
+}
+
+func (m *Manager) registerActiveWorkDir(sessionID string, engine protocol.Engine, workDir string) {
+	cleaned := normalizeActiveWorkDir(workDir)
+	if m == nil || sessionID == "" || cleaned == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.activeWorkDirs == nil {
+		m.activeWorkDirs = make(map[string]activeWorkDirEntry)
+	}
+	entry := m.activeWorkDirs[sessionID]
+	entry.engine = engine
+	entry.workDir = cleaned
+	entry.refs++
+	m.activeWorkDirs[sessionID] = entry
+}
+
+func (m *Manager) unregisterActiveWorkDir(sessionID string) {
+	if m == nil || sessionID == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry, ok := m.activeWorkDirs[sessionID]
+	if !ok {
+		return
+	}
+	entry.refs--
+	if entry.refs <= 0 {
+		delete(m.activeWorkDirs, sessionID)
+		return
+	}
+	m.activeWorkDirs[sessionID] = entry
+}
+
+// IsActiveTurnWorkDir reports whether any currently executing turn on engine uses workDir.
+func (m *Manager) IsActiveTurnWorkDir(engine protocol.Engine, workDir string) bool {
+	if m == nil || strings.TrimSpace(workDir) == "" {
+		return false
+	}
+	m.mu.Lock()
+	if len(m.activeWorkDirs) == 0 {
+		m.mu.Unlock()
+		return false
+	}
+	candidates := make([]string, 0, len(m.activeWorkDirs))
+	for _, entry := range m.activeWorkDirs {
+		if entry.engine == engine && entry.workDir != "" {
+			candidates = append(candidates, entry.workDir)
+		}
+	}
+	m.mu.Unlock()
+
+	for _, activeDir := range candidates {
+		if sameActiveWorkDir(activeDir, workDir) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeActiveWorkDir(workDir string) string {
+	trimmed := strings.TrimSpace(workDir)
+	if trimmed == "" {
+		return ""
+	}
+	cleaned := filepath.Clean(trimmed)
+	if abs, err := filepath.Abs(cleaned); err == nil {
+		cleaned = abs
+	}
+	return cleaned
+}
+
+func sameActiveWorkDir(a, b string) bool {
+	ca := normalizeActiveWorkDir(a)
+	cb := normalizeActiveWorkDir(b)
+	if ca == "" || cb == "" {
+		return false
+	}
+	if equalCleanPath(ca, cb) {
+		return true
+	}
+	if ra, errA := filepath.EvalSymlinks(ca); errA == nil {
+		if rb, errB := filepath.EvalSymlinks(cb); errB == nil {
+			return equalCleanPath(filepath.Clean(ra), filepath.Clean(rb))
+		}
+	}
+	return false
+}
+
+func equalCleanPath(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
 }
 
 func (m *Manager) acquireSessionLock(sessionID string) *sessionLockEntry {

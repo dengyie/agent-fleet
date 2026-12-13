@@ -38,9 +38,17 @@ const (
 	authErrorBackoff  = 60 * time.Second
 	writeTimeout      = 10 * time.Second
 	dialTimeout       = 15 * time.Second
-	defaultHistLimit  = 50
-	maxHistLimit      = 200
+	defaultHistLimit         = 50
+	maxHistLimit             = 200
+	maxPendingOutboundFrames = 256
 )
+
+type pendingOutboundFrame struct {
+	frameType protocol.FrameType
+	frameID   string
+	payload   any
+	onSent    func()
+}
 
 // HeartbeatPayload is the JSON body for POST /api/v1/node/heartbeat and FrameHeartbeat.
 type HeartbeatPayload struct {
@@ -68,6 +76,12 @@ type Daemon struct {
 	syncMu     sync.Mutex
 	activeConn *sessionConn
 	activeCtx  context.Context
+
+	cmdWG sync.WaitGroup
+
+	pendingMu     sync.Mutex
+	pendingFrames []pendingOutboundFrame
+	flushing      bool
 
 	wfMu            sync.Mutex
 	workflowCancels map[string]context.CancelFunc
@@ -174,7 +188,10 @@ func (d *Daemon) Transport() *Transport {
 
 // Run maintains a persistent outbound WebSocket connection to the Hub until ctx is canceled.
 func (d *Daemon) Run(ctx context.Context) error {
-	defer d.Close()
+	defer func() {
+		d.cmdWG.Wait()
+		d.Close()
+	}()
 	backoff := initialBackoff
 
 	for {
@@ -222,11 +239,7 @@ func (d *Daemon) RunOnceHeartbeat(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	payload := HeartbeatPayload{
-		NodeID:    d.cfg.NodeID,
-		NodeName:  d.cfg.NodeName,
-		Telemetry: CollectTelemetry(ctx, d.cfg, d.agentVersion, d.startedAt),
-	}
+	payload := d.buildHeartbeatPayload(ctx)
 	endpoint := d.cfg.HubURL + "/api/v1/node/heartbeat"
 	_, err = d.transport.DoJSON(ctx, http.MethodPost, endpoint, payload, nil, headers)
 	return err
@@ -281,6 +294,10 @@ func (d *Daemon) runSession(ctx context.Context) error {
 	d.setActiveSession(sessCtx, sc)
 	defer d.setActiveSession(nil, nil)
 
+	if err := d.flushPendingFrames(sessCtx, sc); err != nil {
+		return fmt.Errorf("flush pending frames: %w", err)
+	}
+
 	var wg sync.WaitGroup
 	errCh := make(chan error, 1)
 
@@ -333,7 +350,7 @@ func (d *Daemon) runSession(ctx context.Context) error {
 				d.logger.Warn("ignoring malformed frame", "err", err)
 				continue
 			}
-			d.handleFrame(sessCtx, sc, &wg, frame)
+			d.handleFrame(ctx, sessCtx, sc, &wg, frame)
 		}
 	}()
 
@@ -349,10 +366,10 @@ func (d *Daemon) runSession(ctx context.Context) error {
 	return sessionErr
 }
 
-func (d *Daemon) handleFrame(ctx context.Context, sc *sessionConn, wg *sync.WaitGroup, frame protocol.Frame) {
+func (d *Daemon) handleFrame(runCtx, sessCtx context.Context, sc *sessionConn, wg *sync.WaitGroup, frame protocol.Frame) {
 	switch frame.Type {
 	case protocol.FramePing:
-		if err := sc.sendFrame(ctx, protocol.FramePong, frame.ID, nil); err != nil {
+		if err := sc.sendFrame(sessCtx, protocol.FramePong, frame.ID, nil); err != nil {
 			d.logger.Warn("failed to send pong", "err", err)
 		}
 	case protocol.FramePong:
@@ -363,16 +380,16 @@ func (d *Daemon) handleFrame(ctx context.Context, sc *sessionConn, wg *sync.Wait
 			d.logger.Warn("failed to decode command frame", "err", err)
 			return
 		}
-		wg.Add(1)
+		d.cmdWG.Add(1)
 		go func() {
-			defer wg.Done()
-			d.handleCommand(ctx, sc, frame.ID, signedCmd)
+			defer d.cmdWG.Done()
+			d.handleCommand(runCtx, sessCtx, sc, frame.ID, signedCmd)
 		}()
 	case protocol.FrameRPCRequest:
 		rpcReq, err := protocol.DecodePayload[protocol.RPCRequest](frame)
 		if err != nil {
 			d.logger.Warn("failed to decode rpc request", "err", err)
-			_ = sc.sendFrame(ctx, protocol.FrameRPCResponse, frame.ID, protocol.RPCResponse{
+			_ = sc.sendFrame(sessCtx, protocol.FrameRPCResponse, frame.ID, protocol.RPCResponse{
 				OK:    false,
 				Error: err.Error(),
 			})
@@ -381,44 +398,47 @@ func (d *Daemon) handleFrame(ctx context.Context, sc *sessionConn, wg *sync.Wait
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			d.handleRPC(ctx, sc, frame.ID, rpcReq)
+			d.handleRPC(sessCtx, sc, frame.ID, rpcReq)
 		}()
 	default:
 		d.logger.Debug("unhandled frame type", "type", frame.Type)
 	}
 }
 
-func (d *Daemon) handleCommand(ctx context.Context, sc *sessionConn, frameID string, signedCmd protocol.SignedCommand) {
+func (d *Daemon) handleCommand(runCtx, ackCtx context.Context, sc *sessionConn, frameID string, signedCmd protocol.SignedCommand) {
 	cmdID := signedCmd.Payload.CommandID
 	if err := d.verifySignedCommand(signedCmd); err != nil {
 		d.logger.Warn("rejected command", "command_id", cmdID, "action", signedCmd.Payload.Action, "err", err)
-		_ = sc.sendFrame(ctx, protocol.FrameCommandAck, frameID, protocol.CommandAck{
-			CommandID: cmdID,
-			Status:    "rejected",
-			Reason:    err.Error(),
-			At:        time.Now().UTC(),
-		})
-		_ = sc.sendFrame(ctx, protocol.FrameCommandResult, frameID, protocol.CommandResult{
+		if sc != nil && ackCtx != nil {
+			_ = sc.sendFrame(ackCtx, protocol.FrameCommandAck, frameID, protocol.CommandAck{
+				CommandID: cmdID,
+				Status:    "rejected",
+				Reason:    err.Error(),
+				At:        time.Now().UTC(),
+			})
+		}
+		_, _ = d.sendActiveOrQueue(protocol.FrameCommandResult, frameID, protocol.CommandResult{
 			CommandID:  cmdID,
 			SessionID:  signedCmd.Payload.SessionID,
 			Status:     "rejected",
 			ErrorCode:  "verification_failed",
 			Message:    protocol.RedactText(err.Error()),
 			FinishedAt: time.Now().UTC(),
-		})
+		}, true)
 		return
 	}
 
-	if err := sc.sendFrame(ctx, protocol.FrameCommandAck, frameID, protocol.CommandAck{
-		CommandID: cmdID,
-		Status:    "accepted",
-		At:        time.Now().UTC(),
-	}); err != nil {
-		d.logger.Warn("failed to send command ack", "command_id", cmdID, "err", err)
-		return
+	if sc != nil && ackCtx != nil {
+		if err := sc.sendFrame(ackCtx, protocol.FrameCommandAck, frameID, protocol.CommandAck{
+			CommandID: cmdID,
+			Status:    "accepted",
+			At:        time.Now().UTC(),
+		}); err != nil {
+			d.logger.Warn("failed to send command ack; continuing command execution", "command_id", cmdID, "err", err)
+		}
 	}
 
-	result := d.dispatchCommand(ctx, sc, signedCmd.Payload)
+	result := d.dispatchCommand(runCtx, signedCmd.Payload)
 	result.CommandID = cmdID
 	if result.SessionID == "" {
 		result.SessionID = signedCmd.Payload.SessionID
@@ -427,17 +447,18 @@ func (d *Daemon) handleCommand(ctx context.Context, sc *sessionConn, frameID str
 	result.Output = protocol.RedactJSON(result.Output)
 	result.Message = protocol.RedactText(result.Message)
 
-	if err := sc.sendFrame(ctx, protocol.FrameCommandResult, frameID, result); err != nil {
-		d.logger.Warn("failed to send command result", "command_id", cmdID, "err", err)
-		return
-	}
+	var onSent func()
 	if signedCmd.Payload.Action == "node.upgrade" && result.Status == "succeeded" {
 		var upOut struct {
 			Updated bool `json:"updated"`
 		}
 		if json.Unmarshal(result.Output, &upOut) == nil && upOut.Updated {
-			d.scheduleSelfRestart()
+			onSent = d.scheduleSelfRestart
 		}
+	}
+
+	if _, err := d.sendActiveOrQueueWithHook(protocol.FrameCommandResult, frameID, result, true, onSent); err != nil {
+		d.logger.Warn("failed to send command result", "command_id", cmdID, "err", err)
 	}
 }
 
@@ -508,19 +529,137 @@ func (d *Daemon) emitTerminalExit(payload protocol.TerminalExitPayload) {
 }
 
 func (d *Daemon) emitActiveFrame(frameType protocol.FrameType, payload any, label string) {
-	d.syncMu.Lock()
-	ctx := d.activeCtx
-	sc := d.activeConn
-	d.syncMu.Unlock()
-	if ctx == nil || sc == nil || ctx.Err() != nil {
-		return
-	}
-	if err := sc.sendFrame(ctx, frameType, uuid.NewString(), payload); err != nil && ctx.Err() == nil {
+	if _, err := d.sendActiveOrQueue(frameType, uuid.NewString(), payload, false); err != nil && !errors.Is(err, context.Canceled) {
 		d.logger.Warn("failed to send "+label, "err", err)
 	}
 }
 
-func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd protocol.CommandPayload) protocol.CommandResult {
+func (d *Daemon) sendActiveOrQueue(frameType protocol.FrameType, frameID string, payload any, durable bool) (sentNow bool, err error) {
+	return d.sendActiveOrQueueWithHook(frameType, frameID, payload, durable, nil)
+}
+
+func (d *Daemon) sendActiveOrQueueWithHook(frameType protocol.FrameType, frameID string, payload any, durable bool, onSent func()) (sentNow bool, err error) {
+	if durable {
+		d.pendingMu.Lock()
+		if d.flushing || len(d.pendingFrames) > 0 {
+			d.enqueuePendingFrameLocked(pendingOutboundFrame{
+				frameType: frameType,
+				frameID:   frameID,
+				payload:   payload,
+				onSent:    onSent,
+			})
+			d.pendingMu.Unlock()
+			return false, nil
+		}
+		d.pendingMu.Unlock()
+	}
+
+	d.syncMu.Lock()
+	ctx := d.activeCtx
+	sc := d.activeConn
+	d.syncMu.Unlock()
+
+	var sendErr error
+	if sc != nil && ctx != nil && ctx.Err() == nil {
+		sendErr = sc.sendFrame(ctx, frameType, frameID, payload)
+		if sendErr == nil {
+			if onSent != nil {
+				onSent()
+			}
+			return true, nil
+		}
+	}
+
+	if !durable {
+		return false, sendErr
+	}
+
+	d.pendingMu.Lock()
+	d.enqueuePendingFrameLocked(pendingOutboundFrame{
+		frameType: frameType,
+		frameID:   frameID,
+		payload:   payload,
+		onSent:    onSent,
+	})
+	d.pendingMu.Unlock()
+	return false, nil
+}
+
+func (d *Daemon) enqueuePendingFrameLocked(frame pendingOutboundFrame) {
+	if len(d.pendingFrames) >= maxPendingOutboundFrames {
+		d.pendingFrames = dropOnePendingFrame(d.pendingFrames)
+	}
+	d.pendingFrames = append(d.pendingFrames, frame)
+}
+
+func dropOnePendingFrame(frames []pendingOutboundFrame) []pendingOutboundFrame {
+	if len(frames) == 0 {
+		return frames
+	}
+	dropIdx := -1
+	for i, existing := range frames {
+		if existing.frameType != protocol.FrameCommandResult {
+			dropIdx = i
+			break
+		}
+	}
+	if dropIdx < 0 {
+		dropIdx = 0
+	}
+	return append(frames[:dropIdx], frames[dropIdx+1:]...)
+}
+
+func (d *Daemon) flushPendingFrames(sessCtx context.Context, sc *sessionConn) error {
+	if sc == nil || sessCtx == nil {
+		return nil
+	}
+	d.pendingMu.Lock()
+	if d.flushing {
+		d.pendingMu.Unlock()
+		return nil
+	}
+	d.flushing = true
+	d.pendingMu.Unlock()
+
+	defer func() {
+		d.pendingMu.Lock()
+		d.flushing = false
+		d.pendingMu.Unlock()
+	}()
+
+	for {
+		d.pendingMu.Lock()
+		if len(d.pendingFrames) == 0 {
+			d.flushing = false
+			d.pendingMu.Unlock()
+			return nil
+		}
+		batch := d.pendingFrames
+		d.pendingFrames = nil
+		d.pendingMu.Unlock()
+
+		for i, f := range batch {
+			if err := sc.sendFrame(sessCtx, f.frameType, f.frameID, f.payload); err != nil {
+				d.pendingMu.Lock()
+				remaining := make([]pendingOutboundFrame, 0, len(batch)-i+len(d.pendingFrames))
+				remaining = append(remaining, batch[i:]...)
+				remaining = append(remaining, d.pendingFrames...)
+				for len(remaining) > maxPendingOutboundFrames {
+					remaining = dropOnePendingFrame(remaining)
+				}
+				d.pendingFrames = remaining
+				d.flushing = false
+				d.pendingMu.Unlock()
+				return err
+			}
+			if f.onSent != nil {
+				f.onSent()
+			}
+		}
+	}
+}
+
+func (d *Daemon) dispatchCommand(ctx context.Context, cmd protocol.CommandPayload) protocol.CommandResult {
 	switch cmd.Action {
 	case "ping":
 		out, _ := json.Marshal(map[string]any{
@@ -551,7 +690,7 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 		if args.SessionID == "" {
 			args.SessionID = cmd.SessionID
 		}
-		return d.runAgentTurn(ctx, sc, cmd.CommandID, agents.RunOptions{
+		return d.runAgentTurn(ctx, cmd.CommandID, agents.RunOptions{
 			SessionID:                  args.SessionID,
 			NativeID:                   args.NativeID,
 			Engine:                     args.Engine,
@@ -583,7 +722,7 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 		if strings.TrimSpace(prompt) == "" {
 			prompt = args.Prompt
 		}
-		return d.runAgentTurn(ctx, sc, cmd.CommandID, agents.RunOptions{
+		return d.runAgentTurn(ctx, cmd.CommandID, agents.RunOptions{
 			SessionID:                  args.SessionID,
 			NativeID:                   args.NativeID,
 			Engine:                     args.Engine,
@@ -701,7 +840,7 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 			Output: out,
 		}
 	case "node.update_projects":
-		return d.handleUpdateProjects(ctx, sc, cmd.Args)
+		return d.handleUpdateProjects(ctx, cmd.Args)
 	case "node.upgrade":
 		var args struct {
 			Target      string `json:"target"`
@@ -751,7 +890,7 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 			Output: out,
 		}
 	case "workflow.run_step":
-		return d.runWorkflowStep(ctx, sc, cmd)
+		return d.runWorkflowStep(ctx, cmd)
 	case "workflow.cancel_step":
 		var args protocol.WorkflowCancelStepArgs
 		if len(cmd.Args) > 0 {
@@ -888,10 +1027,8 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 			for i := range ev.AGYSlots {
 				ev.AGYSlots[i].AccountHint = protocol.RedactText(ev.AGYSlots[i].AccountHint)
 			}
-			if sc != nil {
-				if sendErr := sc.sendFrame(ctx, protocol.FrameAGYLoginEvent, uuid.NewString(), ev); sendErr != nil && ctx.Err() == nil {
-					d.logger.Warn("failed to send agy.login.event", "slot", ev.Slot, "event", ev.Event, "err", sendErr)
-				}
+			if _, sendErr := d.sendActiveOrQueue(protocol.FrameAGYLoginEvent, uuid.NewString(), ev, true); sendErr != nil && ctx.Err() == nil {
+				d.logger.Warn("failed to send agy.login.event", "slot", ev.Slot, "event", ev.Event, "err", sendErr)
 			}
 			if ev.Event == "completed" && len(ev.AGYSlots) > 0 {
 				d.publishAGYSlotSync(ctx, ev.AGYSlots)
@@ -1032,7 +1169,7 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 			Output: out,
 		}
 	case "agy.set_policy":
-		return d.handleAGYSetPolicy(ctx, sc, cmd.Args)
+		return d.handleAGYSetPolicy(ctx, cmd.Args)
 	default:
 		return protocol.CommandResult{
 			Status:    "failed",
@@ -1042,8 +1179,8 @@ func (d *Daemon) dispatchCommand(ctx context.Context, sc *sessionConn, cmd proto
 	}
 }
 
-func (d *Daemon) runAgentTurn(ctx context.Context, sc *sessionConn, commandID string, opts agents.RunOptions) protocol.CommandResult {
-	if opts.OnApprovalRequest == nil && sc != nil {
+func (d *Daemon) runAgentTurn(ctx context.Context, commandID string, opts agents.RunOptions) protocol.CommandResult {
+	if opts.OnApprovalRequest == nil {
 		opts.OnApprovalRequest = func(req protocol.ApprovalRequestPayload) {
 			if req.NodeID == "" {
 				req.NodeID = d.cfg.NodeID
@@ -1051,12 +1188,12 @@ func (d *Daemon) runAgentTurn(ctx context.Context, sc *sessionConn, commandID st
 			if req.SessionID == "" {
 				req.SessionID = opts.SessionID
 			}
-			if err := sc.sendFrame(ctx, protocol.FrameApprovalRequest, uuid.NewString(), req); err != nil && ctx.Err() == nil {
+			if _, err := d.sendActiveOrQueue(protocol.FrameApprovalRequest, uuid.NewString(), req, true); err != nil && ctx.Err() == nil {
 				d.logger.Warn("failed to send approval_request", "session_id", req.SessionID, "request_id", req.RequestID, "err", err)
 			}
 		}
 	}
-	if opts.OnQuestionRequest == nil && sc != nil {
+	if opts.OnQuestionRequest == nil {
 		opts.OnQuestionRequest = func(req protocol.QuestionRequestPayload) {
 			if req.NodeID == "" {
 				req.NodeID = d.cfg.NodeID
@@ -1067,27 +1204,21 @@ func (d *Daemon) runAgentTurn(ctx context.Context, sc *sessionConn, commandID st
 			if req.CommandID == "" {
 				req.CommandID = commandID
 			}
-			if err := sc.sendFrame(ctx, protocol.FrameQuestionRequest, uuid.NewString(), req); err != nil && ctx.Err() == nil {
+			if _, err := d.sendActiveOrQueue(protocol.FrameQuestionRequest, uuid.NewString(), req, true); err != nil && ctx.Err() == nil {
 				d.logger.Warn("failed to send question_request", "session_id", req.SessionID, "request_id", req.RequestID, "err", err)
 			}
 		}
 	}
 	emit := func(ev protocol.TranscriptEvent) {
-		if sc == nil {
-			return
-		}
-		if err := sc.sendFrame(ctx, protocol.FrameStreamEvent, uuid.NewString(), ev); err != nil && ctx.Err() == nil {
+		if _, err := d.sendActiveOrQueue(protocol.FrameStreamEvent, uuid.NewString(), ev, false); err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 			d.logger.Warn("failed to send stream_event", "session_id", opts.SessionID, "err", err)
 		}
 	}
 	onTurn := func(turn protocol.TurnDiffPayload) {
-		if sc == nil {
-			return
-		}
 		if turn.CommandID == "" {
 			turn.CommandID = commandID
 		}
-		if err := sc.sendFrame(ctx, protocol.FrameTurnResult, uuid.NewString(), turn); err != nil && ctx.Err() == nil {
+		if _, err := d.sendActiveOrQueue(protocol.FrameTurnResult, uuid.NewString(), turn, true); err != nil && ctx.Err() == nil {
 			d.logger.Warn("failed to send turn_result", "session_id", opts.SessionID, "err", err)
 		}
 	}
@@ -1155,7 +1286,7 @@ type workflowRunStepArgs struct {
 	Args      []string `json:"args,omitempty"`
 }
 
-func (d *Daemon) runWorkflowStep(ctx context.Context, sc *sessionConn, cmd protocol.CommandPayload) protocol.CommandResult {
+func (d *Daemon) runWorkflowStep(ctx context.Context, cmd protocol.CommandPayload) protocol.CommandResult {
 	var args workflowRunStepArgs
 	if len(cmd.Args) > 0 {
 		if err := json.Unmarshal(cmd.Args, &args); err != nil {
@@ -1184,7 +1315,7 @@ func (d *Daemon) runWorkflowStep(ctx context.Context, sc *sessionConn, cmd proto
 	}
 
 	if command := strings.TrimSpace(args.Command); command != "" {
-		return d.runWorkflowSandboxStep(stepCtx, sc, cmd.CommandID, args, command)
+		return d.runWorkflowSandboxStep(stepCtx, cmd.CommandID, args, command)
 	}
 
 	hasSessionID := sessionID != ""
@@ -1193,24 +1324,24 @@ func (d *Daemon) runWorkflowStep(ctx context.Context, sc *sessionConn, cmd proto
 
 	emit := func(ev protocol.TranscriptEvent) {
 		if stream, text, ok := extractWorkflowStepLog(ev); ok {
-			d.emitWorkflowStepLog(ctx, sc, args, cmd.CommandID, stepLogSeq.Add(1), stream, text)
+			d.emitWorkflowStepLog(ctx, args, cmd.CommandID, stepLogSeq.Add(1), stream, text)
 		}
-		if !hasSessionID || sc == nil {
+		if !hasSessionID {
 			return
 		}
-		if err := sc.sendFrame(ctx, protocol.FrameStreamEvent, uuid.NewString(), ev); err != nil && ctx.Err() == nil {
+		if _, err := d.sendActiveOrQueue(protocol.FrameStreamEvent, uuid.NewString(), ev, false); err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 			d.logger.Warn("failed to send workflow stream_event", "session_id", sessionID, "err", err)
 		}
 	}
 	onTurn := func(turn protocol.TurnDiffPayload) {
 		diffStat = turn.Files
-		if !hasSessionID || sc == nil {
+		if !hasSessionID {
 			return
 		}
 		if turn.CommandID == "" {
 			turn.CommandID = cmd.CommandID
 		}
-		if err := sc.sendFrame(ctx, protocol.FrameTurnResult, uuid.NewString(), turn); err != nil && ctx.Err() == nil {
+		if _, err := d.sendActiveOrQueue(protocol.FrameTurnResult, uuid.NewString(), turn, true); err != nil && ctx.Err() == nil {
 			d.logger.Warn("failed to send workflow turn_result", "session_id", sessionID, "err", err)
 		}
 	}
@@ -1283,7 +1414,7 @@ func (d *Daemon) runWorkflowStep(ctx context.Context, sc *sessionConn, cmd proto
 	}
 }
 
-func (d *Daemon) runWorkflowSandboxStep(ctx context.Context, sc *sessionConn, commandID string, args workflowRunStepArgs, command string) protocol.CommandResult {
+func (d *Daemon) runWorkflowSandboxStep(ctx context.Context, commandID string, args workflowRunStepArgs, command string) protocol.CommandResult {
 	workDir, err := d.resolveWorkflowProjectDir(args.Project, args.WorkDir)
 	if err != nil {
 		errCode := "invalid_args"
@@ -1303,7 +1434,7 @@ func (d *Daemon) runWorkflowSandboxStep(ctx context.Context, sc *sessionConn, co
 		Command: command,
 		Args:    args.Args,
 		OnChunk: func(stream, text string) {
-			d.emitWorkflowStepLog(ctx, sc, args, commandID, stepLogSeq.Add(1), stream, text)
+			d.emitWorkflowStepLog(ctx, args, commandID, stepLogSeq.Add(1), stream, text)
 		},
 	})
 
@@ -1425,16 +1556,12 @@ func buildSandboxSummary(res sandbox.Result, runErr error) string {
 
 func (d *Daemon) emitWorkflowStepLog(
 	ctx context.Context,
-	sc *sessionConn,
 	args workflowRunStepArgs,
 	commandID string,
 	seq int64,
 	stream string,
 	text string,
 ) {
-	if sc == nil {
-		return
-	}
 	redacted := protocol.RedactText(text)
 	if redacted == "" {
 		return
@@ -1449,7 +1576,7 @@ func (d *Daemon) emitWorkflowStepLog(
 		Text:      redacted,
 		EmittedAt: time.Now().UTC(),
 	}
-	if err := sc.sendFrame(ctx, protocol.FrameWorkflowStepLog, uuid.NewString(), payload); err != nil && ctx.Err() == nil {
+	if _, err := d.sendActiveOrQueue(protocol.FrameWorkflowStepLog, uuid.NewString(), payload, false); err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 		d.logger.Warn("failed to send workflow.step_log", "job_id", args.JobID, "step_id", args.StepID, "err", err)
 	}
 }
@@ -1792,19 +1919,22 @@ func isWSDialAuthOrMissingError(err error) bool {
 		strings.Contains(lower, "404")
 }
 
-func (d *Daemon) sendHeartbeat(ctx context.Context, sc *sessionConn) error {
-	if sc == nil {
-		return nil
-	}
-	hb := HeartbeatPayload{
+func (d *Daemon) buildHeartbeatPayload(ctx context.Context) HeartbeatPayload {
+	return HeartbeatPayload{
 		NodeID:    d.cfg.NodeID,
 		NodeName:  d.cfg.NodeName,
 		Telemetry: CollectTelemetry(ctx, d.cfg, d.agentVersion, d.startedAt),
 	}
-	return sc.sendFrame(ctx, protocol.FrameHeartbeat, uuid.NewString(), hb)
 }
 
-func (d *Daemon) handleUpdateProjects(ctx context.Context, sc *sessionConn, rawArgs json.RawMessage) protocol.CommandResult {
+func (d *Daemon) sendHeartbeat(ctx context.Context, sc *sessionConn) error {
+	if sc == nil {
+		return nil
+	}
+	return sc.sendFrame(ctx, protocol.FrameHeartbeat, uuid.NewString(), d.buildHeartbeatPayload(ctx))
+}
+
+func (d *Daemon) handleUpdateProjects(ctx context.Context, rawArgs json.RawMessage) protocol.CommandResult {
 	var args protocol.NodeProjectsUpdateArgs
 	if len(rawArgs) > 0 {
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
@@ -1838,11 +1968,7 @@ func (d *Daemon) handleUpdateProjects(ctx context.Context, sc *sessionConn, rawA
 	roots := CollectProjectRoots(d.cfg)
 	d.cfgMu.Unlock()
 
-	if sc != nil {
-		if err := d.sendHeartbeat(ctx, sc); err != nil && ctx.Err() == nil {
-			d.logger.Warn("failed to send heartbeat after node.update_projects", "err", err)
-		}
-	}
+	d.emitActiveHeartbeat(ctx, "node.update_projects")
 
 	if projects == nil {
 		projects = []string{}
@@ -1927,7 +2053,7 @@ func (d *Daemon) publishAGYSlotSync(ctx context.Context, slots []protocol.AGYSlo
 	})
 }
 
-func (d *Daemon) handleAGYSetPolicy(ctx context.Context, sc *sessionConn, rawArgs json.RawMessage) protocol.CommandResult {
+func (d *Daemon) handleAGYSetPolicy(ctx context.Context, rawArgs json.RawMessage) protocol.CommandResult {
 	var args protocol.AGYSetPolicyArgs
 	if len(rawArgs) > 0 {
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
@@ -1967,11 +2093,7 @@ func (d *Daemon) handleAGYSetPolicy(ctx context.Context, sc *sessionConn, rawArg
 	agents.SetAGYMaxConcurrentActiveSlots(policy.MaxConcurrentActiveSlots)
 	agents.SetAGYQuotaProbeJitterSeconds(policy.QuotaProbeJitterSeconds)
 
-	if sc != nil {
-		if err := d.sendHeartbeat(ctx, sc); err != nil && ctx.Err() == nil {
-			d.logger.Warn("failed to send heartbeat after agy.set_policy", "err", err)
-		}
-	}
+	d.emitActiveHeartbeat(ctx, "agy.set_policy")
 
 	out, _ := json.Marshal(map[string]any{
 		"agy_policy": policy,
@@ -1979,6 +2101,13 @@ func (d *Daemon) handleAGYSetPolicy(ctx context.Context, sc *sessionConn, rawArg
 	return protocol.CommandResult{
 		Status: "succeeded",
 		Output: out,
+	}
+}
+
+func (d *Daemon) emitActiveHeartbeat(ctx context.Context, source string) {
+	hb := d.buildHeartbeatPayload(ctx)
+	if _, err := d.sendActiveOrQueue(protocol.FrameHeartbeat, uuid.NewString(), hb, false); err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+		d.logger.Warn("failed to send heartbeat after "+source, "err", err)
 	}
 }
 

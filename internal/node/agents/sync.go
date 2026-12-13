@@ -462,7 +462,14 @@ func (s *Syncer) SyncOnce(ctx context.Context) bool {
 		return false
 	}
 
-	sessions := s.manager.DiscoverSessions(ctx)
+	discovered := s.manager.DiscoverSessions(ctx)
+	var sessions []protocol.SessionSyncEntry
+	for _, entry := range discovered {
+		if strings.TrimSpace(entry.WorkDir) != "" && s.manager.IsActiveTurnWorkDir(entry.Engine, entry.WorkDir) {
+			continue
+		}
+		sessions = append(sessions, entry)
+	}
 	slots := ListAGYSlots()
 
 	for i := range sessions {

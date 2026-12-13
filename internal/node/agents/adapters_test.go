@@ -14,6 +14,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -261,6 +263,31 @@ func runHelperProcess() {
 			"usage":      map[string]any{"input_tokens": 70, "output_tokens": 30},
 			"cost_usd":   0.005,
 		})
+
+	case "hermes_plain":
+		fmt.Println("Hermes plain line 1 token sk-ant-api03-secretvalue1234567890")
+		fmt.Println("args=" + strings.Join(args, " "))
+		fmt.Fprintln(os.Stderr, "session_id: hermes-plain-202")
+
+	case "hermes_plain_fail":
+		fmt.Fprintln(os.Stderr, "session_id: hermes-fail-9")
+		fmt.Fprintln(os.Stderr, "hermes cli error with secret ghp_1234567890abcdefghijklmnop")
+		os.Exit(1)
+
+	case "sync_slow_active":
+		if started := os.Getenv("AGF_TEST_STARTED_FILE"); started != "" {
+			_ = os.WriteFile(started, []byte("started"), 0o600)
+		}
+		release := os.Getenv("AGF_TEST_RELEASE_FILE")
+		deadline := time.Now().Add(10 * time.Second)
+		for release != "" && time.Now().Before(deadline) {
+			if _, err := os.Stat(release); err == nil {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		fmtJSONLine(map[string]any{"type": "system", "subtype": "init", "session_id": "sync-active-native-1"})
+		fmtJSONLine(map[string]any{"type": "result", "subtype": "success", "session_id": "sync-active-native-1", "result": "done"})
 
 	case "agy_env_check":
 		var leaked []string
@@ -1102,5 +1129,319 @@ func createAGYSQLiteFixture(t *testing.T, dbPath, sumPath, convID string) {
 		); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestSyncerSkipsActiveTurnWorkDir(t *testing.T) {
+	root := t.TempDir()
+	projActive := filepath.Join(root, "proj-active")
+	projOther := filepath.Join(root, "proj-other")
+	if err := os.MkdirAll(projActive, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(projOther, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	claudeHome := t.TempDir()
+	claudeProjDir := filepath.Join(claudeHome, "projects", "demo")
+	if err := os.MkdirAll(claudeProjDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	activeWorkDirInJSONL := projActive
+	if runtime.GOOS == "windows" {
+		activeWorkDirInJSONL = strings.ToUpper(projActive)
+	}
+	activeLine := mustJSONLine(map[string]any{
+		"sessionId": "cl-active-1",
+		"cwd":       activeWorkDirInJSONL,
+		"timestamp": "2026-12-07T08:00:01Z",
+		"type":      "user",
+		"message":   map[string]any{"role": "user", "content": "active turn prompt"},
+	}) + "\n"
+	otherLine := mustJSONLine(map[string]any{
+		"sessionId": "cl-other-2",
+		"cwd":       projOther,
+		"timestamp": "2026-12-07T08:00:02Z",
+		"type":      "user",
+		"message":   map[string]any{"role": "user", "content": "other session prompt"},
+	}) + "\n"
+	if err := os.WriteFile(filepath.Join(claudeProjDir, "cl-active-1.jsonl"), []byte(activeLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(claudeProjDir, "cl-other-2.jsonl"), []byte(otherLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	startedFile := filepath.Join(t.TempDir(), "started")
+	releaseFile := filepath.Join(t.TempDir(), "release")
+
+	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+	t.Setenv("AGF_CLAUDE_BIN", os.Args[0])
+	t.Setenv("AGF_TEST_MODE", "sync_slow_active")
+	t.Setenv("AGF_TEST_STARTED_FILE", startedFile)
+	t.Setenv("AGF_TEST_RELEASE_FILE", releaseFile)
+	t.Setenv("AGF_CLAUDE_HOME", claudeHome)
+	t.Setenv("AGF_CODEX_HOME", t.TempDir())
+	t.Setenv("AGF_HERMES_HOME", t.TempDir())
+	t.Setenv("AGF_AGY_NATIVE_HOME", t.TempDir())
+	t.Setenv("AGF_AGY_SLOTS_DIR", t.TempDir())
+	t.Setenv("AGF_ZCODE_HOME", t.TempDir())
+	t.Setenv("AGF_ZCODE_BRIDGE_FILE", filepath.Join(t.TempDir(), "no-bridge.json"))
+
+	mgr := NewManager(&config.NodeConfig{
+		Projects: []config.ProjectConfig{
+			{Name: "active-proj", Path: projActive},
+			{Name: "other-proj", Path: projOther},
+		},
+	})
+
+	var mu sync.Mutex
+	var emitted []protocol.SessionSyncPayload
+	syncer := NewSyncer(mgr, "node-sync-test", func(p protocol.SessionSyncPayload) {
+		mu.Lock()
+		emitted = append(emitted, p)
+		mu.Unlock()
+	})
+
+	turnErrCh := make(chan error, 1)
+	go func() {
+		_, err := mgr.RunTurn(context.Background(), RunOptions{
+			SessionID: "sess-active-turn",
+			Engine:    protocol.EngineClaudeCode,
+			Project:   "active-proj",
+			Prompt:    "run slow active",
+		}, nil, nil)
+		turnErrCh <- err
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(startedFile); err == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, err := os.Stat(startedFile); err != nil {
+		t.Fatal("timed out waiting for active turn to start")
+	}
+
+	if !mgr.IsActiveTurnWorkDir(protocol.EngineClaudeCode, activeWorkDirInJSONL) {
+		t.Fatalf("expected IsActiveTurnWorkDir(claude, %q) = true", activeWorkDirInJSONL)
+	}
+	if mgr.IsActiveTurnWorkDir(protocol.EngineCodex, activeWorkDirInJSONL) {
+		t.Fatal("expected IsActiveTurnWorkDir for different engine to be false")
+	}
+
+	if !syncer.SyncOnce(context.Background()) {
+		t.Fatal("expected SyncOnce during active turn to emit remaining entry")
+	}
+	mu.Lock()
+	if len(emitted) != 1 || len(emitted[0].Sessions) != 1 || emitted[0].Sessions[0].NativeID != "cl-other-2" {
+		mu.Unlock()
+		t.Fatalf("expected only cl-other-2 synced while cl-active-1 workdir is active, got %+v", emitted)
+	}
+	mu.Unlock()
+
+	if err := os.WriteFile(releaseFile, []byte("go"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-turnErrCh; err != nil {
+		t.Fatalf("RunTurn failed: %v", err)
+	}
+
+	if mgr.IsActiveTurnWorkDir(protocol.EngineClaudeCode, activeWorkDirInJSONL) {
+		t.Fatal("expected IsActiveTurnWorkDir false after RunTurn exits")
+	}
+	if !syncer.SyncOnce(context.Background()) {
+		t.Fatal("expected SyncOnce after turn finishes to emit newly visible active session")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(emitted) != 2 || len(emitted[1].Sessions) != 2 {
+		t.Fatalf("expected 2 synced sessions after turn exits, got %+v", emitted)
+	}
+}
+
+func TestCodexSandboxModeArgs(t *testing.T) {
+	cases := []struct {
+		name     string
+		mode     string
+		isResume bool
+		want     []string
+	}{
+		{name: "start default empty", mode: "", isResume: false, want: []string{"--sandbox", "workspace-write"}},
+		{name: "start workspace-write", mode: "workspace-write", isResume: false, want: []string{"--sandbox", "workspace-write"}},
+		{name: "start auto-accept-edits", mode: "auto-accept-edits", isResume: false, want: []string{"--sandbox", "workspace-write"}},
+		{name: "start read-only", mode: "read-only", isResume: false, want: []string{"--sandbox", "read-only"}},
+		{name: "start plan", mode: "plan", isResume: false, want: []string{"--sandbox", "read-only"}},
+		{name: "start full-access", mode: "full-access", isResume: false, want: []string{"--dangerously-bypass-approvals-and-sandbox"}},
+		{name: "start yolo", mode: "yolo", isResume: false, want: []string{"--dangerously-bypass-approvals-and-sandbox"}},
+		{name: "resume default empty", mode: "", isResume: true, want: []string{"-c", `sandbox_mode="workspace-write"`}},
+		{name: "resume default", mode: "default", isResume: true, want: []string{"-c", `sandbox_mode="workspace-write"`}},
+		{name: "resume read-only", mode: "readonly", isResume: true, want: []string{"-c", `sandbox_mode="read-only"`}},
+		{name: "resume full-access", mode: "danger-full-access", isResume: true, want: []string{"--dangerously-bypass-approvals-and-sandbox"}},
+		{name: "resume bypass", mode: "bypass", isResume: true, want: []string{"--dangerously-bypass-approvals-and-sandbox"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := codexExecModeArgs(tc.mode, tc.isResume)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("codexExecModeArgs(%q, %v) = %v, want %v", tc.mode, tc.isResume, got, tc.want)
+			}
+		})
+	}
+
+	repoDir := t.TempDir()
+	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+	t.Setenv("AGF_CODEX_BIN", os.Args[0])
+	t.Setenv("AGF_TEST_MODE", "codex")
+	mgr := NewManager(&config.NodeConfig{
+		Projects: []config.ProjectConfig{{Name: "proj", Path: repoDir}},
+	})
+
+	startRes, err := mgr.RunTurn(context.Background(), RunOptions{
+		SessionID: "sess-cx-start",
+		Engine:    protocol.EngineCodex,
+		Project:   "proj",
+		Mode:      "full-access",
+		Prompt:    "check start flags",
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("codex start failed: %v", err)
+	}
+	if !strings.Contains(startRes.Summary, "exec --json --dangerously-bypass-approvals-and-sandbox -- check start flags") {
+		t.Fatalf("unexpected codex start args: %q", startRes.Summary)
+	}
+
+	roResumeRes, err := mgr.RunTurn(context.Background(), RunOptions{
+		SessionID: "sess-cx-resume-ro",
+		NativeID:  "thread-99",
+		Engine:    protocol.EngineCodex,
+		Project:   "proj",
+		Mode:      "read-only",
+		Prompt:    "check ro resume",
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("codex resume read-only failed: %v", err)
+	}
+	if !strings.Contains(roResumeRes.Summary, `exec resume thread-99 --json -c sandbox_mode="read-only" -- check ro resume`) {
+		t.Fatalf("unexpected codex resume read-only args: %q", roResumeRes.Summary)
+	}
+}
+
+func TestHermesPlainTextStderrAndArgs(t *testing.T) {
+	if (RunOptions{Engine: protocol.EngineHermes, EnableBidirectionalControl: true}).shouldEnableStreamStdin() {
+		t.Fatal("expected shouldEnableStreamStdin() = false for EngineHermes")
+	}
+
+	gotDefaultArgs := buildHermesArgs(RunOptions{
+		Engine:   protocol.EngineHermes,
+		WorkDir:  "/repo/demo",
+		NativeID: "hm-prev-7",
+		Model:    "hermes-3",
+		Prompt:   "say hi",
+	})
+	wantDefaultArgs := []string{
+		"chat", "-Q", "--oneshot", "--accept-hooks", "--yolo",
+		"--no-restore-cwd", "--in", "/repo/demo",
+		"--resume", "hm-prev-7",
+		"--model", "hermes-3",
+		"-q", "say hi",
+	}
+	if !reflect.DeepEqual(gotDefaultArgs, wantDefaultArgs) {
+		t.Fatalf("buildHermesArgs default = %v, want %v", gotDefaultArgs, wantDefaultArgs)
+	}
+
+	for _, restrictedMode := range []string{"approval-required", "confirm", "ask", "read-only", "readonly"} {
+		restrictedArgs := buildHermesArgs(RunOptions{
+			Engine: protocol.EngineHermes,
+			Mode:   restrictedMode,
+			Prompt: "check",
+		})
+		for _, a := range restrictedArgs {
+			if a == "--yolo" {
+				t.Fatalf("mode %q must omit --yolo, got %v", restrictedMode, restrictedArgs)
+			}
+		}
+	}
+
+	repoDir := t.TempDir()
+	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+	t.Setenv("AGF_HERMES_BIN", os.Args[0])
+	t.Setenv("AGF_TEST_MODE", "hermes_plain")
+
+	mgr := NewManager(&config.NodeConfig{
+		Projects: []config.ProjectConfig{{Name: "proj", Path: repoDir}},
+	})
+	var events []protocol.TranscriptEvent
+	res, err := mgr.RunTurn(context.Background(), RunOptions{
+		SessionID: "sess-hm-plain",
+		Engine:    protocol.EngineHermes,
+		Project:   "proj",
+		Model:     "hermes-3",
+		Prompt:    "hello plain",
+	}, func(ev protocol.TranscriptEvent) {
+		events = append(events, ev)
+	}, nil)
+	if err != nil {
+		t.Fatalf("hermes_plain RunTurn failed: %v", err)
+	}
+	if res.NativeID != "hermes-plain-202" {
+		t.Fatalf("expected NativeID from stderr hermes-plain-202, got %+v", res)
+	}
+	if strings.Contains(res.Summary, "sk-ant-api03-secretvalue1234567890") {
+		t.Fatalf("secret leaked in hermes plain summary: %q", res.Summary)
+	}
+	if !strings.Contains(res.Summary, "Hermes plain line 1") || !strings.Contains(res.Summary, "--yolo --no-restore-cwd --in "+repoDir+" --model hermes-3 -q hello plain") {
+		t.Fatalf("unexpected hermes plain summary/args: %q", res.Summary)
+	}
+	var sawMsg, sawIdle bool
+	for _, ev := range events {
+		switch ev.Kind {
+		case "assistant_message":
+			sawMsg = true
+		case "status":
+			var p map[string]any
+			if json.Unmarshal(ev.Payload, &p) == nil && p["status"] == string(protocol.StatusIdle) && p["session_id"] == "hermes-plain-202" {
+				sawIdle = true
+			}
+		}
+	}
+	if !sawMsg || !sawIdle {
+		t.Fatalf("expected assistant_message and idle status with session_id, got events=%+v", events)
+	}
+
+	// Non-zero exit should surface redacted stderr cleanly and still extract stderr session_id.
+	t.Setenv("AGF_TEST_MODE", "hermes_plain_fail")
+	var errEvents []protocol.TranscriptEvent
+	failRes, failErr := mgr.RunTurn(context.Background(), RunOptions{
+		SessionID: "sess-hm-fail",
+		Engine:    protocol.EngineHermes,
+		Project:   "proj",
+		Prompt:    "fail",
+	}, func(ev protocol.TranscriptEvent) {
+		errEvents = append(errEvents, ev)
+	}, nil)
+	if failErr == nil {
+		t.Fatal("expected error from hermes_plain_fail")
+	}
+	if failRes.NativeID != "hermes-fail-9" {
+		t.Fatalf("expected NativeID hermes-fail-9 on failure, got %+v", failRes)
+	}
+	if strings.Contains(failErr.Error(), "ghp_1234567890abcdefghijklmnop") {
+		t.Fatalf("secret leaked in hermes error: %v", failErr)
+	}
+	sawErrEvent := false
+	for _, ev := range errEvents {
+		if ev.Kind == "error" {
+			sawErrEvent = true
+			if strings.Contains(string(ev.Payload), "ghp_1234567890abcdefghijklmnop") {
+				t.Fatalf("secret leaked in hermes error event: %s", string(ev.Payload))
+			}
+		}
+	}
+	if !sawErrEvent {
+		t.Fatalf("expected error event on hermes failure, got %+v", errEvents)
 	}
 }
