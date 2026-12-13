@@ -26,11 +26,39 @@ const (
 	maxManifestBytes      = 1 << 20   // 1 MiB
 	maxErrorResponseBytes = 8 * 1024  // 8 KiB
 	maxBinarySizeBytes    = 512 << 20 // 512 MiB safety cap
+
+	// WindowsSupervisedEnv is set by the Task Scheduler VBS supervisor when
+	// launching `agf daemon` on Windows so remote upgrades coordinate via the
+	// sentinel flag and exit code rather than spawning an unmanaged relaunch.
+	WindowsSupervisedEnv = "AGF_WINDOWS_SUPERVISED"
+
+	// WindowsSupervisedUpgradeExitCode tells the Windows Task Scheduler VBS
+	// supervisor to wait for the in-flight binary replacement and relaunch agf.
+	WindowsSupervisedUpgradeExitCode = 75
 )
 
 // DefaultTarget returns the release target identifier for the current OS and architecture.
 func DefaultTarget() string {
 	return runtime.GOOS + "-" + runtime.GOARCH
+}
+
+// SelfRestartExitCode returns the exit code the daemon should pass to os.Exit
+// after scheduling a self-upgrade restart.
+func SelfRestartExitCode() int {
+	if runtime.GOOS == "windows" && os.Getenv(WindowsSupervisedEnv) == "1" {
+		return WindowsSupervisedUpgradeExitCode
+	}
+	return 0
+}
+
+// WindowsUpgradeFlagPath returns the sentinel file path created while a
+// supervised Windows upgrade helper is swapping exePath.
+func WindowsUpgradeFlagPath(exePath string) string {
+	trimmed := strings.TrimSpace(exePath)
+	if trimmed == "" {
+		return ""
+	}
+	return filepath.Clean(trimmed) + ".upgrading"
 }
 
 // FetchManifest downloads and verifies the signed release manifest for target from the Hub.
@@ -323,13 +351,16 @@ func swapExecutableFiles(exePath, newBinPath string) error {
 
 // windowsUpgradeHelperArgs is shared by the Windows launcher and its parser so
 // the helper process has an explicit, testable lifecycle contract.
-func windowsUpgradeHelperArgs(parentPID int, exePath, newBinPath, helperPath string, restartArgs []string) []string {
+func windowsUpgradeHelperArgs(parentPID int, exePath, newBinPath, helperPath, doneFile string, restartArgs []string) []string {
 	args := []string{
 		"__upgrade-helper",
 		"--parent-pid", fmt.Sprintf("%d", parentPID),
 		"--exe", exePath,
 		"--new", newBinPath,
 		"--helper", helperPath,
+	}
+	if strings.TrimSpace(doneFile) != "" {
+		args = append(args, "--done-file", doneFile)
 	}
 	for _, arg := range restartArgs {
 		args = append(args, "--restart-arg", arg)

@@ -135,6 +135,11 @@ func newDaemonCmd(cfgPath, proxyMode *string, version string) *cobra.Command {
 				defer slog.SetDefault(prevLogger)
 				slog.SetDefault(slog.New(slog.NewTextHandler(io.MultiWriter(os.Stderr, f), nil)))
 			}
+			releaseLock, err := acquireDaemonInstanceLock(*cfgPath)
+			if err != nil {
+				return err
+			}
+			defer releaseLock()
 			cfg, err := loadConfigWithProxy(*cfgPath, *proxyMode)
 			if err != nil {
 				return err

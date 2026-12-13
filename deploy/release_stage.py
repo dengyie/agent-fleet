@@ -196,6 +196,27 @@ def validate_dist(dist_dir: Path, version: str, commit: str | None = None) -> No
                 fail(f"{target}: build is not from a clean tree (vcs.modified is not false)")
 
 
+def stage_dist(dist_dir: Path, staging_dir: Path, version: str, commit: str | None = None) -> None:
+    validate_dist(dist_dir, version, commit)
+    if staging_dir.exists():
+        fail(f"staging directory already exists (refusing to replace): {staging_dir}")
+    staging_dir.parent.mkdir(parents=True, exist_ok=True)
+    temporary = Path(tempfile.mkdtemp(prefix=f".{staging_dir.name}.", dir=staging_dir.parent))
+    try:
+        for filename in TARGET_FILES.values():
+            source = dist_dir / filename
+            target = temporary / filename
+            # Open target writable so os.fsync() works across POSIX and Windows (_commit requires write access).
+            with source.open("rb") as src_handle, target.open("wb") as dst_handle:
+                shutil.copyfileobj(src_handle, dst_handle, length=HASH_CHUNK_BYTES)
+                dst_handle.flush()
+                os.fsync(dst_handle.fileno())
+        os.replace(temporary, staging_dir)
+    except Exception:
+        shutil.rmtree(temporary, ignore_errors=True)
+        raise
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dist-dir", type=Path, help="directory containing fixed-name AGF binaries (required for staging or self-check)")
@@ -239,22 +260,7 @@ def main() -> int:
             verify_manifest(opener, args.hub_url.rstrip("/"), public_key, target, args.version, args.staging_dir)
         print(f"live-Hub verified {len(TARGET_FILES)} staged targets at {args.staging_dir}")
     else:
-        validate_dist(args.dist_dir, args.version, args.commit)
-        if args.staging_dir.exists():
-            fail(f"staging directory already exists (refusing to replace): {args.staging_dir}")
-        args.staging_dir.parent.mkdir(parents=True, exist_ok=True)
-        temporary = Path(tempfile.mkdtemp(prefix=f".{args.staging_dir.name}.", dir=args.staging_dir.parent))
-        try:
-            for filename in TARGET_FILES.values():
-                source = args.dist_dir / filename
-                target = temporary / filename
-                shutil.copyfile(source, target)
-                with target.open("rb") as handle:
-                    os.fsync(handle.fileno())
-            os.replace(temporary, args.staging_dir)
-        except Exception:
-            shutil.rmtree(temporary, ignore_errors=True)
-            raise
+        stage_dist(args.dist_dir, args.staging_dir, args.version, args.commit)
         print(f"staged {len(TARGET_FILES)} targets at {args.staging_dir}; live verification was not requested")
     return 0
 
