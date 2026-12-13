@@ -594,6 +594,7 @@ func (m *AGYLoginManager) monitorAttempt(
 	completeWithToken := func(obj map[string]any) {
 		stopChild()
 		SyncAGYSlotTokens(attempt.slot)
+		_ = DeleteSlotQuotaCache(attempt.slot)
 		email := ""
 		if obj != nil {
 			email = extractString(obj, "id_token_email", "email", "active", "account", "user", "account_email")

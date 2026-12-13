@@ -333,15 +333,29 @@ func classifyAGYQuotaError(msg string) string {
 	if lower == "" {
 		return ""
 	}
-	if strings.Contains(lower, "ineligible") || strings.Contains(lower, "not eligible") {
-		return "ineligible"
-	}
+	// Check region/location errors before generic "not eligible" so "location is not eligible"
+	// classifies accurately as unsupported_region.
 	if strings.Contains(lower, "unsupported_region") ||
 		strings.Contains(lower, "unsupported region") ||
 		strings.Contains(lower, "region not supported") ||
 		strings.Contains(lower, "not available in your region") ||
-		(strings.Contains(lower, "region") && strings.Contains(lower, "unsupported")) {
+		(strings.Contains(lower, "region") && strings.Contains(lower, "unsupported")) ||
+		strings.Contains(lower, "location_not_eligible") ||
+		strings.Contains(lower, "location is not eligible") ||
+		strings.Contains(lower, "user location is not supported") ||
+		strings.Contains(lower, "not currently available in your location") {
 		return "unsupported_region"
+	}
+	if strings.Contains(lower, "ineligible") ||
+		strings.Contains(lower, "not eligible") ||
+		strings.Contains(lower, "validation_required") ||
+		strings.Contains(lower, "verify your account") ||
+		strings.Contains(lower, "terms of service") ||
+		strings.Contains(lower, "disabled in this account") ||
+		strings.Contains(lower, "account_suspended") ||
+		strings.Contains(lower, "account_disabled") ||
+		strings.Contains(lower, "submit an appeal") {
+		return "ineligible"
 	}
 	if strings.Contains(lower, "auth_failed") ||
 		strings.Contains(lower, "unauthenticated") ||
@@ -353,6 +367,25 @@ func classifyAGYQuotaError(msg string) string {
 		return "auth_failed"
 	}
 	return ""
+}
+
+func isAGYQuotaAutoProbePaused(q *protocol.AGYSlotQuota) bool {
+	return q != nil && (q.Status == "ineligible" || q.Status == "auth_failed")
+}
+
+func syncAGYSlotInstallationIDs(slot int) {
+	if slot < agyMinSlot || slot > agyMaxSlot {
+		return
+	}
+	cliDir, err1 := AGYSlotCLIDir(slot)
+	acpDir, err2 := AGYSlotACPDir(slot)
+	usageHome, err3 := AGYSlotUsageHome(slot)
+	if err1 != nil || err2 != nil || err3 != nil {
+		return
+	}
+	agySlotEnvLocks[slot].Lock()
+	defer agySlotEnvLocks[slot].Unlock()
+	syncAGYSlotInstallationIDsLocked(cliDir, acpDir, usageHome)
 }
 
 // ProbeAGYSlotQuota mirrors t3code's antigravityUsageLimits.ts:
@@ -402,8 +435,17 @@ func ProbeAGYSlotQuota(ctx context.Context, slot int) *protocol.AGYSlotQuota {
 		} else {
 			_ = os.Remove(usageTokenPath)
 		}
+		syncAGYSlotInstallationIDs(slot)
+		defer syncAGYSlotInstallationIDs(slot)
 	} else if strings.TrimSpace(os.Getenv("AGF_AGY_DEFAULT_HOME")) != "" {
 		usageHome = agyDefaultUserHome()
+	}
+	if slot == 0 && usageHome != "" {
+		if defaultHome := agyDefaultUserHome(); defaultHome != "" {
+			srcID := filepath.Join(defaultHome, ".gemini", "antigravity-cli", "installation_id")
+			dstID := filepath.Join(usageHome, ".gemini", "antigravity-cli", "installation_id")
+			_ = syncAGYInstallationIDFile(srcID, dstID)
+		}
 	}
 
 	caBundle := resolveAntigravityCABundle(os.Environ())
@@ -612,11 +654,21 @@ func pruneLoggedOutSlotQuotas(slots []protocol.AGYSlotSummary) {
 // RefreshAGYQuota probes quota sequentially for a single slot (1..10) or all logged-in OAuth slots (slot == 0),
 // persists the updated cache, prunes stale logged-out isolated caches, and returns the updated ListAGYSlots() summary.
 func RefreshAGYQuota(ctx context.Context, slot int) ([]protocol.AGYSlotSummary, error) {
-	return RefreshAGYQuotaWithOptions(ctx, slot, GetAGYQuotaProbeJitterSeconds())
+	return refreshAGYQuota(ctx, slot, GetAGYQuotaProbeJitterSeconds(), false)
 }
 
 // RefreshAGYQuotaWithOptions probes quota sequentially with configurable inter-slot jitter seconds (clamped to [0, 120]).
 func RefreshAGYQuotaWithOptions(ctx context.Context, slot int, jitterSeconds int) ([]protocol.AGYSlotSummary, error) {
+	return refreshAGYQuota(ctx, slot, jitterSeconds, false)
+}
+
+// RefreshAGYQuotaAuto probes all logged-in OAuth slots sequentially with jitter while skipping slots
+// paused by the auto-probe circuit breaker (ineligible or auth_failed).
+func RefreshAGYQuotaAuto(ctx context.Context, jitterSeconds int) ([]protocol.AGYSlotSummary, error) {
+	return refreshAGYQuota(ctx, 0, jitterSeconds, true)
+}
+
+func refreshAGYQuota(ctx context.Context, slot int, jitterSeconds int, skipPaused bool) ([]protocol.AGYSlotSummary, error) {
 	if slot != 0 && (slot < agyMinSlot || slot > agyMaxSlot) {
 		return nil, fmt.Errorf("agy account slot %d out of range [%d, %d]", slot, agyMinSlot, agyMaxSlot)
 	}
@@ -631,6 +683,10 @@ func RefreshAGYQuotaWithOptions(ctx context.Context, slot int, jitterSeconds int
 	}
 
 	currentSlots := ListAGYSlots()
+	var cachedQuotas map[int]*protocol.AGYSlotQuota
+	if skipPaused {
+		cachedQuotas = LoadQuotaCache()
+	}
 	var staleSlots []int
 	for _, s := range currentSlots {
 		if s.Slot >= agyMinSlot && s.Slot <= agyMaxSlot && !s.LoggedIn {
@@ -640,10 +696,15 @@ func RefreshAGYQuotaWithOptions(ctx context.Context, slot int, jitterSeconds int
 
 	var targetSlots []int
 	if slot > 0 {
-		targetSlots = []int{slot}
+		if !skipPaused || !isAGYQuotaAutoProbePaused(cachedQuotas[slot]) {
+			targetSlots = []int{slot}
+		}
 	} else {
 		agyAvailable := commandAvailable(ResolveAGYBinary())
 		for _, s := range currentSlots {
+			if skipPaused && isAGYQuotaAutoProbePaused(cachedQuotas[s.Slot]) {
+				continue
+			}
 			if s.Slot == 0 {
 				defaultGeminiExists := false
 				if s.GeminiDir != "" {
@@ -748,6 +809,27 @@ func markAGYSlotExhaustedWithReset(slot int, model, resetAt string) {
 	}
 
 	cache[slot] = q
+	_ = saveQuotaCacheLocked(cache)
+}
+
+func markAGYSlotIneligible(slot int, reason string) {
+	if slot < 0 || slot > agyMaxSlot {
+		return
+	}
+
+	agyQuotaCacheMu.Lock()
+	defer agyQuotaCacheMu.Unlock()
+
+	cache := loadQuotaCacheLocked()
+	var q protocol.AGYSlotQuota
+	if existing := cache[slot]; existing != nil {
+		q = *existing
+	}
+	q.Status = "ineligible"
+	q.Message = protocol.RedactText(strings.TrimSpace(reason))
+	q.UpdatedAt = time.Now().UTC()
+
+	cache[slot] = &q
 	_ = saveQuotaCacheLocked(cache)
 }
 
