@@ -32,14 +32,7 @@ func (a *HermesAdapter) Available() bool {
 
 func (a *HermesAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit EventEmitter) (RunResult, error) {
 	bin := resolveBinary("AGF_HERMES_BIN", "hermes")
-	args := []string{"chat", "--json"}
-	if strings.TrimSpace(opts.NativeID) != "" {
-		args = append(args, "--resume", opts.NativeID)
-	}
-	if strings.TrimSpace(opts.Model) != "" {
-		args = append(args, "--model", opts.Model)
-	}
-	args = append(args, "-p", opts.Prompt)
+	args := buildHermesArgs(opts)
 
 	res := RunResult{
 		NativeID: opts.NativeID,
@@ -53,13 +46,23 @@ func (a *HermesAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit E
 		return seq
 	}
 
-	_, err := streamCLIWithLiveStdin(ctx, bin, args, opts.WorkDir, nil, opts.shouldEnableStreamStdin(), opts.onLiveStdin, func(line []byte, stdin io.Writer) {
+	var plainLines []string
+	var sawJSONNativeID bool
+	var sawAssistantMessage bool
+	var sawIdleStatus bool
+	var sawErrorEvent bool
+
+	stderrText, err := streamCLIWithLiveStdin(ctx, bin, args, opts.WorkDir, nil, opts.shouldEnableStreamStdin(), opts.onLiveStdin, func(line []byte, stdin io.Writer) {
 		var obj map[string]any
-		if uerr := json.Unmarshal(line, &obj); uerr != nil {
+		if uerr := json.Unmarshal(line, &obj); uerr != nil || obj == nil {
+			if textLine := protocol.RedactText(string(line)); textLine != "" {
+				plainLines = append(plainLines, textLine)
+			}
 			return
 		}
 		if sid := extractString(obj, "session_id", "sessionId"); sid != "" {
 			res.NativeID = sid
+			sawJSONNativeID = true
 		}
 		if ntid := extractString(obj, "native_turn_id", "turn_id"); ntid != "" {
 			res.NativeTurnID = ntid
@@ -91,6 +94,7 @@ func (a *HermesAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit E
 			txt := extractString(obj, "text", "content")
 			if txt != "" {
 				res.Summary = txt
+				sawAssistantMessage = true
 			}
 			if emit != nil && txt != "" {
 				emit(newTranscriptEvent(opts.SessionID, nextSeq(), "assistant_message", map[string]any{
@@ -115,6 +119,7 @@ func (a *HermesAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit E
 			if summary := extractString(obj, "result", "summary", "text"); summary != "" {
 				res.Summary = summary
 			}
+			sawIdleStatus = true
 			if emit != nil {
 				emit(newTranscriptEvent(opts.SessionID, nextSeq(), "status", map[string]any{
 					"status":     string(protocol.StatusIdle),
@@ -122,21 +127,100 @@ func (a *HermesAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit E
 				}, ts))
 			}
 		case "status", "error":
-			if emit != nil {
-				kind := evType
-				payloadObj := obj
-				if evType == "status" {
-					kind, payloadObj = normalizeStatusEventPayload(obj)
+			kind := evType
+			payloadObj := obj
+			if evType == "status" {
+				kind, payloadObj = normalizeStatusEventPayload(obj)
+				if kind == "status" && extractString(payloadObj, "status") == string(protocol.StatusIdle) {
+					sawIdleStatus = true
 				}
+			} else {
+				sawErrorEvent = true
+			}
+			if emit != nil {
 				emit(newTranscriptEvent(opts.SessionID, nextSeq(), kind, payloadObj, ts))
 			}
 		}
 	})
 
+	if !sawJSONNativeID {
+		if sid := extractHermesStderrSessionID(stderrText); sid != "" {
+			res.NativeID = sid
+		}
+	}
+
+	if !sawAssistantMessage && len(plainLines) > 0 {
+		plainText := protocol.RedactText(strings.Join(plainLines, "\n"))
+		if plainText != "" {
+			res.Summary = plainText
+			if emit != nil {
+				emit(newTranscriptEvent(opts.SessionID, nextSeq(), "assistant_message", map[string]any{
+					"text": plainText,
+				}, time.Now().UTC()))
+				if err == nil && !sawIdleStatus {
+					statusPayload := map[string]any{
+						"status": string(protocol.StatusIdle),
+					}
+					if res.NativeID != "" {
+						statusPayload["session_id"] = res.NativeID
+					}
+					emit(newTranscriptEvent(opts.SessionID, nextSeq(), "status", statusPayload, time.Now().UTC()))
+					sawIdleStatus = true
+				}
+			}
+		}
+	}
+
 	if err != nil {
+		if emit != nil && !sawErrorEvent {
+			if errMsg := protocol.RedactText(strings.TrimSpace(stderrText)); errMsg != "" {
+				emit(newTranscriptEvent(opts.SessionID, nextSeq(), "error", map[string]any{
+					"message": errMsg,
+				}, time.Now().UTC()))
+			}
+		}
 		return res, err
 	}
 	return res, nil
+}
+
+func buildHermesArgs(opts RunOptions) []string {
+	args := []string{"chat", "-Q", "--oneshot", "--accept-hooks"}
+	if !hermesSkipYoloMode(opts.Mode) {
+		args = append(args, "--yolo")
+	}
+	if strings.TrimSpace(opts.WorkDir) != "" {
+		args = append(args, "--no-restore-cwd", "--in", opts.WorkDir)
+	}
+	if strings.TrimSpace(opts.NativeID) != "" {
+		args = append(args, "--resume", opts.NativeID)
+	}
+	if strings.TrimSpace(opts.Model) != "" {
+		args = append(args, "--model", opts.Model)
+	}
+	args = append(args, "-q", opts.Prompt)
+	return args
+}
+
+func hermesSkipYoloMode(mode string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "approval-required", "confirm", "ask", "read-only", "readonly":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractHermesStderrSessionID(stderrText string) string {
+	for _, rawLine := range strings.Split(stderrText, "\n") {
+		trimmed := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(trimmed, "session_id:") {
+			if sid := strings.TrimSpace(strings.TrimPrefix(trimmed, "session_id:")); sid != "" {
+				return sid
+			}
+		}
+	}
+	return ""
 }
 
 func (a *HermesAdapter) DiscoverSessions(ctx context.Context, projects []config.ProjectConfig) ([]protocol.SessionSyncEntry, error) {

@@ -14,6 +14,7 @@ import (
 
 	nodecfg "github.com/dengyie/agent-fleet/internal/node/config"
 	"github.com/dengyie/agent-fleet/internal/node/updater"
+	"github.com/dengyie/agent-fleet/internal/protocol"
 )
 
 func TestBackoffConstantsAndWSDialAuthPolicy(t *testing.T) {
@@ -158,5 +159,54 @@ func TestScheduleSelfRestartExitCodeBySupervisedEnv(t *testing.T) {
 				t.Fatal("timed out waiting for scheduleSelfRestart hook")
 			}
 		})
+	}
+}
+
+func TestSendActiveOrQueueBoundedEviction(t *testing.T) {
+	d := &Daemon{cfg: &nodecfg.NodeConfig{}}
+
+	// Non-durable frame while disconnected is not queued.
+	sent, err := d.sendActiveOrQueue(protocol.FrameStreamEvent, "stream-1", map[string]any{"x": 1}, false)
+	if sent || err != nil {
+		t.Fatalf("expected non-durable offline send = (false, nil), got (%v, %v)", sent, err)
+	}
+	if len(d.pendingFrames) != 0 {
+		t.Fatalf("expected 0 pending frames after non-durable send, got %d", len(d.pendingFrames))
+	}
+
+	// Fill queue with 1 CommandResult followed by 255 TurnResults.
+	_, _ = d.sendActiveOrQueue(protocol.FrameCommandResult, "cmd-res-keep", map[string]any{"ok": true}, true)
+	for i := 0; i < maxPendingOutboundFrames-1; i++ {
+		_, _ = d.sendActiveOrQueue(protocol.FrameTurnResult, "turn-"+string(rune('a'+(i%26))), map[string]any{"idx": i}, true)
+	}
+	if len(d.pendingFrames) != maxPendingOutboundFrames {
+		t.Fatalf("expected %d pending frames, got %d", maxPendingOutboundFrames, len(d.pendingFrames))
+	}
+
+	// Adding one more durable frame must evict the oldest non-CommandResult (index 1), preserving cmd-res-keep.
+	_, _ = d.sendActiveOrQueue(protocol.FrameTurnResult, "turn-newest", map[string]any{"idx": 999}, true)
+	if len(d.pendingFrames) != maxPendingOutboundFrames {
+		t.Fatalf("expected capped pending frames %d, got %d", maxPendingOutboundFrames, len(d.pendingFrames))
+	}
+	if d.pendingFrames[0].frameID != "cmd-res-keep" {
+		t.Fatalf("expected oldest CommandResult preserved at front, got %+v", d.pendingFrames[0])
+	}
+	if d.pendingFrames[len(d.pendingFrames)-1].frameID != "turn-newest" {
+		t.Fatalf("expected newest frame appended at tail, got %+v", d.pendingFrames[len(d.pendingFrames)-1])
+	}
+
+	// When all entries are CommandResult, drop oldest (index 0).
+	d.pendingFrames = nil
+	for i := 0; i < maxPendingOutboundFrames; i++ {
+		_, _ = d.sendActiveOrQueue(protocol.FrameCommandResult, "cmd-"+strings.Repeat("x", 0)+string(rune('0'+(i%10))), i, true)
+	}
+	d.pendingFrames[0].frameID = "cmd-oldest"
+	_, _ = d.sendActiveOrQueue(protocol.FrameCommandResult, "cmd-overflow", "last", true)
+	if len(d.pendingFrames) != maxPendingOutboundFrames {
+		t.Fatalf("expected capped pending frames %d, got %d", maxPendingOutboundFrames, len(d.pendingFrames))
+	}
+	if d.pendingFrames[0].frameID == "cmd-oldest" || d.pendingFrames[len(d.pendingFrames)-1].frameID != "cmd-overflow" {
+		t.Fatalf("expected oldest CommandResult evicted when queue full of CommandResults; head=%q tail=%q",
+			d.pendingFrames[0].frameID, d.pendingFrames[len(d.pendingFrames)-1].frameID)
 	}
 }

@@ -363,3 +363,200 @@ func TestProviderAccountsCRUD(t *testing.T) {
 		t.Fatalf("expected ErrNotFound on second delete, got %v", err)
 	}
 }
+
+func TestUpdateSessionNativeRefDuplicateAbsorptionAndConflictWorkDir(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	node, err := s.UpsertNode(ctx, NodeRecord{
+		ID:        "node-ref-race",
+		Name:      "race-box",
+		PublicKey: "pk-race",
+		Status:    "online",
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+
+	// (a) Target web-created session races with an unowned session_sync duplicate (SourceNativeAgent, !UseWorktree, 0 refs).
+	target, err := s.UpsertSession(ctx, SessionRecord{
+		ID:          "sess-target-absorb",
+		NodeID:      node.ID,
+		Source:      protocol.SourceAssistant,
+		Engine:      protocol.EngineCodex,
+		Project:     "fleet",
+		UseWorktree: true,
+		Status:      protocol.StatusRunning,
+		Title:       "Web turn",
+	})
+	if err != nil {
+		t.Fatalf("UpsertSession target: %v", err)
+	}
+
+	dup, created, err := s.UpsertDiscoveredSession(ctx, node.ID, DiscoveredSessionInput{
+		NativeID: "codex-dup-1",
+		Engine:   protocol.EngineCodex,
+		Project:  "fleet",
+		Title:    "Discovered duplicate",
+		Status:   protocol.StatusIdle,
+		WorkDir:  "/repo/fleet",
+	})
+	if err != nil || !created {
+		t.Fatalf("UpsertDiscoveredSession dup: created=%v err=%v", created, err)
+	}
+
+	// Seed cached_events on dup to confirm post-commit cache cleanup.
+	if err := s.AppendCachedEventsWithClass(ctx, []protocol.TranscriptEvent{{
+		EventID:   "evt-dup-1",
+		SessionID: dup.ID,
+		Seq:       1,
+		Kind:      "assistant_message",
+		Payload:   json.RawMessage(`{"text":"cached from sync"}`),
+		EmittedAt: time.Now().UTC(),
+	}}, "tail_seed"); err != nil {
+		t.Fatalf("AppendCachedEventsWithClass: %v", err)
+	}
+
+	if err := s.UpdateSessionNativeRefForNode(ctx, target.ID, node.ID, "codex-dup-1", "/worktrees/sess-target-absorb"); err != nil {
+		t.Fatalf("UpdateSessionNativeRefForNode absorb failed: %v", err)
+	}
+
+	gotTarget, err := s.GetSession(ctx, target.ID)
+	if err != nil {
+		t.Fatalf("GetSession target: %v", err)
+	}
+	if gotTarget.NativeID != "codex-dup-1" || gotTarget.WorkDir != "/worktrees/sess-target-absorb" {
+		t.Fatalf("expected target native_id and work_dir preserved after absorption, got %+v", gotTarget)
+	}
+	if _, err := s.GetSession(ctx, dup.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected absorbed duplicate session deleted, got %v", err)
+	}
+	if cached, _, err := s.ListCachedEvents(ctx, dup.ID, 0, 0, 10); err != nil || len(cached) != 0 {
+		t.Fatalf("expected duplicate cached_events deleted, got len=%d err=%v", len(cached), err)
+	}
+	var dirCount int
+	if err := s.reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM session_directory WHERE session_id = ?`, dup.ID).Scan(&dirCount); err != nil || dirCount != 0 {
+		t.Fatalf("expected session_directory trigger cleanup for absorbed duplicate, got count=%d err=%v", dirCount, err)
+	}
+
+	// (b) Non-absorbable conflict (duplicate owns a command) must still persist work_dir on target while returning ErrConflict.
+	ownedDup, err := s.UpsertSession(ctx, SessionRecord{
+		ID:       "sess-owned-dup",
+		NodeID:   node.ID,
+		Source:   protocol.SourceNativeAgent,
+		Engine:   protocol.EngineCodex,
+		NativeID: "codex-owned-2",
+		Status:   protocol.StatusIdle,
+		Title:    "Owned duplicate",
+	})
+	if err != nil {
+		t.Fatalf("UpsertSession ownedDup: %v", err)
+	}
+	if _, _, err := s.CreateOrGetCommand(ctx, CommandRecord{
+		ID:          "cmd-owned-dup",
+		ClientToken: "tok-owned-dup",
+		NodeID:      node.ID,
+		SessionID:   ownedDup.ID,
+		Action:      "session.send",
+		Status:      "succeeded",
+	}); err != nil {
+		t.Fatalf("CreateOrGetCommand: %v", err)
+	}
+
+	targetConflict, err := s.UpsertSession(ctx, SessionRecord{
+		ID:      "sess-target-conflict",
+		NodeID:  node.ID,
+		Source:  protocol.SourceAssistant,
+		Engine:  protocol.EngineCodex,
+		Status:  protocol.StatusRunning,
+		WorkDir: "/repo/initial",
+		Title:   "Conflict target",
+	})
+	if err != nil {
+		t.Fatalf("UpsertSession targetConflict: %v", err)
+	}
+
+	err = s.UpdateSessionNativeRefForNode(ctx, targetConflict.ID, node.ID, "codex-owned-2", "/worktrees/preserved-dir")
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict for owned duplicate, got %v", err)
+	}
+	gotConflict, err := s.GetSession(ctx, targetConflict.ID)
+	if err != nil {
+		t.Fatalf("GetSession targetConflict: %v", err)
+	}
+	if gotConflict.WorkDir != "/worktrees/preserved-dir" || gotConflict.NativeID != "" {
+		t.Fatalf("expected work_dir updated despite ErrConflict and native_id untouched, got %+v", gotConflict)
+	}
+	if _, err := s.GetSession(ctx, ownedDup.ID); err != nil {
+		t.Fatalf("expected owned duplicate preserved, got %v", err)
+	}
+}
+
+func TestUpsertDiscoveredSessionBindsActiveEmptyNativeSessionByWorkDir(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	node, err := s.UpsertNode(ctx, NodeRecord{
+		ID:        "node-bind",
+		Name:      "bind-box",
+		PublicKey: "pk-bind",
+		Status:    "online",
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+
+	t0 := time.Now().UTC().Add(-1 * time.Minute)
+	activeSess, err := s.UpsertSession(ctx, SessionRecord{
+		ID:                  "sess-inflight-1",
+		NodeID:              node.ID,
+		Source:              protocol.SourceAssistant,
+		Engine:              protocol.EngineClaudeCode,
+		Project:             "pinned-proj",
+		WorkDir:             "/workspace/project-x",
+		AccountSlot:         2,
+		AccountSlotExplicit: true,
+		UseWorktree:         true,
+		Title:               "User prompt title",
+		Status:              protocol.StatusRunning,
+		CreatedAt:           t0,
+		UpdatedAt:           t0,
+	})
+	if err != nil {
+		t.Fatalf("UpsertSession active: %v", err)
+	}
+
+	bound, created, err := s.UpsertDiscoveredSession(ctx, node.ID, DiscoveredSessionInput{
+		NativeID:    "claude-native-bound-99",
+		Engine:      protocol.EngineClaudeCode,
+		Project:     "discovered-other",
+		Title:       "Discovered title",
+		Status:      protocol.StatusIdle,
+		AccountSlot: 5,
+		Model:       "claude-sonnet-4-5",
+		WorkDir:     "/workspace/project-x",
+		Capabilities: protocol.SessionCapabilities{
+			Send: true, DiffReview: true,
+		},
+		UpdatedAt: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("UpsertDiscoveredSession bind: %v", err)
+	}
+	if created {
+		t.Fatal("expected created=false when binding onto active empty-native_id session")
+	}
+	if bound.ID != activeSess.ID {
+		t.Fatalf("expected bound session ID %s, got %s", activeSess.ID, bound.ID)
+	}
+	if bound.NativeID != "claude-native-bound-99" {
+		t.Fatalf("expected native_id bound, got %q", bound.NativeID)
+	}
+	if bound.Source != protocol.SourceAssistant || !bound.UseWorktree || bound.WorkDir != "/workspace/project-x" ||
+		bound.Project != "pinned-proj" || bound.Title != "User prompt title" || bound.AccountSlot != 2 || bound.Status != protocol.StatusRunning {
+		t.Fatalf("expected existing ownership/metadata preserved on bind, got %+v", bound)
+	}
+	if bound.Model != "claude-sonnet-4-5" || !bound.Capabilities.DiffReview {
+		t.Fatalf("expected mutable discovery fields merged on bind, got %+v", bound)
+	}
+}

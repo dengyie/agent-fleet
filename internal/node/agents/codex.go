@@ -32,12 +32,14 @@ func (a *CodexAdapter) Available() bool {
 
 func (a *CodexAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit EventEmitter) (RunResult, error) {
 	bin := resolveBinary("AGF_CODEX_BIN", "codex")
+	isResume := strings.TrimSpace(opts.NativeID) != ""
 	var args []string
-	if strings.TrimSpace(opts.NativeID) != "" {
+	if isResume {
 		args = []string{"exec", "resume", opts.NativeID, "--json"}
 	} else {
 		args = []string{"exec", "--json"}
 	}
+	args = append(args, codexExecModeArgs(opts.Mode, isResume)...)
 	if strings.TrimSpace(opts.Model) != "" {
 		args = append(args, "--model", opts.Model)
 	}
@@ -130,6 +132,23 @@ func (a *CodexAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit Ev
 		return res, err
 	}
 	return res, nil
+}
+
+func codexExecModeArgs(mode string, isResume bool) []string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "full-access", "full_access", "yolo", "danger-full-access", "bypass":
+		return []string{"--dangerously-bypass-approvals-and-sandbox"}
+	case "read-only", "readonly", "plan":
+		if isResume {
+			return []string{"-c", `sandbox_mode="read-only"`}
+		}
+		return []string{"--sandbox", "read-only"}
+	default:
+		if isResume {
+			return []string{"-c", `sandbox_mode="workspace-write"`}
+		}
+		return []string{"--sandbox", "workspace-write"}
+	}
 }
 
 func (a *CodexAdapter) handleCodexItem(sessionID, evType string, obj map[string]any, ts time.Time, res *RunResult, nextSeq func() int64, emit EventEmitter) {
