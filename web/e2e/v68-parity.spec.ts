@@ -897,4 +897,158 @@ test.describe("v6.8 Parity E2E", () => {
     await assertNoHorizontalOverflow(page);
     assertNoErrors();
   });
+
+  test("6. AGYControlMatrix quarantine badges, appeal link, and Slot 0 explicit refresh payload", async ({
+    page,
+  }) => {
+    const assertNoErrors = attachErrorGuards(page);
+    await controlledStream(page);
+
+    const refreshPayloads: Record<string, unknown>[] = [];
+    const nodeWithQuarantineSlots = structuredClone(baseNode);
+    nodeWithQuarantineSlots.telemetry.agy_slots = [
+      {
+        slot: 0,
+        logged_in: true,
+        account_hint: "slot0@example.test",
+        auth_method: "oauth-personal",
+        has_api_key: false,
+        proxy_configured: false,
+        quota: {
+          status: "ok",
+          tier_name: "Pro",
+          gemini_5h: { pct: 88 },
+        },
+        last_checked_at: "2026-12-13T10:00:00Z",
+      },
+      {
+        slot: 1,
+        logged_in: true,
+        account_hint: "tos@example.test",
+        auth_method: "oauth-personal",
+        has_api_key: false,
+        proxy_configured: false,
+        quota: {
+          status: "ineligible",
+          message:
+            "Antigravity service is disabled on this Google account (Terms of Service). Submit an appeal or switch slots.",
+        },
+        last_checked_at: "2026-12-13T10:00:00Z",
+      },
+      {
+        slot: 2,
+        logged_in: true,
+        account_hint: "verify@example.test",
+        auth_method: "oauth-personal",
+        has_api_key: false,
+        proxy_configured: false,
+        quota: {
+          status: "ineligible",
+          message: "Verify your Google account, then retry this turn.",
+        },
+        last_checked_at: "2026-12-13T10:00:00Z",
+      },
+      {
+        slot: 3,
+        logged_in: true,
+        account_hint: "restricted@example.test",
+        auth_method: "oauth-personal",
+        has_api_key: false,
+        proxy_configured: false,
+        quota: {
+          status: "ineligible",
+          message: "Account not eligible",
+        },
+        last_checked_at: "2026-12-13T10:00:00Z",
+      },
+    ] as unknown as typeof baseNode.telemetry.agy_slots;
+
+    await page.route("**/api/v1/**", async (route) => {
+      const req = route.request();
+      const path = new URL(req.url()).pathname;
+
+      if (path === "/api/v1/auth/me") {
+        return route.fulfill({
+          json: {
+            authenticated: true,
+            user: {
+              id: "u1",
+              username: "admin",
+              display_name: "Admin",
+              role: "admin",
+            },
+          },
+        });
+      }
+      if (path === "/api/v1/sessions") {
+        return route.fulfill({
+          json: { sessions: [], has_more: false, next_cursor: "" },
+        });
+      }
+      if (path === "/api/v1/assistant/sessions") {
+        return route.fulfill({ json: { sessions: [] } });
+      }
+      if (path === "/api/v1/system/info") {
+        return route.fulfill({
+          json: {
+            version: "v6.8.7",
+            commit: "test",
+            cache_stats: { event_count: 0, session_count: 0, db_bytes: 0 },
+            cache_policy: {
+              retention_days: 30,
+              max_events_per_session: 5000,
+              max_bytes: 1073741824,
+            },
+          },
+        });
+      }
+      if (path === "/api/v1/nodes") {
+        return route.fulfill({ json: { nodes: [nodeWithQuarantineSlots] } });
+      }
+      if (path === `/api/v1/nodes/${baseNode.id}/agy/refresh-quota`) {
+        refreshPayloads.push(req.postDataJSON() as Record<string, unknown>);
+        return route.fulfill({
+          json: { command_id: "cmd-refresh-1", status: "dispatched" },
+        });
+      }
+      return route.fulfill({ json: {} });
+    });
+
+    await page.goto("/settings?tab=agy");
+
+    const refreshAllBtn = page.getByRole("button", { name: "刷新全部额度" });
+    await expect(refreshAllBtn).toHaveAttribute(
+      "title",
+      "刷新该节点健康账号额度（自动跳过已熔断/封禁槽位）"
+    );
+
+    await expect(page.getByText("ToS 封禁")).toBeVisible();
+    const appealLink = page.getByRole("link", { name: "前往申诉" });
+    await expect(appealLink).toBeVisible();
+    await expect(appealLink).toHaveAttribute(
+      "href",
+      "https://antigravity.google.com/appeal"
+    );
+    await expect(appealLink).toHaveAttribute(
+      "title",
+      "Google ToS 申诉审核通常需 48–72 小时，通过后请登出重登"
+    );
+
+    await expect(page.getByText("需身份验证")).toBeVisible();
+    await expect(page.getByText("验证后点刷新")).toBeVisible();
+    await expect(page.getByText("账号受限")).toBeVisible();
+
+    // Clicking Slot #0 refresh must send explicit { slot: 0 } rather than {}.
+    await page.locator('button[title="刷新 Slot #0 额度"]').click();
+    await expect.poll(() => refreshPayloads.length).toBe(1);
+    expect(refreshPayloads[0]).toEqual({ slot: 0 });
+
+    // Clicking Refresh All must omit slot ({}).
+    await refreshAllBtn.click();
+    await expect.poll(() => refreshPayloads.length).toBe(2);
+    expect(refreshPayloads[1]).toEqual({});
+
+    await assertNoHorizontalOverflow(page);
+    assertNoErrors();
+  });
 });

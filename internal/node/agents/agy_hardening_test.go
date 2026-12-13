@@ -964,6 +964,174 @@ func TestAGYLoginCompletionClearsStaleIneligibleCache(t *testing.T) {
 	}
 }
 
+func TestRefreshAGYQuotaSlot0IsolationTOSQuarantineAndSuccessClear(t *testing.T) {
+	slotsRoot := filepath.Join(t.TempDir(), "agy-slots")
+	defaultHome := t.TempDir()
+	t.Setenv("AGF_AGY_SLOTS_DIR", slotsRoot)
+	t.Setenv("AGF_AGY_DEFAULT_HOME", defaultHome)
+	t.Setenv("AGF_AGY_BIN", filepath.Join(t.TempDir(), "missing-agy"))
+
+	// Create default .gemini dir for Slot 0 and login tokens for Slots 1 and 2.
+	if err := os.MkdirAll(filepath.Join(defaultHome, ".gemini", "antigravity-cli"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(defaultHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"), []byte(`{"id_token_email":"slot0@example.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, slot := range []int{1, 2} {
+		cliDir, _ := AGYSlotCLIDir(slot)
+		if err := os.MkdirAll(cliDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cliDir, "antigravity-oauth-token"), []byte(`{"id_token_email":"u@example.com"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	origProbeFn := agyProbeSlotQuotaFn
+	origJitterFn := agyQuotaProbeJitterFn
+	t.Cleanup(func() {
+		agyProbeSlotQuotaFn = origProbeFn
+		agyQuotaProbeJitterFn = origJitterFn
+	})
+
+	var probed []int
+	agyProbeSlotQuotaFn = func(_ context.Context, slot int) *protocol.AGYSlotQuota {
+		probed = append(probed, slot)
+		return &protocol.AGYSlotQuota{
+			Status:    "ok",
+			Gemini5h:  &protocol.AGYQuotaBucket{Pct: 91},
+			UpdatedAt: time.Now().UTC(),
+		}
+	}
+	agyQuotaProbeJitterFn = func(context.Context, int) error { return nil }
+
+	// 1. Validation bounds for RefreshAGYQuotaSlot.
+	for _, badSlot := range []int{-1, 11} {
+		if _, err := RefreshAGYQuotaSlot(context.Background(), badSlot); err == nil {
+			t.Fatalf("expected RefreshAGYQuotaSlot(%d) to fail", badSlot)
+		}
+	}
+
+	// 2. RefreshAGYQuotaSlot(ctx, 0) probes Slot 0 ONLY (leaving Slots 1 and 2 untouched),
+	// even if Slot 0 previously had an ineligible status like VALIDATION_REQUIRED.
+	if err := SaveQuotaCache(map[int]*protocol.AGYSlotQuota{
+		0: {Status: "ineligible", Message: "Verify your Google account, then retry this turn."},
+		1: {Status: "ok", Gemini5h: &protocol.AGYQuotaBucket{Pct: 12}},
+		2: {Status: "ineligible", Message: "Antigravity service is disabled on this Google account (Terms of Service). Submit an appeal or switch slots."},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	probed = nil
+	if _, err := RefreshAGYQuotaSlot(context.Background(), 0); err != nil {
+		t.Fatalf("RefreshAGYQuotaSlot(0): %v", err)
+	}
+	if len(probed) != 1 || probed[0] != 0 {
+		t.Fatalf("RefreshAGYQuotaSlot(0) probed %v, want [0]", probed)
+	}
+	cache := LoadQuotaCache()
+	if cache[0] == nil || cache[0].Status != "ok" || cache[0].Gemini5h == nil || cache[0].Gemini5h.Pct != 91 {
+		t.Fatalf("expected Slot 0 updated to ok/91 after RefreshAGYQuotaSlot(0), got %+v", cache[0])
+	}
+	if cache[1] == nil || cache[1].Gemini5h == nil || cache[1].Gemini5h.Pct != 12 {
+		t.Fatalf("expected Slot 1 cache untouched at 12%%, got %+v", cache[1])
+	}
+
+	// 3. RefreshAGYQuotaAuto skips ineligible Slot 2 while probing Slots 0 and 1.
+	probed = nil
+	if _, err := RefreshAGYQuotaAuto(context.Background(), 0); err != nil {
+		t.Fatalf("RefreshAGYQuotaAuto: %v", err)
+	}
+	if len(probed) != 2 || probed[0] != 0 || probed[1] != 1 {
+		t.Fatalf("RefreshAGYQuotaAuto probed %v, want [0 1]", probed)
+	}
+
+	// 4. TOS_DISABLED quarantine is preserved even when `agy usage --json` returns Status="ok".
+	if !isAGYSlotTOSDisabled(&protocol.AGYSlotQuota{
+		Status:  "ineligible",
+		Message: "Antigravity service is disabled on this Google account (Terms of Service). Submit an appeal or switch slots.",
+	}) {
+		t.Fatal("expected isAGYSlotTOSDisabled true for Terms of Service message")
+	}
+	if !isAGYSlotTOSDisabled(&protocol.AGYSlotQuota{
+		Status:  "INELIGIBLE",
+		Message: "TOS_DISABLED",
+	}) {
+		t.Fatal("expected isAGYSlotTOSDisabled true for TOS_DISABLED message")
+	}
+	if isAGYSlotTOSDisabled(&protocol.AGYSlotQuota{
+		Status:  "ineligible",
+		Message: "Verify your Google account, then retry this turn.",
+	}) {
+		t.Fatal("did not expect isAGYSlotTOSDisabled true for VALIDATION_REQUIRED message")
+	}
+
+	probed = nil
+	if _, err := RefreshAGYQuotaSlot(context.Background(), 2); err != nil {
+		t.Fatalf("RefreshAGYQuotaSlot(2): %v", err)
+	}
+	if len(probed) != 1 || probed[0] != 2 {
+		t.Fatalf("RefreshAGYQuotaSlot(2) probed %v, want [2]", probed)
+	}
+	cache = LoadQuotaCache()
+	if cache[2] == nil || cache[2].Status != "ineligible" || !strings.Contains(cache[2].Message, "Terms of Service") {
+		t.Fatalf("expected TOS_DISABLED status/message preserved across ok usage probe, got %+v", cache[2])
+	}
+	if cache[2].Gemini5h == nil || cache[2].Gemini5h.Pct != 91 {
+		t.Fatalf("expected fresh quota buckets preserved under TOS quarantine, got %+v", cache[2])
+	}
+
+	// 5. clearAGYSlotIneligibleOnSuccess clears ineligible, unsupported_region, and auth_failed,
+	// while leaving ok entries untouched.
+	if err := SaveQuotaCache(map[int]*protocol.AGYSlotQuota{
+		0: {Status: "ineligible", Message: "TOS_DISABLED"},
+		1: {Status: "unsupported_region", Message: "region blocked"},
+		2: {Status: "auth_failed", Message: "invalid_grant"},
+		3: {Status: "ok", Gemini5h: &protocol.AGYQuotaBucket{Pct: 77}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	clearAGYSlotIneligibleOnSuccess(-1)
+	clearAGYSlotIneligibleOnSuccess(11)
+	clearAGYSlotIneligibleOnSuccess(0)
+	clearAGYSlotIneligibleOnSuccess(1)
+	clearAGYSlotIneligibleOnSuccess(2)
+	clearAGYSlotIneligibleOnSuccess(3)
+	cache = LoadQuotaCache()
+	if cache[0] != nil || cache[1] != nil || cache[2] != nil {
+		t.Fatalf("expected ineligible/unsupported_region/auth_failed entries cleared, got %+v", cache)
+	}
+	if cache[3] == nil || cache[3].Status != "ok" || cache[3].Gemini5h.Pct != 77 {
+		t.Fatalf("expected ok slot 3 preserved, got %+v", cache[3])
+	}
+
+	// 6. AGYAdapter.StartOrSend clears ineligible status on a successful generation turn.
+	if err := SaveQuotaCache(map[int]*protocol.AGYSlotQuota{
+		2: {Status: "ineligible", Message: "Antigravity service is disabled on this Google account (Terms of Service). Submit an appeal or switch slots."},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+	t.Setenv("AGF_AGY_BIN", os.Args[0])
+	t.Setenv("AGF_TEST_MODE", "flag_check_agy")
+
+	adapter := NewAGYAdapter()
+	defer adapter.Close()
+	if _, err := adapter.StartOrSend(context.Background(), RunOptions{
+		SessionID:           "sess-clear-tos-on-success",
+		AccountSlot:         2,
+		AccountSlotExplicit: true,
+		WorkDir:             t.TempDir(),
+		Prompt:              "hello after appeal",
+	}, nil); err != nil {
+		t.Fatalf("StartOrSend on slot 2 failed: %v", err)
+	}
+	if got := LoadQuotaCache()[2]; got != nil {
+		t.Fatalf("expected StartOrSend success to clear ineligible cache on slot 2, got %+v", got)
+	}
+}
+
 func envSliceToMap(env []string) map[string]string {
 	out := make(map[string]string, len(env))
 	for _, kv := range env {

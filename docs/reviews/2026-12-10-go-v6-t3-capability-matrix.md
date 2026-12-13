@@ -4,7 +4,9 @@
 - **Scope**: Go v6.5 T3 capability ledger, bidirectional control, immutable turn timeline, P0 node ownership guards, and Windows AGY slot hardening
 - **Supersedes (for Go v6)**: Pre-v6 Python review findings in [`2026-12-10-agf-agy-t3code-cli-review.md`](2026-12-10-agf-agy-t3code-cli-review.md) remain pinned to Python commit `a3418517f2b44c83bc52bf8463797466afa45441` and do not apply to the Go v6 mainline.
 
-> **Current status (2026-12-12):** The reviewed main code baseline is `2969f74b` after PR #216, including `3f9730eb` contract fixes and Windows SQLite path separation; source supports **core 11/cache 2**. [CI48927528600](https://github.com/dengyie/agent-fleet/actions/runs/48927528600) passed all four product jobs on merged main; implementation CI [48926210988](https://github.com/dengyie/agent-fleet/actions/runs/48926210988) passed all four product jobs for the exact implementation SHA. Follow-up candidate `80a953760488966b4aa882ed363ffff61b9bd3e6` adds discovery/wait-state, disabled-queue publication, release-staging boundary fixes and updater-aligned optional signature handling; candidate [CI48926210988](https://github.com/dengyie/agent-fleet/actions/runs/48926210988) passed all four product jobs for that exact SHA, the implementation is merged into `main`. Recorded production remains **v6.7.4/`1740bbe7`, core 10/cache 2**; the target v6.7.5 release is not deployed. PR #216 carries queue/release boundary fixes after PR #215; PR #215 fixed queue rejection continuation, account-bound/exact history lookup, cancelled terminal input, and legacy updater redirects. Focused, repository-wide and matching-head CI gates are green; package publication, schema-11 shadow/rollback and production release remain open. See [the plan comparison](../superpowers/plans/2026-12-10-v6-backend-adaptation.md#current-plan-conformance-and-boundaries-2026-12-12) and [Testing](../testing/README.md). The v6.5 title records the ledger's origin.
+> **Current status (`v6.8.0`–`v6.8.7`, 2026-12-14):** Mainline `main` advances through `v6.8.7` (PRs #222–#228 plus `v6.8.7` hardening) on **core schema 12 / cache schema 2** (`012_turn_checkpoints.sql`), with the `tencent-lh` Hub deployment running the `v6.8.x` line. Since `v6.8.0`, `BuildEngineCapabilityEntryWithBroker` enables `terminal_broker` (`supported`) across installed engines when the node-owned bounded interactive PTY broker (`internal/node/terminal`) is enabled; `v6.8.0`–`v6.8.7` also add the Git workbench, immutable turn checkpoints, multi-engine quota board, AGY anti-risk hardening / per-slot proxies / unified `installation_id` / `TOS_DISABLED` & `VALIDATION_REQUIRED` quarantine + explicit Slot 0 refresh, default AGY `full-access` permissions, Windows hidden Task Scheduler launcher & supervised self-upgrade, and `UpsertDiscoveredSession` `StatusError` stale-idle protection.
+>
+> **Historical status (2026-12-12):** The reviewed main code baseline on 2026-12-12 was `2969f74b` after PR #216, including `3f9730eb` contract fixes and Windows SQLite path separation; source then supported **core 11/cache 2**. [CI48927528600](https://github.com/dengyie/agent-fleet/actions/runs/48927528600) passed all four product jobs on merged main; implementation CI [48926210988](https://github.com/dengyie/agent-fleet/actions/runs/48926210988) passed all four product jobs for the exact implementation SHA. Follow-up candidate `80a953760488966b4aa882ed363ffff61b9bd3e6` added discovery/wait-state, disabled-queue publication, release-staging boundary fixes and updater-aligned optional signature handling; candidate [CI48926210988](https://github.com/dengyie/agent-fleet/actions/runs/48926210988) passed all four product jobs for that exact SHA, and the implementation merged into `main`. At that 2026-12-12 snapshot, recorded production was **v6.7.4/`1740bbe7`, core 10/cache 2** and target v6.7.5 was not yet deployed. See [the plan comparison](../superpowers/plans/2026-12-10-v6-backend-adaptation.md#current-plan-conformance-and-boundaries-2026-12-12) and [Testing](../testing/README.md). The v6.5 title records the ledger's origin.
 
 ---
 
@@ -14,10 +16,12 @@
 - **Runtime**: Pure-Go `CGO_ENABLED=0` static binaries (`fleet-hub` and `agf`) with embedded `modernc.org/sqlite` and React 19 / TypeScript SPA (`web/dist`)
 - **Python Coexistence**: None — zero Python Hub, runner, or ACP runtime coexists in the v6 mainline
 - **Wire & API Surface**:
-  - Node capability ledger: `NodeTelemetry.EngineCapabilities` populated by `ProbeEngineVersion` / `BuildEngineCapabilityEntry` (`internal/node/agents/capabilities.go`), served via `GET /api/v1/nodes/{id}/capabilities`
+  - Node capability ledger: `NodeTelemetry.EngineCapabilities` populated by `ProbeEngineVersion` / `BuildEngineCapabilityEntryWithBroker` (`internal/node/agents/capabilities.go`), served via `GET /api/v1/nodes/{id}/capabilities`
   - Bidirectional questions: `FrameQuestionRequest` -> `StatusWaitingInput` (`waiting_input`), `GET /api/v1/sessions/{id}/questions`, `POST /api/v1/sessions/{id}/answer`
   - Active steer & runtime metadata: `POST /api/v1/sessions/{id}/steer` (`live_stdin` vs `queue_fallback`), `PATCH /api/v1/sessions/{id}/runtime`
-  - Immutable turn timeline: SQLite Schema v6 (`internal/hub/store/migrations/006_v65_t3_turn_timeline.sql`) enforcing `(session_id, command_id)` uniqueness on `turn_results`
+  - Immutable turn timeline & checkpoints: SQLite Schema v6 (`006_v65_t3_turn_timeline.sql`) + Schema v12 (`012_turn_checkpoints.sql`) enforcing `(session_id, command_id)` uniqueness on `turn_results` and recording `checkpoint_ref` / `checkpoint_tree` / `checkpoint_state`
+  - Interactive PTY terminal broker & Git workbench (`v6.8.0+`): `/api/v1/sessions/{id}/terminals` & `/api/v1/terminals/{tid}/*`; `/api/v1/sessions/{id}/git/*` & `/api/v1/sessions/{id}/turns/{turnId}/revert`
+  - AGY anti-risk policy & slot config (`v6.8.0+`): `PUT /api/v1/nodes/{id}/agy/policy`, `POST /api/v1/nodes/{id}/agy/slot-config`, and explicit `slot_explicit` quota refresh via `POST /api/v1/nodes/{id}/agy/refresh-quota`
 
 ---
 
@@ -30,13 +34,13 @@ The versions below are dated observations, not a fresh installed-version invento
 | `win-local` | Windows `amd64` | `1.5.27` *(historical read-only initialize handshake; not current installed telemetry)* | Reparse point / symlink rejection (`FILE_ATTRIBUTE_REPARSE_POINT`) + owner-only NTFS ACL (`icacls /inheritance:r /grant:r *<SID>:(OI)(CI)F`, `.acl-owner-v1` marker) |
 | `mac-local` | macOS `arm64` | `1.5.25` *(2026-12-11 telemetry; current installation requires a fresh observation)* | Symlink rejection across path components + `0700` private slot home |
 
-> Note: When a CLI binary is absent on a given host (`ProbeEngineVersion` returns `installed = false`), `BuildEngineCapabilityEntry` marks `file_broker` and `terminal_broker` as `unsupported` (`source: adapter_contract`) and all remaining 15 dimensions as `unsupported` (`source: binary_probe`, reason: `"CLI binary not detected on node"`). When Hub telemetry predates v6.5 capability reporting, `GET /api/v1/nodes/{id}/capabilities` returns `unknown` (`source: hub_fallback`).
+> Note: When a CLI binary is absent on a given host (`ProbeEngineVersion` returns `installed = false`), `BuildEngineCapabilityEntryWithBroker` marks `file_broker` and `terminal_broker` as `unsupported` (`source: adapter_contract`) and all remaining 15 dimensions as `unsupported` (`source: binary_probe`, reason: `"CLI binary not detected on node"`). When Hub telemetry predates v6.5 capability reporting, `GET /api/v1/nodes/{id}/capabilities` returns `unknown` (`source: hub_fallback`).
 
 ---
 
 ## 3. Full 17-Dimension T3 Capability Ledger
 
-The statuses below reflect the `adapter_contract` emitted by `BuildEngineCapabilityEntry` (`internal/node/agents/capabilities.go`) when the corresponding engine CLI binary is installed on the node.
+The statuses below reflect the `adapter_contract` emitted by `BuildEngineCapabilityEntryWithBroker` (`internal/node/agents/capabilities.go`) when the corresponding engine CLI binary is installed on the node (and `terminal_broker_enabled: true` in `v6.8.0+`).
 
 ### 3.1 Summary Matrix (`supported` / `partial` / `unsupported`)
 
@@ -57,10 +61,10 @@ The statuses below reflect the `adapter_contract` emitted by `BuildEngineCapabil
 | 13 | `subagent_background` | `supported` | `supported` | `partial` | `partial` | `partial` | `unsupported` |
 | 14 | `per_turn_diff` | `supported` | `supported` | `supported` | `supported` | `supported` | `unsupported` |
 | 15 | `file_broker` | `partial` | `unsupported` | `unsupported` | `unsupported` | `unsupported` | `unsupported` |
-| 16 | `terminal_broker` | `unsupported` | `unsupported` | `unsupported` | `unsupported` | `unsupported` | `unsupported` |
+| 16 | `terminal_broker` | `supported` *(when broker enabled)* | `supported` *(when broker enabled)* | `supported` *(when broker enabled)* | `supported` *(when broker enabled)* | `supported` *(when broker enabled)* | `supported` *(when broker enabled)* |
 | 17 | `capture_quality` | `partial` | `partial` | `partial` | `partial` | `partial` | `unsupported` |
 
-The AGY column has 12 `supported`, 4 `partial`, and 1 `unsupported` dimensions at the adapter-contract level. This supports the low-intrusion T3-alignment direction, but it is not a percentage of real T3 product parity: native TUI control stays separate, permission/question and capture quality remain partial, managed terminal brokerage is unsupported, and installed-vendor behavior requires direct evidence.
+In `v6.8.0+`, when the node-owned bounded interactive PTY broker is enabled (`terminal_broker_enabled: true`), the AGY column has 13 `supported` and 4 `partial` dimensions at the adapter-contract level (12 `supported`, 4 `partial`, 1 `unsupported` when `terminal_broker` is disabled, and `Pi` always reports `terminal_broker` per the node's broker setting while keeping its remaining adapter dimensions `unsupported`). This supports the low-intrusion T3-alignment direction, but it is not a percentage of real T3 product parity: native TUI control stays separate, permission/question and capture quality remain partial, general unrestricted file brokerage remains disabled, and installed-vendor behavior requires direct evidence.
 
 ### 3.2 Source & Boundary Notes per Dimension
 
@@ -83,16 +87,29 @@ All implemented dimension statuses below originate from `source: adapter_contrac
 | `subagent_background` | `supported` for `agy`, `claude_code` (`subagent_event` / `background_task` collected into `turn_results.subagents_json`); `partial` for `codex`, `zcode`, `hermes` (normalized when emitted by CLI); `unsupported` for `pi`. |
 | `per_turn_diff` | `supported` for `agy`, `claude_code`, `codex`, `zcode`, `hermes` (bounded git diff with explicit `capture_state` stored per turn); `unsupported` for `pi`. |
 | `file_broker` | `partial` for `agy` because the adapter serves workspace-contained read-only ACP `fs/read_text_file`; `unsupported` for the other five engines. The general managed file/terminal broker remains disabled. |
-| `terminal_broker` | Explicitly `unsupported` across all 6 engines (`"Managed file/terminal capability broker is not enabled; execution delegates to local CLI sandbox"`). |
+| `terminal_broker` | `supported` across installed engines when the node-owned bounded interactive PTY broker (`internal/node/terminal`, `terminal_broker_enabled: true`) is enabled (`"Node-owned bounded interactive PTY broker enabled"`, max 4 terminals/node, 64 KiB scrollback, workspace-contained); `unsupported` when disabled (`"Managed file/terminal capability broker is not enabled; execution delegates to local CLI sandbox"`). |
 | `capture_quality` | `partial` for `agy`, `claude_code`, `codex`, `zcode`, `hermes` (live ACP/stream-json/JSONL turns capture full streamed output, whereas SQLite/JSONL/rollout session discovery uses bounded summaries); `unsupported` for `pi`. |
 
 ---
 
-## 4. Evidence Boundary
+## 4. `v6.8.0`–`v6.8.7` Capability & Hardening Addendum (2026-12-14)
 
-### 4.1 Historical Coverage and Current Verification Entry Points
+- **Bounded Interactive PTY `terminal_broker` (`v6.8.0`)**: Implemented in `internal/node/terminal` (`manager.go`, `pty_unix.go`, `pty_windows.go`) and `internal/hub/api/terminal_handlers.go` with lazy `xterm` UI loading (`web/src/components/workspace/SessionTerminalPane.tsx`), capped at 4 concurrent terminals/node, 64 KiB scrollback ring, 16 KiB input frames, and 16 ms / 8 KiB coalesced SSE output.
+- **Git Workbench & Turn Checkpoints (`v6.8.0`, `v6.8.5`)**: `internal/node/agents/checkpoint.go` snapshots pre-revert/per-turn trees into `refs/agf/checkpoints/*` and `refs/agf/safety-backups/*` using isolated `GIT_INDEX_FILE` without mutating `.git/index` or `HEAD`; `git_workbench.go` and `git_handlers.go` add workspace-contained Git status, checkout, commit, push, and checkpoint revert.
+- **Multi-Engine Quota Board (`v6.8.0`)**: `internal/node/agents/engine_usage.go` and `web/src/components/usage/NodeEngineQuotaBoard.tsx` surface read-only local quota/usage summaries for `agy`, `codex`, and `claude_code`.
+- **AGY Anti-Risk Hardening, Quarantine & Default Permissions (`v6.8.0`–`v6.8.7`)**:
+  - Per-slot `auth_method` (`oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform`), write-only API key, and per-slot `proxy_url` isolation (`agy_slot_config.go`), plus `AGYPolicySummary` concurrency cap and probe jitter.
+  - Default `full-access` permissions (`always-proceed`, `agf agy permissions show|apply`, `NewSessionModal` defaulting AGY mode to `full-access`).
+  - Unified `installation_id` synchronization (`cliDir > acpDir > usageHome`), `RefreshAGYQuotaAuto` circuit breaker skipping `ineligible`/`auth_failed` slots, `SlotExplicit` disambiguation so Slot 0 refresh (`RefreshAGYQuotaSlot(ctx, 0)`) probes only Slot 0, `TOS_DISABLED` quarantine preservation across `agy usage --json` HTTP 200 probes (cleared only on logout/login or a successful real generation turn), and `AGYControlMatrix` badges (`ToS 封禁` + appeal link, `需身份验证`).
+- **Windows Service/Upgrade & Hub Session Sync Hardening (`v6.8.2`–`v6.8.7`)**: Hidden Windows subprocess spawning (`procutil`), `daemon-launcher.vbs` Task Scheduler launcher + `daemon_lock_windows.go`, `AGF_WINDOWS_SUPERVISED=1` `.upgrade-done` handoff in `swap_windows.go`, `UpsertDiscoveredSession` `StatusError` stale-idle protection (`internal/hub/store/sessions.go`), and `tencent-lh` Hub deployment alignment.
 
-The following suites originated with the Go v6.5 work and remain verification entry points. Their presence and historical results do not establish a fresh pass for the v6.7.5 candidate; dated fresh commands/results and matching-head CI are tracked in [Testing](../testing/README.md):
+---
+
+## 5. Evidence Boundary
+
+### 5.1 Historical Coverage and Current Verification Entry Points
+
+The following suites originated with the Go v6.5 work and remain verification entry points. Their presence and historical results do not establish a fresh pass for a later release candidate; dated fresh commands/results and matching-head CI are tracked in [Testing](../testing/README.md):
 
 - **Go Static & Unit Suites (`internal/protocol`, `internal/hub/store`, `internal/node/agents`, `internal/node/daemon`, `internal/node/cli`, `internal/hub/api`)**:
   - `go vet ./...` and `go test -count=1 ./...` across the full Go module (`CGO_ENABLED=0` compatible).
@@ -107,7 +124,7 @@ The following suites originated with the Go v6.5 work and remain verification en
 - **Frontend Build & Playwright Chromium E2E (`web/`)**:
   - `npm run build` (TypeScript + Vite bundle, including `ClarifyQuestionCard`, `AgentTaskChecklist`, and `NodeCapabilityMatrix`) and `npm run test:e2e` (Playwright Chromium E2E suite).
 
-### 4.2 Pending User-Triggered Real Acceptance (Explicitly NOT Claimed by CI / Fixtures)
+### 5.2 Pending User-Triggered Real Acceptance (Explicitly NOT Claimed by CI / Fixtures)
 
 CI suites, mock/helper subprocesses, and Playwright fixtures **do not** prove real external vendor behavior. The following remain explicitly pending direct acceptance on the relevant installed node/account:
 

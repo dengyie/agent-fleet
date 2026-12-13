@@ -638,7 +638,15 @@ func newAgyQuotaCmd() *cobra.Command {
 			}
 			var slots []protocol.AGYSlotSummary
 			if opts.refresh {
-				refreshed, err := agents.RefreshAGYQuota(cmd.Context(), opts.slot)
+				var (
+					refreshed []protocol.AGYSlotSummary
+					err       error
+				)
+				if opts.hasSlot {
+					refreshed, err = agents.RefreshAGYQuotaSlot(cmd.Context(), opts.slot)
+				} else {
+					refreshed, err = agents.RefreshAGYQuotaAuto(cmd.Context(), agents.GetAGYQuotaProbeJitterSeconds())
+				}
 				if err != nil {
 					return err
 				}
@@ -647,7 +655,7 @@ func newAgyQuotaCmd() *cobra.Command {
 				slots = agents.ListAGYSlots()
 			}
 
-			if opts.hasSlot && opts.slot > 0 {
+			if opts.hasSlot {
 				filtered := make([]protocol.AGYSlotSummary, 0, 1)
 				for _, s := range slots {
 					if s.Slot == opts.slot {

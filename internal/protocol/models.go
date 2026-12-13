@@ -400,7 +400,8 @@ type AGYSlotQuota struct {
 }
 
 type AGYRefreshQuotaArgs struct {
-	Slot int `json:"slot,omitempty"`
+	Slot         int  `json:"slot,omitempty"`
+	SlotExplicit bool `json:"slot_explicit,omitempty"`
 }
 
 type AGYSetGroupArgs struct {

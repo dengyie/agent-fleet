@@ -32,12 +32,12 @@ import (
 )
 
 const (
-	heartbeatInterval = 30 * time.Second
-	initialBackoff    = 1 * time.Second
-	maxBackoff        = 5 * time.Minute
-	authErrorBackoff  = 60 * time.Second
-	writeTimeout      = 10 * time.Second
-	dialTimeout       = 15 * time.Second
+	heartbeatInterval        = 30 * time.Second
+	initialBackoff           = 1 * time.Second
+	maxBackoff               = 5 * time.Minute
+	authErrorBackoff         = 60 * time.Second
+	writeTimeout             = 10 * time.Second
+	dialTimeout              = 15 * time.Second
 	defaultHistLimit         = 50
 	maxHistLimit             = 200
 	maxPendingOutboundFrames = 256
@@ -963,7 +963,15 @@ func (d *Daemon) dispatchCommand(ctx context.Context, cmd protocol.CommandPayloa
 				return invalidArgsResult("invalid agy.refresh_quota args", err)
 			}
 		}
-		slots, err := agents.RefreshAGYQuota(ctx, args.Slot)
+		var (
+			slots []protocol.AGYSlotSummary
+			err   error
+		)
+		if args.SlotExplicit || args.Slot != 0 {
+			slots, err = agents.RefreshAGYQuotaSlot(ctx, args.Slot)
+		} else {
+			slots, err = agents.RefreshAGYQuotaAuto(ctx, agents.GetAGYQuotaProbeJitterSeconds())
+		}
 		if err != nil {
 			return protocol.CommandResult{
 				Status:    "failed",

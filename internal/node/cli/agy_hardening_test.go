@@ -323,3 +323,126 @@ func TestAgyChatDefaultModeAndPermissionsCLIAndNativeTrustedWorkspace(t *testing
 		}
 	}
 }
+
+func TestAgyQuotaSlot0FilteringAndRefreshIsolation(t *testing.T) {
+	slotsRoot := filepath.Join(t.TempDir(), "agy-slots")
+	defaultHome := t.TempDir()
+	t.Setenv("AGF_AGY_SLOTS_DIR", slotsRoot)
+	t.Setenv("AGF_AGY_DEFAULT_HOME", defaultHome)
+	t.Setenv("GO_WANT_CLI_HELPER_PROCESS", "1")
+	t.Setenv("AGF_CLI_TEST_NAME", "agy")
+	t.Setenv("AGF_AGY_BIN", os.Args[0])
+
+	if err := os.MkdirAll(filepath.Join(defaultHome, ".gemini", "antigravity-cli"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(defaultHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"), []byte(`{"id_token_email":"slot0@example.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, slot := range []int{1, 2} {
+		cliDir, _ := agents.AGYSlotCLIDir(slot)
+		if err := os.MkdirAll(cliDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cliDir, "antigravity-oauth-token"), []byte(`{"id_token_email":"slot`+string(rune('0'+slot))+`@example.com"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	seedCache := func() {
+		if err := agents.SaveQuotaCache(map[int]*protocol.AGYSlotQuota{
+			0: {Status: "ok", Gemini5h: &protocol.AGYQuotaBucket{Pct: 22}},
+			1: {Status: "ok", Gemini5h: &protocol.AGYQuotaBucket{Pct: 11}},
+			2: {Status: "ineligible", Message: "TOS_DISABLED"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. `agf agy quota --slot 0 --json` and `agf agy quota -0 --json` filter output to Slot 0 only.
+	seedCache()
+	for _, args := range [][]string{
+		{"agy", "quota", "--slot", "0", "--json"},
+		{"agy", "quota", "-0", "--json"},
+	} {
+		var stdout bytes.Buffer
+		root := newRootCmd(BuildInfo{Version: "test"})
+		root.SetOut(&stdout)
+		root.SetErr(&stdout)
+		root.SetArgs(args)
+		if err := root.Execute(); err != nil {
+			t.Fatalf("%v failed: %v", args, err)
+		}
+		var out []protocol.AGYSlotSummary
+		if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+			t.Fatalf("%v unmarshal failed: %v (%s)", args, err, stdout.String())
+		}
+		if len(out) != 1 || out[0].Slot != 0 || out[0].Quota == nil || out[0].Quota.Gemini5h == nil || out[0].Quota.Gemini5h.Pct != 22 {
+			t.Fatalf("%v unexpected filtered output: %+v", args, out)
+		}
+	}
+
+	// 2. `agf agy quota --refresh --slot 0 --json` and `-0` refresh ONLY Slot 0,
+	// leaving Slot 1 at 11% and Slot 2 ineligible, and filtering output to Slot 0 only.
+	for _, args := range [][]string{
+		{"agy", "quota", "--refresh", "--slot", "0", "--json"},
+		{"agy", "quota", "--refresh", "-0", "--json"},
+	} {
+		seedCache()
+		var stdout bytes.Buffer
+		root := newRootCmd(BuildInfo{Version: "test"})
+		root.SetOut(&stdout)
+		root.SetErr(&stdout)
+		root.SetArgs(args)
+		if err := root.Execute(); err != nil {
+			t.Fatalf("%v failed: %v", args, err)
+		}
+		var out []protocol.AGYSlotSummary
+		if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+			t.Fatalf("%v unmarshal failed: %v (%s)", args, err, stdout.String())
+		}
+		if len(out) != 1 || out[0].Slot != 0 {
+			t.Fatalf("%v expected 1 output entry for slot 0, got %+v", args, out)
+		}
+		if out[0].Quota == nil || out[0].Quota.Gemini5h == nil || out[0].Quota.Gemini5h.Pct != 95 {
+			t.Fatalf("%v expected refreshed slot 0 quota 95%%, got %+v", args, out[0].Quota)
+		}
+		cache := agents.LoadQuotaCache()
+		if cache[1] == nil || cache[1].Gemini5h == nil || cache[1].Gemini5h.Pct != 11 {
+			t.Fatalf("%v unexpectedly probed slot 1: %+v", args, cache[1])
+		}
+		if cache[2] == nil || cache[2].Status != "ineligible" {
+			t.Fatalf("%v unexpectedly altered slot 2: %+v", args, cache[2])
+		}
+	}
+
+	// 3. `agf agy quota --refresh --json` (no slot) refreshes healthy slots via RefreshAGYQuotaAuto,
+	// skipping paused ineligible Slot 2 while updating Slots 0 and 1, and returns all 11 slots.
+	seedCache()
+	prevJitter := agents.GetAGYQuotaProbeJitterSeconds()
+	agents.SetAGYQuotaProbeJitterSeconds(0)
+	t.Cleanup(func() { agents.SetAGYQuotaProbeJitterSeconds(prevJitter) })
+
+	var stdout bytes.Buffer
+	root := newRootCmd(BuildInfo{Version: "test"})
+	root.SetOut(&stdout)
+	root.SetErr(&stdout)
+	root.SetArgs([]string{"agy", "quota", "--refresh", "--json"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("agy quota --refresh failed: %v", err)
+	}
+	var all []protocol.AGYSlotSummary
+	if err := json.Unmarshal(stdout.Bytes(), &all); err != nil {
+		t.Fatalf("unmarshal refresh all output: %v", err)
+	}
+	if len(all) != 11 {
+		t.Fatalf("expected 11 slots from refresh all, got %d", len(all))
+	}
+	cache := agents.LoadQuotaCache()
+	if cache[0] == nil || cache[0].Gemini5h.Pct != 95 || cache[1] == nil || cache[1].Gemini5h.Pct != 95 {
+		t.Fatalf("expected slots 0 and 1 refreshed to 95%%, got slot0=%+v slot1=%+v", cache[0], cache[1])
+	}
+	if cache[2] == nil || cache[2].Status != "ineligible" {
+		t.Fatalf("expected paused ineligible slot 2 skipped by refresh-all, got %+v", cache[2])
+	}
+}

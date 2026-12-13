@@ -373,6 +373,16 @@ func isAGYQuotaAutoProbePaused(q *protocol.AGYSlotQuota) bool {
 	return q != nil && (q.Status == "ineligible" || q.Status == "auth_failed")
 }
 
+func isAGYSlotTOSDisabled(q *protocol.AGYSlotQuota) bool {
+	if q == nil || !strings.EqualFold(strings.TrimSpace(q.Status), "ineligible") {
+		return false
+	}
+	lower := strings.ToLower(q.Message)
+	return strings.Contains(lower, "terms of service") ||
+		strings.Contains(lower, "tos_disabled") ||
+		strings.Contains(lower, "submit an appeal")
+}
+
 func syncAGYSlotInstallationIDs(slot int) {
 	if slot < agyMinSlot || slot > agyMaxSlot {
 		return
@@ -654,23 +664,32 @@ func pruneLoggedOutSlotQuotas(slots []protocol.AGYSlotSummary) {
 // RefreshAGYQuota probes quota sequentially for a single slot (1..10) or all logged-in OAuth slots (slot == 0),
 // persists the updated cache, prunes stale logged-out isolated caches, and returns the updated ListAGYSlots() summary.
 func RefreshAGYQuota(ctx context.Context, slot int) ([]protocol.AGYSlotSummary, error) {
-	return refreshAGYQuota(ctx, slot, GetAGYQuotaProbeJitterSeconds(), false)
+	return refreshAGYQuota(ctx, slot, slot > 0, GetAGYQuotaProbeJitterSeconds(), false)
+}
+
+// RefreshAGYQuotaSlot probes quota for a single explicit slot (0..10), including Slot 0,
+// persists the updated cache, prunes stale logged-out isolated caches, and returns the updated ListAGYSlots() summary.
+func RefreshAGYQuotaSlot(ctx context.Context, slot int) ([]protocol.AGYSlotSummary, error) {
+	if slot < 0 || slot > agyMaxSlot {
+		return nil, fmt.Errorf("agy account slot %d out of range [0, %d]", slot, agyMaxSlot)
+	}
+	return refreshAGYQuota(ctx, slot, true, 0, false)
 }
 
 // RefreshAGYQuotaWithOptions probes quota sequentially with configurable inter-slot jitter seconds (clamped to [0, 120]).
 func RefreshAGYQuotaWithOptions(ctx context.Context, slot int, jitterSeconds int) ([]protocol.AGYSlotSummary, error) {
-	return refreshAGYQuota(ctx, slot, jitterSeconds, false)
+	return refreshAGYQuota(ctx, slot, slot > 0, jitterSeconds, false)
 }
 
 // RefreshAGYQuotaAuto probes all logged-in OAuth slots sequentially with jitter while skipping slots
 // paused by the auto-probe circuit breaker (ineligible or auth_failed).
 func RefreshAGYQuotaAuto(ctx context.Context, jitterSeconds int) ([]protocol.AGYSlotSummary, error) {
-	return refreshAGYQuota(ctx, 0, jitterSeconds, true)
+	return refreshAGYQuota(ctx, 0, false, jitterSeconds, true)
 }
 
-func refreshAGYQuota(ctx context.Context, slot int, jitterSeconds int, skipPaused bool) ([]protocol.AGYSlotSummary, error) {
-	if slot != 0 && (slot < agyMinSlot || slot > agyMaxSlot) {
-		return nil, fmt.Errorf("agy account slot %d out of range [%d, %d]", slot, agyMinSlot, agyMaxSlot)
+func refreshAGYQuota(ctx context.Context, slot int, slotExplicit bool, jitterSeconds int, skipPaused bool) ([]protocol.AGYSlotSummary, error) {
+	if slot < 0 || slot > agyMaxSlot {
+		return nil, fmt.Errorf("agy account slot %d out of range [0, %d]", slot, agyMaxSlot)
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -695,7 +714,7 @@ func refreshAGYQuota(ctx context.Context, slot int, jitterSeconds int, skipPause
 	}
 
 	var targetSlots []int
-	if slot > 0 {
+	if slotExplicit {
 		if !skipPaused || !isAGYQuotaAutoProbePaused(cachedQuotas[slot]) {
 			targetSlots = []int{slot}
 		}
@@ -743,6 +762,15 @@ func refreshAGYQuota(ctx context.Context, slot int, jitterSeconds int, skipPause
 	cache := loadQuotaCacheLocked()
 	changed := pruneQuotaCacheSlotsLocked(cache, staleSlots)
 	for sl, q := range results {
+		if prev := cache[sl]; isAGYSlotTOSDisabled(prev) && q != nil && strings.EqualFold(strings.TrimSpace(q.Status), "ok") {
+			// `agy usage --json` / `loadCodeAssist` still returns HTTP 200 ok on
+			// ToS-disabled Google accounts; only a successful generation turn or
+			// logout/login clears TOS_DISABLED.
+			qCopy := *q
+			qCopy.Status = prev.Status
+			qCopy.Message = prev.Message
+			q = &qCopy
+		}
 		cache[sl] = q
 		changed = true
 	}
@@ -831,6 +859,26 @@ func markAGYSlotIneligible(slot int, reason string) {
 
 	cache[slot] = &q
 	_ = saveQuotaCacheLocked(cache)
+}
+
+func clearAGYSlotIneligibleOnSuccess(slot int) {
+	if slot < 0 || slot > agyMaxSlot {
+		return
+	}
+
+	agyQuotaCacheMu.Lock()
+	defer agyQuotaCacheMu.Unlock()
+
+	cache := loadQuotaCacheLocked()
+	existing := cache[slot]
+	if existing == nil {
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(existing.Status)) {
+	case "ineligible", "unsupported_region", "auth_failed":
+		delete(cache, slot)
+		_ = saveQuotaCacheLocked(cache)
+	}
 }
 
 func writePrivateAtomicFile(targetPath string, data []byte) error {

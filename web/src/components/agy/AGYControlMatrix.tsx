@@ -23,6 +23,8 @@ import {
   getBucketPct,
   getSlotStatus,
   isHealthyAGYSlot,
+  isTOSDisabledSlot,
+  isValidationRequiredSlot,
   quotaBarColorClass,
   quotaTextColorClass,
 } from "./agyUtils";
@@ -679,7 +681,11 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
                 type="button"
                 disabled={!isOnline || refreshQuotaMutation.isPending}
                 onClick={() => refreshQuotaMutation.mutate({ nodeId: node.id })}
-                title={isOnline ? "刷新该节点全部账号额度" : "节点离线时无法刷新"}
+                title={
+                  isOnline
+                    ? "刷新该节点健康账号额度（自动跳过已熔断/封禁槽位）"
+                    : "节点离线时无法刷新"
+                }
                 className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50 dark:bg-indigo-950/40 px-3 py-1.5 text-xs font-semibold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 disabled:opacity-45 transition-colors"
               >
                 <UiIcon
@@ -830,6 +836,23 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
                             />
                             <span className={status.textClass}>{status.label}</span>
                           </span>
+                          {isTOSDisabledSlot(slot) && (
+                            <a
+                              href="https://antigravity.google.com/appeal"
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title="Google ToS 申诉审核通常需 48–72 小时，通过后请登出重登"
+                              className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/70 hover:bg-rose-100 dark:hover:bg-rose-900/50 transition-colors"
+                            >
+                              <span>前往申诉</span>
+                              <UiIcon name="external-link" size={9} />
+                            </a>
+                          )}
+                          {isValidationRequiredSlot(slot) && (
+                            <span className="text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                              验证后点刷新
+                            </span>
+                          )}
 
                           {quota?.tier_name && (
                             <Tag
