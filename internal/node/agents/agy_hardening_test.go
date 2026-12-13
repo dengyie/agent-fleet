@@ -493,6 +493,477 @@ func TestSyncerAGYQuotaPolicyToggleAndJitteredIntervals(t *testing.T) {
 	}
 }
 
+func TestAGYInstallationIDUnificationPrepareAndProbe(t *testing.T) {
+	slotsRoot := filepath.Join(t.TempDir(), "agy-slots")
+	defaultHome := t.TempDir()
+	t.Setenv("AGF_AGY_SLOTS_DIR", slotsRoot)
+	t.Setenv("AGF_AGY_DEFAULT_HOME", defaultHome)
+	t.Setenv("AGF_AGY_USER_HOME", t.TempDir())
+	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+	t.Setenv("AGF_AGY_BIN", os.Args[0])
+
+	// 1. Priority order in PrepareAGYProfile: cliDir > acpDir > usageHome.
+	cliDir1, err := AGYSlotCLIDir(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acpDir1, err := AGYSlotACPDir(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	usageHome1, err := AGYSlotUsageHome(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	usageCli1 := filepath.Join(usageHome1, ".gemini", "antigravity-cli")
+	for _, d := range []string{cliDir1, acpDir1, usageCli1} {
+		if mkErr := os.MkdirAll(d, 0o700); mkErr != nil {
+			t.Fatal(mkErr)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(cliDir1, "installation_id"), []byte("cli-canonical-id\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(acpDir1, "installation_id"), []byte("stale-acp-id"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(usageCli1, "installation_id"), []byte("stale-usage-id"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := PrepareAGYProfile(1); err != nil {
+		t.Fatalf("PrepareAGYProfile(1): %v", err)
+	}
+	for _, p := range []string{
+		filepath.Join(cliDir1, "installation_id"),
+		filepath.Join(acpDir1, "installation_id"),
+		filepath.Join(usageCli1, "installation_id"),
+	} {
+		raw, rerr := os.ReadFile(p)
+		if rerr != nil {
+			t.Fatalf("read %q: %v", p, rerr)
+		}
+		if strings.TrimSpace(string(raw)) != "cli-canonical-id" {
+			t.Fatalf("%q = %q, want cli-canonical-id", p, string(raw))
+		}
+		if runtime.GOOS != "windows" {
+			if info, serr := os.Stat(p); serr != nil || info.Mode().Perm() != 0o600 {
+				t.Fatalf("expected 0600 on %q, got info=%v err=%v", p, info, serr)
+			}
+		}
+	}
+
+	// 2. Slot 2: cliDir missing, invalid multiline usageHome, valid acpDir -> acpDir wins and repairs cliDir + usageHome.
+	cliDir2, _ := AGYSlotCLIDir(2)
+	acpDir2, _ := AGYSlotACPDir(2)
+	usageHome2, _ := AGYSlotUsageHome(2)
+	usageCli2 := filepath.Join(usageHome2, ".gemini", "antigravity-cli")
+	for _, d := range []string{cliDir2, acpDir2, usageCli2} {
+		if mkErr := os.MkdirAll(d, 0o700); mkErr != nil {
+			t.Fatal(mkErr)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(acpDir2, "installation_id"), []byte("acp-fallback-id"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(usageCli2, "installation_id"), []byte("bad\nmultiline"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := PrepareAGYProfile(2); err != nil {
+		t.Fatalf("PrepareAGYProfile(2): %v", err)
+	}
+	for _, p := range []string{
+		filepath.Join(cliDir2, "installation_id"),
+		filepath.Join(acpDir2, "installation_id"),
+		filepath.Join(usageCli2, "installation_id"),
+	} {
+		raw, rerr := os.ReadFile(p)
+		if rerr != nil || strings.TrimSpace(string(raw)) != "acp-fallback-id" {
+			t.Fatalf("%q = %q err=%v, want acp-fallback-id", p, string(raw), rerr)
+		}
+	}
+
+	// 3. Slot 3: invalid oversized cliDir (>128) & empty acpDir -> usageHome wins; ProbeAGYSlotQuota also unifies.
+	cliDir3, _ := AGYSlotCLIDir(3)
+	acpDir3, _ := AGYSlotACPDir(3)
+	usageHome3, _ := AGYSlotUsageHome(3)
+	usageCli3 := filepath.Join(usageHome3, ".gemini", "antigravity-cli")
+	for _, d := range []string{cliDir3, acpDir3, usageCli3} {
+		if mkErr := os.MkdirAll(d, 0o700); mkErr != nil {
+			t.Fatal(mkErr)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(cliDir3, "antigravity-oauth-token"), []byte(`{"id_token_email":"slot3@example.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cliDir3, "installation_id"), []byte(strings.Repeat("x", 129)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(acpDir3, "installation_id"), []byte("   \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(usageCli3, "installation_id"), []byte("usage-only-id"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("AGF_TEST_MODE", "agy_usage_hang")
+	q3 := ProbeAGYSlotQuota(context.Background(), 3)
+	if q3 == nil || q3.Status != "ok" {
+		t.Fatalf("ProbeAGYSlotQuota(3) = %+v, want status=ok", q3)
+	}
+	for _, p := range []string{
+		filepath.Join(cliDir3, "installation_id"),
+		filepath.Join(acpDir3, "installation_id"),
+		filepath.Join(usageCli3, "installation_id"),
+	} {
+		raw, rerr := os.ReadFile(p)
+		if rerr != nil || strings.TrimSpace(string(raw)) != "usage-only-id" {
+			t.Fatalf("after ProbeAGYSlotQuota(3), %q = %q err=%v, want usage-only-id", p, string(raw), rerr)
+		}
+	}
+
+	// 4. Symlink rejection in syncAGYInstallationIDFile.
+	symDir := t.TempDir()
+	srcValid := filepath.Join(symDir, "src-id")
+	targetReal := filepath.Join(symDir, "outside-real")
+	dstLink := filepath.Join(symDir, "dst-link")
+	if err := os.WriteFile(srcValid, []byte("safe-id"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(targetReal, []byte("untouched"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(targetReal, dstLink); err == nil {
+		if syncErr := syncAGYInstallationIDFile(srcValid, dstLink); syncErr == nil {
+			t.Fatalf("expected syncAGYInstallationIDFile to reject symlink destination %q", dstLink)
+		}
+		if raw, _ := os.ReadFile(targetReal); string(raw) != "untouched" {
+			t.Fatalf("symlink target was modified: %q", string(raw))
+		}
+	}
+
+	// 5. Slot 0 with AGF_AGY_DEFAULT_HOME preserves valid default installation_id during ProbeAGYSlotQuota(0),
+	// and syncAGYInstallationIDFile mirrors valid default installation_id into an alternate usageHome.
+	cliDir0 := filepath.Join(defaultHome, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(cliDir0, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	defaultIDPath := filepath.Join(cliDir0, "installation_id")
+	if err := os.WriteFile(defaultIDPath, []byte("slot0-canonical-id"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGF_TEST_MODE", "agy_slot0_usage")
+	q0 := ProbeAGYSlotQuota(context.Background(), 0)
+	if q0 == nil || q0.Status != "ok" {
+		t.Fatalf("ProbeAGYSlotQuota(0) = %+v, want status=ok", q0)
+	}
+	if raw, rerr := os.ReadFile(defaultIDPath); rerr != nil || strings.TrimSpace(string(raw)) != "slot0-canonical-id" {
+		t.Fatalf("slot 0 installation_id altered: %q err=%v", string(raw), rerr)
+	}
+	altUsageID := filepath.Join(t.TempDir(), ".gemini", "antigravity-cli", "installation_id")
+	if err := syncAGYInstallationIDFile(defaultIDPath, altUsageID); err != nil {
+		t.Fatalf("syncAGYInstallationIDFile to alternate usageHome failed: %v", err)
+	}
+	if raw, rerr := os.ReadFile(altUsageID); rerr != nil || strings.TrimSpace(string(raw)) != "slot0-canonical-id" {
+		t.Fatalf("alternate usageHome installation_id = %q err=%v, want slot0-canonical-id", string(raw), rerr)
+	}
+}
+
+func TestClassifyAGYQuotaErrorHardenedPatterns(t *testing.T) {
+	cases := []struct {
+		name string
+		msg  string
+		want string
+	}{
+		{"validation_required", "403 PERMISSION_DENIED: VALIDATION_REQUIRED", "ineligible"},
+		{"verify_your_account", "Please Verify your account to continue using Gemini", "ineligible"},
+		{"terms_of_service", "Violation of Terms of Service detected", "ineligible"},
+		{"disabled_in_this_account", "This service has been disabled in this account", "ineligible"},
+		{"account_suspended", "Error: ACCOUNT_SUSPENDED", "ineligible"},
+		{"account_disabled", "Error: account_disabled by admin", "ineligible"},
+		{"submit_an_appeal", "If you believe this is an error, submit an appeal.", "ineligible"},
+		{"generic_not_eligible", "This account is not eligible for Antigravity", "ineligible"},
+		{"location_not_eligible_code", "403 PERMISSION_DENIED: LOCATION_NOT_ELIGIBLE", "unsupported_region"},
+		{"location_is_not_eligible_phrase", "Your location is not eligible for this service", "unsupported_region"},
+		{"user_location_not_supported", "User location is not supported for the API use.", "unsupported_region"},
+		{"not_currently_available_location", "Antigravity is not currently available in your location.", "unsupported_region"},
+		{"auth_failed", "invalid_grant: token expired", "auth_failed"},
+		{"empty", "", ""},
+		{"unknown", "temporary upstream 502 bad gateway", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classifyAGYQuotaError(tc.msg); got != tc.want {
+				t.Fatalf("classifyAGYQuotaError(%q) = %q, want %q", tc.msg, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRefreshAGYQuotaAutoCircuitBreakerAndManualOverride(t *testing.T) {
+	slotsRoot := filepath.Join(t.TempDir(), "agy-slots")
+	defaultHome := t.TempDir()
+	t.Setenv("AGF_AGY_SLOTS_DIR", slotsRoot)
+	t.Setenv("AGF_AGY_DEFAULT_HOME", defaultHome)
+	t.Setenv("AGF_AGY_BIN", filepath.Join(t.TempDir(), "missing-agy"))
+
+	for _, slot := range []int{1, 2, 3, 4} {
+		cliDir, _ := AGYSlotCLIDir(slot)
+		if err := os.MkdirAll(cliDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cliDir, "antigravity-oauth-token"), []byte(`{"id_token_email":"u@example.com"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := SaveQuotaCache(map[int]*protocol.AGYSlotQuota{
+		1: {Status: "ok", Gemini5h: &protocol.AGYQuotaBucket{Pct: 90}},
+		2: {Status: "ineligible", Message: "TOS disabled"},
+		3: {Status: "auth_failed", Message: "invalid_grant"},
+		4: {Status: "unsupported_region", Message: "region unsupported"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	origProbeFn := agyProbeSlotQuotaFn
+	origJitterFn := agyQuotaProbeJitterFn
+	t.Cleanup(func() {
+		agyProbeSlotQuotaFn = origProbeFn
+		agyQuotaProbeJitterFn = origJitterFn
+	})
+
+	var probed []int
+	agyProbeSlotQuotaFn = func(_ context.Context, slot int) *protocol.AGYSlotQuota {
+		probed = append(probed, slot)
+		return &protocol.AGYSlotQuota{Status: "ok", Gemini5h: &protocol.AGYQuotaBucket{Pct: 85}}
+	}
+	agyQuotaProbeJitterFn = func(context.Context, int) error { return nil }
+
+	// Auto refresh skips slots 2 (ineligible) and 3 (auth_failed), while probing 1 (ok) and 4 (unsupported_region).
+	if _, err := RefreshAGYQuotaAuto(context.Background(), 0); err != nil {
+		t.Fatalf("RefreshAGYQuotaAuto: %v", err)
+	}
+	if len(probed) != 2 || probed[0] != 1 || probed[1] != 4 {
+		t.Fatalf("RefreshAGYQuotaAuto probed %v, want [1 4]", probed)
+	}
+	cache := LoadQuotaCache()
+	if cache[2] == nil || cache[2].Status != "ineligible" {
+		t.Fatalf("expected slot 2 ineligible cache preserved, got %+v", cache[2])
+	}
+	if cache[3] == nil || cache[3].Status != "auth_failed" {
+		t.Fatalf("expected slot 3 auth_failed cache preserved, got %+v", cache[3])
+	}
+
+	// Syncer.refreshPeriodicAGYQuotas production path (refreshAGYQuotaFn == nil) calls RefreshAGYQuotaAuto,
+	// skipping paused slots 2 and 3 while probing non-paused slots 1 and 4.
+	probed = nil
+	mgr := NewManager(&config.NodeConfig{})
+	syncer := NewSyncer(mgr, "node-cb-1", func(protocol.SessionSyncPayload) {})
+	syncer.agyAvailableFn = func() bool { return true }
+	syncer.refreshPeriodicAGYQuotas(context.Background())
+	if len(probed) != 2 || probed[0] != 1 || probed[1] != 4 {
+		t.Fatalf("default Syncer.refreshPeriodicAGYQuotas probed %v, want [1 4]", probed)
+	}
+
+	// Syncer.refreshPeriodicAGYQuotas skips completely when ALL logged-in slots are paused.
+	if err := SaveQuotaCache(map[int]*protocol.AGYSlotQuota{
+		1: {Status: "ineligible", Message: "verify account"},
+		2: {Status: "ineligible", Message: "TOS disabled"},
+		3: {Status: "auth_failed", Message: "invalid_grant"},
+		4: {Status: "auth_failed", Message: "not logged in"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	probed = nil
+	var periodicCalls atomic.Int32
+	syncer.refreshPeriodicAGYQuotaFn = func(ctx context.Context) ([]protocol.AGYSlotSummary, error) {
+		periodicCalls.Add(1)
+		return RefreshAGYQuotaAuto(ctx, 0)
+	}
+	syncer.refreshPeriodicAGYQuotas(context.Background())
+	if periodicCalls.Load() != 0 || len(probed) != 0 {
+		t.Fatalf("expected refreshPeriodicAGYQuotas to skip when all logged-in slots paused, got calls=%d probed=%v", periodicCalls.Load(), probed)
+	}
+
+	// Manual RefreshAGYQuota always probes even paused slots.
+	probed = nil
+	if _, err := RefreshAGYQuota(context.Background(), 2); err != nil {
+		t.Fatalf("manual RefreshAGYQuota(2): %v", err)
+	}
+	if len(probed) != 1 || probed[0] != 2 {
+		t.Fatalf("manual RefreshAGYQuota(2) probed %v, want [2]", probed)
+	}
+	if got := LoadQuotaCache()[2]; got == nil || got.Status != "ok" {
+		t.Fatalf("expected manual RefreshAGYQuota(2) to update slot 2 to ok, got %+v", got)
+	}
+}
+
+func TestTriggerPostTurnAGYQuotaRefreshSkipsPausedSlots(t *testing.T) {
+	slotsRoot := filepath.Join(t.TempDir(), "agy-slots")
+	t.Setenv("AGF_AGY_SLOTS_DIR", slotsRoot)
+	t.Setenv("AGF_AGY_DEFAULT_HOME", t.TempDir())
+	t.Setenv("AGF_CLAUDE_HOME", t.TempDir())
+	t.Setenv("AGF_CODEX_HOME", t.TempDir())
+	t.Setenv("AGF_HERMES_HOME", t.TempDir())
+	t.Setenv("AGF_ZCODE_HOME", t.TempDir())
+	t.Setenv("AGF_ZCODE_BRIDGE_FILE", filepath.Join(t.TempDir(), "missing.json"))
+
+	if err := SaveQuotaCache(map[int]*protocol.AGYSlotQuota{
+		1: {Status: "ineligible", Message: "TOS disabled"},
+		2: {Status: "auth_failed", Message: "invalid_grant"},
+		3: {Status: "ok", Gemini5h: &protocol.AGYQuotaBucket{Pct: 95}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewManager(&config.NodeConfig{})
+	syncer := NewSyncer(mgr, "node-post-turn", func(protocol.SessionSyncPayload) {})
+	syncer.agyAvailableFn = func() bool { return true }
+	var calls atomic.Int32
+	var lastSlot atomic.Int32
+	syncer.refreshAGYQuotaFn = func(_ context.Context, slot int) ([]protocol.AGYSlotSummary, error) {
+		calls.Add(1)
+		lastSlot.Store(int32(slot))
+		return ListAGYSlots(), nil
+	}
+
+	syncer.TriggerPostTurnAGYQuotaRefresh(1)
+	syncer.TriggerPostTurnAGYQuotaRefresh(2)
+	time.Sleep(40 * time.Millisecond)
+	if calls.Load() != 0 {
+		t.Fatalf("expected TriggerPostTurnAGYQuotaRefresh to skip paused slots 1 and 2, got %d calls", calls.Load())
+	}
+
+	syncer.TriggerPostTurnAGYQuotaRefresh(3)
+	deadline := time.Now().Add(2 * time.Second)
+	for calls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if calls.Load() != 1 || lastSlot.Load() != 3 {
+		t.Fatalf("expected TriggerPostTurnAGYQuotaRefresh(3) to run once for slot 3, got calls=%d lastSlot=%d", calls.Load(), lastSlot.Load())
+	}
+}
+
+func TestClassifyAGYTurnFailureToSDisabledAndMarkSlotIneligible(t *testing.T) {
+	slotsRoot := filepath.Join(t.TempDir(), "agy-slots")
+	t.Setenv("AGF_AGY_SLOTS_DIR", slotsRoot)
+
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	inputs := []string{
+		`Error 403, Message: This service has been disabled in this account for violation of Terms of Service. Submit an appeal., Status: PERMISSION_DENIED`,
+		`PERMISSION_DENIED (code 403): account_suspended`,
+		`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"ACCOUNT_DISABLED for violation of Terms of Service"}}`,
+	}
+	for _, payload := range inputs {
+		f := classifyAGYTurnFailure("end_turn", &agyLastStep{
+			stepType: agyStepTypeErrorMessage,
+			status:   agyStepStatusDone,
+			payload:  []byte(payload),
+		}, now)
+		if f == nil || f.Class != "permission_error" || f.Code != "TOS_DISABLED" || f.Retryable {
+			t.Fatalf("classifyAGYTurnFailure(%q) = %+v, want permission_error/TOS_DISABLED/non-retryable", payload, f)
+		}
+		if f.Message != "Antigravity service is disabled on this Google account (Terms of Service). Submit an appeal or switch slots." {
+			t.Fatalf("unexpected TOS_DISABLED message: %q", f.Message)
+		}
+	}
+
+	// markAGYSlotIneligible preserves existing quota buckets and redacts secret material.
+	if err := SaveQuotaCache(map[int]*protocol.AGYSlotQuota{
+		2: {
+			Status:   "ok",
+			TierID:   "g1-pro",
+			Gemini5h: &protocol.AGYQuotaBucket{Pct: 72, ResetTime: "2026-12-13T17:00:00Z"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	markAGYSlotIneligible(2, "Authorization: Bearer secret_token_abc123 disabled")
+	got := LoadQuotaCache()[2]
+	if got == nil || got.Status != "ineligible" || got.Gemini5h == nil || got.Gemini5h.Pct != 72 || got.TierID != "g1-pro" {
+		t.Fatalf("unexpected markAGYSlotIneligible cache entry: %+v", got)
+	}
+	if strings.Contains(got.Message, "secret_token_abc123") {
+		t.Fatalf("secret leaked in markAGYSlotIneligible message: %q", got.Message)
+	}
+	if got.UpdatedAt.IsZero() {
+		t.Fatal("expected markAGYSlotIneligible to set UpdatedAt")
+	}
+}
+
+func TestAGYLoginCompletionClearsStaleIneligibleCache(t *testing.T) {
+	slotsRoot := filepath.Join(t.TempDir(), "agy-slots")
+	t.Setenv("AGF_AGY_SLOTS_DIR", slotsRoot)
+	t.Setenv("AGF_AGY_DEFAULT_HOME", t.TempDir())
+	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+	t.Setenv("AGF_AGY_LOGIN_BIN", os.Args[0])
+	t.Setenv("AGF_AGY_BIN", os.Args[0])
+	t.Setenv("AGF_TEST_MODE", "agy_login_mock")
+
+	if err := SaveQuotaCache(map[int]*protocol.AGYSlotQuota{
+		2: {Status: "ineligible", Message: "stale TOS error"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	origProbeFn := agyProbeSlotQuotaFn
+	var sawDeletedBeforeProbe atomic.Bool
+	agyProbeSlotQuotaFn = func(_ context.Context, slot int) *protocol.AGYSlotQuota {
+		if slot == 2 && LoadQuotaCache()[2] == nil {
+			sawDeletedBeforeProbe.Store(true)
+		}
+		return &protocol.AGYSlotQuota{Status: "ok", Gemini5h: &protocol.AGYQuotaBucket{Pct: 100}}
+	}
+	t.Cleanup(func() { agyProbeSlotQuotaFn = origProbeFn })
+
+	mgr := NewAGYLoginManager()
+	urlCh := make(chan struct{}, 1)
+	doneCh := make(chan protocol.AGYLoginEventPayload, 1)
+	if err := mgr.Start(context.Background(), 2, "tok-reauth-clear", func(ev protocol.AGYLoginEventPayload) {
+		switch ev.Event {
+		case "url":
+			select {
+			case urlCh <- struct{}{}:
+			default:
+			}
+		case "completed", "cancelled", "error":
+			select {
+			case doneCh <- ev:
+			default:
+			}
+		}
+	}); err != nil {
+		t.Fatalf("AGYLoginManager.Start: %v", err)
+	}
+
+	select {
+	case <-urlCh:
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for OAuth URL")
+	}
+
+	cliDir2, _ := AGYSlotCLIDir(2)
+	if err := os.WriteFile(filepath.Join(cliDir2, "antigravity-oauth-token"), []byte(`{"id_token_email":"reauth@example.com","access_token":"tok"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case ev := <-doneCh:
+		if ev.Event != "completed" {
+			t.Fatalf("expected completed event, got %+v", ev)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for login completion")
+	}
+	if !sawDeletedBeforeProbe.Load() {
+		t.Fatal("expected DeleteSlotQuotaCache(2) to clear stale ineligible state before RefreshAGYQuota")
+	}
+	if got := LoadQuotaCache()[2]; got == nil || got.Status != "ok" {
+		t.Fatalf("expected fresh ok quota after login completion, got %+v", got)
+	}
+}
+
 func envSliceToMap(env []string) map[string]string {
 	out := make(map[string]string, len(env))
 	for _, kv := range env {

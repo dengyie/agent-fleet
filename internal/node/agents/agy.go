@@ -495,6 +495,9 @@ func (a *AGYAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit Even
 		}
 		markAGYSlotExhaustedWithReset(slot, opts.Model, resetAt)
 	}
+	if failure != nil && (failure.Code == "VALIDATION_REQUIRED" || failure.Code == "TOS_DISABLED") {
+		markAGYSlotIneligible(slot, failure.Message)
+	}
 	return res, runErr
 }
 

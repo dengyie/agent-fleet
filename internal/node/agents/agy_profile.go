@@ -250,6 +250,7 @@ func PrepareAGYProfile(slot int) (*AGYProfile, []string, error) {
 	// Sync token between antigravity-acp and antigravity-cli within this isolated slot
 	// so logging in via `agy acp --login` or native `agf agy -N` works seamlessly in both modes.
 	syncAGYSlotTokensLocked(acpDir, cliDir)
+	syncAGYSlotInstallationIDsLocked(cliDir, acpDir, usageHome)
 
 	// Share user's real ~/.gemini global skills, AGENTS.md, GEMINI.md, mcp_config.json safely.
 	if userHome := resolveRealAGYUserHome(); userHome != "" && !pathsEquivalent(userHome, homeDir) {
@@ -336,6 +337,91 @@ func syncAGYSlotTokensLocked(acpDir, cliDir string) {
 		if raw, err := os.ReadFile(cliTok); err == nil {
 			_ = writePrivateAtomicFile(acpTok, raw)
 		}
+	}
+}
+
+const agyMaxInstallationIDBytes = 128
+
+func readValidAGYInstallationID(path string) (string, bool) {
+	if strings.TrimSpace(path) == "" {
+		return "", false
+	}
+	if err := verifyNotReparseOrSymlink(path); err != nil {
+		return "", false
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+		return "", false
+	}
+	if info.Size() == 0 || info.Size() > 4096 {
+		return "", false
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", false
+	}
+	id := strings.TrimSpace(string(raw))
+	if id == "" || len(id) > agyMaxInstallationIDBytes || strings.ContainsAny(id, "\r\n\x00") {
+		return "", false
+	}
+	return id, true
+}
+
+func writeAGYInstallationIDIfNeeded(dstPath, canonicalID string) error {
+	if strings.TrimSpace(dstPath) == "" || canonicalID == "" {
+		return nil
+	}
+	if err := verifyNotReparseOrSymlink(dstPath); err != nil {
+		return err
+	}
+	if existingID, ok := readValidAGYInstallationID(dstPath); ok && existingID == canonicalID {
+		return nil
+	}
+	return writePrivateAtomicFile(dstPath, []byte(canonicalID))
+}
+
+// syncAGYInstallationIDFile mirrors a validated installation_id from srcPath to dstPath
+// when dstPath is missing or differs, rejecting symlinks and reparse points.
+func syncAGYInstallationIDFile(srcPath, dstPath string) error {
+	if strings.TrimSpace(srcPath) == "" || strings.TrimSpace(dstPath) == "" {
+		return nil
+	}
+	if pathsEquivalent(srcPath, dstPath) {
+		return nil
+	}
+	canonicalID, ok := readValidAGYInstallationID(srcPath)
+	if !ok {
+		return nil
+	}
+	return writeAGYInstallationIDIfNeeded(dstPath, canonicalID)
+}
+
+// syncAGYSlotInstallationIDsLocked unifies installation_id across cliDir, acpDir, and usageHome
+// using canonical priority order: cliDir -> acpDir -> usageHome/.gemini/antigravity-cli.
+func syncAGYSlotInstallationIDsLocked(cliDir, acpDir, usageHome string) {
+	var paths []string
+	if strings.TrimSpace(cliDir) != "" {
+		paths = append(paths, filepath.Join(cliDir, "installation_id"))
+	}
+	if strings.TrimSpace(acpDir) != "" {
+		paths = append(paths, filepath.Join(acpDir, "installation_id"))
+	}
+	if strings.TrimSpace(usageHome) != "" {
+		paths = append(paths, filepath.Join(usageHome, ".gemini", "antigravity-cli", "installation_id"))
+	}
+
+	var canonicalID string
+	for _, p := range paths {
+		if id, ok := readValidAGYInstallationID(p); ok {
+			canonicalID = id
+			break
+		}
+	}
+	if canonicalID == "" {
+		return
+	}
+	for _, p := range paths {
+		_ = writeAGYInstallationIDIfNeeded(p, canonicalID)
 	}
 }
 

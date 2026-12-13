@@ -223,6 +223,15 @@ func classifyAGYTurnFailure(stopReason string, step *agyLastStep, now time.Time)
 		}
 	}
 
+	if isAGYToSDisabledError(text) {
+		return &AGYTurnFailure{
+			Class:     "permission_error",
+			Code:      "TOS_DISABLED",
+			Message:   "Antigravity service is disabled on this Google account (Terms of Service). Submit an appeal or switch slots.",
+			Retryable: false,
+		}
+	}
+
 	if !hasAPI {
 		return &AGYTurnFailure{
 			Class:   "provider_error",
@@ -244,6 +253,14 @@ func classifyAGYTurnFailure(stopReason string, step *agyLastStep, now time.Time)
 		Retryable: rateLimited || transientNotFound || statusCode >= 500,
 		ResetAt:   extractAGYResetAt(text, now),
 	}
+}
+
+func isAGYToSDisabledError(text string) bool {
+	lower := strings.ToLower(text)
+	return strings.Contains(lower, "violation of terms of service") ||
+		strings.Contains(lower, "disabled in this account") ||
+		strings.Contains(lower, "account_suspended") ||
+		strings.Contains(lower, "account_disabled")
 }
 
 func parseAGYAPIError(text string) (httpStatus, message, status string, ok bool) {
