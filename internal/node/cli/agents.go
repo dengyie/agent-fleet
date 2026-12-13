@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/dengyie/agent-fleet/internal/node/config"
 	"github.com/dengyie/agent-fleet/internal/node/daemon"
@@ -141,7 +142,7 @@ func runUpgrade(
 	if err != nil {
 		return fmt.Errorf("resolve executable path: %w", err)
 	}
-	updated, manifest, err := updater.ApplyTarget(ctx, httpClient, hubURL, hubPub, target, currentVersion, exePath)
+	updated, manifest, err := updater.ApplyTarget(ctx, tr.DownloadHTTPClient(5*time.Minute), hubURL, hubPub, target, currentVersion, exePath)
 	if err != nil {
 		return err
 	}

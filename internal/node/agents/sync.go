@@ -462,10 +462,11 @@ func (s *Syncer) SyncOnce(ctx context.Context) bool {
 		return false
 	}
 
+	scanStartedAt, scanSeq := s.manager.beginSyncScan()
 	discovered := s.manager.DiscoverSessions(ctx)
 	var sessions []protocol.SessionSyncEntry
 	for _, entry := range discovered {
-		if strings.TrimSpace(entry.WorkDir) != "" && s.manager.IsActiveTurnWorkDir(entry.Engine, entry.WorkDir) {
+		if strings.TrimSpace(entry.WorkDir) != "" && s.manager.wasWorkDirActiveSinceScan(entry.Engine, entry.WorkDir, scanStartedAt, scanSeq) {
 			continue
 		}
 		sessions = append(sessions, entry)

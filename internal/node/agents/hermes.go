@@ -1,18 +1,26 @@
 package agents
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dengyie/agent-fleet/internal/node/config"
 	"github.com/dengyie/agent-fleet/internal/protocol"
+	"gopkg.in/yaml.v3"
 )
+
+var hermesManagedHomeMu sync.Mutex
 
 // HermesAdapter executes and inspects local Hermes CLI sessions.
 type HermesAdapter struct{}
@@ -34,6 +42,19 @@ func (a *HermesAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit E
 	bin := resolveBinary("AGF_HERMES_BIN", "hermes")
 	args := buildHermesArgs(opts)
 
+	var env []string
+	if strings.TrimSpace(opts.WorkDir) != "" {
+		var envErr error
+		env, envErr = prepareHermesWorkDirEnv(opts.WorkDir)
+		if envErr != nil {
+			return RunResult{
+				NativeID: opts.NativeID,
+				WorkDir:  opts.WorkDir,
+				Model:    opts.Model,
+			}, fmt.Errorf("prepare hermes workdir env: %w", envErr)
+		}
+	}
+
 	res := RunResult{
 		NativeID: opts.NativeID,
 		WorkDir:  opts.WorkDir,
@@ -52,7 +73,7 @@ func (a *HermesAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit E
 	var sawIdleStatus bool
 	var sawErrorEvent bool
 
-	stderrText, err := streamCLIWithLiveStdin(ctx, bin, args, opts.WorkDir, nil, opts.shouldEnableStreamStdin(), opts.onLiveStdin, func(line []byte, stdin io.Writer) {
+	stderrText, err := streamCLIWithLiveStdin(ctx, bin, args, opts.WorkDir, env, opts.shouldEnableStreamStdin(), opts.onLiveStdin, func(line []byte, stdin io.Writer) {
 		var obj map[string]any
 		if uerr := json.Unmarshal(line, &obj); uerr != nil || obj == nil {
 			if textLine := protocol.RedactText(string(line)); textLine != "" {
@@ -182,6 +203,211 @@ func (a *HermesAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit E
 		return res, err
 	}
 	return res, nil
+}
+
+func hermesManagedHomeDir() string {
+	if v := strings.TrimSpace(os.Getenv("AGF_HERMES_MANAGED_HOME")); v != "" {
+		return filepath.Clean(v)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return filepath.Join(os.TempDir(), "agent-fleet-hermes-home")
+	}
+	return filepath.Join(home, ".local", "share", "agent-fleet", "hermes-home")
+}
+
+// prepareHermesWorkDirEnv ensures Hermes uses workDir even when the user's
+// ~/.hermes/config.yaml configures terminal.cwd, by isolating an AGF-managed
+// HERMES_HOME with terminal.cwd stripped while leaving ~/.hermes/config.yaml untouched.
+func prepareHermesWorkDirEnv(workDir string) ([]string, error) {
+	baseEnv := os.Environ()
+	trimmedWorkDir := strings.TrimSpace(workDir)
+	if trimmedWorkDir == "" {
+		return baseEnv, nil
+	}
+
+	realHome := resolveHomeDir("AGF_HERMES_HOME", ".hermes")
+	cfgPath := filepath.Join(realHome, "config.yaml")
+	cfgRaw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return upsertEnvSlice(baseEnv, map[string]string{
+				"TERMINAL_CWD": trimmedWorkDir,
+			}), nil
+		}
+		return nil, fmt.Errorf("read %s: %w", cfgPath, err)
+	}
+
+	var cfgMap map[string]any
+	if err := yaml.Unmarshal(cfgRaw, &cfgMap); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", cfgPath, err)
+	}
+	renderedCfg, stripped, err := stripHermesTerminalCWD(cfgMap)
+	if err != nil {
+		return nil, fmt.Errorf("marshal sanitized config: %w", err)
+	}
+	if !stripped {
+		return upsertEnvSlice(baseEnv, map[string]string{
+			"TERMINAL_CWD": trimmedWorkDir,
+		}), nil
+	}
+
+	managedHome := hermesManagedHomeDir()
+	hermesManagedHomeMu.Lock()
+	defer hermesManagedHomeMu.Unlock()
+
+	if err := os.MkdirAll(managedHome, 0o700); err != nil {
+		return nil, fmt.Errorf("create managed hermes home %s: %w", managedHome, err)
+	}
+	if err := syncFileIfChanged0600(filepath.Join(managedHome, "config.yaml"), renderedCfg); err != nil {
+		return nil, fmt.Errorf("write managed hermes config: %w", err)
+	}
+	for _, credFile := range []string{".env", "auth.json"} {
+		if err := syncHermesCredentialFile(realHome, managedHome, credFile); err != nil {
+			return nil, fmt.Errorf("sync hermes %s: %w", credFile, err)
+		}
+	}
+	symlinkHermesSkillsDir(realHome, managedHome)
+
+	return upsertEnvSlice(baseEnv, map[string]string{
+		"TERMINAL_CWD": trimmedWorkDir,
+		"HERMES_HOME":  managedHome,
+	}), nil
+}
+
+func stripHermesTerminalCWD(cfgMap map[string]any) ([]byte, bool, error) {
+	if cfgMap == nil {
+		return nil, false, nil
+	}
+	termMap, ok := cfgMap["terminal"].(map[string]any)
+	if !ok || termMap == nil {
+		return nil, false, nil
+	}
+	rawCWD, exists := termMap["cwd"]
+	if !exists || rawCWD == nil || strings.TrimSpace(fmt.Sprint(rawCWD)) == "" {
+		return nil, false, nil
+	}
+	delete(termMap, "cwd")
+	out, err := yaml.Marshal(cfgMap)
+	if err != nil {
+		return nil, false, err
+	}
+	return out, true, nil
+}
+
+func syncHermesCredentialFile(realHome, managedHome, name string) error {
+	srcPath := filepath.Join(realHome, name)
+	info, err := os.Stat(srcPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if info.IsDir() {
+		return nil
+	}
+	data, err := os.ReadFile(srcPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	return syncFileIfChanged0600(filepath.Join(managedHome, name), data)
+}
+
+func syncFileIfChanged0600(dstPath string, data []byte) error {
+	if existing, err := os.ReadFile(dstPath); err == nil && bytes.Equal(existing, data) {
+		if runtime.GOOS != "windows" {
+			if info, statErr := os.Stat(dstPath); statErr == nil && info.Mode().Perm() != 0o600 {
+				return os.Chmod(dstPath, 0o600)
+			}
+		}
+		return nil
+	}
+	return writeFileAtomic0600(dstPath, data)
+}
+
+func writeFileAtomic0600(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if runtime.GOOS != "windows" {
+		if err := tmp.Chmod(0o600); err != nil {
+			cleanup()
+			return err
+		}
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+func symlinkHermesSkillsDir(realHome, managedHome string) {
+	srcSkills := filepath.Join(realHome, "skills")
+	info, err := os.Stat(srcSkills)
+	if err != nil || !info.IsDir() {
+		return
+	}
+	dstSkills := filepath.Join(managedHome, "skills")
+	if _, lerr := os.Lstat(dstSkills); !os.IsNotExist(lerr) {
+		return
+	}
+	// Best-effort symlink; unprivileged Windows environments may reject symlinks.
+	_ = os.Symlink(srcSkills, dstSkills)
+}
+
+func upsertEnvSlice(baseEnv []string, updates map[string]string) []string {
+	out := make([]string, 0, len(baseEnv)+len(updates))
+	for _, kv := range baseEnv {
+		key, _, hasEq := strings.Cut(kv, "=")
+		if !hasEq {
+			continue
+		}
+		replaced := false
+		for target := range updates {
+			if equalEnvKey(key, target) {
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			out = append(out, kv)
+		}
+	}
+	keys := make([]string, 0, len(updates))
+	for k := range updates {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		out = append(out, k+"="+updates[k])
+	}
+	return out
+}
+
+func equalEnvKey(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
 }
 
 func buildHermesArgs(opts RunOptions) []string {

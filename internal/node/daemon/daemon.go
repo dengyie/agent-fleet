@@ -865,7 +865,7 @@ func (d *Daemon) dispatchCommand(ctx context.Context, cmd protocol.CommandPayloa
 		}
 		updated, manifest, err := updater.ApplyTarget(
 			ctx,
-			d.transport.HTTPClient(),
+			d.transport.DownloadHTTPClient(5*time.Minute),
 			d.cfg.HubURL,
 			d.hubPubKey,
 			target,

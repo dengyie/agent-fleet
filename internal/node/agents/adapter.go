@@ -42,6 +42,8 @@ const (
 	maxHistoryLookupFiles   = 512
 	maxTurnCountEntries     = 1024
 	defaultApprovalTimeout  = 5 * time.Minute
+	turnGitTimeout          = 45 * time.Second
+	recentTurnEndedTTL      = 5 * time.Minute
 )
 
 type jsonlHistoryParser func(string, string, func(string, func(int, map[string]any)) error) parsedSessionMeta
@@ -397,20 +399,28 @@ type activeWorkDirEntry struct {
 	refs    int
 }
 
+type activeWorkDirKey struct {
+	engine  protocol.Engine
+	workDir string
+}
+
 // Manager coordinates concurrency, project allowlists, worktrees, diffs, and adapter dispatch.
 type Manager struct {
 	cfg      *config.NodeConfig
 	adapters map[protocol.Engine]Adapter
 	sem      chan struct{}
 
-	mu             sync.Mutex
-	sessionLocks   map[string]*sessionLockEntry
-	cancels        map[string]context.CancelFunc
-	turnCounts     map[string]turnCountEntry
-	approvals      map[string]chan protocol.ApprovalDecisionArgs
-	questions      map[string]chan protocol.QuestionAnswerArgs
-	activeTurns    map[string]*activeTurnHandle
-	activeWorkDirs map[string]activeWorkDirEntry
+	mu              sync.Mutex
+	sessionLocks    map[string]*sessionLockEntry
+	cancels         map[string]context.CancelFunc
+	turnCounts      map[string]turnCountEntry
+	approvals       map[string]chan protocol.ApprovalDecisionArgs
+	questions       map[string]chan protocol.QuestionAnswerArgs
+	activeTurns        map[string]*activeTurnHandle
+	activeWorkDirs     map[string]activeWorkDirEntry
+	recentTurnEnded    map[activeWorkDirKey]time.Time
+	recentTurnEndedSeq map[activeWorkDirKey]uint64
+	turnEndSeq         uint64
 }
 
 // NewManager creates a Manager registering adapters for claude_code, codex, zcode, hermes, and agy.
@@ -434,8 +444,10 @@ func NewManager(cfg *config.NodeConfig) *Manager {
 		turnCounts:     make(map[string]turnCountEntry),
 		approvals:      make(map[string]chan protocol.ApprovalDecisionArgs),
 		questions:      make(map[string]chan protocol.QuestionAnswerArgs),
-		activeTurns:    make(map[string]*activeTurnHandle),
-		activeWorkDirs: make(map[string]activeWorkDirEntry),
+		activeTurns:        make(map[string]*activeTurnHandle),
+		activeWorkDirs:     make(map[string]activeWorkDirEntry),
+		recentTurnEnded:    make(map[activeWorkDirKey]time.Time),
+		recentTurnEndedSeq: make(map[activeWorkDirKey]uint64),
 	}
 
 	for _, a := range []Adapter{
@@ -968,12 +980,12 @@ func (m *Manager) RunTurn(ctx context.Context, opts RunOptions, emit EventEmitte
 	closeActiveTurn()
 
 	if onTurn != nil {
-		diffCtx, diffCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		diffCtx, diffCancel := context.WithTimeout(context.Background(), turnGitTimeout)
 		files, patch, diffSummary, captureState := CaptureTurnDiffWithState(diffCtx, res.WorkDir)
 		diffCancel()
 
 		turnID := uuid.NewString()
-		ckptCtx, ckptCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ckptCtx, ckptCancel := context.WithTimeout(context.Background(), turnGitTimeout)
 		ckpt := CreateTurnCheckpoint(ckptCtx, res.WorkDir, resolvedOpts.SessionID, turnID)
 		ckptCancel()
 
@@ -1051,6 +1063,33 @@ func (m *Manager) unregisterActiveWorkDir(sessionID string) {
 	entry.refs--
 	if entry.refs <= 0 {
 		delete(m.activeWorkDirs, sessionID)
+		now := time.Now()
+		if m.recentTurnEnded == nil {
+			m.recentTurnEnded = make(map[activeWorkDirKey]time.Time)
+		}
+		if m.recentTurnEndedSeq == nil {
+			m.recentTurnEndedSeq = make(map[activeWorkDirKey]uint64)
+		}
+		cutoff := now.Add(-recentTurnEndedTTL)
+		for k, endedAt := range m.recentTurnEnded {
+			if endedAt.Before(cutoff) {
+				delete(m.recentTurnEnded, k)
+				delete(m.recentTurnEndedSeq, k)
+			}
+		}
+		if entry.workDir != "" {
+			keyDir := entry.workDir
+			if runtime.GOOS == "windows" {
+				keyDir = strings.ToLower(keyDir)
+			}
+			key := activeWorkDirKey{
+				engine:  entry.engine,
+				workDir: keyDir,
+			}
+			m.turnEndSeq++
+			m.recentTurnEnded[key] = now
+			m.recentTurnEndedSeq[key] = m.turnEndSeq
+		}
 		return
 	}
 	m.activeWorkDirs[sessionID] = entry
@@ -1058,18 +1097,56 @@ func (m *Manager) unregisterActiveWorkDir(sessionID string) {
 
 // IsActiveTurnWorkDir reports whether any currently executing turn on engine uses workDir.
 func (m *Manager) IsActiveTurnWorkDir(engine protocol.Engine, workDir string) bool {
+	return m.wasWorkDirActive(engine, workDir, time.Time{}, false, 0, false)
+}
+
+// WasWorkDirActiveSince reports whether engine currently has an active turn on workDir
+// or finished one at or after since within the recent-turn retention window.
+func (m *Manager) WasWorkDirActiveSince(engine protocol.Engine, workDir string, since time.Time) bool {
+	return m.wasWorkDirActive(engine, workDir, since, true, 0, false)
+}
+
+func (m *Manager) beginSyncScan() (time.Time, uint64) {
+	if m == nil {
+		return time.Now(), 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return time.Now(), m.turnEndSeq
+}
+
+func (m *Manager) wasWorkDirActiveSinceScan(engine protocol.Engine, workDir string, since time.Time, scanSeq uint64) bool {
+	return m.wasWorkDirActive(engine, workDir, since, true, scanSeq, true)
+}
+
+func (m *Manager) wasWorkDirActive(engine protocol.Engine, workDir string, since time.Time, includeRecent bool, scanSeq uint64, useScanSeq bool) bool {
 	if m == nil || strings.TrimSpace(workDir) == "" {
 		return false
 	}
 	m.mu.Lock()
-	if len(m.activeWorkDirs) == 0 {
-		m.mu.Unlock()
-		return false
-	}
 	candidates := make([]string, 0, len(m.activeWorkDirs))
 	for _, entry := range m.activeWorkDirs {
 		if entry.engine == engine && entry.workDir != "" {
 			candidates = append(candidates, entry.workDir)
+		}
+	}
+	if includeRecent {
+		for key, endedAt := range m.recentTurnEnded {
+			if key.engine != engine || key.workDir == "" || endedAt.IsZero() {
+				continue
+			}
+			if useScanSeq {
+				if seq, hasSeq := m.recentTurnEndedSeq[key]; hasSeq {
+					if seq <= scanSeq {
+						continue
+					}
+				} else if endedAt.Before(since) {
+					continue
+				}
+			} else if endedAt.Before(since) {
+				continue
+			}
+			candidates = append(candidates, key.workDir)
 		}
 	}
 	m.mu.Unlock()

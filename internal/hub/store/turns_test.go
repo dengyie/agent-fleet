@@ -80,7 +80,7 @@ func TestPhase1MigrationColumnsAndSessionDiscovery(t *testing.T) {
 	}
 
 	// UpsertDiscoveredSession inserts new native_agent session on first sight.
-	t1 := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	t1 := time.Now().UTC().Add(-3 * time.Minute)
 	disc1, created, err := s.UpsertDiscoveredSession(ctx, node.ID, DiscoveredSessionInput{
 		NativeID:    "codex-thread-42",
 		Engine:      protocol.EngineCodex,
@@ -558,5 +558,119 @@ func TestUpsertDiscoveredSessionBindsActiveEmptyNativeSessionByWorkDir(t *testin
 	}
 	if bound.Model != "claude-sonnet-4-5" || !bound.Capabilities.DiffReview {
 		t.Fatalf("expected mutable discovery fields merged on bind, got %+v", bound)
+	}
+}
+
+func TestUpsertDiscoveredSessionPreventsStaleRegressionAndHealsWedgedRunning(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	node, err := s.UpsertNode(ctx, NodeRecord{
+		ID:        "node-stale-sync",
+		Name:      "stale-box",
+		PublicKey: "pk-stale",
+		Status:    "online",
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+
+	// (a) Stale running discovery (entry.UpdatedAt <= existing.UpdatedAt) must NOT overwrite
+	// idle back to running and must NOT rewind updated_at, while advancing non-regressing metadata.
+	settledAt := time.Now().UTC().Add(-2 * time.Minute)
+	settled, err := s.UpsertSession(ctx, SessionRecord{
+		ID:        "sess-settled-idle",
+		NodeID:    node.ID,
+		Source:    protocol.SourceAssistant,
+		Engine:    protocol.EngineClaudeCode,
+		NativeID:  "nat-settled-1",
+		Status:    protocol.StatusIdle,
+		Model:     "claude-sonnet-4",
+		UpdatedAt: settledAt,
+	})
+	if err != nil {
+		t.Fatalf("UpsertSession settled: %v", err)
+	}
+
+	for _, staleAt := range []time.Time{settledAt, settledAt.Add(-3 * time.Minute)} {
+		got, created, err := s.UpsertDiscoveredSession(ctx, node.ID, DiscoveredSessionInput{
+			NativeID:     "nat-settled-1",
+			Engine:       protocol.EngineClaudeCode,
+			Title:        "Discovered settled title",
+			Status:       protocol.StatusRunning,
+			Model:        "claude-sonnet-4-5",
+			Capabilities: protocol.SessionCapabilities{Send: true, DiffReview: true},
+			UpdatedAt:    staleAt,
+		})
+		if err != nil || created {
+			t.Fatalf("UpsertDiscoveredSession stale(%v): created=%v err=%v", staleAt, created, err)
+		}
+		if got.Status != protocol.StatusIdle {
+			t.Fatalf("expected settled idle status preserved on stale running discovery, got %q", got.Status)
+		}
+		if !got.UpdatedAt.Equal(settled.UpdatedAt) {
+			t.Fatalf("expected updated_at not rewound: got %v, want %v", got.UpdatedAt, settled.UpdatedAt)
+		}
+		if got.Title != "Discovered settled title" || got.Model != "claude-sonnet-4-5" || !got.Capabilities.DiffReview {
+			t.Fatalf("expected non-regressing metadata updated on stale discovery, got %+v", got)
+		}
+	}
+
+	// Same protection holds for stopped/error settled states.
+	stoppedAt := time.Now().UTC().Add(-90 * time.Second)
+	if _, err := s.UpsertSession(ctx, SessionRecord{
+		ID:        "sess-settled-stopped",
+		NodeID:    node.ID,
+		Source:    protocol.SourceNativeAgent,
+		Engine:    protocol.EngineCodex,
+		NativeID:  "nat-stopped-1",
+		Status:    protocol.StatusStopped,
+		UpdatedAt: stoppedAt,
+	}); err != nil {
+		t.Fatalf("UpsertSession stopped: %v", err)
+	}
+	gotStopped, _, err := s.UpsertDiscoveredSession(ctx, node.ID, DiscoveredSessionInput{
+		NativeID:  "nat-stopped-1",
+		Engine:    protocol.EngineCodex,
+		Status:    protocol.StatusWaitingApproval,
+		UpdatedAt: stoppedAt.Add(-time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("UpsertDiscoveredSession stopped: %v", err)
+	}
+	if gotStopped.Status != protocol.StatusStopped || !gotStopped.UpdatedAt.Equal(stoppedAt) {
+		t.Fatalf("expected stopped status and timestamp preserved, got %+v", gotStopped)
+	}
+
+	// (b) A wedged running session older than 10m in wall-clock time self-heals to idle
+	// on an idle discovery whose own UpdatedAt equals existing.UpdatedAt.
+	wedgedAt := time.Now().UTC().Add(-15 * time.Minute)
+	if _, err := s.UpsertSession(ctx, SessionRecord{
+		ID:        "sess-wedged-running",
+		NodeID:    node.ID,
+		Source:    protocol.SourceNativeAgent,
+		Engine:    protocol.EngineHermes,
+		NativeID:  "nat-wedged-1",
+		Title:     "Wedged turn",
+		Status:    protocol.StatusRunning,
+		UpdatedAt: wedgedAt,
+	}); err != nil {
+		t.Fatalf("UpsertSession wedged: %v", err)
+	}
+
+	healed, created, err := s.UpsertDiscoveredSession(ctx, node.ID, DiscoveredSessionInput{
+		NativeID:  "nat-wedged-1",
+		Engine:    protocol.EngineHermes,
+		Status:    protocol.StatusIdle,
+		UpdatedAt: wedgedAt,
+	})
+	if err != nil || created {
+		t.Fatalf("UpsertDiscoveredSession wedged heal: created=%v err=%v", created, err)
+	}
+	if healed.Status != protocol.StatusIdle {
+		t.Fatalf("expected wedged >10m running session to self-heal to idle, got %q", healed.Status)
+	}
+	if !healed.UpdatedAt.Equal(wedgedAt) {
+		t.Fatalf("expected updated_at preserved at %v, got %v", wedgedAt, healed.UpdatedAt)
 	}
 }

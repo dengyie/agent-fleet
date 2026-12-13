@@ -115,9 +115,10 @@ func TestV62SessionRuntimeMetaAndDiscoveredPreservation(t *testing.T) {
 
 	// When current status is idle and fields are empty, UpsertDiscoveredSession fills them and updates status.
 	idleSess, _, err := s.UpsertDiscoveredSession(ctx, node.ID, DiscoveredSessionInput{
-		NativeID: "nat-empty-1",
-		Engine:   protocol.EngineCodex,
-		Status:   protocol.StatusIdle,
+		NativeID:  "nat-empty-1",
+		Engine:    protocol.EngineCodex,
+		Status:    protocol.StatusIdle,
+		UpdatedAt: time.Now().UTC().Add(-time.Minute),
 	})
 	if err != nil {
 		t.Fatalf("UpsertDiscoveredSession idle insert: %v", err)

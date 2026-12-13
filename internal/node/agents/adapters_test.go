@@ -25,6 +25,7 @@ import (
 	"github.com/dengyie/agent-fleet/internal/node/config"
 	"github.com/dengyie/agent-fleet/internal/protocol"
 	"github.com/google/uuid"
+	"gopkg.in/yaml.v3"
 	_ "modernc.org/sqlite"
 )
 
@@ -274,6 +275,13 @@ func runHelperProcess() {
 		fmt.Fprintln(os.Stderr, "hermes cli error with secret ghp_1234567890abcdefghijklmnop")
 		os.Exit(1)
 
+	case "hermes_env_check":
+		fmtJSONLine(map[string]any{
+			"type":       "assistant_message",
+			"session_id": "hermes-env-1",
+			"text":       fmt.Sprintf("TERMINAL_CWD=%s|HERMES_HOME=%s", os.Getenv("TERMINAL_CWD"), os.Getenv("HERMES_HOME")),
+		})
+
 	case "sync_slow_active":
 		if started := os.Getenv("AGF_TEST_STARTED_FILE"); started != "" {
 			_ = os.WriteFile(started, []byte("started"), 0o600)
@@ -489,6 +497,7 @@ func TestClaudeCodexHermesStartOrSendAndRedaction(t *testing.T) {
 	}
 
 	// Hermes test
+	t.Setenv("AGF_HERMES_HOME", t.TempDir())
 	t.Setenv("AGF_TEST_MODE", "hermes")
 	res, err = mgr.RunTurn(context.Background(), RunOptions{
 		SessionID: "sess-h1",
@@ -1369,6 +1378,7 @@ func TestHermesPlainTextStderrAndArgs(t *testing.T) {
 	repoDir := t.TempDir()
 	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
 	t.Setenv("AGF_HERMES_BIN", os.Args[0])
+	t.Setenv("AGF_HERMES_HOME", t.TempDir())
 	t.Setenv("AGF_TEST_MODE", "hermes_plain")
 
 	mgr := NewManager(&config.NodeConfig{
@@ -1444,4 +1454,334 @@ func TestHermesPlainTextStderrAndArgs(t *testing.T) {
 	if !sawErrEvent {
 		t.Fatalf("expected error event on hermes failure, got %+v", errEvents)
 	}
+}
+
+type discoverHookAdapter struct {
+	Adapter
+	onDiscover func(ctx context.Context, projects []config.ProjectConfig) ([]protocol.SessionSyncEntry, error)
+}
+
+func (a *discoverHookAdapter) DiscoverSessions(ctx context.Context, projects []config.ProjectConfig) ([]protocol.SessionSyncEntry, error) {
+	return a.onDiscover(ctx, projects)
+}
+
+func TestSyncerFiltersTurnEndedDuringDiscoverSessions(t *testing.T) {
+	projActive := t.TempDir()
+	projOther := t.TempDir()
+
+	startedFile := filepath.Join(t.TempDir(), "started")
+	releaseFile := filepath.Join(t.TempDir(), "release")
+
+	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+	t.Setenv("AGF_CLAUDE_BIN", os.Args[0])
+	t.Setenv("AGF_TEST_MODE", "sync_slow_active")
+	t.Setenv("AGF_TEST_STARTED_FILE", startedFile)
+	t.Setenv("AGF_TEST_RELEASE_FILE", releaseFile)
+	t.Setenv("AGF_CLAUDE_HOME", t.TempDir())
+	t.Setenv("AGF_CODEX_HOME", t.TempDir())
+	t.Setenv("AGF_HERMES_HOME", t.TempDir())
+	t.Setenv("AGF_AGY_NATIVE_HOME", t.TempDir())
+	t.Setenv("AGF_AGY_SLOTS_DIR", t.TempDir())
+	t.Setenv("AGF_ZCODE_HOME", t.TempDir())
+	t.Setenv("AGF_ZCODE_BRIDGE_FILE", filepath.Join(t.TempDir(), "no-bridge.json"))
+
+	mgr := NewManager(&config.NodeConfig{
+		Projects: []config.ProjectConfig{
+			{Name: "active-proj", Path: projActive},
+			{Name: "other-proj", Path: projOther},
+		},
+	})
+
+	// Zero-time check on a key with no recorded end must safely return false.
+	if mgr.WasWorkDirActiveSince(protocol.EngineClaudeCode, projActive, time.Time{}) {
+		t.Fatal("expected WasWorkDirActiveSince(..., zero) = false before any turn")
+	}
+
+	turnErrCh := make(chan error, 1)
+	go func() {
+		_, err := mgr.RunTurn(context.Background(), RunOptions{
+			SessionID: "sess-race-turn",
+			Engine:    protocol.EngineClaudeCode,
+			Project:   "active-proj",
+			Prompt:    "finish mid-discovery",
+		}, nil, nil)
+		turnErrCh <- err
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(startedFile); err == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, err := os.Stat(startedFile); err != nil {
+		t.Fatal("timed out waiting for active turn to start")
+	}
+
+	origClaude := mgr.adapters[protocol.EngineClaudeCode]
+	var releaseOnce sync.Once
+	mgr.adapters[protocol.EngineClaudeCode] = &discoverHookAdapter{
+		Adapter: origClaude,
+		onDiscover: func(_ context.Context, _ []config.ProjectConfig) ([]protocol.SessionSyncEntry, error) {
+			// Finish the active turn DURING DiscoverSessions so activeWorkDirs is already empty
+			// when DiscoverSessions returns, simulating the pre-fix race window.
+			releaseOnce.Do(func() {
+				if err := os.WriteFile(releaseFile, []byte("go"), 0o600); err != nil {
+					t.Errorf("write releaseFile: %v", err)
+				}
+				if err := <-turnErrCh; err != nil {
+					t.Errorf("RunTurn failed: %v", err)
+				}
+			})
+			workDirInEntry := projActive
+			if runtime.GOOS == "windows" {
+				workDirInEntry = strings.ToUpper(projActive)
+			}
+			return []protocol.SessionSyncEntry{
+				{
+					NativeID:  "cl-raced-1",
+					Engine:    protocol.EngineClaudeCode,
+					Project:   "active-proj",
+					Title:     "Stale running snapshot",
+					Status:    protocol.StatusRunning,
+					WorkDir:   workDirInEntry,
+					UpdatedAt: time.Now().UTC(),
+				},
+				{
+					NativeID:  "cl-other-2",
+					Engine:    protocol.EngineClaudeCode,
+					Project:   "other-proj",
+					Title:     "Other idle session",
+					Status:    protocol.StatusIdle,
+					WorkDir:   projOther,
+					UpdatedAt: time.Now().UTC(),
+				},
+			}, nil
+		},
+	}
+
+	var mu sync.Mutex
+	var emitted []protocol.SessionSyncPayload
+	syncer := NewSyncer(mgr, "node-race-test", func(p protocol.SessionSyncPayload) {
+		mu.Lock()
+		emitted = append(emitted, p)
+		mu.Unlock()
+	})
+
+	if !syncer.SyncOnce(context.Background()) {
+		t.Fatal("expected first SyncOnce to emit non-raced session")
+	}
+	mu.Lock()
+	if len(emitted) != 1 || len(emitted[0].Sessions) != 1 || emitted[0].Sessions[0].NativeID != "cl-other-2" {
+		mu.Unlock()
+		t.Fatalf("expected stale entry whose turn ended during DiscoverSessions to be filtered, got %+v", emitted)
+	}
+	mu.Unlock()
+
+	if !mgr.WasWorkDirActiveSince(protocol.EngineClaudeCode, projActive, time.Time{}) {
+		t.Fatal("expected WasWorkDirActiveSince(..., zero) = true for recently ended turn")
+	}
+	if !mgr.WasWorkDirActiveSince(protocol.EngineClaudeCode, projActive, time.Now().Add(-time.Minute)) {
+		t.Fatal("expected WasWorkDirActiveSince(..., 1m ago) = true")
+	}
+	if mgr.WasWorkDirActiveSince(protocol.EngineClaudeCode, projActive, time.Now().Add(time.Minute)) {
+		t.Fatal("expected WasWorkDirActiveSince(..., future) = false")
+	}
+
+	// Next SyncOnce starts strictly after the turn ended, so the entry is now synced.
+	if !syncer.SyncOnce(context.Background()) {
+		t.Fatal("expected second SyncOnce after turn ended to emit newly visible session")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(emitted) != 2 || len(emitted[1].Sessions) != 2 {
+		t.Fatalf("expected both sessions in second SyncOnce, got %+v", emitted)
+	}
+}
+
+func TestPrepareHermesWorkDirEnv(t *testing.T) {
+	t.Run("config with terminal.cwd isolates managed HERMES_HOME", func(t *testing.T) {
+		realHome := t.TempDir()
+		managedHome := filepath.Join(t.TempDir(), "managed-hermes")
+		workDir := t.TempDir()
+
+		t.Setenv("AGF_HERMES_HOME", realHome)
+		t.Setenv("AGF_HERMES_MANAGED_HOME", managedHome)
+		t.Setenv("TERMINAL_CWD", "/old/terminal/cwd")
+		t.Setenv("HERMES_HOME", "/old/hermes/home")
+
+		origConfig := []byte("model: claude-sonnet-4\nprovider: anthropic\nproviders:\n  anthropic:\n    base_url: https://api.example.com\nterminal:\n  backend: local\n  cwd: /Users/alice/legacy-project\n")
+		realCfgPath := filepath.Join(realHome, "config.yaml")
+		if err := os.WriteFile(realCfgPath, origConfig, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(realHome, ".env"), []byte("OPENAI_API_KEY=sk-test-123\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(realHome, "auth.json"), []byte(`{"token":"secret-abc"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(realHome, "state.db"), []byte("sqlite-real"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		skillsDir := filepath.Join(realHome, "skills")
+		if err := os.MkdirAll(skillsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		env, err := prepareHermesWorkDirEnv(workDir)
+		if err != nil {
+			t.Fatalf("prepareHermesWorkDirEnv failed: %v", err)
+		}
+		envMap := envSliceToMap(env)
+		if envMap["TERMINAL_CWD"] != workDir {
+			t.Fatalf("TERMINAL_CWD = %q, want %q", envMap["TERMINAL_CWD"], workDir)
+		}
+		if envMap["HERMES_HOME"] != managedHome {
+			t.Fatalf("HERMES_HOME = %q, want %q", envMap["HERMES_HOME"], managedHome)
+		}
+
+		// Verify original realHome/config.yaml is untouched byte-for-byte.
+		gotRealCfg, err := os.ReadFile(realCfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotRealCfg) != string(origConfig) {
+			t.Fatalf("realHome config.yaml was modified:\ngot:\n%s\nwant:\n%s", gotRealCfg, origConfig)
+		}
+
+		// Verify managedHome/config.yaml stripped terminal.cwd while preserving all other keys.
+		managedCfgRaw, err := os.ReadFile(filepath.Join(managedHome, "config.yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parsed map[string]any
+		if err := yaml.Unmarshal(managedCfgRaw, &parsed); err != nil {
+			t.Fatalf("parse managed config.yaml: %v", err)
+		}
+		if parsed["model"] != "claude-sonnet-4" || parsed["provider"] != "anthropic" {
+			t.Fatalf("expected model/provider preserved in managed config, got %+v", parsed)
+		}
+		termMap, ok := parsed["terminal"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected terminal map preserved in managed config, got %+v", parsed["terminal"])
+		}
+		if _, hasCWD := termMap["cwd"]; hasCWD {
+			t.Fatalf("expected terminal.cwd stripped from managed config, got %+v", termMap)
+		}
+		if termMap["backend"] != "local" {
+			t.Fatalf("expected terminal.backend=local preserved, got %+v", termMap)
+		}
+
+		// Verify .env and auth.json copied (and 0600 on non-Windows).
+		for _, tc := range []struct {
+			name string
+			want string
+		}{
+			{name: ".env", want: "OPENAI_API_KEY=sk-test-123\n"},
+			{name: "auth.json", want: `{"token":"secret-abc"}`},
+		} {
+			dst := filepath.Join(managedHome, tc.name)
+			got, err := os.ReadFile(dst)
+			if err != nil {
+				t.Fatalf("read managed %s: %v", tc.name, err)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("managed %s = %q, want %q", tc.name, string(got), tc.want)
+			}
+			if runtime.GOOS != "windows" {
+				info, err := os.Stat(dst)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if info.Mode().Perm() != 0o600 {
+					t.Fatalf("managed %s mode = %o, want 0600", tc.name, info.Mode().Perm())
+				}
+			}
+		}
+
+		// Verify managedHome/state.db is NOT created or symlinked from realHome/state.db.
+		if _, err := os.Lstat(filepath.Join(managedHome, "state.db")); !os.IsNotExist(err) {
+			t.Fatalf("expected managedHome/state.db not symlinked/copied, lstat err=%v", err)
+		}
+		if runtime.GOOS != "windows" {
+			info, err := os.Lstat(filepath.Join(managedHome, "skills"))
+			if err != nil || info.Mode()&os.ModeSymlink == 0 {
+				t.Fatalf("expected managedHome/skills symlink on non-Windows, info=%v err=%v", info, err)
+			}
+		}
+
+		// Updating .env in realHome refreshes managedHome/.env on subsequent call.
+		if err := os.WriteFile(filepath.Join(realHome, ".env"), []byte("OPENAI_API_KEY=sk-test-456\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := prepareHermesWorkDirEnv(workDir); err != nil {
+			t.Fatalf("second prepareHermesWorkDirEnv failed: %v", err)
+		}
+		gotRefreshed, err := os.ReadFile(filepath.Join(managedHome, ".env"))
+		if err != nil || string(gotRefreshed) != "OPENAI_API_KEY=sk-test-456\n" {
+			t.Fatalf("expected refreshed .env, got %q (err=%v)", string(gotRefreshed), err)
+		}
+	})
+
+	t.Run("config without terminal.cwd sets only TERMINAL_CWD", func(t *testing.T) {
+		realHome := t.TempDir()
+		managedHome := filepath.Join(t.TempDir(), "should-not-exist")
+		workDir := t.TempDir()
+
+		t.Setenv("AGF_HERMES_HOME", realHome)
+		t.Setenv("AGF_HERMES_MANAGED_HOME", managedHome)
+		t.Setenv("HERMES_HOME", "unused")
+		_ = os.Unsetenv("HERMES_HOME")
+
+		if err := os.WriteFile(filepath.Join(realHome, "config.yaml"), []byte("model: gpt-5\nterminal:\n  backend: local\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		env, err := prepareHermesWorkDirEnv(workDir)
+		if err != nil {
+			t.Fatalf("prepareHermesWorkDirEnv failed: %v", err)
+		}
+		envMap := envSliceToMap(env)
+		if envMap["TERMINAL_CWD"] != workDir {
+			t.Fatalf("TERMINAL_CWD = %q, want %q", envMap["TERMINAL_CWD"], workDir)
+		}
+		if v, exists := envMap["HERMES_HOME"]; exists {
+			t.Fatalf("expected HERMES_HOME not set when terminal.cwd absent, got %q", v)
+		}
+		if _, err := os.Stat(managedHome); !os.IsNotExist(err) {
+			t.Fatalf("expected managedHome not created when terminal.cwd absent, stat err=%v", err)
+		}
+	})
+
+	t.Run("StartOrSend passes TERMINAL_CWD and HERMES_HOME to child process", func(t *testing.T) {
+		realHome := t.TempDir()
+		managedHome := filepath.Join(t.TempDir(), "managed-hermes-run")
+		workDir := t.TempDir()
+
+		t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+		t.Setenv("AGF_HERMES_BIN", os.Args[0])
+		t.Setenv("AGF_TEST_MODE", "hermes_env_check")
+		t.Setenv("AGF_HERMES_HOME", realHome)
+		t.Setenv("AGF_HERMES_MANAGED_HOME", managedHome)
+
+		if err := os.WriteFile(filepath.Join(realHome, "config.yaml"), []byte("terminal:\n  cwd: /stale/dir\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := NewHermesAdapter().StartOrSend(context.Background(), RunOptions{
+			SessionID: "sess-hm-env",
+			Engine:    protocol.EngineHermes,
+			WorkDir:   workDir,
+			Prompt:    "check env",
+		}, nil)
+		if err != nil {
+			t.Fatalf("StartOrSend failed: %v", err)
+		}
+		want := fmt.Sprintf("TERMINAL_CWD=%s|HERMES_HOME=%s", workDir, managedHome)
+		if res.Summary != want {
+			t.Fatalf("child env summary = %q, want %q", res.Summary, want)
+		}
+	})
 }
