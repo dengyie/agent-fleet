@@ -138,9 +138,17 @@ func TestBuildInstallAndUninstallSpecsAllOS(t *testing.T) {
 			t.Fatalf("windows spec.LogDir = %q, want %q", spec.LogDir, wantLogDir)
 		}
 		for _, want := range []string{
+			"Option Explicit",
+			"Dim shell, fso, cmd, flagPath, rc, waited",
 			`CreateObject("WScript.Shell")`,
+			`CreateObject("Scripting.FileSystemObject")`,
+			`shell.Environment("Process")("AGF_WINDOWS_SUPERVISED") = "1"`,
 			`"""C:\Program Files\AgentFleet\agf.exe"" daemon --config ""C:\Users\alice\.config\agent-fleet\node.yaml"" --log-file ""C:\Users\alice\.local\share\agent-fleet\logs\daemon.log"""`,
+			`flagPath = "C:\Program Files\AgentFleet\agf.exe.upgrading"`,
 			`rc = shell.Run(cmd, 0, True)`,
+			`If rc <> 75 Then Exit Do`,
+			`Do While fso.FileExists(flagPath) And waited < 30000`,
+			`WScript.Sleep 200`,
 			`WScript.Quit rc`,
 		} {
 			if !strings.Contains(spec.FileContent, want) {
@@ -184,7 +192,7 @@ func TestBuildInstallAndUninstallSpecsAllOS(t *testing.T) {
 		if unSpec.ServicePath != wantServicePath {
 			t.Fatalf("windows uninstall ServicePath = %q, want %q", unSpec.ServicePath, wantServicePath)
 		}
-		wantUnCmd := `powershell -NoProfile -NonInteractive -Command "Unregister-ScheduledTask -TaskName 'AgentFleetDaemon' -Confirm:$false"`
+		wantUnCmd := `powershell -NoProfile -NonInteractive -Command "Stop-ScheduledTask -TaskName 'AgentFleetDaemon' -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName 'AgentFleetDaemon' -Confirm:$false"`
 		if len(unSpec.Commands) != 1 || unSpec.Commands[0].String() != wantUnCmd {
 			t.Fatalf("unexpected windows uninstall commands: %+v", unSpec.Commands)
 		}
@@ -303,11 +311,18 @@ func TestRenderWindowsLauncherVBSUnicodeAndSpaces(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Option Explicit",
+		"Dim shell, fso, cmd, flagPath, rc, waited",
 		`CreateObject("WScript.Shell")`,
+		`CreateObject("Scripting.FileSystemObject")`,
+		`shell.Environment("Process")("AGF_WINDOWS_SUPERVISED") = "1"`,
 		"ChrW(24352)", // 张
 		"ChrW(19977)", // 三
 		`O'Brien\My Config\node.yaml`,
+		`.exe.upgrading"`,
 		"rc = shell.Run(cmd, 0, True)",
+		"If rc <> 75 Then Exit Do",
+		"Do While fso.FileExists(flagPath) And waited < 30000",
+		"WScript.Sleep 200",
 		"WScript.Quit rc",
 	} {
 		if !strings.Contains(vbs, want) {
@@ -431,7 +446,9 @@ func TestRunNodeInstallAndUninstallWithInjectedDeps(t *testing.T) {
 		if _, exists := files[wantVBSPath]; exists {
 			t.Fatalf("expected daemon-launcher.vbs %s to be removed on uninstall", wantVBSPath)
 		}
-		if len(winRan) != 1 || !strings.Contains(winRan[0], "Unregister-ScheduledTask -TaskName 'AgentFleetDaemon'") {
+		if len(winRan) != 1 ||
+			!strings.Contains(winRan[0], "Stop-ScheduledTask -TaskName 'AgentFleetDaemon' -ErrorAction SilentlyContinue") ||
+			!strings.Contains(winRan[0], "Unregister-ScheduledTask -TaskName 'AgentFleetDaemon' -Confirm:$false") {
 			t.Fatalf("unexpected windows uninstall commands: %v", winRan)
 		}
 
@@ -514,7 +531,10 @@ func TestNodeInstallAndUninstallDryRunCLI(t *testing.T) {
 				"daemon-launcher.vbs",
 				"LogDir:",
 				`CreateObject("WScript.Shell")`,
+				`CreateObject("Scripting.FileSystemObject")`,
+				`shell.Environment("Process")("AGF_WINDOWS_SUPERVISED") = "1"`,
 				"shell.Run(cmd, 0, True)",
+				"If rc <> 75 Then Exit Do",
 				"WScript.Quit rc",
 				"powershell -NoProfile -NonInteractive -Command",
 				"wscript.exe",
@@ -556,6 +576,9 @@ func TestNodeInstallAndUninstallDryRunCLI(t *testing.T) {
 			}
 			if !strings.Contains(stdout.String(), "Dry-run (uninstall, os="+tc.osName) {
 				t.Fatalf("unexpected uninstall dry-run output:\n%s", stdout.String())
+			}
+			if tc.osName == "windows" && !strings.Contains(stdout.String(), "Stop-ScheduledTask -TaskName 'AgentFleetDaemon' -ErrorAction SilentlyContinue") {
+				t.Fatalf("expected Stop-ScheduledTask in windows uninstall dry-run:\n%s", stdout.String())
 			}
 		})
 	}

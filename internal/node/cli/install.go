@@ -16,6 +16,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/dengyie/agent-fleet/internal/node/procutil"
+	"github.com/dengyie/agent-fleet/internal/node/updater"
 	"github.com/spf13/cobra"
 )
 
@@ -551,13 +552,28 @@ func renderWindowsLauncherVBS(exePath, cfgPath, logPath string) (string, error) 
 	if strings.ContainsAny(exePath, "\r\n\x00\"") || strings.ContainsAny(cfgPath, "\r\n\x00\"") || strings.ContainsAny(logPath, "\r\n\x00\"") {
 		return "", fmt.Errorf("executable, config, and log paths must not contain quotes or control characters")
 	}
+	flagPath := updater.WindowsUpgradeFlagPath(exePath)
+	if strings.ContainsAny(flagPath, "\r\n\x00\"") {
+		return "", fmt.Errorf("upgrade flag path must not contain quotes or control characters")
+	}
 	rawCmd := fmt.Sprintf("\"%s\" daemon --config \"%s\" --log-file \"%s\"", exePath, cfgPath, logPath)
 	var b strings.Builder
 	b.WriteString("Option Explicit\n")
-	b.WriteString("Dim shell, cmd, rc\n")
+	b.WriteString("Dim shell, fso, cmd, flagPath, rc, waited\n")
 	b.WriteString("Set shell = CreateObject(\"WScript.Shell\")\n")
+	b.WriteString("Set fso = CreateObject(\"Scripting.FileSystemObject\")\n")
+	b.WriteString(fmt.Sprintf("shell.Environment(\"Process\")(%q) = \"1\"\n", updater.WindowsSupervisedEnv))
 	b.WriteString("cmd = " + vbsStringExpr(rawCmd) + "\n")
-	b.WriteString("rc = shell.Run(cmd, 0, True)\n")
+	b.WriteString("flagPath = " + vbsStringExpr(flagPath) + "\n")
+	b.WriteString("Do\n")
+	b.WriteString("    rc = shell.Run(cmd, 0, True)\n")
+	b.WriteString(fmt.Sprintf("    If rc <> %d Then Exit Do\n", updater.WindowsSupervisedUpgradeExitCode))
+	b.WriteString("    waited = 0\n")
+	b.WriteString("    Do While fso.FileExists(flagPath) And waited < 30000\n")
+	b.WriteString("        WScript.Sleep 200\n")
+	b.WriteString("        waited = waited + 200\n")
+	b.WriteString("    Loop\n")
+	b.WriteString("Loop\n")
 	b.WriteString("WScript.Quit rc\n")
 	return b.String(), nil
 }
@@ -608,9 +624,11 @@ func buildWindowsInstallTaskScript(vbsPath string) (string, error) {
 }
 
 func buildWindowsUninstallTaskScript() string {
+	taskName := escapePowerShellSingleQuoted(windowsTaskName)
 	return fmt.Sprintf(
-		`Unregister-ScheduledTask -TaskName '%s' -Confirm:$false`,
-		escapePowerShellSingleQuoted(windowsTaskName),
+		`Stop-ScheduledTask -TaskName '%s' -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName '%s' -Confirm:$false`,
+		taskName,
+		taskName,
 	)
 }
 

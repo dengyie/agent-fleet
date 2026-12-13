@@ -99,6 +99,10 @@ type Server struct {
 	terminalsMu      sync.RWMutex
 	activeTerminals  map[string]activeTerminalMeta
 	notifierMu       sync.RWMutex
+
+	wsShutdownMu sync.Mutex
+	shuttingDown bool
+	wsWG         sync.WaitGroup
 }
 
 type keyedLockEntry struct {
@@ -282,6 +286,73 @@ func (s *Server) AttachWorkflowTerminalHook() {
 		return
 	}
 	s.workflow.SetTerminalHook(s.handleWorkflowTerminal)
+}
+
+// BeginShutdown stops accepting new node WebSocket connections so active
+// connection cleanup handlers can drain before the underlying store is closed.
+func (s *Server) BeginShutdown() {
+	if s == nil {
+		return
+	}
+	s.wsShutdownMu.Lock()
+	s.shuttingDown = true
+	s.wsShutdownMu.Unlock()
+}
+
+func (s *Server) enterNodeWS() bool {
+	if s == nil {
+		return false
+	}
+	s.wsShutdownMu.Lock()
+	defer s.wsShutdownMu.Unlock()
+	if s.shuttingDown {
+		return false
+	}
+	s.wsWG.Add(1)
+	return true
+}
+
+func (s *Server) isShuttingDown() bool {
+	if s == nil {
+		return true
+	}
+	s.wsShutdownMu.Lock()
+	down := s.shuttingDown
+	s.wsShutdownMu.Unlock()
+	return down
+}
+
+func (s *Server) spawnNodeWSTask(fn func()) {
+	if !s.enterNodeWS() {
+		return
+	}
+	go func() {
+		defer s.wsWG.Done()
+		fn()
+	}()
+}
+
+// WaitNodeWS waits for all active node WebSocket handlers to finish cleanup,
+// or returns ctx.Err() if ctx expires first.
+func (s *Server) WaitNodeWS(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		s.wsWG.Wait()
+		close(done)
+	}()
+	if ctx == nil {
+		<-done
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (s *Server) currentNotifier() *monitor.Notifier {

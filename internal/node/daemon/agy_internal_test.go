@@ -6,12 +6,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	nodecfg "github.com/dengyie/agent-fleet/internal/node/config"
+	"github.com/dengyie/agent-fleet/internal/node/updater"
 )
 
 func TestBackoffConstantsAndWSDialAuthPolicy(t *testing.T) {
@@ -85,6 +87,7 @@ func TestTelemetryProbeCacheTTLAndEnvInvalidation(t *testing.T) {
 }
 
 func TestScheduleSelfRestartHookAndDisableGuard(t *testing.T) {
+	t.Setenv(updater.WindowsSupervisedEnv, "")
 	var called atomic.Int32
 	d := &Daemon{
 		cfg: &nodecfg.NodeConfig{DisableSelfRestart: false},
@@ -114,5 +117,46 @@ func TestScheduleSelfRestartHookAndDisableGuard(t *testing.T) {
 	time.Sleep(30 * time.Millisecond)
 	if called.Load() != 1 {
 		t.Fatalf("expected DisableSelfRestart=true to suppress exit hook, got called=%d", called.Load())
+	}
+}
+
+func TestScheduleSelfRestartExitCodeBySupervisedEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		envVal   string
+		wantCode int
+	}{
+		{name: "unsupervised", envVal: "", wantCode: 0},
+		{
+			name:   "supervised",
+			envVal: "1",
+			wantCode: func() int {
+				if runtime.GOOS == "windows" {
+					return updater.WindowsSupervisedUpgradeExitCode
+				}
+				return 0
+			}(),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(updater.WindowsSupervisedEnv, tc.envVal)
+			gotCh := make(chan int, 1)
+			d := &Daemon{
+				cfg: &nodecfg.NodeConfig{DisableSelfRestart: false},
+			}
+			d.SetSelfRestartHook(10*time.Millisecond, func(code int) {
+				gotCh <- code
+			})
+			d.scheduleSelfRestart()
+
+			select {
+			case got := <-gotCh:
+				if got != tc.wantCode {
+					t.Fatalf("scheduleSelfRestart exit code = %d, want %d", got, tc.wantCode)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for scheduleSelfRestart hook")
+			}
+		})
 	}
 }

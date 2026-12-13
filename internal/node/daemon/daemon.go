@@ -471,7 +471,7 @@ func (d *Daemon) scheduleSelfRestart() {
 		timer := time.NewTimer(delay)
 		defer timer.Stop()
 		<-timer.C
-		exitFn(0)
+		exitFn(updater.SelfRestartExitCode())
 	}()
 }
 

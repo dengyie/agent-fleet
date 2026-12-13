@@ -43,14 +43,32 @@ func SwapExecutable(exePath, newBinPath string) error {
 	if err != nil {
 		return err
 	}
-	args := windowsUpgradeHelperArgs(os.Getpid(), absExe, absNew, helperPath, restartArgsForProcess(os.Args[1:]))
+	doneFile, helperRestartArgs := resolveWindowsUpgradeRestart(absExe, os.Args[1:], os.Getenv(WindowsSupervisedEnv))
+	if doneFile != "" {
+		if err := os.WriteFile(doneFile, []byte("upgrading\n"), 0o600); err != nil {
+			_ = os.Remove(helperPath)
+			return fmt.Errorf("write upgrade flag %s: %w", doneFile, err)
+		}
+	}
+	args := windowsUpgradeHelperArgs(os.Getpid(), absExe, absNew, helperPath, doneFile, helperRestartArgs)
 	cmd := exec.Command(helperPath, args...)
 	procutil.HideConsoleWindow(cmd)
 	if err := cmd.Start(); err != nil {
 		_ = os.Remove(helperPath)
+		if doneFile != "" {
+			_ = os.Remove(doneFile)
+		}
 		return fmt.Errorf("start upgrade helper: %w", err)
 	}
 	return nil
+}
+
+func resolveWindowsUpgradeRestart(absExe string, processArgs []string, supervisedEnv string) (doneFile string, restartArgs []string) {
+	restartArgs = restartArgsForProcess(processArgs)
+	if len(restartArgs) > 0 && supervisedEnv == "1" {
+		return WindowsUpgradeFlagPath(absExe), nil
+	}
+	return "", restartArgs
 }
 
 // restartArgsForProcess returns the original command line only for a daemon
@@ -118,6 +136,7 @@ type windowsUpgradeHelperConfig struct {
 	exePath    string
 	newBinPath string
 	helperPath string
+	doneFile   string
 	restart    []string
 }
 
@@ -149,6 +168,8 @@ func parseWindowsUpgradeHelperArgs(args []string) (windowsUpgradeHelperConfig, e
 			cfg.newBinPath = value
 		case "--helper":
 			cfg.helperPath = value
+		case "--done-file":
+			cfg.doneFile = value
 		default:
 			return cfg, fmt.Errorf("unknown upgrade helper argument %q", args[i])
 		}
@@ -167,11 +188,17 @@ func RunUpgradeHelper(args []string) error {
 	if err != nil {
 		return err
 	}
+	if strings.TrimSpace(cfg.doneFile) != "" {
+		defer func() { _ = os.Remove(cfg.doneFile) }()
+	}
 	if err := waitForParentExit(cfg.parentPID); err != nil {
 		return err
 	}
 	if err := swapExecutableFiles(cfg.exePath, cfg.newBinPath); err != nil {
 		return err
+	}
+	if strings.TrimSpace(cfg.doneFile) != "" {
+		_ = os.Remove(cfg.doneFile)
 	}
 	if len(cfg.restart) > 0 {
 		cmd := exec.Command(cfg.exePath, cfg.restart...)

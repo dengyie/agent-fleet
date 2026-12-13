@@ -338,3 +338,27 @@ func TestUpdaterApplyAndAtomicSwapWithPrevBackup(t *testing.T) {
 		}
 	}
 }
+
+func TestSelfRestartExitCodeAndWindowsUpgradeFlagPath(t *testing.T) {
+	t.Setenv(updater.WindowsSupervisedEnv, "")
+	if got := updater.SelfRestartExitCode(); got != 0 {
+		t.Fatalf("SelfRestartExitCode() with env unset = %d, want 0", got)
+	}
+
+	t.Setenv(updater.WindowsSupervisedEnv, "1")
+	want := 0
+	if runtime.GOOS == "windows" {
+		want = updater.WindowsSupervisedUpgradeExitCode
+	}
+	if got := updater.SelfRestartExitCode(); got != want {
+		t.Fatalf("SelfRestartExitCode() with env=1 = %d, want %d", got, want)
+	}
+
+	if got := updater.WindowsUpgradeFlagPath(""); got != "" {
+		t.Fatalf("WindowsUpgradeFlagPath(\"\") = %q, want empty", got)
+	}
+	exe := filepath.Join(t.TempDir(), "agf.exe")
+	if got := updater.WindowsUpgradeFlagPath(exe); got != filepath.Clean(exe)+".upgrading" {
+		t.Fatalf("WindowsUpgradeFlagPath(%q) = %q, want %q", exe, got, filepath.Clean(exe)+".upgrading")
+	}
+}

@@ -270,16 +270,24 @@ func (a *App) Run(ctx context.Context) error {
 	case <-ctx.Done():
 		a.logger.Info("fleet-hub shutting down")
 		cancelMaint()
+		a.server.BeginShutdown()
+		a.nodeHub.CloseAll()
 		shutCtx, cancelShut := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancelShut()
 		if err := a.httpServer.Shutdown(shutCtx); err != nil {
 			a.logger.Warn("http server shutdown error", "err", err)
 		}
-		a.nodeHub.CloseAll()
+		if err := a.server.WaitNodeWS(shutCtx); err != nil {
+			a.logger.Warn("timed out waiting for node websockets", "err", err)
+		}
 		return a.store.Close()
 	case serveErr := <-errCh:
 		cancelMaint()
+		a.server.BeginShutdown()
 		a.nodeHub.CloseAll()
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer waitCancel()
+		_ = a.server.WaitNodeWS(waitCtx)
 		_ = a.store.Close()
 		return serveErr
 	}
@@ -290,8 +298,16 @@ func (a *App) Close() error {
 	if a == nil {
 		return nil
 	}
+	if a.server != nil {
+		a.server.BeginShutdown()
+	}
 	if a.nodeHub != nil {
 		a.nodeHub.CloseAll()
+	}
+	if a.server != nil {
+		waitCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		_ = a.server.WaitNodeWS(waitCtx)
 	}
 	if a.store != nil {
 		return a.store.Close()

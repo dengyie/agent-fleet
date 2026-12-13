@@ -118,6 +118,12 @@ func (s *Server) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
+	if !s.enterNodeWS() {
+		writeError(w, http.StatusServiceUnavailable, "shutting_down", "hub is shutting down")
+		return
+	}
+	defer s.wsWG.Done()
+
 	node, err := s.authenticateNodeRequest(r)
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, "unauthorized", err.Error())
@@ -137,12 +143,6 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	nc := s.nodeHub.Register(node.ID, conn, cancel)
-
-	if err := s.store.SetNodeStatus(context.Background(), node.ID, "online"); err != nil {
-		s.logger.Warn("failed to mark node online", "node_id", node.ID, "err", err)
-	}
-	s.publishNodeUpdated(node.ID)
-
 	defer func() {
 		cancel()
 		s.nodeHub.Unregister(node.ID, nc)
@@ -153,7 +153,7 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 				s.logger.Warn("failed to mark node offline", "node_id", node.ID, "err", setErr)
 			}
 			s.publishNodeUpdated(node.ID)
-			if s.monitor != nil && setErr == nil {
+			if s.monitor != nil && setErr == nil && !s.isShuttingDown() {
 				offlineNode := node
 				offlineNode.Status = "offline"
 				if latest, getErr := s.store.GetNode(context.Background(), node.ID); getErr == nil {
@@ -167,6 +167,17 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
+
+	// Re-check after Register so a connection racing with BeginShutdown()+CloseAll()
+	// exits immediately instead of blocking in Read until shutdown timeout.
+	if s.isShuttingDown() {
+		return
+	}
+
+	if err := s.store.SetNodeStatus(context.Background(), node.ID, "online"); err != nil {
+		s.logger.Warn("failed to mark node online", "node_id", node.ID, "err", err)
+	}
+	s.publishNodeUpdated(node.ID)
 
 	for {
 		_, data, err := conn.Read(sessCtx)
@@ -184,16 +195,17 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) dispatchQueuedSessionMessages(nodeID string, expected *realtime.NodeConn) {
 	for batch := 0; batch < 5; batch++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		dispatchCtx := withExpectedNodeConn(ctx, expected)
-		if !s.nodeHub.IsCurrent(nodeID, expected) {
-			cancel()
+		if s.isShuttingDown() || !s.nodeHub.IsCurrent(nodeID, expected) {
 			return
 		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		dispatchCtx := withExpectedNodeConn(ctx, expected)
 		commands, err := s.store.ListQueuedSessionMessageCommands(dispatchCtx, nodeID, 100)
 		if err != nil {
 			cancel()
-			s.logger.Warn("failed to list queued session messages on reconnect", "node_id", nodeID, "err", err)
+			if !s.isShuttingDown() {
+				s.logger.Warn("failed to list queued session messages on reconnect", "node_id", nodeID, "err", err)
+			}
 			return
 		}
 		if len(commands) == 0 {
@@ -201,7 +213,7 @@ func (s *Server) dispatchQueuedSessionMessages(nodeID string, expected *realtime
 			return
 		}
 		for _, command := range commands {
-			if !s.nodeHub.IsCurrent(nodeID, expected) {
+			if s.isShuttingDown() || !s.nodeHub.IsCurrent(nodeID, expected) {
 				cancel()
 				return
 			}
@@ -236,16 +248,17 @@ func (s *Server) dispatchQueuedSessionMessages(nodeID string, expected *realtime
 // a client-token replay and other Hub dispatch attempts.
 func (s *Server) dispatchQueuedSessionAnswers(nodeID string, expected *realtime.NodeConn) {
 	for batch := 0; batch < 5; batch++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		dispatchCtx := withExpectedNodeConn(ctx, expected)
-		if !s.nodeHub.IsCurrent(nodeID, expected) {
-			cancel()
+		if s.isShuttingDown() || !s.nodeHub.IsCurrent(nodeID, expected) {
 			return
 		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		dispatchCtx := withExpectedNodeConn(ctx, expected)
 		commands, err := s.store.ListQueuedSessionAnswerCommands(dispatchCtx, nodeID, 100)
 		if err != nil {
 			cancel()
-			s.logger.Warn("failed to list queued session answers on reconnect", "node_id", nodeID, "err", err)
+			if !s.isShuttingDown() {
+				s.logger.Warn("failed to list queued session answers on reconnect", "node_id", nodeID, "err", err)
+			}
 			return
 		}
 		if len(commands) == 0 {
@@ -253,7 +266,7 @@ func (s *Server) dispatchQueuedSessionAnswers(nodeID string, expected *realtime.
 			return
 		}
 		for _, command := range commands {
-			if !s.nodeHub.IsCurrent(nodeID, expected) {
+			if s.isShuttingDown() || !s.nodeHub.IsCurrent(nodeID, expected) {
 				cancel()
 				return
 			}
@@ -297,8 +310,8 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 		}
 		// Queue replay starts only after this connection's Hello. Missing
 		// protocol capabilities therefore fail closed for explicit slot zero.
-		go s.dispatchQueuedSessionMessages(nodeID, nc)
-		go s.dispatchQueuedSessionAnswers(nodeID, nc)
+		s.spawnNodeWSTask(func() { s.dispatchQueuedSessionMessages(nodeID, nc) })
+		s.spawnNodeWSTask(func() { s.dispatchQueuedSessionAnswers(nodeID, nc) })
 		s.publishNodeUpdated(nodeID)
 
 	case protocol.FrameHeartbeat:
@@ -427,7 +440,7 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 					}
 				}
 				if shouldDrain {
-					go s.drainPromptQueue(context.Background(), sessionID)
+					s.spawnNodeWSTask(func() { s.drainPromptQueue(context.Background(), sessionID) })
 				}
 			}
 		}
@@ -721,7 +734,7 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			}
 		}
 		s.broker.Publish("approval.requested", req)
-		if notifier := s.currentNotifier(); notifier != nil {
+		if notifier := s.currentNotifier(); notifier != nil && !s.isShuttingDown() {
 			toolLabel := strings.TrimSpace(req.ToolName)
 			if toolLabel == "" {
 				toolLabel = strings.TrimSpace(req.Tool)
@@ -751,13 +764,13 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 				LinkURL:    linkURL,
 				OccurredAt: time.Now().UTC(),
 			}
-			go func(ev monitor.AlertEvent) {
+			s.spawnNodeWSTask(func() {
 				nCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
 				if err := notifier.Notify(nCtx, ev); err != nil {
 					s.logger.Warn("failed to dispatch approval notification", "request_id", req.RequestID, "err", err)
 				}
-			}(ev)
+			})
 		}
 
 	case protocol.FrameQuestionRequest:
@@ -817,7 +830,7 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			}
 		}
 		s.broker.Publish("question.requested", req)
-		if notifier := s.currentNotifier(); notifier != nil {
+		if notifier := s.currentNotifier(); notifier != nil && !s.isShuttingDown() {
 			header := strings.TrimSpace(req.Header)
 			if header == "" {
 				header = "等待确认"
@@ -840,13 +853,13 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 				LinkURL:    linkURL,
 				OccurredAt: time.Now().UTC(),
 			}
-			go func(ev monitor.AlertEvent) {
+			s.spawnNodeWSTask(func() {
 				nCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
 				if err := notifier.Notify(nCtx, ev); err != nil {
 					s.logger.Warn("failed to dispatch question notification", "request_id", req.RequestID, "err", err)
 				}
-			}(ev)
+			})
 		}
 
 	case protocol.FrameWorkflowStepLog:
@@ -1152,7 +1165,8 @@ func (s *Server) handleStreamEventsBatch(ctx context.Context, nodeID string, eve
 		s.broker.Publish("session.updated", toSessionDTO(updated))
 	}
 	for _, sessID := range drainSessions {
-		go s.drainPromptQueue(context.Background(), sessID)
+		id := sessID
+		s.spawnNodeWSTask(func() { s.drainPromptQueue(context.Background(), id) })
 	}
 }
 
