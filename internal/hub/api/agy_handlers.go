@@ -26,22 +26,36 @@ func (s *Server) handleRefreshNodeAGYQuota(w http.ResponseWriter, r *http.Reques
 	}
 
 	var req struct {
-		Slot int `json:"slot"`
+		Slot *int `json:"slot"`
 	}
 	if err := decodeOptionalJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
 		return
 	}
-	if req.Slot < 0 || req.Slot > 10 {
-		writeError(w, http.StatusBadRequest, "invalid_request", "slot must be between 0 and 10")
-		return
+
+	args := protocol.AGYRefreshQuotaArgs{}
+	auditDetail := map[string]any{
+		"slot":          0,
+		"slot_explicit": false,
+	}
+	extraResp := map[string]any{
+		"slot":          0,
+		"slot_explicit": false,
+	}
+	if req.Slot != nil {
+		if *req.Slot < 0 || *req.Slot > 10 {
+			writeError(w, http.StatusBadRequest, "invalid_request", "slot must be between 0 and 10")
+			return
+		}
+		args.Slot = *req.Slot
+		args.SlotExplicit = true
+		auditDetail["slot"] = *req.Slot
+		auditDetail["slot_explicit"] = true
+		extraResp["slot"] = *req.Slot
+		extraResp["slot_explicit"] = true
 	}
 
-	s.dispatchNodeAGYCommand(w, r, p, node, "agy.refresh_quota", protocol.AGYRefreshQuotaArgs{
-		Slot: req.Slot,
-	}, map[string]any{
-		"slot": req.Slot,
-	})
+	s.dispatchNodeAGYCommandWithExtra(w, r, p, node, "agy.refresh_quota", args, auditDetail, extraResp)
 }
 
 func (s *Server) handleSetNodeAGYGroup(w http.ResponseWriter, r *http.Request) {

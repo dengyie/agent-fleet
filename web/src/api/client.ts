@@ -208,7 +208,7 @@ export const api = {
       [key: string]: unknown;
     }>(`/api/v1/nodes/${encodeURIComponent(nodeId)}/agy/refresh-quota`, {
       method: "POST",
-      body: JSON.stringify(slot !== undefined && slot > 0 ? { slot } : {}),
+      body: JSON.stringify(slot !== undefined && slot >= 0 ? { slot } : {}),
     }),
 
   setNodeAGYGroup: (nodeId: string, slot: number, group: string) =>

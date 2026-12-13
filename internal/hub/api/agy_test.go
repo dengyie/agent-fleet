@@ -493,8 +493,8 @@ func TestAGYRefreshQuotaAndSetGroupLifecycle(t *testing.T) {
 		if err := json.Unmarshal(sc.Payload.Args, &args); err != nil {
 			t.Fatalf("unmarshal AGYRefreshQuotaArgs: %v", err)
 		}
-		if args.Slot != 0 {
-			t.Fatalf("expected default slot 0, got %d", args.Slot)
+		if args.Slot != 0 || args.SlotExplicit {
+			t.Fatalf("expected default slot 0 with SlotExplicit=false, got %+v", args)
 		}
 	case <-time.After(4 * time.Second):
 		t.Fatal("timed out waiting for agy.refresh_quota command")
@@ -580,5 +580,99 @@ func TestAGYRefreshQuotaAndSetGroupLifecycle(t *testing.T) {
 	}
 	if nodeOut.Telemetry.Hostname != "phase1-node" || nodeOut.Telemetry.AgentVersion != "v6-test" {
 		t.Fatalf("expected existing telemetry fields preserved, got %+v", nodeOut.Telemetry)
+	}
+}
+
+func TestAGYRefreshQuotaSlotExplicitAndZeroDisambiguation(t *testing.T) {
+	env := newTestEnv(t)
+	nodeID, wsConn, _, sseEvents := setupAdminAndNodeWS(t, env)
+	waitForSSE(t, sseEvents, "node.updated", "v6-test")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	receivedArgs := make(chan protocol.AGYRefreshQuotaArgs, 8)
+	nonceCache := protocol.NewNonceCache(protocol.DefaultNonceTTL, protocol.DefaultMaxNonces)
+	go func() {
+		for {
+			_, raw, err := wsConn.Read(ctx)
+			if err != nil {
+				return
+			}
+			frame, err := protocol.DecodeFrame(raw)
+			if err != nil || frame.Type != protocol.FrameCommand {
+				continue
+			}
+			sc, err := protocol.DecodePayload[protocol.SignedCommand](frame)
+			if err != nil || protocol.VerifyCommand(env.hubPubKey, sc, time.Now().UTC(), nonceCache) != nil {
+				continue
+			}
+			if sc.Payload.Action != "agy.refresh_quota" {
+				continue
+			}
+			var args protocol.AGYRefreshQuotaArgs
+			if err := json.Unmarshal(sc.Payload.Args, &args); err == nil {
+				receivedArgs <- args
+			}
+		}
+	}()
+
+	cases := []struct {
+		name             string
+		body             map[string]any
+		wantSlot         int
+		wantSlotExplicit bool
+	}{
+		{
+			name:             "omitted slot triggers refresh-all",
+			body:             map[string]any{},
+			wantSlot:         0,
+			wantSlotExplicit: false,
+		},
+		{
+			name:             "explicit slot 0 targets slot 0 only",
+			body:             map[string]any{"slot": 0},
+			wantSlot:         0,
+			wantSlotExplicit: true,
+		},
+		{
+			name:             "explicit slot 3 targets slot 3 only",
+			body:             map[string]any{"slot": 3},
+			wantSlot:         3,
+			wantSlotExplicit: true,
+		},
+	}
+
+	for _, tc := range cases {
+		resp, data := doJSONReq(t, env.client, http.MethodPost, env.srv.URL+"/api/v1/nodes/"+nodeID+"/agy/refresh-quota", tc.body, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status=%d body=%s", tc.name, resp.StatusCode, data)
+		}
+		var httpResp struct {
+			CommandID    string `json:"command_id"`
+			Status       string `json:"status"`
+			Slot         int    `json:"slot"`
+			SlotExplicit bool   `json:"slot_explicit"`
+		}
+		if err := json.Unmarshal(data, &httpResp); err != nil {
+			t.Fatalf("%s: decode response: %v", tc.name, err)
+		}
+		if httpResp.CommandID == "" || httpResp.Status != "dispatched" {
+			t.Fatalf("%s: unexpected command response: %+v", tc.name, httpResp)
+		}
+		if httpResp.Slot != tc.wantSlot || httpResp.SlotExplicit != tc.wantSlotExplicit {
+			t.Fatalf("%s: response slot/slot_explicit = (%d, %v), want (%d, %v)",
+				tc.name, httpResp.Slot, httpResp.SlotExplicit, tc.wantSlot, tc.wantSlotExplicit)
+		}
+
+		select {
+		case got := <-receivedArgs:
+			if got.Slot != tc.wantSlot || got.SlotExplicit != tc.wantSlotExplicit {
+				t.Fatalf("%s: dispatched args = %+v, want {Slot:%d SlotExplicit:%v}",
+					tc.name, got, tc.wantSlot, tc.wantSlotExplicit)
+			}
+		case <-time.After(4 * time.Second):
+			t.Fatalf("%s: timed out waiting for agy.refresh_quota command", tc.name)
+		}
 	}
 }

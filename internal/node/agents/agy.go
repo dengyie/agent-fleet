@@ -497,6 +497,8 @@ func (a *AGYAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit Even
 	}
 	if failure != nil && (failure.Code == "VALIDATION_REQUIRED" || failure.Code == "TOS_DISABLED") {
 		markAGYSlotIneligible(slot, failure.Message)
+	} else if runErr == nil && failure == nil {
+		clearAGYSlotIneligibleOnSuccess(slot)
 	}
 	return res, runErr
 }

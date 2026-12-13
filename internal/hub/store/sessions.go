@@ -351,8 +351,14 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 	if scanErr == nil {
 		nextStatus := existing.Status
 		if !isActiveSessionStatus(existing.Status) {
-			if status != "" && (!isActiveSessionStatus(status) || updatedAt.After(existing.UpdatedAt)) {
-				nextStatus = status
+			if status != "" {
+				if existing.Status == protocol.StatusError && status == protocol.StatusIdle {
+					if updatedAt.After(existing.UpdatedAt) {
+						nextStatus = status
+					}
+				} else if !isActiveSessionStatus(status) || updatedAt.After(existing.UpdatedAt) {
+					nextStatus = status
+				}
 			}
 		} else if existing.Status == protocol.StatusRunning && status == protocol.StatusIdle && existing.UpdatedAt.Before(now.Add(-10*time.Minute)) {
 			nextStatus = protocol.StatusIdle

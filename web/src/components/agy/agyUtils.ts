@@ -72,6 +72,33 @@ export function isHealthyAGYSlot(slot?: AGYSlotSummary): boolean {
   );
 }
 
+export function isTOSDisabledSlot(slot?: AGYSlotSummary): boolean {
+  if ((slot?.quota?.status?.trim().toLowerCase() ?? "") !== "ineligible") {
+    return false;
+  }
+  const msg = (slot?.quota?.message ?? "").toLowerCase();
+  return (
+    msg.includes("terms of service") ||
+    msg.includes("tos_disabled") ||
+    msg.includes("submit an appeal") ||
+    msg.includes("account_suspended") ||
+    msg.includes("account_disabled") ||
+    msg.includes("disabled in this account")
+  );
+}
+
+export function isValidationRequiredSlot(slot?: AGYSlotSummary): boolean {
+  if ((slot?.quota?.status?.trim().toLowerCase() ?? "") !== "ineligible") {
+    return false;
+  }
+  const msg = (slot?.quota?.message ?? "").toLowerCase();
+  return (
+    msg.includes("validation_required") ||
+    msg.includes("verify your google account") ||
+    msg.includes("verify your account")
+  );
+}
+
 export function getSlotStatus(slot?: AGYSlotSummary): SlotStatusInfo {
   if (!slot || !slot.logged_in) {
     return {
@@ -83,12 +110,30 @@ export function getSlotStatus(slot?: AGYSlotSummary): SlotStatusInfo {
     };
   }
 
-  const quotaStatus = slot.quota?.status?.toLowerCase() ?? "";
+  const quotaStatus = slot.quota?.status?.trim().toLowerCase() ?? "";
   if (quotaStatus === "ineligible") {
+    if (isTOSDisabledSlot(slot)) {
+      return {
+        kind: "ineligible",
+        tone: "rose",
+        label: "ToS 封禁",
+        dotClass: "bg-rose-500",
+        textClass: "text-rose-600 dark:text-rose-400",
+      };
+    }
+    if (isValidationRequiredSlot(slot)) {
+      return {
+        kind: "ineligible",
+        tone: "amber",
+        label: "需身份验证",
+        dotClass: "bg-amber-500",
+        textClass: "text-amber-600 dark:text-amber-400",
+      };
+    }
     return {
       kind: "ineligible",
       tone: "amber",
-      label: "ineligible",
+      label: "账号受限",
       dotClass: "bg-amber-500",
       textClass: "text-amber-600 dark:text-amber-400",
     };
