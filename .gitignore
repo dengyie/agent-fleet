@@ -13,6 +13,9 @@
 coverage.txt
 
 # Runtime data & secrets
+.env
+.env.*
+!.env.example
 /data/
 *.db
 *.db-wal
