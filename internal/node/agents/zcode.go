@@ -83,13 +83,7 @@ func (a *ZCodeAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit Ev
 
 func (a *ZCodeAdapter) runViaCLI(ctx context.Context, opts RunOptions, emit EventEmitter) (RunResult, error) {
 	bin := resolveBinary("AGF_ZCODE_BIN", "zcode")
-	args := []string{"--json", "-p", opts.Prompt}
-	if strings.TrimSpace(opts.NativeID) != "" {
-		args = []string{"--json", "--resume", opts.NativeID, "-p", opts.Prompt}
-	}
-	if strings.TrimSpace(opts.Model) != "" {
-		args = append(args, "--model", opts.Model)
-	}
+	args := buildZCodeArgs(opts)
 
 	res := RunResult{
 		NativeID: opts.NativeID,
@@ -103,19 +97,25 @@ func (a *ZCodeAdapter) runViaCLI(ctx context.Context, opts RunOptions, emit Even
 		return seq
 	}
 
+	var streamedDelta bool
+	var emittedMessage bool
+	var harvestedModel bool
+	var lastUsage zcodeUsageSnapshot
+
 	_, err := streamCLIWithLiveStdin(ctx, bin, args, opts.WorkDir, nil, opts.shouldEnableStreamStdin(), opts.onLiveStdin, func(line []byte, stdin io.Writer) {
 		var obj map[string]any
-		if uerr := json.Unmarshal(line, &obj); uerr != nil {
+		if uerr := json.Unmarshal(line, &obj); uerr != nil || obj == nil {
 			return
 		}
 		if sid := extractString(obj, "session_id", "sessionId"); sid != "" {
 			res.NativeID = sid
 		}
-		if ntid := extractString(obj, "native_turn_id", "turn_id"); ntid != "" {
+		if ntid := extractString(obj, "native_turn_id", "turn_id", "turnId"); ntid != "" {
 			res.NativeTurnID = ntid
 		}
 		if model := extractString(obj, "model"); model != "" {
 			res.Model = model
+			harvestedModel = true
 		}
 		if maybeHandleStreamApproval(ctx, opts, stdin, obj) {
 			return
@@ -126,18 +126,84 @@ func (a *ZCodeAdapter) runViaCLI(ctx context.Context, opts RunOptions, emit Even
 
 		evType := extractString(obj, "type", "kind")
 		ts := parseTimestampAny(obj["timestamp"])
-		extractAndEmitUsage(opts.SessionID, obj, ts, &res, nextSeq, emit, false)
 		if maybeEmitPlanOrSubagentEvent(opts.SessionID, evType, obj, ts, nextSeq, emit) {
 			return
 		}
+		payloadMap, _ := obj["payload"].(map[string]any)
+
 		switch evType {
-		case "assistant_delta":
-			if emit != nil {
-				emit(newTranscriptEvent(opts.SessionID, nextSeq(), "assistant_delta", map[string]any{
-					"text": extractString(obj, "text", "delta"),
-				}, ts))
+		case "turn.started":
+			if mid := extractZCodeModelID(payloadMap); mid != "" {
+				res.Model = mid
+				harvestedModel = true
 			}
+
+		case "session.updated":
+			if mid := extractZCodeModelID(payloadMap); mid != "" && (!harvestedModel || res.Model == "") {
+				res.Model = mid
+				harvestedModel = true
+			}
+			extractZCodeUsage(opts.SessionID, []map[string]any{payloadMap, obj}, ts, &res, nextSeq, nil, nil)
+
+		case "model.streaming":
+			if payloadMap == nil {
+				return
+			}
+			switch strings.ToLower(strings.TrimSpace(extractString(payloadMap, "kind"))) {
+			case "text_delta":
+				if delta := extractRawString(payloadMap, "delta", "text"); delta != "" {
+					streamedDelta = true
+					if emit != nil {
+						emit(newTranscriptEvent(opts.SessionID, nextSeq(), "assistant_delta", map[string]any{
+							"text": delta,
+						}, ts))
+					}
+				}
+			case "reasoning_delta":
+				if delta := extractRawString(payloadMap, "delta", "thinking", "text"); delta != "" && emit != nil {
+					emit(newTranscriptEvent(opts.SessionID, nextSeq(), "thinking", map[string]any{
+						"text": delta,
+					}, ts))
+				}
+			}
+
+		case "tool.updated":
+			emitZCodeToolUpdated(opts.SessionID, payloadMap, obj, ts, nextSeq, emit)
+
+		case "turn.failed":
+			if emit != nil {
+				emit(newTranscriptEvent(opts.SessionID, nextSeq(), "error", buildZCodeErrorPayload(obj, payloadMap), ts))
+			}
+
+		case "turn.completed":
+			extractZCodeUsage(opts.SessionID, []map[string]any{payloadMap, obj}, ts, &res, nextSeq, emit, &lastUsage)
+			resp := extractString(payloadMap, "response", "result", "summary", "text")
+			if resp == "" {
+				resp = extractString(obj, "response", "result", "summary", "text")
+			}
+			if resp != "" {
+				res.Summary = resp
+				if !streamedDelta && !emittedMessage && emit != nil {
+					emit(newTranscriptEvent(opts.SessionID, nextSeq(), "assistant_message", map[string]any{
+						"text": resp,
+					}, ts))
+					emittedMessage = true
+				}
+			}
+
+		case "assistant_delta":
+			extractZCodeUsage(opts.SessionID, []map[string]any{obj, payloadMap}, ts, &res, nextSeq, emit, &lastUsage)
+			if delta := extractRawString(obj, "text", "delta"); delta != "" {
+				streamedDelta = true
+				if emit != nil {
+					emit(newTranscriptEvent(opts.SessionID, nextSeq(), "assistant_delta", map[string]any{
+						"text": delta,
+					}, ts))
+				}
+			}
+
 		case "assistant_message", "message":
+			extractZCodeUsage(opts.SessionID, []map[string]any{obj, payloadMap}, ts, &res, nextSeq, emit, &lastUsage)
 			txt := extractString(obj, "text", "content")
 			if txt != "" {
 				res.Summary = txt
@@ -146,14 +212,19 @@ func (a *ZCodeAdapter) runViaCLI(ctx context.Context, opts RunOptions, emit Even
 				emit(newTranscriptEvent(opts.SessionID, nextSeq(), "assistant_message", map[string]any{
 					"text": txt,
 				}, ts))
+				emittedMessage = true
 			}
+
 		case "thinking":
-			if emit != nil {
+			extractZCodeUsage(opts.SessionID, []map[string]any{obj, payloadMap}, ts, &res, nextSeq, emit, &lastUsage)
+			if txt := extractRawString(obj, "text", "thinking"); txt != "" && emit != nil {
 				emit(newTranscriptEvent(opts.SessionID, nextSeq(), "thinking", map[string]any{
-					"text": extractString(obj, "text", "thinking"),
+					"text": txt,
 				}, ts))
 			}
+
 		case "tool_call", "tool_result", "status", "error":
+			extractZCodeUsage(opts.SessionID, []map[string]any{obj, payloadMap}, ts, &res, nextSeq, emit, &lastUsage)
 			if emit != nil {
 				kind := evType
 				payloadObj := obj
@@ -162,15 +233,27 @@ func (a *ZCodeAdapter) runViaCLI(ctx context.Context, opts RunOptions, emit Even
 				}
 				emit(newTranscriptEvent(opts.SessionID, nextSeq(), kind, payloadObj, ts))
 			}
+
 		case "result":
-			if summary := extractString(obj, "result", "summary", "text"); summary != "" {
+			extractZCodeUsage(opts.SessionID, []map[string]any{obj, payloadMap}, ts, &res, nextSeq, emit, &lastUsage)
+			if summary := extractString(obj, "response", "result", "summary", "text"); summary != "" {
 				res.Summary = summary
+				if !streamedDelta && !emittedMessage && emit != nil {
+					emit(newTranscriptEvent(opts.SessionID, nextSeq(), "assistant_message", map[string]any{
+						"text": summary,
+					}, ts))
+					emittedMessage = true
+				}
 			}
 			if emit != nil {
-				emit(newTranscriptEvent(opts.SessionID, nextSeq(), "status", map[string]any{
+				statusPayload := map[string]any{
 					"status":     string(protocol.StatusIdle),
 					"session_id": res.NativeID,
-				}, ts))
+				}
+				if res.NativeTurnID != "" {
+					statusPayload["turn_id"] = res.NativeTurnID
+				}
+				emit(newTranscriptEvent(opts.SessionID, nextSeq(), "status", statusPayload, ts))
 			}
 		}
 	})
@@ -179,6 +262,241 @@ func (a *ZCodeAdapter) runViaCLI(ctx context.Context, opts RunOptions, emit Even
 		return res, err
 	}
 	return res, nil
+}
+
+func buildZCodeArgs(opts RunOptions) []string {
+	args := []string{"--output-format", "stream-json"}
+	if wd := strings.TrimSpace(opts.WorkDir); wd != "" {
+		args = append(args, "--cwd", wd)
+	}
+	if mode := mapZCodeMode(opts.Mode); mode != "" {
+		args = append(args, "--mode", mode)
+	}
+	if nid := strings.TrimSpace(opts.NativeID); nid != "" {
+		args = append(args, "--resume", nid)
+	}
+	// zcode 0.18.4 rejects --model with "Unknown option --model"; omit it.
+	args = append(args, "-p", opts.Prompt)
+	return args
+}
+
+func mapZCodeMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "full-access", "full_access", "yolo":
+		return "yolo"
+	case "build":
+		return "build"
+	case "edit":
+		return "edit"
+	case "plan":
+		return "plan"
+	case "confirm", "ask", "guarded":
+		return "guarded"
+	default:
+		return ""
+	}
+}
+
+func extractZCodeModelID(payload map[string]any) string {
+	if len(payload) == 0 {
+		return ""
+	}
+	if mid := extractString(payload, "modelId", "model_id", "model"); mid != "" {
+		return mid
+	}
+	if intent, ok := payload["intent"].(map[string]any); ok && intent != nil {
+		if ms, ok := intent["modelSelection"].(map[string]any); ok && ms != nil {
+			if mid := extractString(ms, "modelId", "model_id", "model"); mid != "" {
+				return mid
+			}
+		}
+	}
+	return ""
+}
+
+func extractRawString(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := m[k]; ok {
+			if s, ok := v.(string); ok && s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+type zcodeUsageSnapshot struct {
+	tokensIn  int64
+	tokensOut int64
+	costUSD   float64
+	emitted   bool
+}
+
+func extractZCodeUsage(
+	sessionID string,
+	sources []map[string]any,
+	ts time.Time,
+	res *RunResult,
+	nextSeq func() int64,
+	emit EventEmitter,
+	lastEmitted *zcodeUsageSnapshot,
+) {
+	var in, out int64
+	var cost float64
+
+	for _, src := range sources {
+		if len(src) == 0 {
+			continue
+		}
+		usageMap, _ := src["usage"].(map[string]any)
+		if in == 0 && usageMap != nil {
+			in = extractInt64(usageMap, "inputTokens", "input_tokens", "tokens_in", "prompt_tokens") +
+				extractInt64(usageMap, "cacheReadTokens", "cache_read_input_tokens") +
+				extractInt64(usageMap, "cacheWriteTokens", "cache_creation_input_tokens")
+		}
+		if out == 0 && usageMap != nil {
+			out = extractInt64(usageMap, "outputTokens", "output_tokens", "tokens_out", "completion_tokens")
+		}
+		if in == 0 {
+			in = extractInt64(src, "inputTokens", "input_tokens", "tokens_in", "prompt_tokens") +
+				extractInt64(src, "cacheReadTokens", "cache_read_input_tokens") +
+				extractInt64(src, "cacheWriteTokens", "cache_creation_input_tokens")
+		}
+		if out == 0 {
+			out = extractInt64(src, "outputTokens", "output_tokens", "tokens_out", "completion_tokens")
+		}
+		if cost == 0 {
+			cost = extractFloat64(src, "costUsd", "totalCostUsd", "cost_usd", "total_cost_usd")
+		}
+		if cost == 0 && usageMap != nil {
+			cost = extractFloat64(usageMap, "costUsd", "totalCostUsd", "cost_usd", "total_cost_usd")
+		}
+	}
+
+	if res != nil {
+		if in > 0 {
+			res.TokensIn = in
+		}
+		if out > 0 {
+			res.TokensOut = out
+		}
+		if cost > 0 {
+			res.CostUSD = cost
+		}
+	}
+
+	if (in > 0 || out > 0 || cost > 0) && emit != nil {
+		if lastEmitted != nil && lastEmitted.emitted &&
+			lastEmitted.tokensIn == in &&
+			lastEmitted.tokensOut == out &&
+			lastEmitted.costUSD == cost {
+			return
+		}
+		payload := map[string]any{
+			"tokens_in":  in,
+			"tokens_out": out,
+		}
+		if cost > 0 {
+			payload["cost_usd"] = cost
+		}
+		emit(newTranscriptEvent(sessionID, nextSeq(), "usage", payload, ts))
+		if lastEmitted != nil {
+			*lastEmitted = zcodeUsageSnapshot{
+				tokensIn:  in,
+				tokensOut: out,
+				costUSD:   cost,
+				emitted:   true,
+			}
+		}
+	}
+}
+
+func emitZCodeToolUpdated(
+	sessionID string,
+	payloadMap map[string]any,
+	obj map[string]any,
+	ts time.Time,
+	nextSeq func() int64,
+	emit EventEmitter,
+) {
+	if emit == nil {
+		return
+	}
+	src := payloadMap
+	if src == nil {
+		src = obj
+	}
+	cloned := cloneAnyMap(src)
+	kind := strings.ToLower(strings.TrimSpace(extractString(cloned, "kind")))
+
+	evKind := "tool_call"
+	switch kind {
+	case "result", "error":
+		evKind = "tool_result"
+	case "scheduled", "started", "progress":
+		evKind = "tool_call"
+	}
+
+	if extractString(cloned, "call_id") == "" {
+		if cid := extractString(cloned, "toolCallId", "tool_call_id", "callId", "id"); cid != "" {
+			cloned["call_id"] = cid
+		}
+	}
+	if extractString(cloned, "tool_name") == "" {
+		if tn := extractString(cloned, "toolName", "name", "tool"); tn != "" {
+			cloned["tool_name"] = tn
+		}
+	}
+	if rawStatus := extractString(cloned, "status"); rawStatus != "" {
+		cloned["status"] = strings.ToLower(strings.TrimSpace(rawStatus))
+	} else if kind != "" {
+		switch kind {
+		case "error":
+			cloned["status"] = "error"
+		case "result":
+			cloned["status"] = "completed"
+		default:
+			cloned["status"] = kind
+		}
+	}
+	if kind == "error" {
+		if _, exists := cloned["is_error"]; !exists {
+			cloned["is_error"] = true
+		}
+	}
+
+	emit(newTranscriptEvent(sessionID, nextSeq(), evKind, cloned, ts))
+}
+
+func buildZCodeErrorPayload(obj, payloadMap map[string]any) map[string]any {
+	out := make(map[string]any)
+	var msg, code string
+	if payloadMap != nil {
+		msg = extractString(payloadMap, "message", "error", "reason", "detail")
+		code = extractString(payloadMap, "code", "errorCode", "error_code")
+		if errObj, ok := payloadMap["error"].(map[string]any); ok && errObj != nil {
+			if msg == "" {
+				msg = extractString(errObj, "message", "reason", "detail")
+			}
+			if code == "" {
+				code = extractString(errObj, "code", "errorCode", "error_code")
+			}
+		}
+	}
+	if msg == "" {
+		msg = extractString(obj, "message", "error", "reason", "detail")
+	}
+	if code == "" {
+		code = extractString(obj, "code", "errorCode", "error_code")
+	}
+	if msg == "" {
+		msg = "zcode turn failed"
+	}
+	out["message"] = msg
+	if code != "" {
+		out["code"] = code
+	}
+	return out
 }
 
 func (a *ZCodeAdapter) sendViaDesktopBridge(ctx context.Context, bridge zcodeBridgeDescriptor, opts RunOptions, emit EventEmitter) (RunResult, error) {
