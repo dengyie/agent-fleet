@@ -528,6 +528,7 @@ func isNegativeACPPermissionName(name string) bool {
 		"deny",
 		"cancel",
 		"disallow",
+		"disapprove",
 		"don't",
 		"dont",
 		"do not",
