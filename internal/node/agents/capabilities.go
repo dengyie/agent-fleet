@@ -2,6 +2,7 @@ package agents
 
 import (
 	"context"
+	"flag"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -88,8 +89,22 @@ func isSelfTestBinary(resolvedPath string) bool {
 			}
 		}
 	}
-	lower := strings.ToLower(filepath.Base(cleanResolved))
+	return isGoTestBinaryPath(cleanResolved)
+}
+
+func isGoTestBinaryPath(path string) bool {
+	lower := strings.ToLower(filepath.Base(strings.TrimSpace(path)))
 	return strings.HasSuffix(lower, ".test") || strings.HasSuffix(lower, ".test.exe")
+}
+
+// isRunningInGoTest reports whether the current process is a `go test` binary.
+// Uses flag.Lookup("test.v") rather than importing "testing" in production code,
+// with a binary-name fallback for go test executables.
+func isRunningInGoTest() bool {
+	if flag.Lookup("test.v") != nil {
+		return true
+	}
+	return isGoTestBinaryPath(os.Args[0]) || isGoTestBinaryPath(executablePath())
 }
 
 func executablePath() string {
