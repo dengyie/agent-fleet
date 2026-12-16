@@ -910,7 +910,16 @@ func TestV65UpdateSessionRuntime(t *testing.T) {
 		t.Fatalf("PATCH /runtime failed: %d %s", resp.StatusCode, data)
 	}
 	var rtOut struct {
-		Session store.SessionRecord `json:"session"`
+		Session struct {
+			AccountSlot         int    `json:"account_slot"`
+			RotationGroup       string `json:"rotation_group"`
+			Model               string `json:"model"`
+			Effort              string `json:"effort"`
+			Mode                string `json:"mode"`
+			Project             string `json:"project"`
+			NativeID            string `json:"native_id"`
+			FileSearchAvailable bool   `json:"file_search_available"`
+		} `json:"session"`
 	}
 	_ = json.Unmarshal(data, &rtOut)
 	if rtOut.Session.AccountSlot != 3 ||
@@ -918,9 +927,11 @@ func TestV65UpdateSessionRuntime(t *testing.T) {
 		rtOut.Session.Model != "gemini-2.5-pro" ||
 		rtOut.Session.Effort != "high" ||
 		rtOut.Session.Mode != "confirm" ||
-		rtOut.Session.WorkDir != "app" ||
-		rtOut.Session.NativeID != "nat-runtime-1" {
-		t.Fatalf("unexpected updated runtime session: %+v", rtOut.Session)
+		rtOut.Session.Project != "app" ||
+		!rtOut.Session.FileSearchAvailable ||
+		rtOut.Session.NativeID != "nat-runtime-1" ||
+		strings.Contains(string(data), `"work_dir"`) {
+		t.Fatalf("unexpected updated runtime session: %+v (%s)", rtOut.Session, data)
 	}
 	waitForSSE(t, sseEvents, "session.updated", `"team-alpha"`)
 

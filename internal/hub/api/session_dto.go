@@ -36,31 +36,31 @@ type SessionDTO struct {
 	RotationGroup       string                       `json:"rotation_group,omitempty"`
 	Capabilities        protocol.SessionCapabilities `json:"capabilities"`
 	FileSearchAvailable bool                         `json:"file_search_available"`
-	// WorkDir is a deprecated, path-free display alias retained while older
-	// browser clients still use its presence to enable server-mediated file
-	// search. It is never a filesystem argument and never contains a node path.
-	WorkDir         string               `json:"work_dir,omitempty"`
-	ClientVersion   *string              `json:"client_version"`
-	StartedAt       *time.Time           `json:"started_at"`
-	EndedAt         *time.Time           `json:"ended_at"`
-	DurationSeconds *int64               `json:"duration_seconds"`
-	CaptureQuality  string               `json:"capture_quality"`
-	CreatedAt       time.Time            `json:"created_at"`
-	UpdatedAt       time.Time            `json:"updated_at"`
-	LastSeq         int64                `json:"last_seq"`
-	UseWorktree     bool                 `json:"use_worktree,omitempty"`
-	Archived        bool                 `json:"archived,omitempty"`
-	ArchivedAt      *time.Time           `json:"archived_at,omitempty"`
-	Evidence        SessionFieldEvidence `json:"evidence"`
+	ClientVersion       *string                      `json:"client_version"`
+	StartedAt           *time.Time                   `json:"started_at"`
+	EndedAt             *time.Time                   `json:"ended_at"`
+	DurationSeconds     *int64                       `json:"duration_seconds"`
+	CaptureQuality      string                       `json:"capture_quality"`
+	CreatedAt           time.Time                    `json:"created_at"`
+	UpdatedAt           time.Time                    `json:"updated_at"`
+	LastSeq             int64                        `json:"last_seq"`
+	UseWorktree         bool                         `json:"use_worktree,omitempty"`
+	Archived            bool                         `json:"archived,omitempty"`
+	ArchivedAt          *time.Time                   `json:"archived_at,omitempty"`
+	Evidence            SessionFieldEvidence         `json:"evidence"`
 }
 
 func toSessionDTO(sess store.SessionRecord) SessionDTO {
+	project := publicProjectLabel(sess.Project)
+	if project == "" {
+		project = publicProjectLabel(sess.WorkDir)
+	}
 	dto := SessionDTO{
 		ID:                  sess.ID,
 		NodeID:              sess.NodeID,
 		Source:              sess.Source,
 		Engine:              sess.Engine,
-		Project:             publicProjectLabel(sess.Project),
+		Project:             project,
 		NativeID:            publicIdentifier(sess.NativeID),
 		Title:               sanitizePublicText(sess.Title, sess.WorkDir),
 		Status:              sess.Status,
@@ -96,15 +96,6 @@ func toSessionDTO(sess store.SessionRecord) SessionDTO {
 			Capabilities:  "unknown",
 			UpdatedAt:     "hub_observed",
 		},
-	}
-	if dto.FileSearchAvailable {
-		dto.WorkDir = publicProjectLabel(sess.Project)
-		if dto.WorkDir == "" {
-			dto.WorkDir = publicProjectLabel(sess.WorkDir)
-		}
-		if dto.WorkDir == "" {
-			dto.WorkDir = "local project"
-		}
 	}
 	dto.Evidence = protocol.NormalizeSessionMetadataEvidence(sess.Evidence)
 	dto.Evidence.UpdatedAt = "hub_observed"

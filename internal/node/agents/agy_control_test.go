@@ -919,6 +919,289 @@ func TestProjectAGYSQLiteSummaryStaleRunningDemoted(t *testing.T) {
 	}
 }
 
+func TestProjectAGYSQLiteSummaryTurnScopedStatusWaitingAndWAL(t *testing.T) {
+	tsMetaFor := func(ts time.Time) []byte {
+		return pbBytesField(1, pbJoin(pbVarintField(1, uint64(ts.Unix())), pbVarintField(2, 0)))
+	}
+	userPayload := func(status uint64, text string) []byte {
+		return pbJoin(pbVarintField(1, 14), pbVarintField(4, status), pbBytesField(19, pbBytesField(2, []byte(text))))
+	}
+	plannerPayload := func(status uint64, text string) []byte {
+		return pbJoin(pbVarintField(1, 15), pbVarintField(4, status), pbBytesField(20, pbBytesField(8, []byte(text))))
+	}
+	toolPayload := func(status uint64) []byte {
+		return pbJoin(pbVarintField(1, 132), pbVarintField(4, status))
+	}
+
+	initDB := func(t *testing.T, dbPath, convID string) *sql.DB {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = db.Exec(`
+			CREATE TABLE trajectory_meta (cascade_id TEXT PRIMARY KEY);
+			CREATE TABLE steps (
+				idx INTEGER PRIMARY KEY,
+				step_type INTEGER NOT NULL,
+				status INTEGER NOT NULL,
+				step_payload BLOB NOT NULL,
+				metadata BLOB NOT NULL,
+				step_format INTEGER NOT NULL
+			);
+		`)
+		if err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO trajectory_meta (cascade_id) VALUES (?)`, convID); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+		return db
+	}
+
+	// 1. Turn-scoped status checks: orphaned historical active step -> StatusIdle;
+	// trailing status=8 / status=1 / status=2 -> StatusRunning; trailing status=9 -> StatusWaitingInput.
+	convID := uuid.NewString()
+	dbPath := filepath.Join(t.TempDir(), convID+".db")
+	db := initDB(t, dbPath, convID)
+	recent := time.Now().UTC().Add(-15 * time.Second)
+	tsMeta := tsMetaFor(recent)
+	toolMeta := pbJoin(tsMeta, pbBytesField(4, pbBytesField(2, []byte("run_command"))))
+
+	mustExec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustExec(`INSERT INTO steps (idx, step_type, status, step_payload, metadata, step_format) VALUES (0, 14, 3, ?, ?, 0)`, userPayload(3, "turn 1"), tsMeta)
+	// Orphaned active tool step before terminal planner response at idx=2.
+	mustExec(`INSERT INTO steps (idx, step_type, status, step_payload, metadata, step_format) VALUES (1, 132, 2, ?, ?, 0)`, toolPayload(2), toolMeta)
+	mustExec(`INSERT INTO steps (idx, step_type, status, step_payload, metadata, step_format) VALUES (2, 15, 3, ?, ?, 0)`, plannerPayload(3, "done"), tsMeta)
+	db.Close()
+
+	assertBothStatuses := func(want protocol.SessionStatus, label string) {
+		t.Helper()
+		sumEntry, ok := projectAGYSQLiteSummary(dbPath, 0, nil)
+		if !ok {
+			t.Fatalf("%s: projectAGYSQLiteSummary failed", label)
+		}
+		if sumEntry.Status != want {
+			t.Fatalf("%s: summary status = %q, want %q", label, sumEntry.Status, want)
+		}
+		_, evStatus, _, err := readAGYSQLiteEvents(dbPath, convID)
+		if err != nil {
+			t.Fatalf("%s: readAGYSQLiteEvents failed: %v", label, err)
+		}
+		if evStatus != want {
+			t.Fatalf("%s: events status = %q, want %q", label, evStatus, want)
+		}
+	}
+
+	assertBothStatuses(protocol.StatusIdle, "orphaned historical status=2")
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExec(`UPDATE steps SET status = 8, step_payload = ? WHERE idx = 2`, plannerPayload(8, "generating"))
+	db.Close()
+	assertBothStatuses(protocol.StatusRunning, "generating planner status=8")
+
+	db, err = sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExec(`UPDATE steps SET status = 3, step_payload = ? WHERE idx = 2`, plannerPayload(3, "done"))
+	mustExec(`INSERT INTO steps (idx, step_type, status, step_payload, metadata, step_format) VALUES (3, 132, 1, ?, ?, 0)`, toolPayload(1), toolMeta)
+	db.Close()
+	assertBothStatuses(protocol.StatusRunning, "trailing status=1 pending")
+
+	db, err = sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExec(`UPDATE steps SET status = 2, step_payload = ? WHERE idx = 3`, toolPayload(2))
+	db.Close()
+	assertBothStatuses(protocol.StatusRunning, "trailing status=2 running")
+
+	db, err = sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExec(`UPDATE steps SET status = 9, step_payload = ? WHERE idx = 3`, toolPayload(9))
+	db.Close()
+	assertBothStatuses(protocol.StatusWaitingInput, "trailing status=9 waiting")
+
+	// 4m-old .db demotes StatusWaitingInput to StatusIdle.
+	fourMinAgo := time.Now().Add(-4 * time.Minute)
+	if err := os.Chtimes(dbPath, fourMinAgo, fourMinAgo); err != nil {
+		t.Fatal(err)
+	}
+	demotedWaiting, ok := projectAGYSQLiteSummary(dbPath, 0, nil)
+	if !ok || demotedWaiting.Status != protocol.StatusIdle {
+		t.Fatalf("4m-old waiting .db status = %q (ok=%v), want idle", demotedWaiting.Status, ok)
+	}
+
+	// 2. 4m-old .db demotes StatusRunning to StatusIdle, while a fresh .db-wal (10s) keeps StatusRunning.
+	walConvID := uuid.NewString()
+	walDBPath := filepath.Join(t.TempDir(), walConvID+".db")
+	walDB := initDB(t, walDBPath, walConvID)
+	tenSecAgo := time.Now().UTC().Add(-10 * time.Second)
+	walMeta := tsMetaFor(tenSecAgo)
+	walToolMeta := pbJoin(walMeta, pbBytesField(4, pbBytesField(2, []byte("run_command"))))
+	if _, err := walDB.Exec(`PRAGMA journal_mode=WAL;`); err != nil {
+		walDB.Close()
+		t.Fatal(err)
+	}
+	if _, err := walDB.Exec(`INSERT INTO steps (idx, step_type, status, step_payload, metadata, step_format) VALUES (0, 14, 3, ?, ?, 0)`, userPayload(3, "hello"), walMeta); err != nil {
+		walDB.Close()
+		t.Fatal(err)
+	}
+	if _, err := walDB.Exec(`INSERT INTO steps (idx, step_type, status, step_payload, metadata, step_format) VALUES (1, 132, 2, ?, ?, 0)`, toolPayload(2), walToolMeta); err != nil {
+		walDB.Close()
+		t.Fatal(err)
+	}
+	// Checkpoint initial base DB then write a fresh WAL step while holding writer open so -wal persists.
+	if _, err := walDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`); err != nil {
+		walDB.Close()
+		t.Fatal(err)
+	}
+	if _, err := walDB.Exec(`INSERT INTO steps (idx, step_type, status, step_payload, metadata, step_format) VALUES (2, 132, 2, ?, ?, 0)`, toolPayload(2), walToolMeta); err != nil {
+		walDB.Close()
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(walDBPath, fourMinAgo, fourMinAgo); err != nil {
+		walDB.Close()
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(walDBPath+"-wal", tenSecAgo, tenSecAgo); err != nil {
+		walDB.Close()
+		t.Fatal(err)
+	}
+	walRunning, ok := projectAGYSQLiteSummary(walDBPath, 0, nil)
+	if !ok || walRunning.Status != protocol.StatusRunning {
+		walDB.Close()
+		t.Fatalf("fresh .db-wal with 4m-old .db status = %q (ok=%v), want running", walRunning.Status, ok)
+	}
+	walDB.Close()
+
+	// After closing & checkpointing (-wal removed), 4m-old .db alone demotes to StatusIdle.
+	if err := os.Chtimes(walDBPath, fourMinAgo, fourMinAgo); err != nil {
+		t.Fatal(err)
+	}
+	demotedRunning, ok := projectAGYSQLiteSummary(walDBPath, 0, nil)
+	if !ok || demotedRunning.Status != protocol.StatusIdle {
+		t.Fatalf("4m-old .db without -wal status = %q (ok=%v), want idle", demotedRunning.Status, ok)
+	}
+
+	// 3. cachedSessionParse invalidates on .db-wal changes and never serves cached active entries.
+	cacheConvID := uuid.NewString()
+	cacheDBPath := filepath.Join(t.TempDir(), cacheConvID+".db")
+	cacheDB := initDB(t, cacheDBPath, cacheConvID)
+	if _, err := cacheDB.Exec(`INSERT INTO steps (idx, step_type, status, step_payload, metadata, step_format) VALUES (0, 14, 3, ?, ?, 0)`, userPayload(3, "cached"), walMeta); err != nil {
+		cacheDB.Close()
+		t.Fatal(err)
+	}
+	cacheDB.Close()
+
+	parseCalls := 0
+	mockStatus := protocol.StatusIdle
+	parseMock := func() (protocol.SessionSyncEntry, bool) {
+		parseCalls++
+		return protocol.SessionSyncEntry{NativeID: cacheConvID, Engine: protocol.EngineAGY, Status: mockStatus}, true
+	}
+	// First call populates idle cache; second call with unchanged .db and absent -wal hits cache.
+	if e, ok := cachedSessionParse(cacheDBPath, 0, nil, parseMock); !ok || e.Status != protocol.StatusIdle || parseCalls != 1 {
+		t.Fatalf("first cachedSessionParse = %+v ok=%v calls=%d", e, ok, parseCalls)
+	}
+	if e, ok := cachedSessionParse(cacheDBPath, 0, nil, parseMock); !ok || e.Status != protocol.StatusIdle || parseCalls != 1 {
+		t.Fatalf("unchanged idle .db should hit cache: %+v ok=%v calls=%d", e, ok, parseCalls)
+	}
+	// Creating/modifying .db-wal invalidates cache even though .db is unchanged.
+	mockStatus = protocol.StatusRunning
+	if err := os.WriteFile(cacheDBPath+"-wal", []byte("wal-frame-1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if e, ok := cachedSessionParse(cacheDBPath, 0, nil, parseMock); !ok || e.Status != protocol.StatusRunning || parseCalls != 2 {
+		t.Fatalf(".db-wal change must invalidate cache: %+v ok=%v calls=%d", e, ok, parseCalls)
+	}
+	// Active entries (StatusRunning and StatusWaitingInput) must bypass cache and re-invoke parseFn.
+	mockStatus = protocol.StatusWaitingInput
+	if e, ok := cachedSessionParse(cacheDBPath, 0, nil, parseMock); !ok || e.Status != protocol.StatusWaitingInput || parseCalls != 3 {
+		t.Fatalf("cached StatusRunning must re-evaluate parseFn: %+v ok=%v calls=%d", e, ok, parseCalls)
+	}
+	mockStatus = protocol.StatusIdle
+	if e, ok := cachedSessionParse(cacheDBPath, 0, nil, parseMock); !ok || e.Status != protocol.StatusIdle || parseCalls != 4 {
+		t.Fatalf("cached StatusWaitingInput must re-evaluate parseFn: %+v ok=%v calls=%d", e, ok, parseCalls)
+	}
+	// Now settled at StatusIdle, unchanged files hit cache again.
+	if e, ok := cachedSessionParse(cacheDBPath, 0, nil, parseMock); !ok || e.Status != protocol.StatusIdle || parseCalls != 4 {
+		t.Fatalf("settled StatusIdle should hit cache again: %+v ok=%v calls=%d", e, ok, parseCalls)
+	}
+
+	// 4. Child work & pending reply promote idle SQLite within 10m to StatusRunning.
+	geminiHome := t.TempDir()
+	childConvID := uuid.NewString()
+	childDBPath := filepath.Join(geminiHome, AntigravityAppDataDirName, "conversations", childConvID+".db")
+	childDB := initDB(t, childDBPath, childConvID)
+	oneMinAgo := time.Now().UTC().Add(-1 * time.Minute)
+	childMeta := tsMetaFor(oneMinAgo)
+	if _, err := childDB.Exec(`INSERT INTO steps (idx, step_type, status, step_payload, metadata, step_format) VALUES (0, 14, 3, ?, ?, 0)`, userPayload(3, "delegate"), childMeta); err != nil {
+		childDB.Close()
+		t.Fatal(err)
+	}
+	if _, err := childDB.Exec(`INSERT INTO steps (idx, step_type, status, step_payload, metadata, step_format) VALUES (1, 15, 3, ?, ?, 0)`, plannerPayload(3, "spawned"), childMeta); err != nil {
+		childDB.Close()
+		t.Fatal(err)
+	}
+	childDB.Close()
+
+	idleChildEntry, ok := projectAGYSQLiteSummary(childDBPath, 0, nil)
+	if !ok || idleChildEntry.Status != protocol.StatusIdle {
+		t.Fatalf("baseline child db status = %q (ok=%v), want idle", idleChildEntry.Status, ok)
+	}
+
+	sysDir := filepath.Join(geminiHome, AntigravityAppDataDirName, "brain", childConvID, ".system_generated")
+	if err := os.MkdirAll(filepath.Join(sysDir, "swarm"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	membersPath := filepath.Join(sysDir, "swarm", "members.json")
+	if err := os.WriteFile(membersPath, []byte(`{"members":{"worker1":{"conversation_id":"child-worker-1","role":"worker","phase":"RUNNING"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	promotedSwarm, ok := projectAGYSQLiteSummary(childDBPath, 0, nil)
+	if !ok || promotedSwarm.Status != protocol.StatusRunning {
+		t.Fatalf("active swarm child within 10m status = %q (ok=%v), want running", promotedSwarm.Status, ok)
+	}
+	_ = os.Remove(membersPath)
+
+	if err := os.MkdirAll(filepath.Join(sysDir, "logs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sysDir, "logs", "transcript.jsonl"), []byte(`{"type":"SYSTEM_MESSAGE","content":"wake priority=MESSAGE_PRIORITY_HIGH"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	promotedReply, ok := projectAGYSQLiteSummary(childDBPath, 0, nil)
+	if !ok || promotedReply.Status != protocol.StatusRunning {
+		t.Fatalf("pending reply within 10m status = %q (ok=%v), want running", promotedReply.Status, ok)
+	}
+
+	elevenMinAgo := time.Now().Add(-11 * time.Minute)
+	if err := os.Chtimes(childDBPath, elevenMinAgo, elevenMinAgo); err != nil {
+		t.Fatal(err)
+	}
+	staleChild, ok := projectAGYSQLiteSummary(childDBPath, 0, nil)
+	if !ok || staleChild.Status != protocol.StatusIdle {
+		t.Fatalf("child work >10m old status = %q (ok=%v), want idle", staleChild.Status, ok)
+	}
+}
+
 func TestSyncIntervalAndDiscoverStatCache(t *testing.T) {
 	if defaultSyncInterval != 60*time.Second {
 		t.Fatalf("defaultSyncInterval = %v, want 60s", defaultSyncInterval)

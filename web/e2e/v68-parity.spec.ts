@@ -73,7 +73,6 @@ const baseSession = {
   source: "web",
   engine: "codex",
   project: "agent-fleet",
-  work_dir: "agent-fleet",
   file_search_available: true,
   title: "v6.8 Parity Session",
   status: "idle",

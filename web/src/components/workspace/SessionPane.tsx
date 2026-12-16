@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSessionHistory } from "../../hooks/useSessionHistory";
 import { pendingMessageKey, readPendingMessage, advanceReceipt, receiptLabel, terminalReceiptStates, type PendingSessionMessage } from "./sessionMessage";
@@ -485,9 +485,15 @@ const SLASH_COMMANDS: SlashCommandItem[] = [
   },
   {
     command: "/effort ",
-    label: "/effort <low|medium|high>",
+    label: "/effort <low|medium|high|xhigh>",
     description: "设置推理深度 Effort 覆盖",
     icon: "sliders",
+  },
+  {
+    command: "/mode full-access",
+    label: "/mode full-access",
+    description: "切换运行模式为 full-access（完全权限）",
+    icon: "zap",
   },
   {
     command: "/mode confirm",
@@ -557,6 +563,48 @@ function formatApprovalArgs(ap: PendingApproval): Record<string, unknown> | stri
   }
 }
 
+const BASE_EFFORT_OPTIONS = ["low", "medium", "high", "xhigh"] as const;
+const BASE_MODE_OPTIONS = [
+  "full-access",
+  "auto",
+  "confirm",
+  "code",
+  "plan",
+  "ask",
+] as const;
+
+function draftStorageKey(operatorId: string, sessionId: string): string {
+  return `agf:draft:v1:${operatorId}:${sessionId}`;
+}
+
+function readSessionDraft(key: string): string {
+  try {
+    return sessionStorage.getItem(key) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function writeSessionDraft(key: string, value: string): void {
+  try {
+    if (value.length > 0) {
+      sessionStorage.setItem(key, value);
+    } else {
+      sessionStorage.removeItem(key);
+    }
+  } catch {
+    // Best-effort draft storage; ignore quota or restricted storage errors.
+  }
+}
+
+function removeSessionDraft(key: string): void {
+  try {
+    sessionStorage.removeItem(key);
+  } catch {
+    // Ignore storage removal errors.
+  }
+}
+
 export const SessionPane: React.FC<SessionPaneProps> = ({
   session,
   operatorId,
@@ -573,19 +621,62 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   onNewSession,
 }) => {
   const queryClient = useQueryClient();
+  const runtimeFieldBaseId = useId();
   const sessionId = session?.id ?? null;
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const draftKey = sessionId ? draftStorageKey(operatorId, sessionId) : null;
 
-  const [promptText, setPromptText] = useState("");
-  const [cursorPos, setCursorPos] = useState(0);
+  const [promptText, setPromptText] = useState(() =>
+    draftKey ? readSessionDraft(draftKey) : ""
+  );
+  const [cursorPos, setCursorPos] = useState(() =>
+    draftKey ? readSessionDraft(draftKey).length : 0
+  );
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [uploadingAttachment, setUploadingAttachment] = useState(false);
   const [modelOverride, setModelOverride] = useState("");
   const [effortOverride, setEffortOverride] = useState("");
   const [modeOverride, setModeOverride] = useState("");
   const [runtimePanelOpen, setRuntimePanelOpen] = useState(false);
+  const [runtimeFeedback, setRuntimeFeedback] = useState<{
+    text: string;
+    isError?: boolean;
+  } | null>(null);
+  const [copiedNativeId, setCopiedNativeId] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
+  const runtimeFeedbackTimerRef = useRef<number | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const prevDraftKeyRef = useRef<string | null>(draftKey);
+  const updateDraftText = useCallback(
+    (nextText: string) => {
+      setPromptText(nextText);
+      if (draftKey) {
+        writeSessionDraft(draftKey, nextText);
+      }
+    },
+    [draftKey]
+  );
+  useEffect(() => {
+    if (prevDraftKeyRef.current === draftKey) return;
+    prevDraftKeyRef.current = draftKey;
+    const restored = draftKey ? readSessionDraft(draftKey) : "";
+    setPromptText(restored);
+    setCursorPos(restored.length);
+    setSlashDismissed(false);
+    setMentionDismissedToken(null);
+    setComposerError(null);
+  }, [draftKey]);
+  useEffect(() => {
+    return () => {
+      if (runtimeFeedbackTimerRef.current !== null) {
+        window.clearTimeout(runtimeFeedbackTimerRef.current);
+      }
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
   const storageKey = pendingMessageKey(operatorId, sessionId ?? "");
   // The recovery slot belongs to the operator/session, not to a visual pane.
   // Reuse the shared query cache so split panes observe one synchronous source.
@@ -657,7 +748,20 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
 
   useEffect(() => {
     setTerminalOpen(false);
+    if (runtimeFeedbackTimerRef.current !== null) {
+      window.clearTimeout(runtimeFeedbackTimerRef.current);
+      runtimeFeedbackTimerRef.current = null;
+    }
+    setRuntimeFeedback(null);
   }, [sessionId]);
+
+  useEffect(() => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    setCopiedNativeId(false);
+  }, [sessionId, session?.native_id]);
 
   const history = useSessionHistory(sessionId);
   const eventsQuery = history.query;
@@ -914,9 +1018,12 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
         client_token: createClientToken(),
         mode: "auto",
       }),
-    onSuccess: (res) => {
-      setPromptText("");
-      setComposerError(null);
+    onSuccess: (res, vars) => {
+      removeSessionDraft(draftStorageKey(operatorId, vars.id));
+      if (vars.id === sessionId) {
+        setPromptText("");
+        setComposerError(null);
+      }
       if (res.status === "live_stdin") {
         setPendingSteerCmdId(null);
         setSteerFeedback({
@@ -1002,6 +1109,82 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     },
   });
 
+  const runtimeMutation = useMutation({
+    mutationFn: ({
+      id,
+      body,
+    }: {
+      id: string;
+      body: { model?: string; effort?: string; mode?: string };
+    }) => api.updateSessionRuntime(id, body),
+    onSuccess: (res, vars) => {
+      if (res?.session) {
+        queryClient.setQueryData(["session-detail", vars.id], { session: res.session });
+      }
+      void queryClient.invalidateQueries({ queryKey: ["session-detail", vars.id] });
+      void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
+      if (vars.id !== sessionId) return;
+      setRuntimeFeedback({ text: "已保存运行参数" });
+      if (runtimeFeedbackTimerRef.current !== null) {
+        window.clearTimeout(runtimeFeedbackTimerRef.current);
+      }
+      runtimeFeedbackTimerRef.current = window.setTimeout(() => {
+        setRuntimeFeedback(null);
+        runtimeFeedbackTimerRef.current = null;
+      }, 2500);
+    },
+    onError: (err, vars) => {
+      if (vars.id !== sessionId) return;
+      if (runtimeFeedbackTimerRef.current !== null) {
+        window.clearTimeout(runtimeFeedbackTimerRef.current);
+        runtimeFeedbackTimerRef.current = null;
+      }
+      setRuntimeFeedback({
+        text: err instanceof Error ? err.message : "保存运行参数失败",
+        isError: true,
+      });
+    },
+  });
+
+  const handleCopyNativeId = async () => {
+    const nativeId = session?.native_id?.trim();
+    if (!nativeId) return;
+    let copied = false;
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(nativeId);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (!copied && typeof document !== "undefined") {
+      try {
+        const textarea = document.createElement("textarea");
+        textarea.value = nativeId;
+        textarea.setAttribute("readonly", "");
+        textarea.style.position = "fixed";
+        textarea.style.opacity = "0";
+        textarea.style.pointerEvents = "none";
+        document.body.appendChild(textarea);
+        textarea.select();
+        copied = document.execCommand("copy");
+        document.body.removeChild(textarea);
+      } catch {
+        copied = false;
+      }
+    }
+    if (!copied) return;
+    setCopiedNativeId(true);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopiedNativeId(false);
+      copyTimerRef.current = null;
+    }, 1500);
+  };
+
   const handleApprovalDecision = (
     blockKey: string,
     requestId: string,
@@ -1022,13 +1205,13 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     setSlashDismissed(false);
     switch (cmd.command) {
       case "/stop":
-        setPromptText("");
+        updateDraftText("");
         if (session.capabilities?.stop && session.status === "running") {
           stopMutation.mutate(session.id);
         }
         break;
       case "/diff":
-        setPromptText("");
+        updateDraftText("");
         if (onToggleDiffDrawer && !diffDrawerOpen) {
           onToggleDiffDrawer();
         } else if (onToggleDiffDrawer) {
@@ -1036,7 +1219,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
         }
         break;
       case "/model ":
-        setPromptText("/model ");
+        updateDraftText("/model ");
         setRuntimePanelOpen(true);
         requestAnimationFrame(() => {
           const el = composerRef.current;
@@ -1047,7 +1230,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
         });
         break;
       case "/effort ":
-        setPromptText("/effort ");
+        updateDraftText("/effort ");
         setRuntimePanelOpen(true);
         requestAnimationFrame(() => {
           const el = composerRef.current;
@@ -1057,28 +1240,32 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
           }
         });
         break;
+      case "/mode full-access":
+        setModeOverride("full-access");
+        updateDraftText("");
+        break;
       case "/mode confirm":
         setModeOverride("confirm");
-        setPromptText("");
+        updateDraftText("");
         break;
       case "/mode auto":
         setModeOverride("auto");
-        setPromptText("");
+        updateDraftText("");
         break;
       case "/mode plan":
         setModeOverride("plan");
-        setPromptText("");
+        updateDraftText("");
         break;
       case "/queue":
-        setPromptText("");
+        updateDraftText("");
         setQueueFocusSignal((n) => n + 1);
         break;
       case "/clear":
-        setPromptText("");
+        updateDraftText("");
         setComposerError(null);
         break;
       default:
-        setPromptText(cmd.command);
+        updateDraftText(cmd.command);
         break;
     }
   };
@@ -1090,7 +1277,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     const inserted = `@${relPath} `;
     const nextText = `${prefix}${inserted}${suffix}`;
     const nextCursor = prefix.length + inserted.length;
-    setPromptText(nextText);
+    updateDraftText(nextText);
     setCursorPos(nextCursor);
     setMentionDismissedToken(null);
     requestAnimationFrame(() => {
@@ -1111,7 +1298,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
       const val = trimmed.slice("/model ".length).trim();
       if (val) {
         setModelOverride(val);
-        setPromptText("");
+        updateDraftText("");
         setComposerError(null);
         return;
       }
@@ -1120,7 +1307,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
       const val = trimmed.slice("/effort ".length).trim();
       if (val) {
         setEffortOverride(val);
-        setPromptText("");
+        updateDraftText("");
         setComposerError(null);
         return;
       }
@@ -1129,30 +1316,30 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
       const val = trimmed.slice("/mode ".length).trim();
       if (val) {
         setModeOverride(val);
-        setPromptText("");
+        updateDraftText("");
         setComposerError(null);
         return;
       }
     }
     if (trimmed === "/clear") {
-      setPromptText("");
+      updateDraftText("");
       setComposerError(null);
       return;
     }
     if (trimmed === "/stop") {
-      setPromptText("");
+      updateDraftText("");
       if (session?.capabilities?.stop && session.status === "running") {
         stopMutation.mutate(sessionId);
       }
       return;
     }
     if (trimmed === "/diff") {
-      setPromptText("");
+      updateDraftText("");
       onToggleDiffDrawer?.();
       return;
     }
     if (trimmed === "/queue") {
-      setPromptText("");
+      updateDraftText("");
       setQueueFocusSignal((n) => n + 1);
       return;
     }
@@ -1185,7 +1372,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     if (savePending(message, true)) {
       // Ownership moves to the durable recovery record before dispatch. Retry
       // and receipt refresh never touch a later draft or its attachments.
-      setPromptText("");
+      updateDraftText("");
       setAttachments([]);
       setComposerError(null);
       sendMutation.mutate({ id: sessionId, message });
@@ -1290,11 +1477,29 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   const sessionStatusInfo = mapSessionStatus(session.status);
   const isNativeTerminal = session.source === "native_agent" && Boolean(session.native_id);
   const hasTerminalWorkspace = Boolean(
-    session.node_id &&
-      (session.work_dir || session.project || session.file_search_available)
+    session.node_id && session.file_search_available
   );
   const terminalBrokerDisabled =
     node?.telemetry?.terminal_broker_enabled === false;
+  const terminalDisabled = !hasTerminalWorkspace || terminalBrokerDisabled;
+  const trimmedModelOverride = modelOverride.trim();
+  const trimmedEffortOverride = effortOverride.trim();
+  const trimmedModeOverride = modeOverride.trim();
+  const hasRuntimeOverrideChanges =
+    modelOverride !== (session.model ?? "") ||
+    effortOverride !== (session.effort ?? "") ||
+    modeOverride !== (session.mode ?? "");
+  const effortOptions: string[] = [...BASE_EFFORT_OPTIONS];
+  if (trimmedEffortOverride && !effortOptions.includes(trimmedEffortOverride)) {
+    effortOptions.push(trimmedEffortOverride);
+  }
+  const modeOptions: string[] = [...BASE_MODE_OPTIONS];
+  if (session.mode?.trim() && !modeOptions.includes(session.mode.trim())) {
+    modeOptions.push(session.mode.trim());
+  }
+  if (trimmedModeOverride && !modeOptions.includes(trimmedModeOverride)) {
+    modeOptions.push(trimmedModeOverride);
+  }
 
   return (
     <div
@@ -1332,6 +1537,29 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
               />
               {isNativeTerminal && (
                 <Tag label="本地终端 · 可接管" tone="amber" size="sm" icon="terminal" />
+              )}
+              {session.native_id && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleCopyNativeId();
+                  }}
+                  aria-label={copiedNativeId ? "已复制原生会话 ID" : "复制原生会话 ID"}
+                  title={
+                    copiedNativeId
+                      ? `已复制: ${session.native_id}`
+                      : `复制原生会话 ID (${session.native_id})`
+                  }
+                  className={`inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-mono transition-colors ${
+                    copiedNativeId
+                      ? "border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300"
+                      : "border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800/70 text-zinc-500 dark:text-zinc-400 hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-300"
+                  }`}
+                >
+                  <UiIcon name={copiedNativeId ? "check" : "copy"} size={10} />
+                  <span>{copiedNativeId ? "已复制" : "ID"}</span>
+                </button>
               )}
             </div>
             <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
@@ -1372,11 +1600,27 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
               <button
                 type="button"
                 onClick={() => setRuntimePanelOpen((v) => !v)}
-                title="调整下一条消息的 Model / Effort / Mode"
-                className="inline-flex items-center gap-1 rounded border border-zinc-200 dark:border-zinc-700 px-1.5 py-0.5 text-[10px] font-medium text-zinc-500 dark:text-zinc-400 hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-300"
+                aria-expanded={runtimePanelOpen}
+                title={
+                  hasRuntimeOverrideChanges
+                    ? "已修改未保存的运行参数（点击展开配置）"
+                    : "调整下一条消息的 Model / Effort / Mode"
+                }
+                className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                  runtimePanelOpen || hasRuntimeOverrideChanges
+                    ? "border-indigo-400 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300"
+                    : "border-zinc-200 dark:border-zinc-700 text-zinc-500 dark:text-zinc-400 hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-300"
+                }`}
               >
                 <UiIcon name="sliders" size={10} />
                 <span>运行参数</span>
+                {hasRuntimeOverrideChanges && (
+                  <span
+                    data-testid="runtime-override-dot"
+                    aria-label="存在未保存的运行参数覆盖"
+                    className="h-1.5 w-1.5 rounded-full bg-indigo-500"
+                  />
+                )}
               </button>
               {node && (
                 <span className="inline-flex items-center gap-1">
@@ -1418,32 +1662,33 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
             </select>
           )}
 
-          {hasTerminalWorkspace && (
-            <button
-              type="button"
-              disabled={terminalBrokerDisabled}
-              onClick={(e) => {
-                e.stopPropagation();
-                setTerminalOpen((v) => !v);
-              }}
-              title={
-                terminalBrokerDisabled
+          <button
+            type="button"
+            disabled={terminalDisabled}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (terminalDisabled) return;
+              setTerminalOpen((v) => !v);
+            }}
+            title={
+              !hasTerminalWorkspace
+                ? "未绑定节点工作区目录，无法打开终端"
+                : terminalBrokerDisabled
                   ? "目标节点未启用交互终端 Broker"
                   : terminalOpen
                     ? "收起交互终端"
                     : "打开交互终端"
-              }
-              aria-pressed={terminalOpen}
-              className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
-                terminalOpen
-                  ? "border-indigo-500 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300"
-                  : "border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-              }`}
-            >
-              <UiIcon name="terminal" size={13} />
-              <span>终端</span>
-            </button>
-          )}
+            }
+            aria-pressed={terminalOpen}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+              terminalOpen
+                ? "border-indigo-500 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300"
+                : "border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+            }`}
+          >
+            <UiIcon name="terminal" size={13} />
+            <span>终端</span>
+          </button>
 
           {onToggleDiffDrawer && (
             <button
@@ -1966,50 +2211,139 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
         />
 
         {runtimePanelOpen && !session.capabilities?.read_only && (
-          <div className="mx-auto mb-2 max-w-4xl grid grid-cols-1 sm:grid-cols-3 gap-2 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-950/60 p-2.5 text-xs">
-            <div>
-              <label className="block text-[10.5px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">
-                Model 覆盖
-              </label>
-              <input
-                type="text"
-                value={modelOverride}
-                onChange={(e) => setModelOverride(e.target.value)}
-                placeholder="默认模型"
-                className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1 font-mono text-[11px] text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
-              />
+          <div className="mx-auto mb-2 max-w-4xl rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-950/60 p-2.5 text-xs space-y-2">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <div>
+                <label
+                  htmlFor={`${runtimeFieldBaseId}-model`}
+                  className="block text-[10.5px] font-medium text-zinc-500 dark:text-zinc-400 mb-1"
+                >
+                  Model 覆盖
+                </label>
+                <input
+                  id={`${runtimeFieldBaseId}-model`}
+                  type="text"
+                  value={modelOverride}
+                  onChange={(e) => setModelOverride(e.target.value)}
+                  placeholder="默认模型"
+                  className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1 font-mono text-[11px] text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor={`${runtimeFieldBaseId}-effort`}
+                  className="block text-[10.5px] font-medium text-zinc-500 dark:text-zinc-400 mb-1"
+                >
+                  Effort 覆盖
+                </label>
+                <select
+                  id={`${runtimeFieldBaseId}-effort`}
+                  value={effortOverride}
+                  onChange={(e) => setEffortOverride(e.target.value)}
+                  className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                >
+                  <option value="">默认</option>
+                  {effortOptions.map((opt) => (
+                    <option key={opt} value={opt}>
+                      {opt}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label
+                  htmlFor={`${runtimeFieldBaseId}-mode`}
+                  className="block text-[10.5px] font-medium text-zinc-500 dark:text-zinc-400 mb-1"
+                >
+                  Mode 覆盖
+                </label>
+                <select
+                  id={`${runtimeFieldBaseId}-mode`}
+                  value={modeOverride}
+                  onChange={(e) => setModeOverride(e.target.value)}
+                  className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                >
+                  <option value="">默认</option>
+                  {modeOptions.map((opt) => (
+                    <option key={opt} value={opt}>
+                      {opt}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
-            <div>
-              <label className="block text-[10.5px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">
-                Effort 覆盖
-              </label>
-              <select
-                value={effortOverride}
-                onChange={(e) => setEffortOverride(e.target.value)}
-                className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
-              >
-                <option value="">默认</option>
-                <option value="low">low</option>
-                <option value="medium">medium</option>
-                <option value="high">high</option>
-              </select>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-zinc-200/70 dark:border-zinc-800/70">
+              <div className="min-h-[18px] flex items-center gap-1.5 text-[11px]">
+                {runtimeFeedback && (
+                  <span
+                    role={runtimeFeedback.isError ? "alert" : "status"}
+                    className={`inline-flex items-center gap-1 ${
+                      runtimeFeedback.isError
+                        ? "text-rose-600 dark:text-rose-400"
+                        : "text-emerald-600 dark:text-emerald-400"
+                    }`}
+                  >
+                    <UiIcon
+                      name={runtimeFeedback.isError ? "alert-triangle" : "check-circle"}
+                      size={12}
+                    />
+                    <span>{runtimeFeedback.text}</span>
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={!hasRuntimeOverrideChanges || runtimeMutation.isPending}
+                  onClick={() => {
+                    setModelOverride(session.model ?? "");
+                    setEffortOverride(session.effort ?? "");
+                    setModeOverride(session.mode ?? "");
+                    setRuntimeFeedback(null);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-45 disabled:pointer-events-none"
+                >
+                  <UiIcon name="refresh" size={11} />
+                  <span>重置</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    (!trimmedModelOverride &&
+                      !trimmedEffortOverride &&
+                      !trimmedModeOverride) ||
+                    runtimeMutation.isPending
+                  }
+                  onClick={() => {
+                    if (!sessionId) return;
+                    setRuntimeFeedback(null);
+                    runtimeMutation.mutate({
+                      id: sessionId,
+                      body: {
+                        ...(trimmedModelOverride ? { model: trimmedModelOverride } : {}),
+                        ...(trimmedEffortOverride ? { effort: trimmedEffortOverride } : {}),
+                        ...(trimmedModeOverride ? { mode: trimmedModeOverride } : {}),
+                      },
+                    });
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 px-2.5 py-1 text-[11px] font-semibold text-white transition-colors disabled:opacity-45 disabled:pointer-events-none"
+                >
+                  {runtimeMutation.isPending ? (
+                    <UiIcon name="loader" size={11} className="animate-spin" />
+                  ) : (
+                    <UiIcon name="check" size={11} />
+                  )}
+                  <span>保存参数</span>
+                </button>
+              </div>
             </div>
-            <div>
-              <label className="block text-[10.5px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">
-                Mode 覆盖
-              </label>
-              <select
-                value={modeOverride}
-                onChange={(e) => setModeOverride(e.target.value)}
-                className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
-              >
-                <option value="">默认</option>
-                <option value="code">code</option>
-                <option value="plan">plan</option>
-                <option value="ask">ask</option>
-                <option value="auto">auto</option>
-              </select>
-            </div>
+          </div>
+        )}
+
+        {!session.capabilities?.read_only && promptText.trim().length > 0 && (
+          <div className="mx-auto mb-1.5 flex max-w-4xl items-center justify-between gap-2">
+            <Tag label="草稿已暂存" tone="amber" size="sm" icon="clock" />
           </div>
         )}
 
@@ -2017,7 +2351,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
           inputRef={composerRef}
           value={promptText}
           onChange={(nextVal) => {
-            setPromptText(nextVal);
+            updateDraftText(nextVal);
             setSlashDismissed(false);
           }}
           onSelectionChange={(pos) => setCursorPos(pos)}

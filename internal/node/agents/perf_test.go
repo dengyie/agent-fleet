@@ -540,15 +540,52 @@ func TestProjectAGYSQLiteSummaryBoundedTailAndOversizedBlob(t *testing.T) {
 		t.Fatalf("expected ascending tail events tail-user-48 before tail-assistant-49, got:\n%s", joined)
 	}
 
-	// Mark an earlier step (outside the 12-step tail) as active (status=2) -> must report StatusRunning.
+	// Mark an earlier step (outside the 12-step tail, before completed step 49 planner_response)
+	// as active (status=2) -> must remain StatusIdle (turn-scoped).
 	if _, err := db.Exec(`UPDATE steps SET status = 2 WHERE idx = 2`); err != nil {
+		t.Fatal(err)
+	}
+	orphanedEntry, ok := projectAGYSQLiteSummary(dbPath, 0, nil)
+	if !ok {
+		t.Fatal("expected projectAGYSQLiteSummary to succeed with orphaned historical step")
+	}
+	if orphanedEntry.Status != protocol.StatusIdle {
+		t.Fatalf("Status = %q, want %q when only pre-planner historical step is active", orphanedEntry.Status, protocol.StatusIdle)
+	}
+
+	// Add a post-planner active tool step (idx=50, step_type=132, status=2) -> must report StatusRunning.
+	postPlannerPayload := pbJoin(pbVarintField(1, 132), pbVarintField(4, 2))
+	if _, err := db.Exec(
+		`INSERT INTO steps (idx, step_type, status, step_payload, metadata, step_format) VALUES (50, 132, 2, ?, ?, 0)`,
+		postPlannerPayload, tsMeta,
+	); err != nil {
 		t.Fatal(err)
 	}
 	runningEntry, ok := projectAGYSQLiteSummary(dbPath, 0, nil)
 	if !ok {
-		t.Fatal("expected projectAGYSQLiteSummary to succeed with active head step")
+		t.Fatal("expected projectAGYSQLiteSummary to succeed with post-planner active step")
 	}
 	if runningEntry.Status != protocol.StatusRunning {
-		t.Fatalf("Status = %q, want %q when active step exists", runningEntry.Status, protocol.StatusRunning)
+		t.Fatalf("Status = %q, want %q when post-planner step is active", runningEntry.Status, protocol.StatusRunning)
+	}
+
+	// Remove post-planner step and mark planner_response (idx=49) as generating (status=8) -> must report StatusRunning.
+	if _, err := db.Exec(`DELETE FROM steps WHERE idx = 50`); err != nil {
+		t.Fatal(err)
+	}
+	generatingPayload := pbJoin(
+		pbVarintField(1, 15),
+		pbVarintField(4, 8),
+		pbBytesField(20, pbBytesField(8, []byte("tail-assistant-49"))),
+	)
+	if _, err := db.Exec(`UPDATE steps SET status = 8, step_payload = ? WHERE idx = 49`, generatingPayload); err != nil {
+		t.Fatal(err)
+	}
+	generatingEntry, ok := projectAGYSQLiteSummary(dbPath, 0, nil)
+	if !ok {
+		t.Fatal("expected projectAGYSQLiteSummary to succeed with generating planner step")
+	}
+	if generatingEntry.Status != protocol.StatusRunning {
+		t.Fatalf("Status = %q, want %q when planner step is generating", generatingEntry.Status, protocol.StatusRunning)
 	}
 }
