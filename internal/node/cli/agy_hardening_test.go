@@ -323,10 +323,25 @@ func TestAgyChatDefaultModeAndPermissionsCLIAndNativeTrustedWorkspace(t *testing
 	if err := json.Unmarshal(raw3, &doc3); err != nil {
 		t.Fatal(err)
 	}
+	canonicalPath := func(p string) string {
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Clean(resolved)
+		}
+		return filepath.Clean(p)
+	}
 	twRaw, _ := doc3["trustedWorkspaces"].([]any)
-	if len(twRaw) != 1 || filepath.Clean(twRaw[0].(string)) != filepath.Clean(workDir) {
+	if len(twRaw) != 1 {
+		t.Fatalf("expected %q in slot 3 trustedWorkspaces, got %v", workDir, doc3["trustedWorkspaces"])
+	}
+	gotWorkspace, ok := twRaw[0].(string)
+	if !ok {
+		t.Fatalf("expected string in slot 3 trustedWorkspaces, got %T (%v)", twRaw[0], doc3["trustedWorkspaces"])
+	}
+	gotPath := canonicalPath(gotWorkspace)
+	wantPath := canonicalPath(workDir)
+	if gotPath != wantPath {
 		// Compare case-insensitively on Windows in case TempDir casing differs from Getwd().
-		if len(twRaw) != 1 || !strings.EqualFold(filepath.Clean(twRaw[0].(string)), filepath.Clean(workDir)) {
+		if runtime.GOOS != "windows" || !strings.EqualFold(gotPath, wantPath) {
 			t.Fatalf("expected %q in slot 3 trustedWorkspaces, got %v", workDir, doc3["trustedWorkspaces"])
 		}
 	}
