@@ -387,9 +387,9 @@ func PrepareAGYProfile(slot int) (*AGYProfile, []string, error) {
 	syncAGYSlotTokensLocked(acpDir, cliDir)
 	syncAGYSlotInstallationIDsLocked(cliDir, acpDir, usageHome)
 
-	// Share user's real ~/.gemini global skills, AGENTS.md, GEMINI.md, mcp_config.json safely.
+	// Share user's real ~/.gemini configs/skills, ~/.agents/skills, and ~/.gitconfig safely.
 	if userHome := resolveRealAGYUserHome(); userHome != "" && !pathsEquivalent(userHome, homeDir) {
-		syncAGYUserConfig(geminiHome, userHome)
+		syncAGYUserConfig(homeDir, geminiHome, userHome)
 	}
 
 	browserCmd := buildAGYBrowserSuppressCommand()
@@ -869,11 +869,19 @@ func quoteBrowserArg(v string) string {
 // If the current executable path is unsuitable (e.g., contains PATH list separator or is a go test binary),
 // returns "" so tests aren't disrupted and non-CLI processes fail safe.
 func buildAGYBrowserSuppressCommand() string {
-	exe, err := os.Executable()
-	if err != nil || strings.TrimSpace(exe) == "" {
+	if isRunningInGoTest() {
 		return ""
 	}
-	if isSelfTestBinary(exe) {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	return buildAGYBrowserSuppressCommandFor(exe)
+}
+
+func buildAGYBrowserSuppressCommandFor(exe string) string {
+	exe = strings.TrimSpace(exe)
+	if exe == "" || isGoTestBinaryPath(exe) {
 		return ""
 	}
 	helperExe := exe
@@ -899,14 +907,22 @@ func buildAGYBrowserSuppressCommand() string {
 }
 
 func resolveRealAGYUserHome() string {
-	if v := strings.TrimSpace(os.Getenv("AGF_AGY_USER_HOME")); v != "" {
+	return resolveRealAGYUserHomeWith(
+		os.Getenv("AGF_AGY_USER_HOME"),
+		inTestHelperEnvironment() || isRunningInGoTest(),
+		os.UserHomeDir,
+	)
+}
+
+func resolveRealAGYUserHomeWith(envHome string, skipHostHome bool, userHomeFn func() (string, error)) string {
+	if v := strings.TrimSpace(envHome); v != "" {
 		return filepath.Clean(v)
 	}
 	// Never bleed the host developer's real ~/.gemini into isolated unit test temp slots.
-	if inTestHelperEnvironment() || isSelfTestBinary(os.Args[0]) {
+	if skipHostHome || userHomeFn == nil {
 		return ""
 	}
-	home, err := os.UserHomeDir()
+	home, err := userHomeFn()
 	if err != nil || strings.TrimSpace(home) == "" {
 		return ""
 	}
@@ -921,36 +937,103 @@ func pathsEquivalent(a, b string) bool {
 	return ca == cb
 }
 
+type agyManifestPathRef struct {
+	Path string `json:"path"`
+}
+
+type agySkillsManifestDoc struct {
+	Inherits []agyManifestPathRef `json:"inherits,omitempty"`
+	Entries  []agyManifestPathRef `json:"entries,omitempty"`
+}
+
 // syncAGYUserConfig mirrors t3code's linkAntigravityUserConfig + copyAntigravityUserConfigFiles:
-// shares global ~/.gemini skills, AGENTS.md, GEMINI.md, config/skills.json, and config/mcp_config.json
-// into isolated profile directories without overwriting profile-owned edits.
-func syncAGYUserConfig(profileGeminiDir, userHome string) {
+// shares global ~/.gemini skills, AGENTS.md, GEMINI.md, config/skills.json, config/mcp_config.json,
+// ~/.agents/skills, and ~/.gitconfig into isolated profile directories without overwriting profile-owned edits.
+func syncAGYUserConfig(profileHomeDir, profileGeminiDir, userHome string) {
 	userGemini := filepath.Join(userHome, ".gemini")
-	if info, err := os.Stat(userGemini); err != nil || !info.IsDir() {
-		return
+	geminiInfo, geminiErr := os.Stat(userGemini)
+	hasUserGemini := geminiErr == nil && geminiInfo.IsDir()
+
+	manifestPath := filepath.Join(profileGeminiDir, agyRuleCopiesManifest)
+	copies := make(map[string]string)
+	if raw, err := os.ReadFile(manifestPath); err == nil {
+		_ = json.Unmarshal(raw, &copies)
 	}
 
-	// On Unix, symlink skill dirs and config files. On Windows, copy config files with a manifest
-	// (avoids requiring Developer Mode/elevation and keeps verifyNotReparseOrSymlink clean).
+	changed := false
 	if runtime.GOOS != "windows" {
-		skillDirs := [][]string{
-			{"config", "skills"},
-			{"antigravity-cli", "skills"},
+		if hasUserGemini {
+			skillDirs := [][]string{
+				{"config", "skills"},
+				{"antigravity-cli", "skills"},
+			}
+			for _, segs := range skillDirs {
+				link := filepath.Join(append([]string{profileGeminiDir}, segs...)...)
+				target := filepath.Join(append([]string{userGemini}, segs...)...)
+				linkAGYUserPath(link, target, true)
+			}
+			for _, segs := range agyUserConfigFiles {
+				link := filepath.Join(append([]string{profileGeminiDir}, segs...)...)
+				target := filepath.Join(append([]string{userGemini}, segs...)...)
+				linkAGYUserPath(link, target, false)
+			}
 		}
-		for _, segs := range skillDirs {
-			link := filepath.Join(append([]string{profileGeminiDir}, segs...)...)
-			target := filepath.Join(append([]string{userGemini}, segs...)...)
-			linkAGYUserPath(link, target, true)
-		}
+		linkAGYUserPath(
+			filepath.Join(profileHomeDir, ".agents", "skills"),
+			filepath.Join(userHome, ".agents", "skills"),
+			true,
+		)
+	} else {
+		// On Windows, copy regular files with a manifest (avoids requiring Developer Mode/elevation
+		// and keeps verifyNotReparseOrSymlink clean under agy-slots).
 		for _, segs := range agyUserConfigFiles {
-			link := filepath.Join(append([]string{profileGeminiDir}, segs...)...)
-			target := filepath.Join(append([]string{userGemini}, segs...)...)
-			linkAGYUserPath(link, target, false)
+			key := strings.Join(segs, "/")
+			if key == "config/skills.json" {
+				continue
+			}
+			dest := filepath.Join(append([]string{profileGeminiDir}, segs...)...)
+			src := filepath.Join(append([]string{userGemini}, segs...)...)
+			var desired []byte
+			var hasDesired bool
+			if hasUserGemini {
+				if raw, ok := readAGYRegularNonEmptyFile(src); ok {
+					desired = raw
+					hasDesired = true
+				}
+			}
+			if syncManagedAGYRegularFile(copies, key, dest, desired, hasDesired) {
+				changed = true
+			}
 		}
-		return
+
+		skillsDesired, hasSkills := buildAGYWindowsSkillsManifest(userHome, userGemini)
+		if syncManagedAGYRegularFile(
+			copies,
+			"config/skills.json",
+			filepath.Join(profileGeminiDir, "config", "skills.json"),
+			skillsDesired,
+			hasSkills,
+		) {
+			changed = true
+		}
 	}
 
-	copyAGYUserConfigFiles(profileGeminiDir, userGemini)
+	gitDesired, hasGit := buildAGYGitConfigInclude(userHome)
+	if syncManagedAGYRegularFile(
+		copies,
+		".gitconfig",
+		filepath.Join(profileHomeDir, ".gitconfig"),
+		gitDesired,
+		hasGit,
+	) {
+		changed = true
+	}
+
+	if changed {
+		if raw, err := json.Marshal(copies); err == nil {
+			_ = writePrivateAtomicFile(manifestPath, raw)
+		}
+	}
 }
 
 func linkAGYUserPath(link, target string, isDir bool) {
@@ -986,59 +1069,128 @@ func linkAGYUserPath(link, target string, isDir bool) {
 	_ = os.Symlink(target, link)
 }
 
-func copyAGYUserConfigFiles(profileGeminiDir, userGemini string) {
-	manifestPath := filepath.Join(profileGeminiDir, agyRuleCopiesManifest)
-	copies := make(map[string]string)
-	if raw, err := os.ReadFile(manifestPath); err == nil {
-		_ = json.Unmarshal(raw, &copies)
+func readAGYRegularNonEmptyFile(path string) ([]byte, bool) {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() || info.Size() == 0 {
+		return nil, false
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) == 0 {
+		return nil, false
+	}
+	return raw, true
+}
+
+func syncManagedAGYRegularFile(copies map[string]string, key, dest string, desired []byte, hasDesired bool) bool {
+	if err := verifyNotReparseOrSymlink(dest); err != nil {
+		return false
 	}
 
-	changed := false
-	for _, segs := range agyUserConfigFiles {
-		key := strings.Join(segs, "/")
-		dest := filepath.Join(append([]string{profileGeminiDir}, segs...)...)
-		src := filepath.Join(append([]string{userGemini}, segs...)...)
+	curBytes, curErr := os.ReadFile(dest)
+	hasCur := curErr == nil
+	prevHash, tracked := copies[key]
 
-		curBytes, curErr := os.ReadFile(dest)
-		hasCur := curErr == nil
-		if hasCur && len(curBytes) > 0 {
-			curHash := sha256Hex(curBytes)
-			if prevHash, tracked := copies[key]; !tracked || (prevHash != curHash && prevHash != string(curBytes)) {
-				// Profile owns/edited this file; leave it untouched.
-				if tracked {
-					delete(copies, key)
-					changed = true
-				}
-				continue
-			}
-		}
-
-		srcBytes, srcErr := os.ReadFile(src)
-		if srcErr != nil {
-			if hasCur {
-				_ = os.Remove(dest)
-			}
-			if _, tracked := copies[key]; tracked {
+	if hasCur && len(curBytes) > 0 {
+		curHash := sha256Hex(curBytes)
+		if !tracked || (prevHash != curHash && prevHash != string(curBytes)) {
+			// Profile owns/edited this file; leave it untouched.
+			if tracked {
 				delete(copies, key)
-				changed = true
+				return true
 			}
-			continue
+			return false
 		}
-		if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
-			continue
-		}
-		if err := os.WriteFile(dest, srcBytes, 0o600); err != nil {
-			continue
-		}
-		copies[key] = sha256Hex(srcBytes)
-		changed = true
 	}
 
-	if changed {
-		if raw, err := json.Marshal(copies); err == nil {
-			_ = writePrivateAtomicFile(manifestPath, raw)
+	if !hasDesired {
+		if tracked {
+			_ = os.Remove(dest)
+			delete(copies, key)
+			return true
+		}
+		return false
+	}
+
+	desiredHash := sha256Hex(desired)
+	if hasCur && bytes.Equal(curBytes, desired) && tracked && prevHash == desiredHash {
+		return false
+	}
+	if err := writePrivateAtomicFile(dest, desired); err != nil {
+		return false
+	}
+	copies[key] = desiredHash
+	return true
+}
+
+func buildAGYWindowsSkillsManifest(userHome, userGemini string) ([]byte, bool) {
+	candidates := []string{
+		filepath.Join(userGemini, "config", "skills"),
+		filepath.Join(userGemini, "antigravity-cli", "skills"),
+		filepath.Join(userHome, ".agents", "skills"),
+	}
+	var skillDirs []string
+	seen := make(map[string]bool, len(candidates))
+	for _, dir := range candidates {
+		clean := filepath.Clean(dir)
+		key := strings.ToLower(clean)
+		if seen[key] {
+			continue
+		}
+		if info, err := os.Stat(clean); err == nil && info.IsDir() {
+			seen[key] = true
+			skillDirs = append(skillDirs, clean)
 		}
 	}
+
+	srcSkills := filepath.Clean(filepath.Join(userGemini, "config", "skills.json"))
+	srcRaw, hasSrcSkills := readAGYRegularNonEmptyFile(srcSkills)
+	if hasSrcSkills && len(bytes.TrimSpace(srcRaw)) == 0 {
+		hasSrcSkills = false
+	}
+
+	if len(skillDirs) == 0 {
+		if hasSrcSkills {
+			return srcRaw, true
+		}
+		return nil, false
+	}
+
+	doc := agySkillsManifestDoc{
+		Entries: make([]agyManifestPathRef, 0, len(skillDirs)),
+	}
+	if hasSrcSkills {
+		doc.Inherits = []agyManifestPathRef{{Path: srcSkills}}
+	}
+	for _, dir := range skillDirs {
+		doc.Entries = append(doc.Entries, agyManifestPathRef{Path: dir})
+	}
+	encoded, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return nil, false
+	}
+	return append(encoded, '\n'), true
+}
+
+func buildAGYGitConfigInclude(userHome string) ([]byte, bool) {
+	srcGit := filepath.Clean(filepath.Join(userHome, ".gitconfig"))
+	if _, ok := readAGYRegularNonEmptyFile(srcGit); !ok {
+		return nil, false
+	}
+	slashPath := filepath.ToSlash(srcGit)
+	if strings.ContainsAny(slashPath, "\r\n\x00") {
+		return nil, false
+	}
+	content := "[include]\n\tpath = " + formatGitConfigPathValue(slashPath) + "\n"
+	return []byte(content), true
+}
+
+func formatGitConfigPathValue(slashPath string) string {
+	if strings.ContainsAny(slashPath, "\"\\;# \t") {
+		escaped := strings.ReplaceAll(slashPath, `\`, `\\`)
+		escaped = strings.ReplaceAll(escaped, `"`, `\"`)
+		return `"` + escaped + `"`
+	}
+	return slashPath
 }
 
 func sha256Hex(data []byte) string {
