@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -55,6 +56,127 @@ var agyDefaultInputKeybindings = map[string][]string{
 	"edit.paste":  {"ctrl+v", "alt+v"},
 	"edit.undo":   {"ctrl+z", "ctrl+_", "ctrl+shift+-"},
 	"cli.suspend": {"ctrl+alt+z"},
+}
+
+var agyKeystrokePlusSpaceRe = regexp.MustCompile(`\s*\+\s*`)
+
+func canonicalizeAGYKeystroke(raw string) string {
+	norm := agyKeystrokePlusSpaceRe.ReplaceAllString(strings.ToLower(strings.TrimSpace(raw)), "+")
+	chords := strings.Fields(norm)
+	if len(chords) == 0 {
+		return ""
+	}
+	for i, chord := range chords {
+		parts := strings.Split(chord, "+")
+		var mods []string
+		var keys []string
+		for _, p := range parts {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			switch p {
+			case "ctrl", "alt", "shift", "meta", "cmd", "super":
+				mods = append(mods, p)
+			default:
+				keys = append(keys, p)
+			}
+		}
+		sort.Strings(mods)
+		combined := append(mods, keys...)
+		chords[i] = strings.Join(combined, "+")
+	}
+	return strings.Join(chords, " ")
+}
+
+func keySliceContainsCanonical(items []string, target string) bool {
+	want := canonicalizeAGYKeystroke(target)
+	if want == "" {
+		return false
+	}
+	for _, item := range items {
+		if canonicalizeAGYKeystroke(item) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func removeCanonicalKey(items []string, target string) ([]string, bool) {
+	want := canonicalizeAGYKeystroke(target)
+	out := make([]string, 0, len(items))
+	removed := false
+	for _, item := range items {
+		if want != "" && canonicalizeAGYKeystroke(item) == want {
+			removed = true
+			continue
+		}
+		out = append(out, item)
+	}
+	return out, removed
+}
+
+func hasAGYExplicitEmptyKeybinding(kb map[string]any, action string) bool {
+	raw, exists := kb[action]
+	if !exists || raw == nil {
+		return false
+	}
+	switch v := raw.(type) {
+	case []any:
+		return len(v) == 0
+	case []string:
+		return len(v) == 0
+	default:
+		return false
+	}
+}
+
+func hasAGYKeybindingEntry(kb map[string]any, action string) bool {
+	raw, exists := kb[action]
+	if !exists || raw == nil {
+		return false
+	}
+	switch raw.(type) {
+	case []any, []string:
+		return true
+	default:
+		return false
+	}
+}
+
+func otherAGYActionBindsKey(kb map[string]any, targetKey string, excludeActions ...string) bool {
+	excluded := make(map[string]bool, len(excludeActions))
+	for _, a := range excludeActions {
+		excluded[a] = true
+	}
+	for action, raw := range kb {
+		if excluded[action] {
+			continue
+		}
+		if keySliceContainsCanonical(extractAGYStringSlice(raw), targetKey) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAGYDefaultUndoKeys(items []string) bool {
+	if len(items) == 0 {
+		return false
+	}
+	hasUnderscore := false
+	hasShiftMinus := false
+	for _, item := range items {
+		switch canonicalizeAGYKeystroke(item) {
+		case "ctrl+_":
+			hasUnderscore = true
+		case "ctrl+shift+-":
+			hasShiftMinus = true
+		default:
+			return false
+		}
+	}
+	return hasUnderscore && hasShiftMinus
 }
 
 var (
@@ -1360,29 +1482,59 @@ func ensureAGYCLIInputConfigLocked(slotRoot, cliDir string, force bool) (bool, e
 		return changed, err
 	}
 	if kbOK {
-		for _, action := range []string{"cli.suspend", "edit.paste", "edit.undo"} {
-			desiredKeys := agyDefaultInputKeybindings[action]
-			if force {
-				kb[action] = append([]string(nil), desiredKeys...)
-				continue
+		if force {
+			for _, action := range []string{"cli.suspend", "edit.paste", "edit.undo"} {
+				kb[action] = append([]string(nil), agyDefaultInputKeybindings[action]...)
 			}
-			curKeys := extractAGYStringSlice(kb[action])
-			if len(curKeys) == 0 {
-				kb[action] = append([]string(nil), desiredKeys...)
-				continue
+			for action, raw := range kb {
+				if action == "edit.undo" {
+					continue
+				}
+				keys := extractAGYStringSlice(raw)
+				if len(keys) == 0 {
+					continue
+				}
+				if stripped, removed := removeCanonicalKey(keys, "ctrl+z"); removed {
+					kb[action] = stripped
+				}
 			}
-			switch action {
-			case "cli.suspend":
-				if len(curKeys) == 1 && strings.EqualFold(strings.TrimSpace(curKeys[0]), "ctrl+z") {
-					kb[action] = append([]string(nil), desiredKeys...)
+		} else {
+			// Migrate suspend off ctrl+z first while preserving explicit [] or custom bindings.
+			if !hasAGYExplicitEmptyKeybinding(kb, "cli.suspend") {
+				suspendDesired := agyDefaultInputKeybindings["cli.suspend"]
+				curSuspend := extractAGYStringSlice(kb["cli.suspend"])
+				if len(curSuspend) == 0 {
+					kb["cli.suspend"] = append([]string(nil), suspendDesired...)
+				} else if stripped, removed := removeCanonicalKey(curSuspend, "ctrl+z"); removed {
+					if len(stripped) == 0 {
+						kb["cli.suspend"] = append([]string(nil), suspendDesired...)
+					} else {
+						kb["cli.suspend"] = stripped
+					}
 				}
-			case "edit.undo":
-				if !stringSliceContainsFold(curKeys, "ctrl+z") {
-					kb[action] = append([]string(nil), desiredKeys...)
+			}
+
+			if !hasAGYExplicitEmptyKeybinding(kb, "edit.paste") {
+				pasteDesired := agyDefaultInputKeybindings["edit.paste"]
+				curPaste := extractAGYStringSlice(kb["edit.paste"])
+				if len(curPaste) == 0 || (len(curPaste) == 1 && canonicalizeAGYKeystroke(curPaste[0]) == "ctrl+v") {
+					kb["edit.paste"] = append([]string(nil), pasteDesired...)
 				}
-			case "edit.paste":
-				if len(curKeys) == 1 && strings.EqualFold(strings.TrimSpace(curKeys[0]), "ctrl+v") {
-					kb[action] = append([]string(nil), desiredKeys...)
+			}
+
+			if !hasAGYExplicitEmptyKeybinding(kb, "edit.undo") {
+				undoDesired := agyDefaultInputKeybindings["edit.undo"]
+				curUndo := extractAGYStringSlice(kb["edit.undo"])
+				conflictElsewhere := otherAGYActionBindsKey(kb, "ctrl+z", "edit.undo")
+				if len(curUndo) == 0 {
+					if conflictElsewhere {
+						fallback, _ := removeCanonicalKey(undoDesired, "ctrl+z")
+						kb["edit.undo"] = fallback
+					} else {
+						kb["edit.undo"] = append([]string(nil), undoDesired...)
+					}
+				} else if !keySliceContainsCanonical(curUndo, "ctrl+z") && isAGYDefaultUndoKeys(curUndo) && !conflictElsewhere {
+					kb["edit.undo"] = append([]string(nil), undoDesired...)
 				}
 			}
 		}
@@ -1422,14 +1574,36 @@ func inspectAGYKeybindingsConfigured(cliDir string) bool {
 	if json.Unmarshal(raw, &kb) != nil || kb == nil {
 		return false
 	}
+	if !hasAGYKeybindingEntry(kb, "cli.suspend") || !hasAGYKeybindingEntry(kb, "edit.undo") || !hasAGYKeybindingEntry(kb, "edit.paste") {
+		return false
+	}
 	undo := extractAGYStringSlice(kb["edit.undo"])
 	suspend := extractAGYStringSlice(kb["cli.suspend"])
 	paste := extractAGYStringSlice(kb["edit.paste"])
-	return stringSliceContainsFold(undo, "ctrl+z") &&
-		!stringSliceContainsFold(suspend, "ctrl+z") &&
-		stringSliceContainsFold(suspend, "ctrl+alt+z") &&
-		stringSliceContainsFold(paste, "ctrl+v") &&
-		stringSliceContainsFold(paste, "alt+v")
+	if keySliceContainsCanonical(suspend, "ctrl+z") {
+		return false
+	}
+
+	undoExplicitEmpty := hasAGYExplicitEmptyKeybinding(kb, "edit.undo")
+	pasteExplicitEmpty := hasAGYExplicitEmptyKeybinding(kb, "edit.paste")
+
+	undoOK := false
+	switch {
+	case keySliceContainsCanonical(undo, "ctrl+z"):
+		undoOK = !otherAGYActionBindsKey(kb, "ctrl+z", "edit.undo")
+	case undoExplicitEmpty:
+		undoOK = true
+	case len(undo) > 0 && !isAGYDefaultUndoKeys(undo):
+		undoOK = true
+	case isAGYDefaultUndoKeys(undo):
+		undoOK = otherAGYActionBindsKey(kb, "ctrl+z", "edit.undo")
+	}
+
+	pasteOK := pasteExplicitEmpty ||
+		(keySliceContainsCanonical(paste, "ctrl+v") && keySliceContainsCanonical(paste, "alt+v")) ||
+		(len(paste) > 0 && !(len(paste) == 1 && canonicalizeAGYKeystroke(paste[0]) == "ctrl+v"))
+
+	return undoOK && pasteOK
 }
 
 // EnsureAGYTrustedWorkspace appends workDir to trustedWorkspaces in the isolated slot's

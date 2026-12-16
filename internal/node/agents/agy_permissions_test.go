@@ -1,11 +1,14 @@
 package agents
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -481,5 +484,310 @@ func TestEnsureAGYTrustedWorkspaceAndRuntimeModeDefaults(t *testing.T) {
 	}
 	if _, err := ApplyAGYSlotFullPermissions(-1); err == nil {
 		t.Fatal("expected ApplyAGYSlotFullPermissions(-1) error")
+	}
+}
+
+func TestSelectAllowOnceOptionOrderingAndNegations(t *testing.T) {
+	// Kind-prefix options must take precedence over weaker name-based fallbacks regardless of order.
+	if id, ok := selectAllowOnceOption([]acpPermissionOption{
+		{OptionID: "opt-name-first", Name: "Proceed", Kind: "custom"},
+		{OptionID: "opt-kind-allow", Name: "Session approval", Kind: "allow_session"},
+	}); !ok || id != "opt-kind-allow" {
+		t.Fatalf("selectAllowOnceOption precedence = (%q, %v), want (opt-kind-allow, true)", id, ok)
+	}
+
+	// Canonical allow_always still beats other custom allow_* kinds.
+	if id, ok := selectAllowOnceOption([]acpPermissionOption{
+		{OptionID: "opt-kind-allow", Name: "Session approval", Kind: "allow_session"},
+		{OptionID: "opt-always", Name: "Always", Kind: "allow_always"},
+	}); !ok || id != "opt-always" {
+		t.Fatalf("selectAllowOnceOption allow_always = (%q, %v), want (opt-always, true)", id, ok)
+	}
+
+	// Pass 2 must never select negative options even when optionId/name looks like allow_once.
+	if id, ok := selectAllowOnceOption([]acpPermissionOption{
+		{OptionID: "allow_once", Name: "Don't allow once", Kind: "reject_once"},
+		{OptionID: "opt-safe-approve", Name: "Approve command", Kind: "custom"},
+	}); !ok || id != "opt-safe-approve" {
+		t.Fatalf("selectAllowOnceOption negative pass-2 skip = (%q, %v), want (opt-safe-approve, true)", id, ok)
+	}
+
+	negatives := []acpPermissionOption{
+		{OptionID: "n1", Name: "Don't allow", Kind: "custom"},
+		{OptionID: "n2", Name: "Don’t allow once", Kind: "custom"},
+		{OptionID: "n3", Name: "Dont allow", Kind: "custom"},
+		{OptionID: "n4", Name: "Do not proceed", Kind: "custom"},
+		{OptionID: "n5", Name: "Never approve", Kind: "custom"},
+		{OptionID: "n6", Name: "Decline allow", Kind: "custom"},
+		{OptionID: "n7", Name: "Refuse and reject", Kind: "custom"},
+		{OptionID: "n8", Name: "Block allow", Kind: "custom"},
+		{OptionID: "n9", Name: "Forbid proceed", Kind: "custom"},
+		{OptionID: "n10", Name: "Not allowed", Kind: "custom"},
+		{OptionID: "allow_once", Name: "Disallow once", Kind: "deny_once"},
+	}
+	if id, ok := selectAllowOnceOption(negatives); ok {
+		t.Fatalf("selectAllowOnceOption unexpectedly chose negative option %q", id)
+	}
+}
+
+func TestAGYInputKeybindingsConflictAvoidanceAndCustomPreservation(t *testing.T) {
+	setupSlot := func(t *testing.T, slot int, kbJSON string) string {
+		t.Helper()
+		t.Setenv("AGF_AGY_SLOTS_DIR", filepath.Join(t.TempDir(), "agy-slots"))
+		t.Setenv("AGF_AGY_DEFAULT_HOME", t.TempDir())
+		cliDir, err := AGYSlotCLIDir(slot)
+		if err != nil {
+			t.Fatalf("AGYSlotCLIDir(%d): %v", slot, err)
+		}
+		if err := os.MkdirAll(cliDir, 0o700); err != nil {
+			t.Fatalf("mkdir cliDir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(cliDir, "keybindings.json"), []byte(kbJSON), 0o600); err != nil {
+			t.Fatalf("write keybindings.json: %v", err)
+		}
+		return cliDir
+	}
+	readKB := func(t *testing.T, cliDir string) map[string][]string {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(cliDir, "keybindings.json"))
+		if err != nil {
+			t.Fatalf("read keybindings.json: %v", err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("unmarshal keybindings.json: %v", err)
+		}
+		out := make(map[string][]string, len(doc))
+		for k, v := range doc {
+			out[k] = extractAGYStringSlice(v)
+		}
+		return out
+	}
+
+	t.Run("preserve_custom_undo_paste_and_explicit_empty_suspend", func(t *testing.T) {
+		cliDir := setupSlot(t, 2, `{
+  "cli.suspend": [],
+  "edit.paste": ["ctrl+shift+v"],
+  "edit.undo": ["ctrl+u"]
+}
+`)
+		if _, _, err := PrepareAGYProfile(2); err != nil {
+			t.Fatalf("PrepareAGYProfile(2): %v", err)
+		}
+		got := readKB(t, cliDir)
+		if keys, ok := got["cli.suspend"]; !ok || len(keys) != 0 {
+			t.Fatalf("expected cli.suspend explicit [] preserved, got %#v", got["cli.suspend"])
+		}
+		if !reflect.DeepEqual(got["edit.undo"], []string{"ctrl+u"}) {
+			t.Fatalf("expected custom edit.undo preserved, got %v", got["edit.undo"])
+		}
+		if !reflect.DeepEqual(got["edit.paste"], []string{"ctrl+shift+v"}) {
+			t.Fatalf("expected custom edit.paste preserved, got %v", got["edit.paste"])
+		}
+		status, err := InspectAGYSlotPermissions(2)
+		if err != nil {
+			t.Fatalf("InspectAGYSlotPermissions(2): %v", err)
+		}
+		if !status.InputConfigured {
+			t.Fatalf("expected InputConfigured=true for custom bindings without ctrl+z conflict, got %+v", status)
+		}
+	})
+
+	t.Run("avoid_duplicate_ctrl_z_when_other_action_binds_it", func(t *testing.T) {
+		cliDir := setupSlot(t, 3, `{
+  "cli.suspend": [],
+  "custom.action": [" Ctrl + Z "],
+  "edit.paste": ["ctrl+v", "alt+v"],
+  "edit.undo": ["ctrl+_", "ctrl+shift+-"]
+}
+`)
+		if _, _, err := PrepareAGYProfile(3); err != nil {
+			t.Fatalf("PrepareAGYProfile(3): %v", err)
+		}
+		got := readKB(t, cliDir)
+		if keySliceContainsCanonical(got["edit.undo"], "ctrl+z") {
+			t.Fatalf("edit.undo should not inject duplicate ctrl+z when custom.action binds it: %v", got["edit.undo"])
+		}
+		if !reflect.DeepEqual(got["custom.action"], []string{" Ctrl + Z "}) {
+			t.Fatalf("expected non-force prepare to preserve custom.action, got %v", got["custom.action"])
+		}
+	})
+
+	t.Run("migrate_multi_key_suspend_and_accept_canonical_alt_ctrl_z", func(t *testing.T) {
+		cliDir := setupSlot(t, 4, `{
+  "cli.suspend": [" Ctrl + Z ", "ctrl+x"],
+  "edit.paste": ["ctrl+v"],
+  "edit.undo": ["ctrl+_", "ctrl+shift+-"]
+}
+`)
+		if _, _, err := PrepareAGYProfile(4); err != nil {
+			t.Fatalf("PrepareAGYProfile(4): %v", err)
+		}
+		got := readKB(t, cliDir)
+		if !reflect.DeepEqual(got["cli.suspend"], []string{"ctrl+x"}) {
+			t.Fatalf("expected ctrl+z stripped from cli.suspend keeping ctrl+x, got %v", got["cli.suspend"])
+		}
+		if !keySliceContainsCanonical(got["edit.undo"], "ctrl+z") {
+			t.Fatalf("expected ctrl+z added to default edit.undo once suspend freed ctrl+z, got %v", got["edit.undo"])
+		}
+		if !reflect.DeepEqual(got["edit.paste"], []string{"ctrl+v", "alt+v"}) {
+			t.Fatalf("expected edit.paste expanded, got %v", got["edit.paste"])
+		}
+		if err := os.WriteFile(filepath.Join(cliDir, "keybindings.json"), []byte(`{
+  "cli.suspend": ["alt+ctrl+z"],
+  "edit.paste": ["ctrl+v", "alt+v"],
+  "edit.undo": ["ctrl+z", "ctrl+_", "ctrl+shift+-"]
+}
+`), 0o600); err != nil {
+			t.Fatalf("rewrite canonical alt+ctrl+z: %v", err)
+		}
+		if !inspectAGYKeybindingsConfigured(cliDir) {
+			t.Fatal("expected inspectAGYKeybindingsConfigured to accept non-conflicting cli.suspend=[alt+ctrl+z]")
+		}
+	})
+
+	t.Run("inspect_rejects_duplicate_ctrl_z_and_force_strips_conflicts", func(t *testing.T) {
+		cliDir := setupSlot(t, 5, `{
+  "cli.suspend": ["ctrl+alt+z"],
+  "custom.action": [" Ctrl + Z ", "ctrl+k"],
+  "other.solo": ["ctrl+z"],
+  "edit.paste": ["ctrl+v", "alt+v"],
+  "edit.undo": ["ctrl+z", "ctrl+_", "ctrl+shift+-"]
+}
+`)
+		if inspectAGYKeybindingsConfigured(cliDir) {
+			t.Fatal("expected inspectAGYKeybindingsConfigured=false when custom.action also binds ctrl+z")
+		}
+		status, err := ApplyAGYSlotFullPermissions(5)
+		if err != nil {
+			t.Fatalf("ApplyAGYSlotFullPermissions(5): %v", err)
+		}
+		if !status.InputConfigured || !status.FullPermissions {
+			t.Fatalf("expected ApplyAGYSlotFullPermissions to repair input conflicts, got %+v", status)
+		}
+		got := readKB(t, cliDir)
+		if !reflect.DeepEqual(got["custom.action"], []string{"ctrl+k"}) {
+			t.Fatalf("expected force apply to strip ctrl+z from custom.action keeping ctrl+k, got %v", got["custom.action"])
+		}
+		if keys, ok := got["other.solo"]; !ok || len(keys) != 0 {
+			t.Fatalf("expected force apply to strip ctrl+z from other.solo leaving [], got %#v", got["other.solo"])
+		}
+		if !inspectAGYKeybindingsConfigured(cliDir) {
+			t.Fatal("expected inspectAGYKeybindingsConfigured=true after force conflict cleanup")
+		}
+	})
+}
+
+func TestAGYApplyTurnConfigurationDisplayNameSkipsRedundantRPC(t *testing.T) {
+	type capturedRPC struct {
+		method string
+		params map[string]any
+	}
+
+	runApply := func(t *testing.T, setup acpSessionSetup, curModel string, opts RunOptions) ([]capturedRPC, string) {
+		t.Helper()
+		serverR, clientW := io.Pipe()
+		clientR, serverW := io.Pipe()
+		defer clientW.Close()
+		defer serverR.Close()
+		defer serverW.Close()
+
+		var mu sync.Mutex
+		var calls []capturedRPC
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			dec := json.NewDecoder(serverR)
+			enc := json.NewEncoder(serverW)
+			for {
+				var req map[string]any
+				if err := dec.Decode(&req); err != nil {
+					return
+				}
+				method, _ := req["method"].(string)
+				params, _ := req["params"].(map[string]any)
+				mu.Lock()
+				calls = append(calls, capturedRPC{method: method, params: params})
+				mu.Unlock()
+				_ = enc.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req["id"],
+					"result":  map[string]any{},
+				})
+			}
+		}()
+
+		conn := newACPConn(clientR, clientW, nil, acpConnOptions{})
+		rt := &agySessionRuntime{
+			conn:          conn,
+			nativeID:      "native-1",
+			setup:         setup,
+			currentModel:  curModel,
+			configOptions: setup.ConfigOptions,
+		}
+		if err := rt.applyTurnConfiguration(context.Background(), opts); err != nil {
+			t.Fatalf("applyTurnConfiguration(%+v): %v", opts, err)
+		}
+		_ = clientW.Close()
+		conn.Close()
+		<-done
+
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]capturedRPC(nil), calls...), rt.currentModel
+	}
+
+	cfgOpts := []acpConfigOption{{
+		ID:           "model",
+		Category:     "model",
+		Type:         "select",
+		CurrentValue: "MODEL_PLACEHOLDER_M26",
+		Options: []json.RawMessage{
+			json.RawMessage(`{"value":"MODEL_PLACEHOLDER_M26","name":"Claude Opus 4.6 (Thinking)"}`),
+			json.RawMessage(`{"value":"MODEL_PLACEHOLDER_M35","name":"Claude Sonnet 4.6"}`),
+		},
+	}}
+	setupWithConfig := acpSessionSetup{ConfigOptions: cfgOpts}
+
+	calls, cur := runApply(t, setupWithConfig, "MODEL_PLACEHOLDER_M26", RunOptions{Model: "claude opus 4.6 (thinking)"})
+	if len(calls) != 0 {
+		t.Fatalf("expected 0 RPCs when display name maps to current configOptions model, got %+v", calls)
+	}
+	if cur != "MODEL_PLACEHOLDER_M26" {
+		t.Fatalf("currentModel = %q, want MODEL_PLACEHOLDER_M26", cur)
+	}
+
+	calls, cur = runApply(t, setupWithConfig, "MODEL_PLACEHOLDER_M26", RunOptions{Model: "Claude Sonnet 4.6"})
+	if len(calls) != 1 || calls[0].method != "session/set_config_option" || calls[0].params["value"] != "MODEL_PLACEHOLDER_M35" {
+		t.Fatalf("expected 1 session/set_config_option RPC for Claude Sonnet 4.6, got %+v", calls)
+	}
+	if cur != "MODEL_PLACEHOLDER_M35" {
+		t.Fatalf("currentModel = %q, want MODEL_PLACEHOLDER_M35", cur)
+	}
+
+	var legacySetup acpSessionSetup
+	legacySetup.Models.Current = "m1"
+	legacySetup.Models.Available = []struct {
+		ID   string `json:"modelId"`
+		Name string `json:"name,omitempty"`
+	}{
+		{ID: "m1", Name: "Legacy One"},
+		{ID: "m2", Name: "Legacy Two"},
+	}
+
+	calls, cur = runApply(t, legacySetup, "m1", RunOptions{Model: "legacy one"})
+	if len(calls) != 0 {
+		t.Fatalf("expected 0 RPCs when display name maps to current legacy model, got %+v", calls)
+	}
+	if cur != "m1" {
+		t.Fatalf("legacy currentModel = %q, want m1", cur)
+	}
+
+	calls, cur = runApply(t, legacySetup, "m1", RunOptions{Model: "Legacy Two"})
+	if len(calls) != 1 || calls[0].method != "session/set_model" || calls[0].params["modelId"] != "m2" {
+		t.Fatalf("expected 1 session/set_model RPC for Legacy Two, got %+v", calls)
+	}
+	if cur != "m2" {
+		t.Fatalf("legacy currentModel = %q, want m2", cur)
 	}
 }

@@ -500,39 +500,86 @@ func sanitizeAGYValue(v any, b *agyToolSanitizeBudget, depth int, field string) 
 	}
 }
 
+func normalizeACPPermissionText(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	return strings.ReplaceAll(s, "\u2019", "'")
+}
+
+func isNegativeACPPermissionKind(kind string) bool {
+	k := normalizeACPPermissionText(kind)
+	if k == "" {
+		return false
+	}
+	for _, tok := range []string{"reject", "deny", "cancel", "disallow", "decline", "refuse", "block", "forbid"} {
+		if strings.Contains(k, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func isNegativeACPPermissionName(name string) bool {
+	n := normalizeACPPermissionText(name)
+	if n == "" {
+		return false
+	}
+	for _, tok := range []string{
+		"reject",
+		"deny",
+		"cancel",
+		"disallow",
+		"don't",
+		"dont",
+		"do not",
+		"never",
+		"decline",
+		"refuse",
+		"block",
+		"forbid",
+		"not ",
+	} {
+		if strings.Contains(n, tok) {
+			return true
+		}
+	}
+	return strings.HasSuffix(n, " not") || n == "not"
+}
+
 // selectAllowOnceOption picks the preferred allow option for client-policy auto-approval.
 func selectAllowOnceOption(options []acpPermissionOption) (string, bool) {
 	for _, opt := range options {
-		if opt.Kind == "allow_once" && validACPIdentity(opt.OptionID) {
+		if strings.EqualFold(strings.TrimSpace(opt.Kind), "allow_once") && validACPIdentity(opt.OptionID) {
 			return opt.OptionID, true
 		}
 	}
 	for _, opt := range options {
-		if strings.EqualFold(opt.OptionID, "allow_once") || strings.Contains(strings.ToLower(opt.Name), "allow once") {
-			if validACPIdentity(opt.OptionID) {
-				return opt.OptionID, true
-			}
-		}
-	}
-	for _, opt := range options {
-		if opt.Kind == "allow_always" && validACPIdentity(opt.OptionID) {
-			return opt.OptionID, true
-		}
-	}
-	for _, opt := range options {
-		if !validACPIdentity(opt.OptionID) {
+		if !validACPIdentity(opt.OptionID) || isNegativeACPPermissionKind(opt.Kind) || isNegativeACPPermissionName(opt.Name) {
 			continue
 		}
-		kind := strings.ToLower(strings.TrimSpace(opt.Kind))
-		name := strings.ToLower(strings.TrimSpace(opt.Name))
+		if strings.EqualFold(strings.TrimSpace(opt.OptionID), "allow_once") || strings.Contains(normalizeACPPermissionText(opt.Name), "allow once") {
+			return opt.OptionID, true
+		}
+	}
+	for _, opt := range options {
+		if strings.EqualFold(strings.TrimSpace(opt.Kind), "allow_always") && validACPIdentity(opt.OptionID) {
+			return opt.OptionID, true
+		}
+	}
+	for _, opt := range options {
+		if !validACPIdentity(opt.OptionID) || isNegativeACPPermissionKind(opt.Kind) || isNegativeACPPermissionName(opt.Name) {
+			continue
+		}
+		kind := normalizeACPPermissionText(opt.Kind)
 		if strings.HasPrefix(kind, "allow") {
 			return opt.OptionID, true
 		}
-		isNegative := strings.Contains(name, "reject") ||
-			strings.Contains(name, "deny") ||
-			strings.Contains(name, "cancel") ||
-			strings.Contains(name, "disallow")
-		if !isNegative && (strings.Contains(name, "allow") || strings.Contains(name, "proceed") || strings.Contains(name, "approve")) {
+	}
+	for _, opt := range options {
+		if !validACPIdentity(opt.OptionID) || isNegativeACPPermissionKind(opt.Kind) || isNegativeACPPermissionName(opt.Name) {
+			continue
+		}
+		name := normalizeACPPermissionText(opt.Name)
+		if strings.Contains(name, "allow") || strings.Contains(name, "proceed") || strings.Contains(name, "approve") {
 			return opt.OptionID, true
 		}
 	}
