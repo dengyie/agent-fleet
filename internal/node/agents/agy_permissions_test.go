@@ -523,6 +523,8 @@ func TestSelectAllowOnceOptionOrderingAndNegations(t *testing.T) {
 		{OptionID: "n8", Name: "Block allow", Kind: "custom"},
 		{OptionID: "n9", Name: "Forbid proceed", Kind: "custom"},
 		{OptionID: "n10", Name: "Not allowed", Kind: "custom"},
+		{OptionID: "n11", Name: "Disapprove", Kind: "custom"},
+		{OptionID: "n12", Name: "Disapprove command", Kind: "custom"},
 		{OptionID: "allow_once", Name: "Disallow once", Kind: "deny_once"},
 	}
 	if id, ok := selectAllowOnceOption(negatives); ok {
@@ -547,7 +549,7 @@ func TestAGYInputKeybindingsConflictAvoidanceAndCustomPreservation(t *testing.T)
 		}
 		return cliDir
 	}
-	readKB := func(t *testing.T, cliDir string) map[string][]string {
+	readRawKB := func(t *testing.T, cliDir string) map[string]any {
 		t.Helper()
 		raw, err := os.ReadFile(filepath.Join(cliDir, "keybindings.json"))
 		if err != nil {
@@ -557,6 +559,11 @@ func TestAGYInputKeybindingsConflictAvoidanceAndCustomPreservation(t *testing.T)
 		if err := json.Unmarshal(raw, &doc); err != nil {
 			t.Fatalf("unmarshal keybindings.json: %v", err)
 		}
+		return doc
+	}
+	readKB := func(t *testing.T, cliDir string) map[string][]string {
+		t.Helper()
+		doc := readRawKB(t, cliDir)
 		out := make(map[string][]string, len(doc))
 		for k, v := range doc {
 			out[k] = extractAGYStringSlice(v)
@@ -573,6 +580,10 @@ func TestAGYInputKeybindingsConflictAvoidanceAndCustomPreservation(t *testing.T)
 `)
 		if _, _, err := PrepareAGYProfile(2); err != nil {
 			t.Fatalf("PrepareAGYProfile(2): %v", err)
+		}
+		rawDoc := readRawKB(t, cliDir)
+		if arr, ok := rawDoc["cli.suspend"].([]any); !ok || arr == nil || len(arr) != 0 {
+			t.Fatalf("expected cli.suspend serialized as explicit JSON [] (non-null), got %#v", rawDoc["cli.suspend"])
 		}
 		got := readKB(t, cliDir)
 		if keys, ok := got["cli.suspend"]; !ok || len(keys) != 0 {
@@ -665,6 +676,10 @@ func TestAGYInputKeybindingsConflictAvoidanceAndCustomPreservation(t *testing.T)
 		if !status.InputConfigured || !status.FullPermissions {
 			t.Fatalf("expected ApplyAGYSlotFullPermissions to repair input conflicts, got %+v", status)
 		}
+		rawDoc := readRawKB(t, cliDir)
+		if arr, ok := rawDoc["other.solo"].([]any); !ok || arr == nil || len(arr) != 0 {
+			t.Fatalf("expected other.solo serialized as JSON [] (not null), got %#v", rawDoc["other.solo"])
+		}
 		got := readKB(t, cliDir)
 		if !reflect.DeepEqual(got["custom.action"], []string{"ctrl+k"}) {
 			t.Fatalf("expected force apply to strip ctrl+z from custom.action keeping ctrl+k, got %v", got["custom.action"])
@@ -674,6 +689,51 @@ func TestAGYInputKeybindingsConflictAvoidanceAndCustomPreservation(t *testing.T)
 		}
 		if !inspectAGYKeybindingsConfigured(cliDir) {
 			t.Fatal("expected inspectAGYKeybindingsConfigured=true after force conflict cleanup")
+		}
+	})
+
+	t.Run("avoid_duplicate_ctrl_z_when_edit_undo_missing", func(t *testing.T) {
+		cliDir := setupSlot(t, 6, `{
+  "cli.suspend": ["ctrl+alt+z"],
+  "custom.action": ["ctrl+z"],
+  "edit.paste": ["ctrl+v", "alt+v"]
+}
+`)
+		if _, _, err := PrepareAGYProfile(6); err != nil {
+			t.Fatalf("PrepareAGYProfile(6): %v", err)
+		}
+		got := readKB(t, cliDir)
+		wantUndo := []string{"ctrl+_", "ctrl+shift+-"}
+		if !reflect.DeepEqual(got["edit.undo"], wantUndo) {
+			t.Fatalf("expected missing edit.undo seeded without ctrl+z as %v, got %v", wantUndo, got["edit.undo"])
+		}
+		if !inspectAGYKeybindingsConfigured(cliDir) {
+			t.Fatal("expected inspectAGYKeybindingsConfigured=true when custom.action owns ctrl+z and edit.undo falls back")
+		}
+	})
+
+	t.Run("whitespace_only_entries_repaired_and_rejected_by_inspect", func(t *testing.T) {
+		cliDir := setupSlot(t, 7, `{
+  "cli.suspend": ["ctrl+alt+z"],
+  "edit.paste": ["   "],
+  "edit.undo": ["   "]
+}
+`)
+		if inspectAGYKeybindingsConfigured(cliDir) {
+			t.Fatal("expected inspectAGYKeybindingsConfigured=false for whitespace-only edit.paste/edit.undo")
+		}
+		if _, _, err := PrepareAGYProfile(7); err != nil {
+			t.Fatalf("PrepareAGYProfile(7): %v", err)
+		}
+		got := readKB(t, cliDir)
+		if !reflect.DeepEqual(got["edit.undo"], agyDefaultInputKeybindings["edit.undo"]) {
+			t.Fatalf("expected whitespace-only edit.undo repaired to %v, got %v", agyDefaultInputKeybindings["edit.undo"], got["edit.undo"])
+		}
+		if !reflect.DeepEqual(got["edit.paste"], agyDefaultInputKeybindings["edit.paste"]) {
+			t.Fatalf("expected whitespace-only edit.paste repaired to %v, got %v", agyDefaultInputKeybindings["edit.paste"], got["edit.paste"])
+		}
+		if !inspectAGYKeybindingsConfigured(cliDir) {
+			t.Fatal("expected inspectAGYKeybindingsConfigured=true after whitespace-only entry repair")
 		}
 	})
 }

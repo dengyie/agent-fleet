@@ -1285,7 +1285,7 @@ func extractAGYStringSlice(raw any) []string {
 	case []string:
 		out := make([]string, 0, len(v))
 		for _, item := range v {
-			if item != "" {
+			if strings.TrimSpace(item) != "" {
 				out = append(out, item)
 			}
 		}
@@ -1293,7 +1293,7 @@ func extractAGYStringSlice(raw any) []string {
 	case []any:
 		out := make([]string, 0, len(v))
 		for _, item := range v {
-			if s, ok := item.(string); ok && s != "" {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
 				out = append(out, s)
 			}
 		}
