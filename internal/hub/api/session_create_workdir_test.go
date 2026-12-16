@@ -69,7 +69,7 @@ func TestCreateSessionForwardsSelectedWorkDirToNodeAndKeepsItPrivate(t *testing.
 			var createOut struct {
 				Session struct {
 					ID                  string `json:"id"`
-					WorkDir             string `json:"work_dir"`
+					Project             string `json:"project"`
 					FileSearchAvailable bool   `json:"file_search_available"`
 				} `json:"session"`
 				CommandID string `json:"command_id"`
@@ -77,8 +77,8 @@ func TestCreateSessionForwardsSelectedWorkDirToNodeAndKeepsItPrivate(t *testing.
 			if err := json.Unmarshal(data, &createOut); err != nil {
 				t.Fatalf("decode create response: %v", err)
 			}
-			if createOut.Session.WorkDir != "agent-fleet" || !createOut.Session.FileSearchAvailable {
-				t.Fatalf("public response must contain safe display alias and file capability: %s", data)
+			if createOut.Session.Project != "agent-fleet" || !createOut.Session.FileSearchAvailable || strings.Contains(string(data), `"work_dir"`) {
+				t.Fatalf("public response must contain project and file capability without work_dir: %s", data)
 			}
 			updated := waitForSSE(t, sseEvents, "session.updated", createOut.Session.ID)
 			if strings.Contains(updated, "workspace") || strings.Contains(updated, "alice") || strings.Contains(updated, "server") {

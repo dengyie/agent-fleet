@@ -125,7 +125,11 @@ func (c *telemetryProbeCache) getEnginesAndCapabilities(
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
-	probeCtx, cancel := context.WithTimeout(baseCtx, 4*time.Second)
+	probeTimeout := 4 * time.Second
+	if runtime.GOOS == "windows" {
+		probeTimeout = 6 * time.Second
+	}
+	probeCtx, cancel := context.WithTimeout(baseCtx, probeTimeout)
 	defer cancel()
 
 	caps := make(map[protocol.Engine]protocol.EngineCapabilityEntry, len(engineBinaries))

@@ -48,8 +48,8 @@ func TestNativeSessionPublicBoundariesRedactPathsAndCommandInternals(t *testing.
 				t.Errorf("GET %s leaked %q: %s", endpoint, marker, body)
 			}
 		}
-		if !strings.Contains(string(body), `"work_dir":"agent-fleet"`) || !strings.Contains(string(body), `"file_search_available":true`) {
-			t.Errorf("GET %s broke the safe legacy file-search capability alias: %s", endpoint, body)
+		if strings.Contains(string(body), `"work_dir"`) || !strings.Contains(string(body), `"file_search_available":true`) || !strings.Contains(string(body), `"project":"agent-fleet"`) {
+			t.Errorf("GET %s broke safe file-search capability or project fields or emitted retired work_dir: %s", endpoint, body)
 		}
 	}
 
@@ -83,8 +83,8 @@ func TestNativeSessionPublicBoundariesRedactPathsAndCommandInternals(t *testing.
 		t.Fatalf("archive status=%d body=%s", resp.StatusCode, body)
 	}
 	updated := waitForSSE(t, sseEvents, "session.updated", sess.ID)
-	if strings.Contains(updated, privateSessionRoot) || !strings.Contains(updated, `"work_dir":"agent-fleet"`) {
-		t.Fatalf("session.updated leaked local path: %s", updated)
+	if strings.Contains(updated, privateSessionRoot) || strings.Contains(updated, `"work_dir"`) || !strings.Contains(updated, `"file_search_available":true`) || !strings.Contains(updated, `"project":"agent-fleet"`) {
+		t.Fatalf("session.updated leaked local path or emitted retired work_dir: %s", updated)
 	}
 
 	// v6.5 added question/answer status transitions after the original DTO audit.
@@ -92,8 +92,8 @@ func TestNativeSessionPublicBoundariesRedactPathsAndCommandInternals(t *testing.
 		RequestID: "safe-question", SessionID: sess.ID, Prompt: "Choose " + privateSessionRoot + "/file", Options: []protocol.QuestionOption{{ID: "yes", Label: "Yes"}}, CreatedAt: time.Now().UTC(),
 	})
 	questionUpdate := waitForSSE(t, sseEvents, "session.updated", sess.ID)
-	if strings.Contains(questionUpdate, privateSessionRoot) || !strings.Contains(questionUpdate, `"work_dir":"agent-fleet"`) {
-		t.Fatalf("question status leaked record: %s", questionUpdate)
+	if strings.Contains(questionUpdate, privateSessionRoot) || strings.Contains(questionUpdate, `"work_dir"`) || !strings.Contains(questionUpdate, `"file_search_available":true`) || !strings.Contains(questionUpdate, `"project":"agent-fleet"`) {
+		t.Fatalf("question status leaked record or emitted retired work_dir: %s", questionUpdate)
 	}
 	_, questionBody := doJSONReq(t, env.client, http.MethodGet, env.srv.URL+"/api/v1/sessions/"+sess.ID+"/questions", nil, nil)
 	if strings.Contains(string(questionBody), privateSessionRoot) {
@@ -104,8 +104,8 @@ func TestNativeSessionPublicBoundariesRedactPathsAndCommandInternals(t *testing.
 		t.Fatalf("answer status=%d %s", resp.StatusCode, body)
 	}
 	answerUpdate := waitForSSE(t, sseEvents, "session.updated", sess.ID)
-	if strings.Contains(answerUpdate, privateSessionRoot) || !strings.Contains(answerUpdate, `"work_dir":"agent-fleet"`) {
-		t.Fatalf("answer status leaked record: %s", answerUpdate)
+	if strings.Contains(answerUpdate, privateSessionRoot) || strings.Contains(answerUpdate, `"work_dir"`) || !strings.Contains(answerUpdate, `"file_search_available":true`) || !strings.Contains(answerUpdate, `"project":"agent-fleet"`) {
+		t.Fatalf("answer status leaked record or emitted retired work_dir: %s", answerUpdate)
 	}
 
 	cmd, _, err := env.app.Store().CreateOrGetCommand(ctx, store.CommandRecord{

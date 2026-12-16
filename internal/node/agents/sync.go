@@ -39,12 +39,14 @@ type sessionParseCacheKey struct {
 }
 
 type sessionParseCacheValue struct {
-	size        int64
-	modTimeNano int64
-	projectsSig string
-	entry       protocol.SessionSyncEntry
-	ok          bool
-	lastAccess  int64
+	size           int64
+	modTimeNano    int64
+	walSize        int64
+	walModTimeNano int64
+	projectsSig    string
+	entry          protocol.SessionSyncEntry
+	ok             bool
+	lastAccess     int64
 }
 
 var (
@@ -101,6 +103,13 @@ func cachedSessionParse(
 	}
 	size := info.Size()
 	modNano := info.ModTime().UnixNano()
+	var walSize, walModNano int64
+	if strings.HasSuffix(strings.ToLower(path), ".db") {
+		if walInfo, werr := os.Stat(path + "-wal"); werr == nil {
+			walSize = walInfo.Size()
+			walModNano = walInfo.ModTime().UnixNano()
+		}
+	}
 	pSig := projectsSignature(projects)
 	key := sessionParseCacheKey{path: path, slot: slot}
 
@@ -108,7 +117,10 @@ func cachedSessionParse(
 	if cached, found := sessionParseCache[key]; found &&
 		cached.size == size &&
 		cached.modTimeNano == modNano &&
-		cached.projectsSig == pSig {
+		cached.walSize == walSize &&
+		cached.walModTimeNano == walModNano &&
+		cached.projectsSig == pSig &&
+		(!cached.ok || (cached.entry.Status != protocol.StatusRunning && cached.entry.Status != protocol.StatusWaitingInput)) {
 		sessionParseAccessSeq++
 		cached.lastAccess = sessionParseAccessSeq
 		sessionParseCache[key] = cached
@@ -132,12 +144,14 @@ func cachedSessionParse(
 	}
 	sessionParseAccessSeq++
 	sessionParseCache[key] = sessionParseCacheValue{
-		size:        size,
-		modTimeNano: modNano,
-		projectsSig: pSig,
-		entry:       stored,
-		ok:          ok,
-		lastAccess:  sessionParseAccessSeq,
+		size:           size,
+		modTimeNano:    modNano,
+		walSize:        walSize,
+		walModTimeNano: walModNano,
+		projectsSig:    pSig,
+		entry:          stored,
+		ok:             ok,
+		lastAccess:     sessionParseAccessSeq,
 	}
 	sessionParseMu.Unlock()
 

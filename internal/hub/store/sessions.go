@@ -360,8 +360,21 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 					nextStatus = status
 				}
 			}
-		} else if existing.Status == protocol.StatusRunning && status == protocol.StatusIdle && existing.UpdatedAt.Before(now.Add(-10*time.Minute)) {
-			nextStatus = protocol.StatusIdle
+		} else if existing.Status == protocol.StatusRunning && (status == protocol.StatusIdle || status == protocol.StatusWaitingInput) {
+			if entry.Engine == protocol.EngineAGY {
+				var hasActiveCommand int
+				if err := tx.QueryRowContext(ctx,
+					`SELECT EXISTS(SELECT 1 FROM commands WHERE session_id = ? AND status IN ('pending', 'dispatched', 'running'))`,
+					existing.ID,
+				).Scan(&hasActiveCommand); err != nil {
+					return SessionRecord{}, false, fmt.Errorf("check active commands for agy discovery: %w", err)
+				}
+				if hasActiveCommand == 0 && (updatedAt.After(existing.UpdatedAt) || existing.UpdatedAt.Before(now.Add(-30*time.Second))) {
+					nextStatus = status
+				}
+			} else if status == protocol.StatusIdle && existing.UpdatedAt.Before(now.Add(-10*time.Minute)) {
+				nextStatus = protocol.StatusIdle
+			}
 		}
 		nextUpdatedAt := existing.UpdatedAt
 		if updatedAt.After(nextUpdatedAt) {

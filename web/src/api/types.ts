@@ -232,7 +232,6 @@ export interface SessionSummary {
   engine: Engine;
   project?: string;
   native_id?: string;
-  work_dir?: string;
   file_search_available?: boolean;
   client_version?: string | null;
   started_at?: string | null;

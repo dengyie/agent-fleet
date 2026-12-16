@@ -32,17 +32,53 @@ const (
 	agyMaxSummaryMetadataBytes = 64 << 10
 	agyMaxSummarySteps         = 12
 	agyMaxProtoField           = 65536
+	agyStaleActiveCutoff       = 3 * time.Minute
+	agyChildWorkCutoff         = 10 * time.Minute
+
+	agyStepStatusUnspecified uint64 = 0
+	agyStepStatusPending     uint64 = 1
+	agyStepStatusRunning     uint64 = 2
+	// agyStepStatusDone = 3 is declared in agy_turn_outcome.go.
+	agyStepStatusInvalid     uint64 = 4
+	agyStepStatusCleared     uint64 = 5
+	agyStepStatusCanceled    uint64 = 6
+	agyStepStatusError       uint64 = 7
+	agyStepStatusGenerating  uint64 = 8
+	agyStepStatusWaiting     uint64 = 9
+	agyStepStatusQueued      uint64 = 11
+	agyStepStatusInterrupted uint64 = 12
 )
 
 var agyUUIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$`)
 
 var agyTerminalStatuses = map[uint64]bool{
-	3: true, 4: true, 5: true, 6: true, 7: true, 12: true,
+	agyStepStatusDone:        true,
+	agyStepStatusInvalid:     true,
+	agyStepStatusCleared:     true,
+	agyStepStatusCanceled:    true,
+	agyStepStatusError:       true,
+	agyStepStatusInterrupted: true,
+}
+
+var agyActiveStatuses = map[uint64]bool{
+	agyStepStatusPending:    true,
+	agyStepStatusRunning:    true,
+	agyStepStatusGenerating: true,
+	agyStepStatusQueued:     true,
 }
 
 var agyValidStatuses = map[uint64]bool{
-	1: true, 2: true, 3: true, 4: true, 5: true, 6: true,
-	7: true, 8: true, 9: true, 11: true, 12: true,
+	agyStepStatusPending:     true,
+	agyStepStatusRunning:     true,
+	agyStepStatusDone:        true,
+	agyStepStatusInvalid:     true,
+	agyStepStatusCleared:     true,
+	agyStepStatusCanceled:    true,
+	agyStepStatusError:       true,
+	agyStepStatusGenerating:  true,
+	agyStepStatusWaiting:     true,
+	agyStepStatusQueued:      true,
+	agyStepStatusInterrupted: true,
 }
 
 var agySkipDirs = map[string]bool{
@@ -791,8 +827,50 @@ func sqliteReadOnlyURI(path string) string {
 	return u.String()
 }
 
+func agyStatusFromTurnFlags(hasActive, hasWaiting bool) protocol.SessionStatus {
+	if hasActive {
+		return protocol.StatusRunning
+	}
+	if hasWaiting {
+		return protocol.StatusWaitingInput
+	}
+	return protocol.StatusIdle
+}
+
+func effectiveSQLiteModTime(dbPath string) (time.Time, bool) {
+	var mod time.Time
+	var ok bool
+	if info, err := os.Stat(dbPath); err == nil {
+		mod = info.ModTime()
+		ok = true
+	}
+	if walInfo, err := os.Stat(dbPath + "-wal"); err == nil {
+		if !ok || walInfo.ModTime().After(mod) {
+			mod = walInfo.ModTime()
+			ok = true
+		}
+	}
+	return mod, ok
+}
+
+func agyGeminiHomeFromDBPath(dbPath string) string {
+	convDir := filepath.Dir(dbPath)
+	if filepath.Base(convDir) != "conversations" {
+		return ""
+	}
+	appDir := filepath.Dir(convDir)
+	switch filepath.Base(appDir) {
+	case AntigravityAppDataDirName, "antigravity-cli", "antigravity":
+		return filepath.Dir(appDir)
+	default:
+		return appDir
+	}
+}
+
 func projectAGYSQLiteSummary(path string, slot int, projects []config.ProjectConfig) (protocol.SessionSyncEntry, bool) {
 	stem := strings.TrimSuffix(filepath.Base(path), ".db")
+	// Snapshot DB + WAL mtimes before opening SQLite so read-only WAL recovery does not skew staleness.
+	effectiveModTime, hasModTime := effectiveSQLiteModTime(path)
 	title, workDir, status, events, err := readAGYSQLiteSummary(path, stem, projects)
 	if err != nil {
 		return protocol.SessionSyncEntry{}, false
@@ -814,16 +892,26 @@ func projectAGYSQLiteSummary(path string, slot int, projects []config.ProjectCon
 		title = "AGY session " + stem
 	}
 
-	fileInfo, serr := os.Stat(path)
 	var updatedAt time.Time
 	if len(events) > 0 {
 		updatedAt = events[len(events)-1].EmittedAt
 	}
-	if updatedAt.IsZero() && serr == nil {
-		updatedAt = fileInfo.ModTime().UTC()
+	if updatedAt.IsZero() && hasModTime {
+		updatedAt = effectiveModTime.UTC()
 	}
-	if status == protocol.StatusRunning && ((serr == nil && time.Since(fileInfo.ModTime()) > 10*time.Minute) || (!updatedAt.IsZero() && time.Since(updatedAt) > 10*time.Minute)) {
-		status = protocol.StatusIdle
+	if status == protocol.StatusRunning || status == protocol.StatusWaitingInput {
+		staleMod := hasModTime && time.Since(effectiveModTime) > agyStaleActiveCutoff
+		staleEvent := !updatedAt.IsZero() && time.Since(updatedAt) > agyStaleActiveCutoff
+		if staleMod || staleEvent {
+			status = protocol.StatusIdle
+		}
+	}
+	if status == protocol.StatusIdle && hasModTime && time.Since(effectiveModTime) <= agyChildWorkCutoff {
+		if geminiHome := agyGeminiHomeFromDBPath(path); geminiHome != "" {
+			if hasAntigravityChildrenAtWork(geminiHome, stem) || readAntigravityPendingReply(geminiHome, stem) {
+				status = protocol.StatusRunning
+			}
+		}
 	}
 
 	proj := matchProjectForWorkDir(workDir, projects)
@@ -952,14 +1040,20 @@ func readAGYSQLiteSummary(path, sessionID string, projects []config.ProjectConfi
 	}
 	defer db.Close()
 
-	var hasActive int
-	if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM steps WHERE status NOT IN (3,4,5,6,7,12))").Scan(&hasActive); err != nil {
+	var hasActive, hasWaiting int
+	if err := db.QueryRow(`
+		SELECT
+			COALESCE(MAX(CASE WHEN status IN (1, 2, 8, 11) THEN 1 ELSE 0 END), 0),
+			COALESCE(MAX(CASE WHEN status = 9 THEN 1 ELSE 0 END), 0)
+		FROM steps
+		WHERE idx > COALESCE(
+			(SELECT MAX(idx) FROM steps WHERE step_type = 15 AND status IN (3, 4, 5, 6, 7, 12)),
+			-1
+		)
+	`).Scan(&hasActive, &hasWaiting); err != nil {
 		return "", "", protocol.StatusIdle, nil, err
 	}
-	sessionStatus := protocol.StatusIdle
-	if hasActive != 0 {
-		sessionStatus = protocol.StatusRunning
-	}
+	sessionStatus := agyStatusFromTurnFlags(hasActive != 0, hasWaiting != 0)
 
 	rows, err := db.Query(
 		"SELECT idx, step_type, status, CASE WHEN length(step_payload) <= ? THEN step_payload ELSE NULL END, CASE WHEN length(metadata) <= ? THEN metadata ELSE NULL END, step_format FROM steps ORDER BY idx DESC LIMIT ?",
@@ -1045,7 +1139,7 @@ func readAGYSQLiteEvents(path, sessionID string) (string, protocol.SessionStatus
 	defer rows.Close()
 
 	var events []protocol.TranscriptEvent
-	sessionStatus := protocol.StatusIdle
+	var hasActiveAfterPlanner, hasWaitingAfterPlanner bool
 
 	for rows.Next() {
 		var idx int64
@@ -1058,8 +1152,13 @@ func readAGYSQLiteEvents(path, sessionID string) (string, protocol.SessionStatus
 		if idx < 0 || stepFormat != 0 {
 			return "", protocol.StatusIdle, nil, errors.New("agy_step_invalid")
 		}
-		if !agyTerminalStatuses[status] {
-			sessionStatus = protocol.StatusRunning
+		if stepType == agyStepTypePlannerResponse && agyTerminalStatuses[status] {
+			hasActiveAfterPlanner = false
+			hasWaitingAfterPlanner = false
+		} else if agyActiveStatuses[status] {
+			hasActiveAfterPlanner = true
+		} else if status == agyStepStatusWaiting {
+			hasWaitingAfterPlanner = true
 		}
 		projected, projErr := projectAGYStep(sessionID, stem, idx, stepType, status, payload, metadata)
 		if projErr != nil {
@@ -1074,6 +1173,7 @@ func readAGYSQLiteEvents(path, sessionID string) (string, protocol.SessionStatus
 		return "", protocol.StatusIdle, nil, err
 	}
 
+	sessionStatus := agyStatusFromTurnFlags(hasActiveAfterPlanner, hasWaitingAfterPlanner)
 	title := readAGYSummaryTitle(path, stem)
 	return title, sessionStatus, events, nil
 }
