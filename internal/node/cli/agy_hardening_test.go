@@ -2,10 +2,13 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -450,4 +453,178 @@ func TestAgyQuotaSlot0FilteringAndRefreshIsolation(t *testing.T) {
 	if cache[2] == nil || cache[2].Status != "ineligible" {
 		t.Fatalf("expected paused ineligible slot 2 skipped by refresh-all, got %+v", cache[2])
 	}
+}
+
+type agyEnvProbeResult struct {
+	Args           []string `json:"args"`
+	SSHSet         bool     `json:"ssh_set"`
+	SSHVal         string   `json:"ssh_val"`
+	ForceFile      string   `json:"force_file"`
+	ACPForceFile   string   `json:"acp_force_file"`
+	Term           string   `json:"term"`
+	TermProgram    string   `json:"term_program"`
+	LCTerminal     string   `json:"lc_terminal"`
+	DisplaySet     bool     `json:"display_set"`
+	Display        string   `json:"display"`
+	WaylandDisplay string   `json:"wayland_display"`
+	AGYCLIGraphics string   `json:"agy_cli_graphics"`
+}
+
+func buildAGYEnvProbeBinary(t *testing.T) string {
+	t.Helper()
+	srcDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcDir, "go.mod"), []byte("module agyenvprobe\n\ngo 1.21\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	src := `package main
+
+import (
+	"encoding/json"
+	"os"
+)
+
+func main() {
+	sshVal, sshSet := os.LookupEnv("SSH_CONNECTION")
+	dispVal, dispSet := os.LookupEnv("DISPLAY")
+	out := map[string]any{
+		"args":             os.Args[1:],
+		"ssh_set":          sshSet,
+		"ssh_val":          sshVal,
+		"force_file":       os.Getenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"),
+		"acp_force_file":   os.Getenv("AGY_ACP_FORCE_FILE_STORAGE"),
+		"term":             os.Getenv("TERM"),
+		"term_program":     os.Getenv("TERM_PROGRAM"),
+		"lc_terminal":      os.Getenv("LC_TERMINAL"),
+		"display_set":      dispSet,
+		"display":          dispVal,
+		"wayland_display":  os.Getenv("WAYLAND_DISPLAY"),
+		"agy_cli_graphics": os.Getenv("AGY_CLI_GRAPHICS"),
+	}
+	b, _ := json.Marshal(out)
+	_, _ = os.Stdout.Write(append(b, '\n'))
+}
+`
+	if err := os.WriteFile(filepath.Join(srcDir, "main.go"), []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	binName := "agyenvprobe"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(srcDir, binName)
+	cmd := exec.Command("go", "build", "-o", binPath, ".")
+	cmd.Dir = srcDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build agy env probe: %v\n%s", err, string(out))
+	}
+	return binPath
+}
+
+func TestAgyLaunchAndLoginEnvPreservesTerminalAndRealSSH(t *testing.T) {
+	probeBin := buildAGYEnvProbeBinary(t)
+
+	workDir := t.TempDir()
+	origWd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWd) })
+
+	runProbe := func(t *testing.T, fn func(stdout, stderr *bytes.Buffer) error) agyEnvProbeResult {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		if err := fn(&stdout, &stderr); err != nil {
+			t.Fatalf("command failed: %v (stderr=%q)", err, stderr.String())
+		}
+		var res agyEnvProbeResult
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("unmarshal probe output %q: %v", stdout.String(), err)
+		}
+		return res
+	}
+
+	setupEnv := func(t *testing.T) {
+		t.Helper()
+		t.Setenv("AGF_AGY_SLOTS_DIR", filepath.Join(t.TempDir(), "agy-slots"))
+		t.Setenv("AGF_AGY_DEFAULT_HOME", t.TempDir())
+		t.Setenv("AGF_AGY_BIN", probeBin)
+		t.Setenv("TERM", "xterm-256color")
+		t.Setenv("TERM_PROGRAM", "WezTerm")
+		t.Setenv("LC_TERMINAL", "iTerm2")
+		t.Setenv("DISPLAY", ":0")
+		t.Setenv("WAYLAND_DISPLAY", "wayland-0")
+		t.Setenv("AGY_CLI_GRAPHICS", "kitty")
+	}
+
+	assertTerminalAndStorage := func(t *testing.T, label string, res agyEnvProbeResult, expectDisplay bool) {
+		t.Helper()
+		if res.ForceFile != "1" || res.ACPForceFile != "1" {
+			t.Fatalf("%s expected force file storage env=1, got force_file=%q acp=%q", label, res.ForceFile, res.ACPForceFile)
+		}
+		if res.Term != "xterm-256color" || res.TermProgram != "WezTerm" || res.LCTerminal != "iTerm2" || res.AGYCLIGraphics != "kitty" {
+			t.Fatalf("%s altered terminal env: %+v", label, res)
+		}
+		if expectDisplay {
+			if !res.DisplaySet || res.Display != ":0" || res.WaylandDisplay != "wayland-0" {
+				t.Fatalf("%s expected DISPLAY=:0 and WAYLAND_DISPLAY=wayland-0 preserved, got %+v", label, res)
+			}
+		} else if res.DisplaySet || res.WaylandDisplay != "" {
+			t.Fatalf("%s headless login should strip DISPLAY/WAYLAND_DISPLAY, got %+v", label, res)
+		}
+	}
+
+	t.Run("local_terminal", func(t *testing.T) {
+		setupEnv(t)
+		t.Setenv("SSH_CONNECTION", "")
+		_ = os.Unsetenv("SSH_CONNECTION")
+
+		tuiRes := runProbe(t, func(stdout, stderr *bytes.Buffer) error {
+			return launchNativeAGY(context.Background(), 1, []string{"--model", "gemini-2.5-pro"}, strings.NewReader(""), stdout, stderr)
+		})
+		assertTerminalAndStorage(t, "launchNativeAGY", tuiRes, true)
+		if tuiRes.SSHSet || tuiRes.SSHVal != "" {
+			t.Fatalf("launchNativeAGY must not inject SSH_CONNECTION, got set=%v val=%q", tuiRes.SSHSet, tuiRes.SSHVal)
+		}
+
+		loginRes := runProbe(t, func(stdout, stderr *bytes.Buffer) error {
+			return runAGYLoginInteractive(context.Background(), 1, false, nil, strings.NewReader(""), stdout, stderr)
+		})
+		assertTerminalAndStorage(t, "runAGYLoginInteractive", loginRes, true)
+		if loginRes.SSHSet || loginRes.SSHVal != "" {
+			t.Fatalf("runAGYLoginInteractive must not inject SSH_CONNECTION, got set=%v val=%q", loginRes.SSHSet, loginRes.SSHVal)
+		}
+
+		headlessRes := runProbe(t, func(stdout, stderr *bytes.Buffer) error {
+			return runAGYLoginInteractive(context.Background(), 1, true, nil, strings.NewReader(""), stdout, stderr)
+		})
+		assertTerminalAndStorage(t, "runAGYLoginInteractive(headless)", headlessRes, false)
+		if headlessRes.SSHSet || headlessRes.SSHVal != "" {
+			t.Fatalf("runAGYLoginInteractive(headless) must not inject SSH_CONNECTION, got set=%v val=%q", headlessRes.SSHSet, headlessRes.SSHVal)
+		}
+	})
+
+	t.Run("real_ssh_session", func(t *testing.T) {
+		const realSSH = "10.0.0.2 51234 10.0.0.1 22"
+		setupEnv(t)
+		t.Setenv("SSH_CONNECTION", realSSH)
+
+		tuiRes := runProbe(t, func(stdout, stderr *bytes.Buffer) error {
+			return launchNativeAGY(context.Background(), 1, nil, strings.NewReader(""), stdout, stderr)
+		})
+		assertTerminalAndStorage(t, "launchNativeAGY(ssh)", tuiRes, true)
+		if !tuiRes.SSHSet || tuiRes.SSHVal != realSSH {
+			t.Fatalf("launchNativeAGY(ssh) expected SSH_CONNECTION=%q, got set=%v val=%q", realSSH, tuiRes.SSHSet, tuiRes.SSHVal)
+		}
+
+		loginRes := runProbe(t, func(stdout, stderr *bytes.Buffer) error {
+			return runAGYLoginInteractive(context.Background(), 1, false, nil, strings.NewReader(""), stdout, stderr)
+		})
+		assertTerminalAndStorage(t, "runAGYLoginInteractive(ssh)", loginRes, true)
+		if !loginRes.SSHSet || loginRes.SSHVal != realSSH {
+			t.Fatalf("runAGYLoginInteractive(ssh) expected SSH_CONNECTION=%q, got set=%v val=%q", realSSH, loginRes.SSHSet, loginRes.SSHVal)
+		}
+	})
 }

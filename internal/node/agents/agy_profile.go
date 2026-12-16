@@ -31,7 +31,6 @@ const (
 	AntigravityAppDataDirName = "antigravity-acp"
 
 	agyMaxAuthURLLength      = 16_384
-	agyDefaultSSHConnection  = "127.0.0.1 0 127.0.0.1 0"
 	agyRuleCopiesManifest    = ".agf-rule-copies.json"
 	agySettingsSchemaURL     = "https://antigravity.google/schemas/v1/settings.json"
 	agyPermissionsSeedMarker = ".agf-permissions-seeded"
@@ -279,7 +278,9 @@ func AGYSlotUsageHome(slot int) (string, error) {
 //   - creates <geminiHome>/antigravity-acp with 0700 permissions and Windows ACL hardening
 //   - writes antigravity-acp/settings.json with auth.type (never holds credentials)
 //   - links/copies global ~/.gemini skills, AGENTS.md, GEMINI.md, mcp_config.json into isolated profiles
-//   - builds the scrubbed, SSH_CONNECTION-aware environment and BROWSER suppression command
+//   - builds the scrubbed environment (enforcing file-based token storage on slots 1..10 via
+//     AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1, isolated HOME/GEMINI_HOME/XDG_*, and
+//     antigravity-keyring-unavailable without fabricating SSH_CONNECTION) and BROWSER suppression command
 func PrepareAGYProfile(slot int) (*AGYProfile, []string, error) {
 	auth := AGYAuthConfig{AuthMethod: AGYAuthOAuthPersonal}
 	if slot == 0 {
@@ -593,10 +594,12 @@ func prepareAGYDefaultProfile(auth AGYAuthConfig) (*AGYProfile, []string, error)
 }
 
 // buildAGYProfileEnvironment constructs a clean environment matching t3code's antigravityEnvironment().
-// When isolateHome is true (slots 1..10), HOME/USERPROFILE/XDG_*/SSH_CONNECTION/AGY_ACP_FORCE_FILE_STORAGE
-// are forced so agy 1.5 stores credentials in isolated files instead of the shared OS keyring.
+// When isolateHome is true (slots 1..10), file-based token storage is enforced via
+// AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 + isolated HOME/USERPROFILE/GEMINI_HOME/XDG_* +
+// antigravity-keyring-unavailable. Fake SSH_CONNECTION MUST NOT be injected because agy's
+// terminal_info_manager treats it as ssh=true, disabling local clipboard image & file paste
+// (Cmd+V/Ctrl+V/Alt+V), whereas genuine parent SSH_CONNECTION is preserved untouched.
 func buildAGYProfileEnvironment(profile *AGYProfile, baseEnv []string, isolateHome bool, proxyURL string) []string {
-	var existingSSH string
 	var hasSSLCertFile, hasSSLCertDir bool
 
 	proxyURL = strings.TrimSpace(proxyURL)
@@ -607,8 +610,8 @@ func buildAGYProfileEnvironment(profile *AGYProfile, baseEnv []string, isolateHo
 			continue
 		}
 		upper := strings.ToUpper(key)
-		if upper == "SSH_CONNECTION" && strings.TrimSpace(val) != "" {
-			existingSSH = val
+		if upper == "SSH_CONNECTION" && strings.TrimSpace(val) == "" {
+			continue
 		}
 		if upper == "SSL_CERT_FILE" {
 			hasSSLCertFile = true
@@ -629,7 +632,7 @@ func buildAGYProfileEnvironment(profile *AGYProfile, baseEnv []string, isolateHo
 		}
 		if isolateHome {
 			switch upper {
-			case "HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "SSH_CONNECTION":
+			case "HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME":
 				continue
 			}
 		}
@@ -647,10 +650,6 @@ func buildAGYProfileEnvironment(profile *AGYProfile, baseEnv []string, isolateHo
 	}
 
 	if isolateHome {
-		sshConn := existingSSH
-		if sshConn == "" {
-			sshConn = agyDefaultSSHConnection
-		}
 		env = append(env,
 			"HOME="+profile.HomeDir,
 			"USERPROFILE="+profile.HomeDir,
@@ -660,10 +659,9 @@ func buildAGYProfileEnvironment(profile *AGYProfile, baseEnv []string, isolateHo
 			"XDG_STATE_HOME="+filepath.Join(profile.HomeDir, ".local", "state"),
 		)
 		if profile.Slot > 0 {
-			// agy 1.5 ignores AGY_ACP_FORCE_FILE_STORAGE unless it believes it runs over SSH.
-			if profile.Auth.AuthMethod == AGYAuthOAuthPersonal {
-				env = append(env, "SSH_CONNECTION="+sshConn)
-			}
+			// File-based token storage is enforced via AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 + isolated
+			// HOME/GEMINI_HOME/XDG_* + antigravity-keyring-unavailable; fake SSH_CONNECTION MUST NOT be
+			// injected because agy's terminal_info_manager treats it as ssh=true and breaks local paste.
 			env = append(env,
 				"AGY_ACP_FORCE_FILE_STORAGE=1",
 				"AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
@@ -689,7 +687,6 @@ func buildAGYProfileEnvironment(profile *AGYProfile, baseEnv []string, isolateHo
 // buildAGYUsageEnvironment mirrors t3code's antigravityUsageEnvironment().
 // `agy usage` ignores GEMINI_HOME and reads under $HOME/.gemini/antigravity-cli/antigravity-oauth-token.
 func buildAGYUsageEnvironment(baseEnv []string, usageHome string, forceFileStorage bool, caBundle string, proxyURL string) []string {
-	var existingSSH string
 	var hasSSLCertFile, hasSSLCertDir bool
 
 	proxyURL = strings.TrimSpace(proxyURL)
@@ -700,8 +697,8 @@ func buildAGYUsageEnvironment(baseEnv []string, usageHome string, forceFileStora
 			continue
 		}
 		upper := strings.ToUpper(key)
-		if upper == "SSH_CONNECTION" && strings.TrimSpace(val) != "" {
-			existingSSH = val
+		if upper == "SSH_CONNECTION" && strings.TrimSpace(val) == "" {
+			continue
 		}
 		if upper == "SSL_CERT_FILE" {
 			hasSSLCertFile = true
@@ -727,10 +724,6 @@ func buildAGYUsageEnvironment(baseEnv []string, usageHome string, forceFileStora
 			if usageHome != "" {
 				continue
 			}
-		case "SSH_CONNECTION":
-			if forceFileStorage {
-				continue
-			}
 		}
 		env = append(env, kv)
 	}
@@ -742,12 +735,7 @@ func buildAGYUsageEnvironment(baseEnv []string, usageHome string, forceFileStora
 		env = append(env, "HOME="+usageHome, "USERPROFILE="+usageHome)
 	}
 	if forceFileStorage {
-		sshConn := existingSSH
-		if sshConn == "" {
-			sshConn = agyDefaultSSHConnection
-		}
 		env = append(env,
-			"SSH_CONNECTION="+sshConn,
 			"AGY_ACP_FORCE_FILE_STORAGE=1",
 			"AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
 		)
