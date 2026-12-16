@@ -33,6 +33,8 @@ import (
 
 const (
 	heartbeatInterval        = 30 * time.Second
+	wsPingInterval           = 20 * time.Second
+	wsPingTimeout            = 10 * time.Second
 	initialBackoff           = 1 * time.Second
 	maxBackoff               = 5 * time.Minute
 	authErrorBackoff         = 60 * time.Second
@@ -92,6 +94,9 @@ type Daemon struct {
 
 	cfgMu      sync.Mutex
 	configPath string
+
+	wsPingInterval time.Duration
+	wsPingTimeout  time.Duration
 }
 
 // New constructs a Daemon from a validated NodeConfig.
@@ -144,6 +149,8 @@ func New(cfg *config.NodeConfig, agentVersion string) (*Daemon, error) {
 		logger:           slog.Default(),
 		workflowCancels:  make(map[string]context.CancelFunc),
 		selfRestartDelay: 1500 * time.Millisecond,
+		wsPingInterval:   wsPingInterval,
+		wsPingTimeout:    wsPingTimeout,
 	}
 	d.termMgr = terminal.NewManager(cfgCopy, agents.ValidateContainedWorkDir, d.emitTerminalOutput, d.emitTerminalExit)
 	d.agyLogin.SetSlotEvictor(agentMgr.EvictAGYSlot)
@@ -179,6 +186,18 @@ func (d *Daemon) Close() {
 	if d.agentMgr != nil {
 		d.agentMgr.Close()
 	}
+}
+
+func (d *Daemon) wsKeepaliveIntervals() (time.Duration, time.Duration) {
+	interval := d.wsPingInterval
+	if interval <= 0 {
+		interval = wsPingInterval
+	}
+	timeout := d.wsPingTimeout
+	if timeout <= 0 {
+		timeout = wsPingTimeout
+	}
+	return interval, timeout
 }
 
 // Transport returns the daemon's proxy-aware transport.
@@ -322,6 +341,36 @@ func (d *Daemon) runSession(ctx context.Context) error {
 				if err := d.sendHeartbeat(sessCtx, sc); err != nil {
 					select {
 					case errCh <- fmt.Errorf("send heartbeat: %w", err):
+					default:
+					}
+					cancelSess()
+					return
+				}
+			}
+		}
+	}()
+
+	// Periodic RFC 6455 WebSocket protocol-level ping keepalive.
+	pingInterval, pingTimeout := d.wsKeepaliveIntervals()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(pingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-sessCtx.Done():
+				return
+			case <-ticker.C:
+				pingCtx, cancelPing := context.WithTimeout(sessCtx, pingTimeout)
+				err := conn.Ping(pingCtx)
+				cancelPing()
+				if err != nil {
+					if sessCtx.Err() != nil {
+						return
+					}
+					select {
+					case errCh <- fmt.Errorf("websocket ping: %w", err):
 					default:
 					}
 					cancelSess()

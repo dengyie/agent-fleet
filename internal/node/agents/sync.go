@@ -8,6 +8,7 @@ import (
 	"errors"
 	"math/rand/v2"
 	"os"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -190,11 +191,12 @@ type Syncer struct {
 	agyAvailableFn            func() bool
 	refreshAGYQuotaFn         func(context.Context, int) ([]protocol.AGYSlotSummary, error)
 	refreshPeriodicAGYQuotaFn func(context.Context) ([]protocol.AGYSlotSummary, error)
+	defaultPeriodicQuotaFn    func(context.Context) ([]protocol.AGYSlotSummary, error)
 }
 
 // NewSyncer constructs a Syncer polling every 60s by default and refreshing AGY quotas every 15m.
 func NewSyncer(manager *Manager, nodeID string, emit func(protocol.SessionSyncPayload)) *Syncer {
-	return &Syncer{
+	s := &Syncer{
 		manager:          manager,
 		nodeID:           nodeID,
 		emit:             emit,
@@ -206,10 +208,12 @@ func NewSyncer(manager *Manager, nodeID string, emit func(protocol.SessionSyncPa
 		agyAvailableFn: func() bool {
 			return commandAvailable(ResolveAGYBinary())
 		},
-		refreshPeriodicAGYQuotaFn: func(ctx context.Context) ([]protocol.AGYSlotSummary, error) {
-			return RefreshAGYQuotaAuto(ctx, GetAGYQuotaProbeJitterSeconds())
-		},
 	}
+	s.defaultPeriodicQuotaFn = func(ctx context.Context) ([]protocol.AGYSlotSummary, error) {
+		return RefreshAGYQuotaAutoWithCooldown(ctx, GetAGYQuotaProbeJitterSeconds(), s.periodicAGYQuotaCooldown())
+	}
+	s.refreshPeriodicAGYQuotaFn = s.defaultPeriodicQuotaFn
+	return s
 }
 
 // SetInterval overrides the polling interval (primarily for tests); non-positive values restore 60s.
@@ -292,6 +296,8 @@ func (s *Syncer) agyPolicy() protocol.AGYPolicySummary {
 	return nilCfg.GetAGYPolicy()
 }
 
+var initialAGYQuotaDelayFn = initialAGYQuotaDelay
+
 func initialAGYQuotaDelay() time.Duration {
 	// Jitter initial delay between 60s and 120s (90s +/- 30s) to avoid synchronized startup probes.
 	return 60*time.Second + time.Duration(rand.IntN(61))*time.Second
@@ -311,7 +317,7 @@ func jitteredAGYQuotaInterval(base time.Duration) time.Duration {
 }
 
 func (s *Syncer) agyQuotaLoop(ctx context.Context, customInterval time.Duration) {
-	delay := initialAGYQuotaDelay()
+	delay := initialAGYQuotaDelayFn()
 	if customInterval > 0 && customInterval < time.Minute {
 		delay = customInterval
 	}
@@ -340,6 +346,24 @@ func (s *Syncer) agyQuotaLoop(ctx context.Context, customInterval time.Duration)
 	}
 }
 
+func (s *Syncer) periodicAGYQuotaCooldown() time.Duration {
+	var customInterval time.Duration
+	if s != nil {
+		s.mu.Lock()
+		customInterval = s.quotaInterval
+		s.mu.Unlock()
+	}
+	if customInterval > 0 && customInterval < time.Minute {
+		return 0
+	}
+	policy := s.agyPolicy()
+	base := time.Duration(policy.QuotaProbeIntervalMinutes) * time.Minute
+	if base <= 0 {
+		base = defaultAGYQuotaInterval
+	}
+	return (base * 4) / 5
+}
+
 func (s *Syncer) refreshPeriodicAGYQuotas(ctx context.Context) {
 	if ctx != nil && ctx.Err() != nil {
 		return
@@ -361,6 +385,7 @@ func (s *Syncer) refreshPeriodicAGYQuotas(ctx context.Context) {
 	availFn := s.agyAvailableFn
 	refreshFn := s.refreshAGYQuotaFn
 	periodicFn := s.refreshPeriodicAGYQuotaFn
+	defaultPeriodicFn := s.defaultPeriodicQuotaFn
 	s.periodicInFlight = true
 	s.mu.Unlock()
 
@@ -373,12 +398,31 @@ func (s *Syncer) refreshPeriodicAGYQuotas(ctx context.Context) {
 	if availFn == nil || !availFn() || (refreshFn == nil && periodicFn == nil) {
 		return
 	}
+	isDefaultPeriodic := refreshFn == nil && periodicFn != nil && defaultPeriodicFn != nil &&
+		reflect.ValueOf(periodicFn).Pointer() == reflect.ValueOf(defaultPeriodicFn).Pointer()
+	var cooldown time.Duration
+	var now time.Time
+	if isDefaultPeriodic {
+		cooldown = s.periodicAGYQuotaCooldown()
+		if cooldown > 0 {
+			now = agyQuotaNowFn().UTC()
+		}
+	}
 	hasProbeable := false
 	for _, sl := range ListAGYSlots() {
-		if sl.LoggedIn && !isAGYQuotaAutoProbePaused(sl.Quota) {
-			hasProbeable = true
-			break
+		if !sl.LoggedIn || isAGYQuotaAutoProbePaused(sl.Quota) {
+			continue
 		}
+		if isDefaultPeriodic && sl.Slot > 0 && sl.AuthMethod != "" &&
+			sl.AuthMethod != string(AGYAuthOAuthPersonal) &&
+			sl.AuthMethod != string(AGYAuthOAuthBusiness) {
+			continue
+		}
+		if cooldown > 0 && isAGYQuotaFresh(sl.Quota, now, cooldown) {
+			continue
+		}
+		hasProbeable = true
+		break
 	}
 	if !hasProbeable {
 		return
