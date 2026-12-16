@@ -882,12 +882,14 @@ func (rt *agySessionRuntime) applyTurnConfiguration(ctx context.Context, opts Ru
 				matchedValue = targetModel
 			}
 			if matchedValue != "" {
-				if err := callSetup("session/set_config_option", map[string]any{
-					"sessionId": rt.nativeID,
-					"configId":  opt.ID,
-					"value":     matchedValue,
-				}); err != nil {
-					return err
+				if !strings.EqualFold(matchedValue, curModel) {
+					if err := callSetup("session/set_config_option", map[string]any{
+						"sessionId": rt.nativeID,
+						"configId":  opt.ID,
+						"value":     matchedValue,
+					}); err != nil {
+						return err
+					}
 				}
 				rt.mu.Lock()
 				rt.currentModel = matchedValue
@@ -913,11 +915,13 @@ func (rt *agySessionRuntime) applyTurnConfiguration(ctx context.Context, opts Ru
 				}
 			}
 			if matchedID != "" {
-				if err := callSetup("session/set_model", map[string]any{
-					"sessionId": rt.nativeID,
-					"modelId":   matchedID,
-				}); err != nil {
-					return err
+				if !strings.EqualFold(matchedID, curModel) {
+					if err := callSetup("session/set_model", map[string]any{
+						"sessionId": rt.nativeID,
+						"modelId":   matchedID,
+					}); err != nil {
+						return err
+					}
 				}
 				rt.mu.Lock()
 				rt.currentModel = matchedID
