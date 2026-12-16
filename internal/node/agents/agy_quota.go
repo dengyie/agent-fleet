@@ -414,7 +414,7 @@ func syncAGYSlotInstallationIDs(slot int) {
 // ProbeAGYSlotQuota mirrors t3code's antigravityUsageLimits.ts:
 // `agy usage` ignores GEMINI_HOME and reads its sign-in under `$HOME/.gemini/antigravity-cli/antigravity-oauth-token`.
 // For isolated slots (1..10), we copy the slot's active token into `<usageHome>/.gemini/antigravity-cli/antigravity-oauth-token`
-// and execute `agy usage --json` with HOME=USERPROFILE=<usageHome> and SSH_CONNECTION.
+// and execute `agy usage --json` with HOME=USERPROFILE=<usageHome> and AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1.
 // For slot 0 without an isolated token file, we leave HOME untouched so OS Keychain works natively.
 func ProbeAGYSlotQuota(ctx context.Context, slot int) *protocol.AGYSlotQuota {
 	if ctx == nil {

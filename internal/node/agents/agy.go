@@ -128,8 +128,8 @@ func agyIsolationPathSteps(targetPath string) []string {
 }
 
 // BuildAGYSlotEnv prepares an isolated process environment and native-home directory for AGY slot 1..10
-// using the t3code Antigravity profile contract (GEMINI_HOME, SSH_CONNECTION, antigravity-acp/settings.json,
-// user config sync, and Windows/Unix isolation hardening).
+// using the t3code Antigravity profile contract (GEMINI_HOME, AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1,
+// antigravity-keyring-unavailable, antigravity-acp/settings.json, user config sync, and Windows/Unix isolation hardening).
 func BuildAGYSlotEnv(slot int) ([]string, string, error) {
 	if slot < agyMinSlot || slot > agyMaxSlot {
 		return nil, "", fmt.Errorf("agy account slot %d out of range [%d, %d]", slot, agyMinSlot, agyMaxSlot)

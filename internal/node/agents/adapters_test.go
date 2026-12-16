@@ -329,7 +329,7 @@ func runHelperProcess() {
 				}
 				result = `{"sessionId":"` + sid + `","models":{"currentModelId":"gemini-2.5-pro","availableModels":[{"modelId":"gemini-2.5-pro"}]},"modes":{"availableModes":[{"id":"default"},{"id":"auto"},{"id":"plan"}]}}`
 			case "session/prompt":
-				txt := "home=" + os.Getenv("HOME") + " gemini_home=" + os.Getenv("GEMINI_HOME") + " ssh=" + os.Getenv("SSH_CONNECTION") + " leaked=" + strings.Join(leaked, ",") + " args=" + strings.Join(args, " ")
+				txt := "home=" + os.Getenv("HOME") + " gemini_home=" + os.Getenv("GEMINI_HOME") + " force_file=" + os.Getenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE") + " ssh=" + os.Getenv("SSH_CONNECTION") + " leaked=" + strings.Join(leaked, ",") + " args=" + strings.Join(args, " ")
 				fmtJSONLine(map[string]any{
 					"jsonrpc": "2.0",
 					"method":  "session/update",
@@ -842,6 +842,8 @@ func TestAGYSlotEnvListSlotsAndSQLiteProtobuf(t *testing.T) {
 	}
 
 	// Verify AGY StartOrSend executes via persistent t3code ACP with scrubbed env and canonical flags.
+	t.Setenv("SSH_CONNECTION", "")
+	_ = os.Unsetenv("SSH_CONNECTION")
 	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
 	t.Setenv("AGF_AGY_BIN", os.Args[0])
 	t.Setenv("AGF_TEST_MODE", "agy_env_check")
@@ -868,8 +870,11 @@ func TestAGYSlotEnvListSlotsAndSQLiteProtobuf(t *testing.T) {
 	if !strings.Contains(res.Summary, "leaked= args=acp --gemini-dir ") {
 		t.Fatalf("unexpected leaked env vars or ACP args in AGY summary: %s", res.Summary)
 	}
-	if !strings.Contains(res.Summary, "--app-data-dir antigravity-acp") || !strings.Contains(res.Summary, "ssh=") {
-		t.Fatalf("expected t3code --app-data-dir and SSH_CONNECTION in AGY summary, got %s", res.Summary)
+	if !strings.Contains(res.Summary, "--app-data-dir antigravity-acp") || !strings.Contains(res.Summary, "force_file=1") {
+		t.Fatalf("expected t3code --app-data-dir and force_file=1 in AGY summary, got %s", res.Summary)
+	}
+	if !strings.Contains(res.Summary, "ssh= leaked=") || strings.Contains(res.Summary, "127.0.0.1 0 127.0.0.1 0") {
+		t.Fatalf("expected no fabricated SSH_CONNECTION in AGY summary, got %s", res.Summary)
 	}
 	if res.NativeID != "agy-prev" {
 		t.Fatalf("expected exact resumed NativeID agy-prev, got %+v", res)
