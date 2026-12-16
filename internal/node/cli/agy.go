@@ -1395,7 +1395,7 @@ func newAgyPolicyCmd() *cobra.Command {
 
 func printAGYSlotPermissions(out io.Writer, statuses []agents.AGYSlotPermissionsStatus) error {
 	tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "SLOT\tEXISTS\tFULL_PERMS\tAGENT_MODE\tTOOL_PERM\tREVIEW_POLICY\tNON_WS\tALLOW_RULES\tSETTINGS_PATH")
+	fmt.Fprintln(tw, "SLOT\tEXISTS\tFULL_PERMS\tINPUT_OK\tALT_SCREEN\tAGENT_MODE\tTOOL_PERM\tREVIEW_POLICY\tNON_WS\tALLOW_RULES\tSETTINGS_PATH")
 	dash := func(v string) string {
 		if strings.TrimSpace(v) == "" {
 			return "-"
@@ -1405,10 +1405,12 @@ func printAGYSlotPermissions(out io.Writer, statuses []agents.AGYSlotPermissions
 	for _, s := range statuses {
 		fmt.Fprintf(
 			tw,
-			"%s\t%v\t%v\t%s\t%s\t%s\t%v\t%d\t%s\n",
+			"%s\t%v\t%v\t%v\t%s\t%s\t%s\t%s\t%v\t%d\t%s\n",
 			formatAGYSlotLabel(s.Slot),
 			s.Exists,
 			s.FullPermissions,
+			s.InputConfigured,
+			dash(s.AltScreenMode),
 			dash(s.AgentMode),
 			dash(s.ToolPermission),
 			dash(s.ArtifactReviewPolicy),
@@ -1423,13 +1425,13 @@ func printAGYSlotPermissions(out io.Writer, statuses []agents.AGYSlotPermissions
 func newAgyPermissionsCmd() *cobra.Command {
 	permsCmd := &cobra.Command{
 		Use:   "permissions",
-		Short: "Inspect or apply default full-access CLI permissions for AGY slots",
+		Short: "Inspect or apply default full-access permissions and unified input mode for AGY slots",
 	}
 
 	var showJSON bool
 	showCmd := &cobra.Command{
 		Use:   "show [slot]",
-		Short: "Show antigravity-cli/settings.json permission status for slot 0..10 (or all slots)",
+		Short: "Show antigravity-cli settings.json and keybindings.json permission/input status for slot 0..10 (or all slots)",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 1 {
@@ -1470,7 +1472,7 @@ func newAgyPermissionsCmd() *cobra.Command {
 	var applyJSON bool
 	applyCmd := &cobra.Command{
 		Use:   "apply [slot|all]",
-		Short: "Apply full-access CLI permissions to a slot (0..10) or all isolated slots (1..10)",
+		Short: "Apply full-access CLI permissions and unified input mode to a slot (0..10) or all isolated slots (1..10)",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 0 || strings.EqualFold(strings.TrimSpace(args[0]), "all") {

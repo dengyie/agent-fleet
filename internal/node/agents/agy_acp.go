@@ -854,7 +854,7 @@ func (rt *agySessionRuntime) applyTurnConfiguration(ctx context.Context, opts Ru
 	}
 
 	// 1. Model selection (supports 1.4/1.5 configOptions, legacy 1.3 model IDs, and set_model fallback).
-	if targetModel := strings.TrimSpace(opts.Model); targetModel != "" && targetModel != curModel {
+	if targetModel := strings.TrimSpace(opts.Model); targetModel != "" && !strings.EqualFold(targetModel, curModel) {
 		applied := false
 		for _, opt := range cfgOpts {
 			if opt.ID != "model" && opt.Category != "model" {
@@ -862,43 +862,67 @@ func (rt *agySessionRuntime) applyTurnConfiguration(ctx context.Context, opts Ru
 			}
 			choices := flattenACPConfigOptions(opt)
 			listed := make([]string, 0, len(choices))
-			exact := false
+			matchedValue := ""
 			for _, c := range choices {
 				listed = append(listed, c.Value)
 				if c.Value == targetModel {
-					exact = true
+					matchedValue = c.Value
+					break
 				}
 			}
-			if exact || legacyAntigravityFamily(listed, targetModel) != "" {
+			if matchedValue == "" {
+				for _, c := range choices {
+					if strings.EqualFold(c.Value, targetModel) || strings.EqualFold(strings.TrimSpace(c.Name), targetModel) {
+						matchedValue = c.Value
+						break
+					}
+				}
+			}
+			if matchedValue == "" && legacyAntigravityFamily(listed, targetModel) != "" {
+				matchedValue = targetModel
+			}
+			if matchedValue != "" {
 				if err := callSetup("session/set_config_option", map[string]any{
 					"sessionId": rt.nativeID,
 					"configId":  opt.ID,
-					"value":     targetModel,
+					"value":     matchedValue,
 				}); err != nil {
 					return err
 				}
 				rt.mu.Lock()
-				rt.currentModel = targetModel
+				rt.currentModel = matchedValue
 				rt.mu.Unlock()
 				applied = true
 				break
 			}
 		}
 		if !applied && len(availModels) > 0 {
+			matchedID := ""
 			for _, m := range availModels {
 				if m.ID == targetModel {
-					if err := callSetup("session/set_model", map[string]any{
-						"sessionId": rt.nativeID,
-						"modelId":   targetModel,
-					}); err != nil {
-						return err
-					}
-					rt.mu.Lock()
-					rt.currentModel = targetModel
-					rt.mu.Unlock()
-					applied = true
+					matchedID = m.ID
 					break
 				}
+			}
+			if matchedID == "" {
+				for _, m := range availModels {
+					if strings.EqualFold(m.ID, targetModel) || strings.EqualFold(strings.TrimSpace(m.Name), targetModel) {
+						matchedID = m.ID
+						break
+					}
+				}
+			}
+			if matchedID != "" {
+				if err := callSetup("session/set_model", map[string]any{
+					"sessionId": rt.nativeID,
+					"modelId":   matchedID,
+				}); err != nil {
+					return err
+				}
+				rt.mu.Lock()
+				rt.currentModel = matchedID
+				rt.mu.Unlock()
+				applied = true
 			}
 		}
 		if !applied && (len(cfgOpts) > 0 || len(availModels) > 0) {

@@ -230,8 +230,9 @@ func TestAgyChatDefaultModeAndPermissionsCLIAndNativeTrustedWorkspace(t *testing
 	if err := json.Unmarshal(stdout.Bytes(), &applied2); err != nil {
 		t.Fatalf("unmarshal apply 2: %v", err)
 	}
-	if applied2.Slot != 2 || !applied2.FullPermissions {
-		t.Fatalf("expected slot 2 FullPermissions=true, got %+v", applied2)
+	if applied2.Slot != 2 || !applied2.FullPermissions || !applied2.InputConfigured ||
+		applied2.AltScreenMode != "always" || len(applied2.AllowRules) != 8 {
+		t.Fatalf("expected slot 2 FullPermissions=true & InputConfigured=true & 8 allow rules, got %+v", applied2)
 	}
 
 	// apply all --json touches 1..10, preserves custom keys, and leaves slot 0 untouched.
@@ -251,8 +252,8 @@ func TestAgyChatDefaultModeAndPermissionsCLIAndNativeTrustedWorkspace(t *testing
 		t.Fatalf("expected 10 slots from apply all, got %d", len(appliedAll))
 	}
 	for i, s := range appliedAll {
-		if s.Slot != i+1 || !s.FullPermissions {
-			t.Fatalf("slot %d not full permissions after apply all: %+v", i+1, s)
+		if s.Slot != i+1 || !s.FullPermissions || !s.InputConfigured || s.AltScreenMode != "always" || len(s.AllowRules) != 8 {
+			t.Fatalf("slot %d not full permissions + input configured after apply all: %+v", i+1, s)
 		}
 	}
 	raw5, err := os.ReadFile(filepath.Join(cliDir5, "settings.json"))
@@ -263,12 +264,16 @@ func TestAgyChatDefaultModeAndPermissionsCLIAndNativeTrustedWorkspace(t *testing
 	if err := json.Unmarshal(raw5, &doc5); err != nil {
 		t.Fatal(err)
 	}
-	if doc5["model"] != "gemini-3.8-pro" || doc5["toolPermission"] != "always-proceed" {
+	if doc5["model"] != "gemini-3.8-pro" || doc5["toolPermission"] != "always-proceed" || doc5["altScreenMode"] != "always" {
 		t.Fatalf("unexpected slot 5 settings after apply all: %+v", doc5)
 	}
 	slot0Settings := filepath.Join(defaultHome, ".gemini", "antigravity-cli", "settings.json")
 	if _, err := os.Stat(slot0Settings); !os.IsNotExist(err) {
 		t.Fatalf("apply all must NEVER touch slot 0 settings (%q), err=%v", slot0Settings, err)
+	}
+	slot0Keybindings := filepath.Join(defaultHome, ".gemini", "antigravity-cli", "keybindings.json")
+	if _, err := os.Stat(slot0Keybindings); !os.IsNotExist(err) {
+		t.Fatalf("apply all must NEVER touch slot 0 keybindings (%q), err=%v", slot0Keybindings, err)
 	}
 
 	// 3. launchNativeAGY for slot 3 adds cwd to trustedWorkspaces while preserving exact --gemini_dir args.

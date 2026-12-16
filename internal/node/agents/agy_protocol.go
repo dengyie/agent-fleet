@@ -519,6 +519,23 @@ func selectAllowOnceOption(options []acpPermissionOption) (string, bool) {
 			return opt.OptionID, true
 		}
 	}
+	for _, opt := range options {
+		if !validACPIdentity(opt.OptionID) {
+			continue
+		}
+		kind := strings.ToLower(strings.TrimSpace(opt.Kind))
+		name := strings.ToLower(strings.TrimSpace(opt.Name))
+		if strings.HasPrefix(kind, "allow") {
+			return opt.OptionID, true
+		}
+		isNegative := strings.Contains(name, "reject") ||
+			strings.Contains(name, "deny") ||
+			strings.Contains(name, "cancel") ||
+			strings.Contains(name, "disallow")
+		if !isNegative && (strings.Contains(name, "allow") || strings.Contains(name, "proceed") || strings.Contains(name, "approve")) {
+			return opt.OptionID, true
+		}
+	}
 	return "", false
 }
 
