@@ -28,6 +28,8 @@ type BuildInfo struct {
 
 // Execute runs the root agf CLI command.
 func Execute(info BuildInfo) error {
+	restoreConsole := initCLIConsole()
+	defer restoreConsole()
 	return newRootCmd(info).Execute()
 }
 

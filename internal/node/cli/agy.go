@@ -8,12 +8,9 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
-	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -1068,23 +1065,7 @@ func runInteractiveCommand(
 	stdout io.Writer,
 	stderr io.Writer,
 ) error {
-	if parentCtx == nil {
-		parentCtx = context.Background()
-	}
-	ctx, stop := signal.NotifyContext(parentCtx, os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Stdin = stdin
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-	if len(env) > 0 {
-		cmd.Env = env
-	}
-	if wd, err := os.Getwd(); err == nil && wd != "" {
-		cmd.Dir = wd
-	}
-	return cmd.Run()
+	return runInteractiveProcess(parentCtx, bin, args, env, stdin, stdout, stderr)
 }
 
 type agyAuthView struct {

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -15,9 +16,10 @@ import (
 )
 
 const (
-	capabilityProbeTimeout   = 2 * time.Second
-	capabilityMaxOutputBytes = 4096
-	capabilityMaxVersionLen  = 64
+	capabilityProbeTimeout        = 2 * time.Second
+	capabilityProbeTimeoutWindows = 5 * time.Second
+	capabilityMaxOutputBytes      = 4096
+	capabilityMaxVersionLen       = 64
 
 	brokerDisabledReason = "Managed file/terminal capability broker is not enabled; execution delegates to local CLI sandbox"
 	brokerEnabledReason  = "Node-owned bounded interactive PTY broker enabled"
@@ -104,8 +106,38 @@ func inTestHelperEnvironment() bool {
 		os.Getenv("AGF_SERVICE_TEST_HELPER") == "1"
 }
 
+type versionProbeCacheEntry struct {
+	size            int64
+	modTimeUnixNano int64
+	version         string
+}
+
+var (
+	versionProbeCacheMu sync.RWMutex
+	versionProbeCache   = make(map[string]versionProbeCacheEntry)
+)
+
+func engineProbeTimeout() time.Duration {
+	if runtime.GOOS == "windows" {
+		return capabilityProbeTimeoutWindows
+	}
+	return capabilityProbeTimeout
+}
+
+func versionProbeCacheKey(resolvedPath string) string {
+	clean := filepath.Clean(resolvedPath)
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = abs
+	}
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(clean)
+	}
+	return clean
+}
+
 // ProbeEngineVersion checks whether engine's CLI binary is present and executable on the host
-// and safely probes `<bin> --version` with a strict 2s timeout, returning a redacted version string.
+// and safely probes `<bin> --version` (2s timeout on Unix, 5s on Windows), caching non-empty
+// results by binary file fingerprint (path, size, modtime) and returning a redacted version string.
 func ProbeEngineVersion(ctx context.Context, engine protocol.Engine) (installed bool, version string) {
 	bin, ok := resolveEngineBinary(engine)
 	if !ok || strings.TrimSpace(bin) == "" {
@@ -129,14 +161,29 @@ func ProbeEngineVersion(ctx context.Context, engine protocol.Engine) (installed 
 		return true, ""
 	}
 
+	cacheKey := versionProbeCacheKey(resolvedPath)
+	size := info.Size()
+	modTime := info.ModTime().UnixNano()
+	// AGF_TEST_VERSION_PROBE=1 bypasses the file-fingerprint cache to avoid cross-test
+	// interference when tests reuse the os.Args[0] helper binary with changing env vars.
+	if !allowHelperProbe {
+		versionProbeCacheMu.RLock()
+		entry, cached := versionProbeCache[cacheKey]
+		versionProbeCacheMu.RUnlock()
+		if cached && entry.size == size && entry.modTimeUnixNano == modTime && entry.version != "" {
+			return true, entry.version
+		}
+	}
+
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, capabilityProbeTimeout)
+	probeCtx, cancel := context.WithTimeout(ctx, engineProbeTimeout())
 	defer cancel()
 
 	cmd := exec.CommandContext(probeCtx, resolvedPath, "--version")
 	procutil.HideConsoleWindow(cmd)
+	cmd.Stdin = nil
 	stdoutBuf := &cappedBuffer{limit: capabilityMaxOutputBytes}
 	stderrBuf := &cappedBuffer{limit: capabilityMaxOutputBytes}
 	cmd.Stdout = stdoutBuf
@@ -155,7 +202,21 @@ func ProbeEngineVersion(ctx context.Context, engine protocol.Engine) (installed 
 		return true, ""
 	}
 
-	return true, sanitizeProbedVersion(raw, resolvedPath)
+	ver := sanitizeProbedVersion(raw, resolvedPath)
+	if !allowHelperProbe {
+		versionProbeCacheMu.Lock()
+		if ver != "" {
+			versionProbeCache[cacheKey] = versionProbeCacheEntry{
+				size:            size,
+				modTimeUnixNano: modTime,
+				version:         ver,
+			}
+		} else {
+			delete(versionProbeCache, cacheKey)
+		}
+		versionProbeCacheMu.Unlock()
+	}
+	return true, ver
 }
 
 func sanitizeProbedVersion(raw, resolvedPath string) string {
