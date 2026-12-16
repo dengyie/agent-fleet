@@ -35,7 +35,7 @@ const (
 	agyRuleCopiesManifest    = ".agf-rule-copies.json"
 	agySettingsSchemaURL     = "https://antigravity.google/schemas/v1/settings.json"
 	agyPermissionsSeedMarker = ".agf-permissions-seeded"
-	agyPermissionsSeedVer    = "v2\n"
+	agyPermissionsSeedVer    = "v3\n"
 	agyInputSeedMarker       = ".agf-input-seeded"
 	agyInputSeedVer          = "v1\n"
 	agyDefaultAltScreenMode  = "always"
@@ -49,7 +49,6 @@ var agyFullPermissionAllowRules = []string{
 	"download_url(*)",
 	"command(*)",
 	"mcp(*)",
-	"unsandboxed(*)",
 }
 
 var agyDefaultInputKeybindings = map[string][]string{
@@ -1378,7 +1377,12 @@ func ensureAGYCLIFullPermissionsLocked(slotRoot, cliDir string, force bool) (boo
 	existingAllow := extractAGYStringSlice(perms["allow"])
 	allow := make([]string, 0, len(existingAllow)+len(agyFullPermissionAllowRules))
 	seen := make(map[string]bool, len(existingAllow)+len(agyFullPermissionAllowRules))
+	staleRulesRemoved := false
 	for _, r := range existingAllow {
+		if strings.EqualFold(strings.TrimSpace(r), "unsandboxed(*)") {
+			staleRulesRemoved = true
+			continue
+		}
 		if !seen[r] {
 			seen[r] = true
 			allow = append(allow, r)
@@ -1400,7 +1404,7 @@ func ensureAGYCLIFullPermissionsLocked(slotRoot, cliDir string, force bool) (boo
 	desired = append(desired, '\n')
 
 	changed := false
-	if !existed || !bytes.Equal(existingBytes, desired) {
+	if !existed || staleRulesRemoved || !bytes.Equal(existingBytes, desired) {
 		if err := writePrivateAtomicFile(settingsPath, desired); err != nil {
 			return false, err
 		}

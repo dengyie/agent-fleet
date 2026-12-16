@@ -4,14 +4,17 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	nodecfg "github.com/dengyie/agent-fleet/internal/node/config"
 	"github.com/dengyie/agent-fleet/internal/node/updater"
 	"github.com/dengyie/agent-fleet/internal/protocol"
@@ -208,5 +211,139 @@ func TestSendActiveOrQueueBoundedEviction(t *testing.T) {
 	if d.pendingFrames[0].frameID == "cmd-oldest" || d.pendingFrames[len(d.pendingFrames)-1].frameID != "cmd-overflow" {
 		t.Fatalf("expected oldest CommandResult evicted when queue full of CommandResults; head=%q tail=%q",
 			d.pendingFrames[0].frameID, d.pendingFrames[len(d.pendingFrames)-1].frameID)
+	}
+}
+
+func TestDaemonWSPingKeepaliveAndTimeoutDetection(t *testing.T) {
+	if wsPingInterval != 20*time.Second || wsPingTimeout != 10*time.Second {
+		t.Fatalf("unexpected WS ping defaults: interval=%v timeout=%v", wsPingInterval, wsPingTimeout)
+	}
+
+	dir := t.TempDir()
+	t.Setenv("AGF_CLAUDE_HOME", filepath.Join(dir, "claude-home"))
+	t.Setenv("AGF_CODEX_HOME", filepath.Join(dir, "codex-home"))
+	t.Setenv("AGF_HERMES_HOME", filepath.Join(dir, "hermes-home"))
+	t.Setenv("AGF_ZCODE_HOME", filepath.Join(dir, "zcode-home"))
+	t.Setenv("AGF_AGY_SLOTS_DIR", filepath.Join(dir, "agy-slots"))
+	t.Setenv("AGF_AGY_DEFAULT_HOME", filepath.Join(dir, "agy-default"))
+	t.Setenv("AGF_AGY_NATIVE_HOME", filepath.Join(dir, "agy-native"))
+
+	_, nodePriv, err := protocol.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair node: %v", err)
+	}
+	hubPub, _, err := protocol.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair hub: %v", err)
+	}
+	keyPath := filepath.Join(dir, "node.key")
+	if err := protocol.SavePrivateKey(keyPath, nodePriv); err != nil {
+		t.Fatalf("SavePrivateKey: %v", err)
+	}
+
+	// 1. Healthy server that keeps reading (coder/websocket responds to RFC 6455 Ping automatically):
+	// session stays alive across multiple ping intervals.
+	var mu sync.Mutex
+	var conns []*websocket.Conn
+	healthyHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, acceptErr := websocket.Accept(w, r, nil)
+		if acceptErr != nil {
+			return
+		}
+		mu.Lock()
+		conns = append(conns, conn)
+		mu.Unlock()
+		defer conn.CloseNow()
+
+		for {
+			if _, _, rerr := conn.Read(r.Context()); rerr != nil {
+				return
+			}
+		}
+	})
+	healthySrv := httptest.NewServer(healthyHandler)
+	t.Cleanup(func() {
+		mu.Lock()
+		for _, c := range conns {
+			_ = c.CloseNow()
+		}
+		mu.Unlock()
+		healthySrv.Close()
+	})
+
+	cfg := &nodecfg.NodeConfig{
+		HubURL:         healthySrv.URL,
+		NodeID:         "node-ping-1",
+		NodeName:       "ping-box",
+		PrivateKeyPath: keyPath,
+		HubPublicKey:   protocol.EncodePublicKey(hubPub),
+		ProxyMode:      nodecfg.ProxyModeDirect,
+	}
+	d, err := New(cfg, "0.1.0-test")
+	if err != nil {
+		t.Fatalf("New daemon: %v", err)
+	}
+	defer d.Close()
+	d.wsPingInterval = 20 * time.Millisecond
+	d.wsPingTimeout = 80 * time.Millisecond
+
+	sessCtx, cancelSess := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancelSess()
+	if err := d.runSession(sessCtx); !errors.Is(err, context.DeadlineExceeded) && sessCtx.Err() == nil {
+		t.Fatalf("expected healthy session to stay connected across multiple pings until ctx deadline, got err=%v", err)
+	}
+
+	// 2. Half-open / stalled peer that reads FrameHello and then stops reading (never replies Pong):
+	// runSession must return a websocket ping timeout error promptly.
+	helloSeen := make(chan struct{}, 1)
+	releaseStalled := make(chan struct{})
+	stalledSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, acceptErr := websocket.Accept(w, r, nil)
+		if acceptErr != nil {
+			return
+		}
+		defer conn.CloseNow()
+
+		// Read FrameHello, then stop reading so RFC 6455 Ping frames go unanswered.
+		if _, _, rerr := conn.Read(r.Context()); rerr != nil {
+			return
+		}
+		select {
+		case helloSeen <- struct{}{}:
+		default:
+		}
+		<-releaseStalled
+	}))
+	t.Cleanup(func() {
+		close(releaseStalled)
+		stalledSrv.Close()
+	})
+
+	cfgStalled := &nodecfg.NodeConfig{
+		HubURL:         stalledSrv.URL,
+		NodeID:         "node-ping-2",
+		NodeName:       "ping-box-stalled",
+		PrivateKeyPath: keyPath,
+		HubPublicKey:   protocol.EncodePublicKey(hubPub),
+		ProxyMode:      nodecfg.ProxyModeDirect,
+	}
+	dStalled, err := New(cfgStalled, "0.1.0-test")
+	if err != nil {
+		t.Fatalf("New stalled daemon: %v", err)
+	}
+	defer dStalled.Close()
+	dStalled.wsPingInterval = 20 * time.Millisecond
+	dStalled.wsPingTimeout = 50 * time.Millisecond
+
+	stalledCtx, cancelStalled := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelStalled()
+	err = dStalled.runSession(stalledCtx)
+	if err == nil || !strings.Contains(err.Error(), "websocket ping") {
+		t.Fatalf("expected websocket ping error from stalled peer, got %v", err)
+	}
+	select {
+	case <-helloSeen:
+	default:
+		t.Fatal("expected stalled peer to receive FrameHello before ping timeout")
 	}
 }

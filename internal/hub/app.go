@@ -33,6 +33,7 @@ const (
 	turnEventRecoveryInterval = 5 * time.Second
 	staleNodeCutoff           = 3 * time.Minute
 	staleNodeAlertWindow      = 15 * time.Minute
+	staleCommandCutoff        = 2 * time.Hour
 	staleSessionCutoff        = 30 * time.Minute
 	shutdownTimeout           = 10 * time.Second
 )
@@ -419,6 +420,7 @@ func (a *App) runMaintenanceOnce(ctx context.Context) {
 	}
 
 	a.reconcileStaleNodes(evictCtx, now)
+	a.reconcileStaleCommands(evictCtx, now)
 	a.reconcileStaleSessions(evictCtx, now)
 }
 
@@ -465,6 +467,20 @@ func (a *App) reconcileStaleNodes(ctx context.Context, now time.Time) {
 				a.logger.Warn("failed to dispatch node offline alert", "node_id", node.ID, "err", err)
 			}
 		}
+	}
+}
+
+func (a *App) reconcileStaleCommands(ctx context.Context, now time.Time) {
+	if a.store == nil {
+		return
+	}
+	affected, err := a.store.ReconcileStaleCommands(ctx, now.Add(-staleCommandCutoff))
+	if err != nil {
+		a.logger.Warn("stale command reconciliation failed", "err", err)
+		return
+	}
+	if affected > 0 {
+		a.logger.Info("reconciled stale commands", "count", affected)
 	}
 }
 

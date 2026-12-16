@@ -231,8 +231,8 @@ func TestAgyChatDefaultModeAndPermissionsCLIAndNativeTrustedWorkspace(t *testing
 		t.Fatalf("unmarshal apply 2: %v", err)
 	}
 	if applied2.Slot != 2 || !applied2.FullPermissions || !applied2.InputConfigured ||
-		applied2.AltScreenMode != "always" || len(applied2.AllowRules) != 8 {
-		t.Fatalf("expected slot 2 FullPermissions=true & InputConfigured=true & 8 allow rules, got %+v", applied2)
+		applied2.AltScreenMode != "always" || len(applied2.AllowRules) != 7 {
+		t.Fatalf("expected slot 2 FullPermissions=true & InputConfigured=true & 7 allow rules, got %+v", applied2)
 	}
 
 	// apply all --json touches 1..10, preserves custom keys, and leaves slot 0 untouched.
@@ -252,7 +252,7 @@ func TestAgyChatDefaultModeAndPermissionsCLIAndNativeTrustedWorkspace(t *testing
 		t.Fatalf("expected 10 slots from apply all, got %d", len(appliedAll))
 	}
 	for i, s := range appliedAll {
-		if s.Slot != i+1 || !s.FullPermissions || !s.InputConfigured || s.AltScreenMode != "always" || len(s.AllowRules) != 8 {
+		if s.Slot != i+1 || !s.FullPermissions || !s.InputConfigured || s.AltScreenMode != "always" || len(s.AllowRules) != 7 {
 			t.Fatalf("slot %d not full permissions + input configured after apply all: %+v", i+1, s)
 		}
 	}

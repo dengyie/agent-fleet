@@ -36,6 +36,7 @@ var (
 	agyQuotaProbeJitterSeconds = defaultAGYQuotaProbeJitterSec
 	agyQuotaProbeJitterFn      = sleepAGYQuotaProbeJitter
 	agyProbeSlotQuotaFn        = ProbeAGYSlotQuota
+	agyQuotaNowFn              = time.Now
 )
 
 // SetAGYQuotaProbeJitterSeconds configures the default inter-slot jitter upper bound in seconds
@@ -373,6 +374,18 @@ func isAGYQuotaAutoProbePaused(q *protocol.AGYSlotQuota) bool {
 	return q != nil && (q.Status == "ineligible" || q.Status == "auth_failed")
 }
 
+func isAGYQuotaFresh(q *protocol.AGYSlotQuota, now time.Time, minCooldown time.Duration) bool {
+	if q == nil || minCooldown <= 0 || q.UpdatedAt.IsZero() {
+		return false
+	}
+	nowUTC := now.UTC()
+	updatedAt := q.UpdatedAt.UTC()
+	if updatedAt.After(nowUTC.Add(2 * time.Minute)) {
+		return false
+	}
+	return nowUTC.Sub(updatedAt) < minCooldown
+}
+
 func isAGYSlotTOSDisabled(q *protocol.AGYSlotQuota) bool {
 	if q == nil || !strings.EqualFold(strings.TrimSpace(q.Status), "ineligible") {
 		return false
@@ -664,7 +677,7 @@ func pruneLoggedOutSlotQuotas(slots []protocol.AGYSlotSummary) {
 // RefreshAGYQuota probes quota sequentially for a single slot (1..10) or all logged-in OAuth slots (slot == 0),
 // persists the updated cache, prunes stale logged-out isolated caches, and returns the updated ListAGYSlots() summary.
 func RefreshAGYQuota(ctx context.Context, slot int) ([]protocol.AGYSlotSummary, error) {
-	return refreshAGYQuota(ctx, slot, slot > 0, GetAGYQuotaProbeJitterSeconds(), false)
+	return refreshAGYQuota(ctx, slot, slot > 0, GetAGYQuotaProbeJitterSeconds(), false, 0)
 }
 
 // RefreshAGYQuotaSlot probes quota for a single explicit slot (0..10), including Slot 0,
@@ -673,21 +686,27 @@ func RefreshAGYQuotaSlot(ctx context.Context, slot int) ([]protocol.AGYSlotSumma
 	if slot < 0 || slot > agyMaxSlot {
 		return nil, fmt.Errorf("agy account slot %d out of range [0, %d]", slot, agyMaxSlot)
 	}
-	return refreshAGYQuota(ctx, slot, true, 0, false)
+	return refreshAGYQuota(ctx, slot, true, 0, false, 0)
 }
 
 // RefreshAGYQuotaWithOptions probes quota sequentially with configurable inter-slot jitter seconds (clamped to [0, 120]).
 func RefreshAGYQuotaWithOptions(ctx context.Context, slot int, jitterSeconds int) ([]protocol.AGYSlotSummary, error) {
-	return refreshAGYQuota(ctx, slot, slot > 0, jitterSeconds, false)
+	return refreshAGYQuota(ctx, slot, slot > 0, jitterSeconds, false, 0)
 }
 
 // RefreshAGYQuotaAuto probes all logged-in OAuth slots sequentially with jitter while skipping slots
 // paused by the auto-probe circuit breaker (ineligible or auth_failed).
 func RefreshAGYQuotaAuto(ctx context.Context, jitterSeconds int) ([]protocol.AGYSlotSummary, error) {
-	return refreshAGYQuota(ctx, 0, false, jitterSeconds, true)
+	return refreshAGYQuota(ctx, 0, false, jitterSeconds, true, 0)
 }
 
-func refreshAGYQuota(ctx context.Context, slot int, slotExplicit bool, jitterSeconds int, skipPaused bool) ([]protocol.AGYSlotSummary, error) {
+// RefreshAGYQuotaAutoWithCooldown probes all logged-in OAuth slots sequentially with jitter while skipping
+// paused slots and slots whose cached quota UpdatedAt is fresher than minCooldown.
+func RefreshAGYQuotaAutoWithCooldown(ctx context.Context, jitterSeconds int, minCooldown time.Duration) ([]protocol.AGYSlotSummary, error) {
+	return refreshAGYQuota(ctx, 0, false, jitterSeconds, true, minCooldown)
+}
+
+func refreshAGYQuota(ctx context.Context, slot int, slotExplicit bool, jitterSeconds int, skipPaused bool, minCooldown time.Duration) ([]protocol.AGYSlotSummary, error) {
 	if slot < 0 || slot > agyMaxSlot {
 		return nil, fmt.Errorf("agy account slot %d out of range [0, %d]", slot, agyMaxSlot)
 	}
@@ -706,6 +725,10 @@ func refreshAGYQuota(ctx context.Context, slot int, slotExplicit bool, jitterSec
 	if skipPaused {
 		cachedQuotas = LoadQuotaCache()
 	}
+	var now time.Time
+	if skipPaused && minCooldown > 0 {
+		now = agyQuotaNowFn().UTC()
+	}
 	var staleSlots []int
 	for _, s := range currentSlots {
 		if s.Slot >= agyMinSlot && s.Slot <= agyMaxSlot && !s.LoggedIn {
@@ -715,13 +738,17 @@ func refreshAGYQuota(ctx context.Context, slot int, slotExplicit bool, jitterSec
 
 	var targetSlots []int
 	if slotExplicit {
-		if !skipPaused || !isAGYQuotaAutoProbePaused(cachedQuotas[slot]) {
+		if (!skipPaused || !isAGYQuotaAutoProbePaused(cachedQuotas[slot])) &&
+			!(skipPaused && minCooldown > 0 && isAGYQuotaFresh(cachedQuotas[slot], now, minCooldown)) {
 			targetSlots = []int{slot}
 		}
 	} else {
 		agyAvailable := commandAvailable(ResolveAGYBinary())
 		for _, s := range currentSlots {
 			if skipPaused && isAGYQuotaAutoProbePaused(cachedQuotas[s.Slot]) {
+				continue
+			}
+			if skipPaused && minCooldown > 0 && isAGYQuotaFresh(cachedQuotas[s.Slot], now, minCooldown) {
 				continue
 			}
 			if s.Slot == 0 {

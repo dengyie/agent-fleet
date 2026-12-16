@@ -159,10 +159,10 @@ func TestAGYPermissionsLegacyV1SlotUpgradesNonDestructively(t *testing.T) {
 	}
 	allow := extractAGYStringSlice(doc["permissions"].(map[string]any)["allow"])
 	if !stringSliceContainsFold(allow, "command(git status)") || !hasAllAGYAllowRules(allow) {
-		t.Fatalf("expected custom rule + all 8 allow rules, got %v", allow)
+		t.Fatalf("expected custom rule + all 7 allow rules, got %v", allow)
 	}
 	if m, err := os.ReadFile(filepath.Join(slotRoot, agyPermissionsSeedMarker)); err != nil || string(m) != agyPermissionsSeedVer {
-		t.Fatalf("expected v2 permissions marker, got %q err=%v", string(m), err)
+		t.Fatalf("expected v3 permissions marker, got %q err=%v", string(m), err)
 	}
 	if m, err := os.ReadFile(filepath.Join(slotRoot, agyInputSeedMarker)); err != nil || string(m) != agyInputSeedVer {
 		t.Fatalf("expected v1 input marker, got %q err=%v", string(m), err)
@@ -173,6 +173,96 @@ func TestAGYPermissionsLegacyV1SlotUpgradesNonDestructively(t *testing.T) {
 	}
 	if !status.InputConfigured || status.FullPermissions {
 		t.Fatalf("expected InputConfigured=true and FullPermissions=false (toolPermission=ask preserved), got %+v", status)
+	}
+}
+
+func TestAGYPermissionsV2ToV3RemovesUnsandboxedPreservesCustomRules(t *testing.T) {
+	slotsRoot := filepath.Join(t.TempDir(), "agy-slots")
+	defaultHome := t.TempDir()
+	t.Setenv("AGF_AGY_SLOTS_DIR", slotsRoot)
+	t.Setenv("AGF_AGY_DEFAULT_HOME", defaultHome)
+
+	cliDir, err := AGYSlotCLIDir(6)
+	if err != nil {
+		t.Fatalf("AGYSlotCLIDir(6): %v", err)
+	}
+	if err := os.MkdirAll(cliDir, 0o700); err != nil {
+		t.Fatalf("mkdir cliDir: %v", err)
+	}
+	slotRoot := filepath.Join(slotsRoot, "slot-6")
+	if err := os.WriteFile(filepath.Join(slotRoot, agyPermissionsSeedMarker), []byte("v2\n"), 0o600); err != nil {
+		t.Fatalf("write v2 marker: %v", err)
+	}
+	v2Settings := `{
+  "$schema": "https://antigravity.google/schemas/v1/settings.json",
+  "agentMode": "accept-edits",
+  "allowNonWorkspaceAccess": true,
+  "altScreenMode": "always",
+  "artifactReviewPolicy": "always-proceed",
+  "enableTerminalSandbox": false,
+  "model": "custom-v2-model",
+  "permissions": {
+    "allow": [
+      "command(ssh prod-host)",
+      "read_file(*)",
+      "write_file(*)",
+      "read_url(*)",
+      "execute_url(*)",
+      "download_url(*)",
+      "command(*)",
+      "mcp(*)",
+      "unsandboxed(*)",
+      " Unsandboxed(*) "
+    ],
+    "deny": [
+      "command(rm -rf /)"
+    ]
+  },
+  "toolPermission": "ask",
+  "trustedWorkspaces": [
+    "/ws/v2-project"
+  ]
+}
+`
+	settingsPath := filepath.Join(cliDir, "settings.json")
+	if err := os.WriteFile(settingsPath, []byte(v2Settings), 0o600); err != nil {
+		t.Fatalf("write v2 settings.json: %v", err)
+	}
+
+	if _, _, err := PrepareAGYProfile(6); err != nil {
+		t.Fatalf("PrepareAGYProfile(6): %v", err)
+	}
+
+	raw, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatalf("read migrated settings.json: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal migrated settings.json: %v", err)
+	}
+	if doc["toolPermission"] != "ask" || doc["model"] != "custom-v2-model" {
+		t.Fatalf("expected manual v2 settings preserved, got %+v", doc)
+	}
+	if ws := extractAGYStringSlice(doc["trustedWorkspaces"]); !reflect.DeepEqual(ws, []string{"/ws/v2-project"}) {
+		t.Fatalf("trustedWorkspaces lost during v2->v3 migration: %v", ws)
+	}
+	perms := doc["permissions"].(map[string]any)
+	if deny := extractAGYStringSlice(perms["deny"]); !reflect.DeepEqual(deny, []string{"command(rm -rf /)"}) {
+		t.Fatalf("permissions.deny lost during v2->v3 migration: %v", deny)
+	}
+	allow := extractAGYStringSlice(perms["allow"])
+	if stringSliceContainsFold(allow, "unsandboxed(*)") {
+		t.Fatalf("expected unsandboxed(*) stripped during v2->v3 migration, got %v", allow)
+	}
+	if !stringSliceContainsFold(allow, "command(ssh prod-host)") || !hasAllAGYAllowRules(allow) {
+		t.Fatalf("expected custom rule + all 7 valid allow rules after migration, got %v", allow)
+	}
+	if len(allow) != len(agyFullPermissionAllowRules)+1 {
+		t.Fatalf("expected %d allow rules after v2->v3 migration, got %d (%v)", len(agyFullPermissionAllowRules)+1, len(allow), allow)
+	}
+	if m, err := os.ReadFile(filepath.Join(slotRoot, agyPermissionsSeedMarker)); err != nil || string(m) != agyPermissionsSeedVer {
+		t.Fatalf("expected v3 permissions marker after migration, got %q err=%v", string(m), err)
 	}
 }
 

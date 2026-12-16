@@ -928,6 +928,110 @@ func (s *Store) MarkSessionRunningForCommand(ctx context.Context, id, nodeID, co
 	return changed > 0, nil
 }
 
+// ReconcileStaleCommands transitions stale non-terminal commands older than cutoff
+// to failed/stale_timeout and updates linked session_message_operations receipts.
+func (s *Store) ReconcileStaleCommands(ctx context.Context, cutoff time.Time) (int64, error) {
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin reconcile stale commands: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	cutoffStr := formatTime(cutoff.UTC())
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id FROM commands
+		 WHERE status IN ('pending', 'dispatched', 'running')
+		   AND updated_at < ?
+		   AND finished_at IS NULL`,
+		cutoffStr,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("select stale commands: %w", err)
+	}
+	var staleIDs []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return 0, fmt.Errorf("scan stale command id: %w", err)
+		}
+		staleIDs = append(staleIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, fmt.Errorf("iterate stale command ids: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return 0, fmt.Errorf("close stale command rows: %w", err)
+	}
+	if len(staleIDs) == 0 {
+		return 0, nil
+	}
+
+	nowStr := formatTime(time.Now().UTC())
+	const staleMessage = "command timed out without terminal result from node"
+	var totalAffected int64
+	const chunkSize = 500
+	for start := 0; start < len(staleIDs); start += chunkSize {
+		end := start + chunkSize
+		if end > len(staleIDs) {
+			end = len(staleIDs)
+		}
+		chunk := staleIDs[start:end]
+		placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
+
+		cmdArgs := make([]any, 0, 3+len(chunk))
+		cmdArgs = append(cmdArgs, staleMessage, nowStr, nowStr)
+		for _, id := range chunk {
+			cmdArgs = append(cmdArgs, id)
+		}
+		cmdQuery := fmt.Sprintf(
+			`UPDATE commands
+			 SET status = 'failed',
+			     error_code = 'stale_timeout',
+			     message = ?,
+			     updated_at = ?,
+			     finished_at = ?
+			 WHERE id IN (%s)
+			   AND status IN ('pending', 'dispatched', 'running')
+			   AND finished_at IS NULL`,
+			placeholders,
+		)
+		res, err := tx.ExecContext(ctx, cmdQuery, cmdArgs...)
+		if err != nil {
+			return 0, fmt.Errorf("update stale commands: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, fmt.Errorf("stale commands rows affected: %w", err)
+		}
+		totalAffected += n
+
+		opArgs := make([]any, 0, 1+len(chunk))
+		opArgs = append(opArgs, nowStr)
+		for _, id := range chunk {
+			opArgs = append(opArgs, id)
+		}
+		opQuery := fmt.Sprintf(
+			`UPDATE session_message_operations
+			 SET receipt_state = 'failed', updated_at = ?
+			 WHERE command_id IN (%s)
+			   AND receipt_state IN ('queued', 'dispatched', 'dispatch_unknown', 'running')`,
+			placeholders,
+		)
+		if _, err := tx.ExecContext(ctx, opQuery, opArgs...); err != nil {
+			return 0, fmt.Errorf("update stale command session message operations: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit reconcile stale commands: %w", err)
+	}
+	return totalAffected, nil
+}
+
 // ReconcileStaleRunningSessions transitions stale running sessions without active commands back to idle.
 func (s *Store) ReconcileStaleRunningSessions(ctx context.Context, cutoff time.Time) (int64, error) {
 	now := time.Now().UTC()
