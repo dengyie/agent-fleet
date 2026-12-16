@@ -34,6 +34,10 @@ const (
 	agyRuleCopiesManifest    = ".agf-rule-copies.json"
 	agySettingsSchemaURL     = "https://antigravity.google/schemas/v1/settings.json"
 	agyPermissionsSeedMarker = ".agf-permissions-seeded"
+	agyPermissionsSeedVer    = "v2\n"
+	agyInputSeedMarker       = ".agf-input-seeded"
+	agyInputSeedVer          = "v1\n"
+	agyDefaultAltScreenMode  = "always"
 )
 
 var agyFullPermissionAllowRules = []string{
@@ -44,6 +48,13 @@ var agyFullPermissionAllowRules = []string{
 	"download_url(*)",
 	"command(*)",
 	"mcp(*)",
+	"unsandboxed(*)",
+}
+
+var agyDefaultInputKeybindings = map[string][]string{
+	"edit.paste":  {"ctrl+v", "alt+v"},
+	"edit.undo":   {"ctrl+z", "ctrl+_", "ctrl+shift+-"},
+	"cli.suspend": {"ctrl+alt+z"},
 }
 
 var (
@@ -242,6 +253,9 @@ func PrepareAGYProfile(slot int) (*AGYProfile, []string, error) {
 
 	if _, err := ensureAGYCLIFullPermissionsLocked(slotRoot, cliDir, false); err != nil {
 		return nil, nil, fmt.Errorf("seed agy slot %d cli permissions: %w", slot, err)
+	}
+	if _, err := ensureAGYCLIInputConfigLocked(slotRoot, cliDir, false); err != nil {
+		return nil, nil, fmt.Errorf("seed agy slot %d cli input config: %w", slot, err)
 	}
 
 	// Retire stale antigravity-acp/tmp leftovers off the startup path (mirrors t3code AntigravitySessionFiles.ts).
@@ -1095,7 +1109,7 @@ func findAGYTokenFile(geminiHome string) string {
 	return ""
 }
 
-// AGYSlotPermissionsStatus summarizes the antigravity-cli/settings.json permission state for an AGY slot.
+// AGYSlotPermissionsStatus summarizes the antigravity-cli settings.json and keybindings.json state for an AGY slot.
 type AGYSlotPermissionsStatus struct {
 	Slot                    int      `json:"slot"`
 	SettingsPath            string   `json:"settings_path"`
@@ -1104,8 +1118,44 @@ type AGYSlotPermissionsStatus struct {
 	ToolPermission          string   `json:"tool_permission,omitempty"`
 	ArtifactReviewPolicy    string   `json:"artifact_review_policy,omitempty"`
 	AllowNonWorkspaceAccess bool     `json:"allow_non_workspace_access"`
+	EnableTerminalSandbox   *bool    `json:"enable_terminal_sandbox,omitempty"`
+	AltScreenMode           string   `json:"alt_screen_mode,omitempty"`
+	EditorMode              string   `json:"editor_mode,omitempty"`
 	AllowRules              []string `json:"allow_rules,omitempty"`
 	FullPermissions         bool     `json:"full_permissions"`
+	InputConfigured         bool     `json:"input_configured"`
+}
+
+func stringSliceContainsFold(items []string, target string) bool {
+	for _, item := range items {
+		if strings.EqualFold(strings.TrimSpace(item), target) {
+			return true
+		}
+	}
+	return false
+}
+
+func loadAGYJSONObjectLocked(path string, force bool) (doc map[string]any, raw []byte, existed bool, ok bool, err error) {
+	raw, readErr := os.ReadFile(path)
+	switch {
+	case errors.Is(readErr, os.ErrNotExist):
+		return map[string]any{}, nil, false, true, nil
+	case readErr != nil:
+		return nil, nil, false, false, readErr
+	case len(bytes.TrimSpace(raw)) == 0:
+		return map[string]any{}, raw, true, true, nil
+	default:
+		if uErr := json.Unmarshal(raw, &doc); uErr != nil || doc == nil {
+			if !force {
+				return nil, raw, true, false, nil
+			}
+			if uErr != nil {
+				return nil, raw, true, false, fmt.Errorf("parse %s: %w", path, uErr)
+			}
+			return nil, raw, true, false, fmt.Errorf("parse %s: expected JSON object", path)
+		}
+		return doc, raw, true, true, nil
+	}
 }
 
 func extractAGYStringSlice(raw any) []string {
@@ -1156,33 +1206,20 @@ func ensureAGYCLIFullPermissionsLocked(slotRoot, cliDir string, force bool) (boo
 			return false, err
 		}
 		if !force {
-			mInfo, mErr := os.Stat(markerPath)
+			mBytes, mErr := os.ReadFile(markerPath)
 			sInfo, sErr := os.Stat(settingsPath)
-			if mErr == nil && !mInfo.IsDir() && sErr == nil && !sInfo.IsDir() && sInfo.Size() > 0 {
+			if mErr == nil && bytes.Equal(mBytes, []byte(agyPermissionsSeedVer)) && sErr == nil && !sInfo.IsDir() && sInfo.Size() > 0 {
 				return false, nil
 			}
 		}
 	}
 
-	existingBytes, readErr := os.ReadFile(settingsPath)
-	var doc map[string]any
-	switch {
-	case errors.Is(readErr, os.ErrNotExist):
-		doc = map[string]any{}
-	case readErr != nil:
-		return false, readErr
-	case len(bytes.TrimSpace(existingBytes)) == 0:
-		doc = map[string]any{}
-	default:
-		if err := json.Unmarshal(existingBytes, &doc); err != nil || doc == nil {
-			if !force {
-				return false, nil
-			}
-			if err != nil {
-				return false, fmt.Errorf("parse %s: %w", settingsPath, err)
-			}
-			return false, fmt.Errorf("parse %s: expected JSON object", settingsPath)
-		}
+	doc, existingBytes, existed, ok, err := loadAGYJSONObjectLocked(settingsPath, force)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, nil
 	}
 
 	setStringIfMissingOrForce := func(key, value string, unconditional bool) {
@@ -1204,6 +1241,12 @@ func ensureAGYCLIFullPermissionsLocked(slotRoot, cliDir string, force bool) (boo
 		doc["allowNonWorkspaceAccess"] = true
 	} else if rawVal, exists := doc["allowNonWorkspaceAccess"]; !exists || rawVal == nil {
 		doc["allowNonWorkspaceAccess"] = true
+	}
+
+	if force {
+		doc["enableTerminalSandbox"] = false
+	} else if rawVal, exists := doc["enableTerminalSandbox"]; !exists || rawVal == nil {
+		doc["enableTerminalSandbox"] = false
 	}
 
 	perms, ok := doc["permissions"].(map[string]any)
@@ -1235,7 +1278,7 @@ func ensureAGYCLIFullPermissionsLocked(slotRoot, cliDir string, force bool) (boo
 	desired = append(desired, '\n')
 
 	changed := false
-	if readErr != nil || !bytes.Equal(existingBytes, desired) {
+	if !existed || !bytes.Equal(existingBytes, desired) {
 		if err := writePrivateAtomicFile(settingsPath, desired); err != nil {
 			return false, err
 		}
@@ -1243,7 +1286,7 @@ func ensureAGYCLIFullPermissionsLocked(slotRoot, cliDir string, force bool) (boo
 	}
 
 	if markerPath != "" {
-		desiredMarker := []byte("v1\n")
+		desiredMarker := []byte(agyPermissionsSeedVer)
 		if mBytes, mErr := os.ReadFile(markerPath); mErr != nil || !bytes.Equal(mBytes, desiredMarker) {
 			if err := writePrivateAtomicFile(markerPath, desiredMarker); err != nil {
 				return changed, err
@@ -1252,6 +1295,141 @@ func ensureAGYCLIFullPermissionsLocked(slotRoot, cliDir string, force bool) (boo
 	}
 
 	return changed, nil
+}
+
+func ensureAGYCLIInputConfigLocked(slotRoot, cliDir string, force bool) (bool, error) {
+	settingsPath := filepath.Join(cliDir, "settings.json")
+	keybindingsPath := filepath.Join(cliDir, "keybindings.json")
+	if err := verifyNotReparseOrSymlink(settingsPath); err != nil {
+		return false, err
+	}
+	if err := verifyNotReparseOrSymlink(keybindingsPath); err != nil {
+		return false, err
+	}
+
+	var markerPath string
+	if slotRoot != "" {
+		markerPath = filepath.Join(slotRoot, agyInputSeedMarker)
+		if err := verifyNotReparseOrSymlink(markerPath); err != nil {
+			return false, err
+		}
+		if !force {
+			mBytes, mErr := os.ReadFile(markerPath)
+			sInfo, sErr := os.Stat(settingsPath)
+			kInfo, kErr := os.Stat(keybindingsPath)
+			if mErr == nil && bytes.Equal(mBytes, []byte(agyInputSeedVer)) &&
+				sErr == nil && !sInfo.IsDir() && sInfo.Size() > 0 &&
+				kErr == nil && !kInfo.IsDir() && kInfo.Size() > 0 {
+				return false, nil
+			}
+		}
+	}
+
+	changed := false
+
+	doc, sBytes, sExisted, sOK, err := loadAGYJSONObjectLocked(settingsPath, force)
+	if err != nil {
+		return false, err
+	}
+	if sOK {
+		if force {
+			doc["altScreenMode"] = agyDefaultAltScreenMode
+			if em, ok := doc["editorMode"].(string); ok && strings.EqualFold(strings.TrimSpace(em), "vim") {
+				delete(doc, "editorMode")
+			}
+			delete(doc, "vimInsertFirst")
+		} else if s, ok := doc["altScreenMode"].(string); !ok || strings.TrimSpace(s) == "" {
+			doc["altScreenMode"] = agyDefaultAltScreenMode
+		}
+
+		desiredSettings, mErr := json.MarshalIndent(doc, "", "  ")
+		if mErr != nil {
+			return changed, mErr
+		}
+		desiredSettings = append(desiredSettings, '\n')
+		if !sExisted || !bytes.Equal(sBytes, desiredSettings) {
+			if err := writePrivateAtomicFile(settingsPath, desiredSettings); err != nil {
+				return changed, err
+			}
+			changed = true
+		}
+	}
+
+	kb, kbBytes, kbExisted, kbOK, err := loadAGYJSONObjectLocked(keybindingsPath, force)
+	if err != nil {
+		return changed, err
+	}
+	if kbOK {
+		for _, action := range []string{"cli.suspend", "edit.paste", "edit.undo"} {
+			desiredKeys := agyDefaultInputKeybindings[action]
+			if force {
+				kb[action] = append([]string(nil), desiredKeys...)
+				continue
+			}
+			curKeys := extractAGYStringSlice(kb[action])
+			if len(curKeys) == 0 {
+				kb[action] = append([]string(nil), desiredKeys...)
+				continue
+			}
+			switch action {
+			case "cli.suspend":
+				if len(curKeys) == 1 && strings.EqualFold(strings.TrimSpace(curKeys[0]), "ctrl+z") {
+					kb[action] = append([]string(nil), desiredKeys...)
+				}
+			case "edit.undo":
+				if !stringSliceContainsFold(curKeys, "ctrl+z") {
+					kb[action] = append([]string(nil), desiredKeys...)
+				}
+			case "edit.paste":
+				if len(curKeys) == 1 && strings.EqualFold(strings.TrimSpace(curKeys[0]), "ctrl+v") {
+					kb[action] = append([]string(nil), desiredKeys...)
+				}
+			}
+		}
+
+		desiredKB, mErr := json.MarshalIndent(kb, "", "  ")
+		if mErr != nil {
+			return changed, mErr
+		}
+		desiredKB = append(desiredKB, '\n')
+		if !kbExisted || !bytes.Equal(kbBytes, desiredKB) {
+			if err := writePrivateAtomicFile(keybindingsPath, desiredKB); err != nil {
+				return changed, err
+			}
+			changed = true
+		}
+	}
+
+	if markerPath != "" && sOK && kbOK {
+		desiredMarker := []byte(agyInputSeedVer)
+		if mBytes, mErr := os.ReadFile(markerPath); mErr != nil || !bytes.Equal(mBytes, desiredMarker) {
+			if err := writePrivateAtomicFile(markerPath, desiredMarker); err != nil {
+				return changed, err
+			}
+		}
+	}
+
+	return changed, nil
+}
+
+func inspectAGYKeybindingsConfigured(cliDir string) bool {
+	kbPath := filepath.Join(cliDir, "keybindings.json")
+	raw, err := os.ReadFile(kbPath)
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return false
+	}
+	var kb map[string]any
+	if json.Unmarshal(raw, &kb) != nil || kb == nil {
+		return false
+	}
+	undo := extractAGYStringSlice(kb["edit.undo"])
+	suspend := extractAGYStringSlice(kb["cli.suspend"])
+	paste := extractAGYStringSlice(kb["edit.paste"])
+	return stringSliceContainsFold(undo, "ctrl+z") &&
+		!stringSliceContainsFold(suspend, "ctrl+z") &&
+		stringSliceContainsFold(suspend, "ctrl+alt+z") &&
+		stringSliceContainsFold(paste, "ctrl+v") &&
+		stringSliceContainsFold(paste, "alt+v")
 }
 
 // EnsureAGYTrustedWorkspace appends workDir to trustedWorkspaces in the isolated slot's
@@ -1359,14 +1537,29 @@ func InspectAGYSlotPermissions(slot int) (AGYSlotPermissionsStatus, error) {
 	if v, ok := doc["allowNonWorkspaceAccess"].(bool); ok {
 		status.AllowNonWorkspaceAccess = v
 	}
+	if v, ok := doc["enableTerminalSandbox"].(bool); ok {
+		b := v
+		status.EnableTerminalSandbox = &b
+	}
+	if v, ok := doc["altScreenMode"].(string); ok {
+		status.AltScreenMode = strings.TrimSpace(v)
+	}
+	if v, ok := doc["editorMode"].(string); ok {
+		status.EditorMode = strings.TrimSpace(v)
+	}
 	if perms, ok := doc["permissions"].(map[string]any); ok && perms != nil {
 		status.AllowRules = extractAGYStringSlice(perms["allow"])
 	}
+	sandboxDisabled := status.EnableTerminalSandbox == nil || !*status.EnableTerminalSandbox
 	status.FullPermissions = status.AgentMode == "accept-edits" &&
 		status.ToolPermission == "always-proceed" &&
 		status.ArtifactReviewPolicy == "always-proceed" &&
 		status.AllowNonWorkspaceAccess &&
+		sandboxDisabled &&
 		hasAllAGYAllowRules(status.AllowRules)
+	status.InputConfigured = status.AltScreenMode == agyDefaultAltScreenMode &&
+		!strings.EqualFold(status.EditorMode, "vim") &&
+		inspectAGYKeybindingsConfigured(cliDir)
 	return status, nil
 }
 
@@ -1396,6 +1589,9 @@ func ApplyAGYSlotFullPermissions(slot int) (AGYSlotPermissionsStatus, error) {
 			return AGYSlotPermissionsStatus{}, fmt.Errorf("create agy slot 0 cli dir %q: %w", cliDir0, err)
 		}
 		_, applyErr := ensureAGYCLIFullPermissionsLocked("", cliDir0, true)
+		if applyErr == nil {
+			_, applyErr = ensureAGYCLIInputConfigLocked("", cliDir0, true)
+		}
 		agySlotEnvLocks[0].Unlock()
 		if applyErr != nil {
 			return AGYSlotPermissionsStatus{}, applyErr
@@ -1433,6 +1629,9 @@ func ApplyAGYSlotFullPermissions(slot int) (AGYSlotPermissionsStatus, error) {
 		return AGYSlotPermissionsStatus{}, hErr
 	}
 	_, applyErr := ensureAGYCLIFullPermissionsLocked(slotRoot, cliDir, true)
+	if applyErr == nil {
+		_, applyErr = ensureAGYCLIInputConfigLocked(slotRoot, cliDir, true)
+	}
 	agySlotEnvLocks[slot].Unlock()
 	if applyErr != nil {
 		return AGYSlotPermissionsStatus{}, applyErr
