@@ -34,15 +34,16 @@ import (
 const (
 	heartbeatInterval        = 30 * time.Second
 	wsPingInterval           = 20 * time.Second
-	wsPingTimeout            = 10 * time.Second
+	wsPingTimeout            = 15 * time.Second
 	initialBackoff           = 1 * time.Second
 	maxBackoff               = 5 * time.Minute
 	authErrorBackoff         = 60 * time.Second
-	writeTimeout             = 10 * time.Second
+	writeTimeout             = 20 * time.Second
 	dialTimeout              = 15 * time.Second
 	defaultHistLimit         = 50
 	maxHistLimit             = 200
 	maxPendingOutboundFrames = 256
+	maxSessionsPerSyncFrame  = 25
 )
 
 type pendingOutboundFrame struct {
@@ -227,6 +228,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 		// Reset backoff if the session stayed healthy for a meaningful window.
 		if time.Since(connectedAt) >= 15*time.Second {
 			backoff = initialBackoff
+		}
+		if d.transport != nil && d.transport.Mode() == config.ProxyModeAuto && d.transport.EffectiveMode() == config.ProxyModeSystem && err != nil && time.Since(connectedAt) < 10*time.Minute {
+			d.transport.ResetPreferred()
 		}
 		backoff = applyWSDialBackoffPolicy(backoff, err)
 
@@ -563,10 +567,41 @@ func (d *Daemon) setActiveSession(ctx context.Context, sc *sessionConn) {
 }
 
 func (d *Daemon) emitSessionSync(payload protocol.SessionSyncPayload) {
-	if payload.NodeID == "" {
+	if payload.NodeID == "" && d.cfg != nil {
 		payload.NodeID = d.cfg.NodeID
 	}
-	d.emitActiveFrame(protocol.FrameSessionSync, payload, "session_sync")
+	if len(payload.Sessions) <= maxSessionsPerSyncFrame {
+		d.emitActiveFrame(protocol.FrameSessionSync, payload, "session_sync")
+		return
+	}
+	total := len(payload.Sessions)
+	for start := 0; start < total; start += maxSessionsPerSyncFrame {
+		d.syncMu.Lock()
+		ctx := d.activeCtx
+		sc := d.activeConn
+		d.syncMu.Unlock()
+		if sc == nil || ctx == nil || ctx.Err() != nil {
+			return
+		}
+
+		end := start + maxSessionsPerSyncFrame
+		if end > total {
+			end = total
+		}
+		chunk := protocol.SessionSyncPayload{
+			NodeID:   payload.NodeID,
+			Sessions: payload.Sessions[start:end],
+		}
+		if end == total {
+			chunk.AGYSlots = payload.AGYSlots
+		}
+		if _, err := d.sendActiveOrQueue(protocol.FrameSessionSync, uuid.NewString(), chunk, false); err != nil {
+			if !errors.Is(err, context.Canceled) {
+				d.logger.Warn("failed to send session_sync", "err", err)
+			}
+			return
+		}
+	}
 }
 
 func (d *Daemon) emitTerminalOutput(payload protocol.TerminalOutputPayload) {

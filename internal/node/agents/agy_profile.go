@@ -348,19 +348,8 @@ func PrepareAGYProfile(slot int) (*AGYProfile, []string, error) {
 	}
 
 	// Keep the keyring-unavailable marker in antigravity-cli/cache for interactive CLI compatibility.
-	keyringMarker := filepath.Join(cliCache, "antigravity-keyring-unavailable")
-	if vErr := verifyNotReparseOrSymlink(keyringMarker); vErr != nil {
-		return nil, nil, vErr
-	}
-	now := time.Now()
-	if info, statErr := os.Stat(keyringMarker); statErr != nil || info.ModTime().Before(now.Add(365*24*time.Hour)) {
-		if wErr := os.WriteFile(keyringMarker, []byte{}, 0o600); wErr != nil {
-			return nil, nil, fmt.Errorf("create agy slot %d keyring marker %q: %w", slot, keyringMarker, wErr)
-		}
-		future := now.Add(10 * 365 * 24 * time.Hour)
-		if chErr := os.Chtimes(keyringMarker, future, future); chErr != nil {
-			return nil, nil, fmt.Errorf("set agy slot %d keyring marker mtime %q: %w", slot, keyringMarker, chErr)
-		}
+	if mkErr := ensureAGYKeyringUnavailableMarker(cliCache); mkErr != nil {
+		return nil, nil, fmt.Errorf("prepare agy slot %d keyring marker: %w", slot, mkErr)
 	}
 
 	// Write antigravity-acp/settings.json only when missing or changed so concurrent reads/cleanups
@@ -1354,20 +1343,58 @@ func removeAntigravitySessionFiles(geminiHome, sessionID string) {
 	_ = os.Remove(filepath.Join(acpDir, "annotations", sessionID+".pbtxt"))
 }
 
-// findAGYTokenFile locates the active OAuth token file for a slot, preferring the t3code
-// antigravity-acp location and falling back to antigravity-cli for backward compatibility.
-func findAGYTokenFile(geminiHome string) string {
-	candidates := []string{
-		filepath.Join(geminiHome, AntigravityAppDataDirName, "antigravity-oauth-token"),
-		filepath.Join(geminiHome, AntigravityAppDataDirName, "acp_token.json"),
-		filepath.Join(geminiHome, "antigravity-cli", "antigravity-oauth-token"),
+func ensureAGYKeyringUnavailableMarker(cliCache string) error {
+	if strings.TrimSpace(cliCache) == "" {
+		return nil
 	}
-	for _, p := range candidates {
-		if info, err := os.Stat(p); err == nil && !info.IsDir() && info.Size() > 2 {
-			return p
+	if err := verifyNotReparseOrSymlink(cliCache); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(cliCache, 0o700); err != nil {
+		return fmt.Errorf("create keyring cache dir %q: %w", cliCache, err)
+	}
+	keyringMarker := filepath.Join(cliCache, "antigravity-keyring-unavailable")
+	if err := verifyNotReparseOrSymlink(keyringMarker); err != nil {
+		return err
+	}
+	now := time.Now()
+	if info, statErr := os.Stat(keyringMarker); statErr != nil || info.ModTime().Before(now.Add(365*24*time.Hour)) {
+		if wErr := os.WriteFile(keyringMarker, []byte{}, 0o600); wErr != nil {
+			return fmt.Errorf("create keyring marker %q: %w", keyringMarker, wErr)
+		}
+		future := now.Add(10 * 365 * 24 * time.Hour)
+		if chErr := os.Chtimes(keyringMarker, future, future); chErr != nil {
+			return fmt.Errorf("set keyring marker mtime %q: %w", keyringMarker, chErr)
 		}
 	}
-	return ""
+	return nil
+}
+
+// findAGYTokenFile locates the active OAuth token file for a slot across
+// antigravity-acp and antigravity-cli, picking the regular file with the
+// strictly newest ModTime() (and breaking exact ties by CLI > ACP > acp_token.json).
+func findAGYTokenFile(geminiHome string) string {
+	candidates := []string{
+		filepath.Join(geminiHome, "antigravity-cli", "antigravity-oauth-token"),
+		filepath.Join(geminiHome, AntigravityAppDataDirName, "antigravity-oauth-token"),
+		filepath.Join(geminiHome, AntigravityAppDataDirName, "acp_token.json"),
+	}
+	var bestPath string
+	var bestModTime time.Time
+	for _, p := range candidates {
+		info, err := os.Lstat(p)
+		if err != nil {
+			continue
+		}
+		if info.IsDir() || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() <= 2 {
+			continue
+		}
+		if bestPath == "" || info.ModTime().After(bestModTime) {
+			bestPath = p
+			bestModTime = info.ModTime()
+		}
+	}
+	return bestPath
 }
 
 // AGYSlotPermissionsStatus summarizes the antigravity-cli settings.json and keybindings.json state for an AGY slot.

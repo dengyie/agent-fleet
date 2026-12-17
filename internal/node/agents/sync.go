@@ -21,6 +21,7 @@ import (
 
 const (
 	defaultSyncInterval        = 60 * time.Second
+	defaultFullSyncInterval    = 15 * time.Minute
 	defaultAGYQuotaInterval    = 15 * time.Minute
 	defaultAGYPostTurnDebounce = 30 * time.Second
 	maxSessionParseEntries     = 16384
@@ -189,18 +190,22 @@ type Syncer struct {
 	emit     func(protocol.SessionSyncPayload)
 	interval time.Duration
 
-	mu               sync.Mutex
-	lastHash         string
-	runCtx           context.Context
-	quotaInterval    time.Duration
-	postTurnDebounce time.Duration
-	postTurnLastAt   map[int]time.Time
-	postTurnInFlight map[int]bool
-	postTurnClosed   bool
-	postTurnWG       sync.WaitGroup
-	runMu            sync.Mutex
-	running          bool
-	periodicInFlight bool
+	mu                sync.Mutex
+	lastSessionHashes map[string]string
+	lastSlotsHash     string
+	lastFullSyncAt    time.Time
+	fullSyncInterval  time.Duration
+	nowFn             func() time.Time
+	runCtx            context.Context
+	quotaInterval     time.Duration
+	postTurnDebounce  time.Duration
+	postTurnLastAt    map[int]time.Time
+	postTurnInFlight  map[int]bool
+	postTurnClosed    bool
+	postTurnWG        sync.WaitGroup
+	runMu             sync.Mutex
+	running           bool
+	periodicInFlight  bool
 
 	agyAvailableFn            func() bool
 	refreshAGYQuotaFn         func(context.Context, int) ([]protocol.AGYSlotSummary, error)
@@ -211,14 +216,17 @@ type Syncer struct {
 // NewSyncer constructs a Syncer polling every 60s by default and refreshing AGY quotas every 15m.
 func NewSyncer(manager *Manager, nodeID string, emit func(protocol.SessionSyncPayload)) *Syncer {
 	s := &Syncer{
-		manager:          manager,
-		nodeID:           nodeID,
-		emit:             emit,
-		interval:         defaultSyncInterval,
-		quotaInterval:    defaultAGYQuotaInterval,
-		postTurnDebounce: defaultAGYPostTurnDebounce,
-		postTurnLastAt:   make(map[int]time.Time),
-		postTurnInFlight: make(map[int]bool),
+		manager:           manager,
+		nodeID:            nodeID,
+		emit:              emit,
+		interval:          defaultSyncInterval,
+		lastSessionHashes: make(map[string]string),
+		fullSyncInterval:  defaultFullSyncInterval,
+		nowFn:             time.Now,
+		quotaInterval:     defaultAGYQuotaInterval,
+		postTurnDebounce:  defaultAGYPostTurnDebounce,
+		postTurnLastAt:    make(map[int]time.Time),
+		postTurnInFlight:  make(map[int]bool),
 		agyAvailableFn: func() bool {
 			return commandAvailable(ResolveAGYBinary())
 		},
@@ -255,6 +263,7 @@ func (s *Syncer) Run(ctx context.Context) error {
 	s.mu.Lock()
 	s.runCtx = ctx
 	s.postTurnClosed = false
+	s.lastSlotsHash = ""
 	interval := s.interval
 	qInterval := s.quotaInterval
 	s.mu.Unlock()
@@ -533,7 +542,7 @@ func (s *Syncer) TriggerPostTurnAGYQuotaRefresh(slot int) {
 
 // SyncOnce discovers sessions and AGY slots, emitting a redacted SessionSyncPayload if state changed.
 func (s *Syncer) SyncOnce(ctx context.Context) bool {
-	if s.manager == nil || s.emit == nil || ctx.Err() != nil {
+	if s.manager == nil || s.emit == nil || (ctx != nil && ctx.Err() != nil) {
 		return false
 	}
 
@@ -559,22 +568,97 @@ func (s *Syncer) SyncOnce(ctx context.Context) bool {
 		slots[i].AccountHint = protocol.RedactText(slots[i].AccountHint)
 	}
 
-	fp := fingerprintSyncState(s.nodeID, sessions, slots)
+	slotsHash := fingerprintAGYSlots(slots)
+	currentHashes := make(map[string]string, len(sessions))
+	entryHashes := make([]string, len(sessions))
+	for i, entry := range sessions {
+		entryHash := fingerprintSyncEntry(entry)
+		entryHashes[i] = entryHash
+		currentHashes[syncSessionKey(entry)] = entryHash
+	}
 
 	s.mu.Lock()
-	if fp == s.lastHash {
-		s.mu.Unlock()
-		return false
+	nowFn := s.nowFn
+	if nowFn == nil {
+		nowFn = time.Now
 	}
-	s.lastHash = fp
-	s.mu.Unlock()
+	now := nowFn()
+	fullInterval := s.fullSyncInterval
+	if fullInterval <= 0 {
+		fullInterval = defaultFullSyncInterval
+	}
+
+	isFullSync := s.lastFullSyncAt.IsZero() || now.Sub(s.lastFullSyncAt) >= fullInterval
+	var emitSessions []protocol.SessionSyncEntry
+	var emitSlots []protocol.AGYSlotSummary
+
+	if isFullSync {
+		emitSessions = sessions
+		emitSlots = slots
+		s.lastSessionHashes = currentHashes
+		s.lastSlotsHash = slotsHash
+		s.lastFullSyncAt = now
+		s.mu.Unlock()
+	} else {
+		for i, entry := range sessions {
+			if s.lastSessionHashes[syncSessionKey(entry)] != entryHashes[i] {
+				emitSessions = append(emitSessions, entry)
+			}
+		}
+		slotsChanged := slotsHash != s.lastSlotsHash
+		if slotsChanged {
+			emitSlots = slots
+		}
+		if len(emitSessions) == 0 && !slotsChanged {
+			s.lastSessionHashes = currentHashes
+			s.mu.Unlock()
+			return false
+		}
+		s.lastSessionHashes = currentHashes
+		s.lastSlotsHash = slotsHash
+		s.mu.Unlock()
+	}
 
 	s.emit(protocol.SessionSyncPayload{
 		NodeID:   s.nodeID,
-		Sessions: sessions,
-		AGYSlots: slots,
+		Sessions: emitSessions,
+		AGYSlots: emitSlots,
 	})
 	return true
+}
+
+func syncSessionKey(entry protocol.SessionSyncEntry) string {
+	return string(entry.Engine) + "\x00" + entry.NativeID
+}
+
+func fingerprintSyncEntry(entry protocol.SessionSyncEntry) string {
+	blob, _ := json.Marshal(entry)
+	sum := sha256.Sum256(blob)
+	return hex.EncodeToString(sum[:])
+}
+
+func fingerprintAGYSlots(slots []protocol.AGYSlotSummary) string {
+	stableSlots := make([]slotFingerprint, 0, len(slots))
+	for _, sl := range slots {
+		stableSlots = append(stableSlots, slotFingerprint{
+			Slot:            sl.Slot,
+			HomeDir:         sl.HomeDir,
+			GeminiDir:       sl.GeminiDir,
+			RotationGroup:   sl.RotationGroup,
+			LoggedIn:        sl.LoggedIn,
+			AccountHint:     sl.AccountHint,
+			AuthMethod:      sl.AuthMethod,
+			HasAPIKey:       sl.HasAPIKey,
+			GCPProject:      sl.GCPProject,
+			GCPLocation:     sl.GCPLocation,
+			ProxyConfigured: sl.ProxyConfigured,
+			ProxyRedacted:   sl.ProxyRedacted,
+			Quota:           sl.Quota,
+		})
+	}
+	blob, _ := json.Marshal(stableSlots)
+	sum := sha256.Sum256(blob)
+	return hex.EncodeToString(sum[:])
 }
 
 type slotFingerprint struct {

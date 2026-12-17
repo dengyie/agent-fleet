@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -215,8 +216,8 @@ func TestSendActiveOrQueueBoundedEviction(t *testing.T) {
 }
 
 func TestDaemonWSPingKeepaliveAndTimeoutDetection(t *testing.T) {
-	if wsPingInterval != 20*time.Second || wsPingTimeout != 10*time.Second {
-		t.Fatalf("unexpected WS ping defaults: interval=%v timeout=%v", wsPingInterval, wsPingTimeout)
+	if wsPingInterval != 20*time.Second || wsPingTimeout != 15*time.Second || writeTimeout != 20*time.Second {
+		t.Fatalf("unexpected WS keepalive/write defaults: interval=%v timeout=%v write=%v", wsPingInterval, wsPingTimeout, writeTimeout)
 	}
 
 	dir := t.TempDir()
@@ -345,5 +346,218 @@ func TestDaemonWSPingKeepaliveAndTimeoutDetection(t *testing.T) {
 	case <-helloSeen:
 	default:
 		t.Fatal("expected stalled peer to receive FrameHello before ping timeout")
+	}
+}
+
+func TestDaemonEmitSessionSyncChunkingAndCancel(t *testing.T) {
+	if maxSessionsPerSyncFrame != 25 {
+		t.Fatalf("maxSessionsPerSyncFrame = %d, want 25", maxSessionsPerSyncFrame)
+	}
+
+	var mu sync.Mutex
+	var received []protocol.SessionSyncPayload
+	frameCh := make(chan protocol.SessionSyncPayload, 16)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		for {
+			_, raw, rerr := conn.Read(r.Context())
+			if rerr != nil {
+				return
+			}
+			f, ferr := protocol.DecodeFrame(raw)
+			if ferr != nil || f.Type != protocol.FrameSessionSync {
+				continue
+			}
+			p, perr := protocol.DecodePayload[protocol.SessionSyncPayload](f)
+			if perr != nil {
+				continue
+			}
+			mu.Lock()
+			received = append(received, p)
+			mu.Unlock()
+			frameCh <- p
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	wsCtx, cancelWS := context.WithCancel(context.Background())
+	defer cancelWS()
+	conn, _, err := websocket.Dial(wsCtx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("websocket.Dial: %v", err)
+	}
+	defer conn.CloseNow()
+
+	d := &Daemon{
+		cfg: &nodecfg.NodeConfig{NodeID: "node-chunk-1"},
+	}
+	sessCtx, cancelSess := context.WithCancel(wsCtx)
+	defer cancelSess()
+	d.setActiveSession(sessCtx, &sessionConn{conn: conn})
+
+	makeEntries := func(n int) []protocol.SessionSyncEntry {
+		entries := make([]protocol.SessionSyncEntry, n)
+		for i := 0; i < n; i++ {
+			entries[i] = protocol.SessionSyncEntry{
+				NativeID: fmt.Sprintf("nat-%03d", i),
+				Engine:   protocol.EngineClaudeCode,
+				Status:   protocol.StatusIdle,
+			}
+		}
+		return entries
+	}
+	slots := []protocol.AGYSlotSummary{{Slot: 1, LoggedIn: true, AccountHint: "a@example.com"}}
+
+	// 1. <= 25 sessions emits a single frame with AGYSlots intact.
+	d.emitSessionSync(protocol.SessionSyncPayload{
+		Sessions: makeEntries(10),
+		AGYSlots: slots,
+	})
+	select {
+	case p := <-frameCh:
+		if p.NodeID != "node-chunk-1" || len(p.Sessions) != 10 || len(p.AGYSlots) != 1 {
+			t.Fatalf("unexpected single-chunk sync payload: %+v", p)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for single-chunk session_sync")
+	}
+
+	// 2. 55 sessions splits into chunks [25, 25, 5], attaching AGYSlots ONLY on final chunk.
+	mu.Lock()
+	received = nil
+	mu.Unlock()
+
+	d.emitSessionSync(protocol.SessionSyncPayload{
+		Sessions: makeEntries(55),
+		AGYSlots: slots,
+	})
+	for i := 0; i < 3; i++ {
+		select {
+		case <-frameCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for chunk %d", i)
+		}
+	}
+
+	mu.Lock()
+	got := append([]protocol.SessionSyncPayload(nil), received...)
+	mu.Unlock()
+	if len(got) != 3 {
+		t.Fatalf("expected 3 chunked frames for 55 sessions, got %d", len(got))
+	}
+	wantSizes := []int{25, 25, 5}
+	var allIDs []string
+	for i, chunk := range got {
+		if len(chunk.Sessions) != wantSizes[i] {
+			t.Fatalf("chunk %d len(Sessions) = %d, want %d", i, len(chunk.Sessions), wantSizes[i])
+		}
+		if i < 2 && len(chunk.AGYSlots) != 0 {
+			t.Fatalf("chunk %d unexpectedly carried AGYSlots: %+v", i, chunk.AGYSlots)
+		}
+		if i == 2 && len(chunk.AGYSlots) != 1 {
+			t.Fatalf("final chunk missing AGYSlots: %+v", chunk.AGYSlots)
+		}
+		for _, s := range chunk.Sessions {
+			allIDs = append(allIDs, s.NativeID)
+		}
+	}
+	if len(allIDs) != 55 || allIDs[0] != "nat-000" || allIDs[54] != "nat-054" {
+		t.Fatalf("chunked session IDs out of order or incomplete: len=%d first=%v last=%v", len(allIDs), allIDs[0], allIDs[len(allIDs)-1])
+	}
+
+	// 3. Canceled activeCtx aborts chunk emission early without sending further frames.
+	cancelSess()
+	d.emitSessionSync(protocol.SessionSyncPayload{
+		Sessions: makeEntries(60),
+		AGYSlots: slots,
+	})
+	select {
+	case extra := <-frameCh:
+		t.Fatalf("expected no frames emitted after sessCtx cancel, got %+v", extra)
+	case <-time.After(80 * time.Millisecond):
+	}
+}
+
+func TestDaemonRunResetsSystemPreferenceOnShortLivedError(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("AGF_CLAUDE_HOME", filepath.Join(dir, "claude-home"))
+	t.Setenv("AGF_CODEX_HOME", filepath.Join(dir, "codex-home"))
+	t.Setenv("AGF_HERMES_HOME", filepath.Join(dir, "hermes-home"))
+	t.Setenv("AGF_ZCODE_HOME", filepath.Join(dir, "zcode-home"))
+	t.Setenv("AGF_AGY_SLOTS_DIR", filepath.Join(dir, "agy-slots"))
+	t.Setenv("AGF_AGY_DEFAULT_HOME", filepath.Join(dir, "agy-default"))
+	t.Setenv("AGF_AGY_NATIVE_HOME", filepath.Join(dir, "agy-native"))
+
+	_, nodePriv, err := protocol.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hubPub, _, err := protocol.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(dir, "node.key")
+	if err := protocol.SavePrivateKey(keyPath, nodePriv); err != nil {
+		t.Fatal(err)
+	}
+
+	// Server accepts WS, reads Hello, and immediately closes with an abnormal error
+	// so runSession fails in < 10m.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, acceptErr := websocket.Accept(w, r, nil)
+		if acceptErr != nil {
+			return
+		}
+		_, _, _ = conn.Read(r.Context())
+		_ = conn.Close(websocket.StatusInternalError, "forced short-lived failure")
+	}))
+	defer srv.Close()
+
+	cfg := &nodecfg.NodeConfig{
+		HubURL:         srv.URL,
+		NodeID:         "node-reset-pref-1",
+		NodeName:       "reset-pref-box",
+		PrivateKeyPath: keyPath,
+		HubPublicKey:   protocol.EncodePublicKey(hubPub),
+		ProxyMode:      nodecfg.ProxyModeAuto,
+	}
+	d, err := New(cfg, "0.1.0-test")
+	if err != nil {
+		t.Fatalf("New daemon: %v", err)
+	}
+	defer d.Close()
+
+	d.transport.remember(nodecfg.ProxyModeSystem)
+	if got := d.transport.EffectiveMode(); got != nodecfg.ProxyModeSystem {
+		t.Fatalf("EffectiveMode before Run = %q, want %q", got, nodecfg.ProxyModeSystem)
+	}
+
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- d.Run(runCtx)
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	resetObserved := false
+	for time.Now().Before(deadline) {
+		if d.transport.EffectiveMode() == nodecfg.ProxyModeAuto {
+			resetObserved = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancelRun()
+	if err := <-runDone; err != nil {
+		t.Fatalf("Daemon.Run returned error: %v", err)
+	}
+	if !resetObserved {
+		t.Fatalf("expected Daemon.Run to reset system preference back to auto after short-lived error; got %q", d.transport.EffectiveMode())
 	}
 }

@@ -1272,8 +1272,8 @@ func TestSyncerSkipsActiveTurnWorkDir(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(emitted) != 2 || len(emitted[1].Sessions) != 2 {
-		t.Fatalf("expected 2 synced sessions after turn exits, got %+v", emitted)
+	if len(emitted) != 2 || len(emitted[1].Sessions) != 1 || emitted[1].Sessions[0].NativeID != "cl-active-1" {
+		t.Fatalf("expected only newly visible cl-active-1 delta after turn exits, got %+v", emitted)
 	}
 }
 
