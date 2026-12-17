@@ -47,3 +47,38 @@ func TestTransportDownloadHTTPClientPreservesProxyAndTimeout(t *testing.T) {
 		t.Fatalf("nil Transport DownloadHTTPClient(0) = %+v, want 5m timeout", c)
 	}
 }
+
+func TestTransportResetPreferred(t *testing.T) {
+	autoTr := NewTransport(config.ProxyModeAuto)
+	autoTr.remember(config.ProxyModeSystem)
+	if got := autoTr.EffectiveMode(); got != config.ProxyModeSystem {
+		t.Fatalf("EffectiveMode before reset = %q, want %q", got, config.ProxyModeSystem)
+	}
+	autoTr.ResetPreferred()
+	if got := autoTr.EffectiveMode(); got != config.ProxyModeAuto {
+		t.Fatalf("EffectiveMode after reset = %q, want %q", got, config.ProxyModeAuto)
+	}
+	if cands := autoTr.candidates(); len(cands) != 2 || cands[0] != config.ProxyModeDirect {
+		t.Fatalf("candidates after reset = %v, want [direct system]", cands)
+	}
+
+	autoTr.remember(config.ProxyModeDirect)
+	autoTr.ResetPreferred()
+	if got := autoTr.EffectiveMode(); got != config.ProxyModeAuto {
+		t.Fatalf("EffectiveMode after direct reset = %q, want %q", got, config.ProxyModeAuto)
+	}
+
+	for _, fixedMode := range []string{config.ProxyModeDirect, config.ProxyModeSystem} {
+		tr := NewTransport(fixedMode)
+		tr.ResetPreferred()
+		if got := tr.Mode(); got != fixedMode {
+			t.Fatalf("Mode after ResetPreferred = %q, want %q", got, fixedMode)
+		}
+		if got := tr.EffectiveMode(); got != fixedMode {
+			t.Fatalf("EffectiveMode after ResetPreferred = %q, want %q", got, fixedMode)
+		}
+	}
+
+	var nilTr *Transport
+	nilTr.ResetPreferred()
+}

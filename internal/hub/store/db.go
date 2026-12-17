@@ -82,7 +82,7 @@ func Open(dataDir string) (*Store, error) {
 	corePath := filepath.Join(dataDir, "fleet.db")
 	cachePath := filepath.Join(dataDir, "transcript_cache.db")
 
-	coreQuery := "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)"
+	coreQuery := "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)"
 	coreDSN := buildSQLiteDSN(corePath, coreQuery)
 
 	writer, err := sql.Open(sqliteDriver, coreDSN)
@@ -100,7 +100,7 @@ func Open(dataDir string) (*Store, error) {
 	reader.SetMaxOpenConns(4)
 	reader.SetMaxIdleConns(4)
 
-	cacheQuery := "_pragma=auto_vacuum(INCREMENTAL)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
+	cacheQuery := "_pragma=auto_vacuum(INCREMENTAL)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)"
 	cacheDSN := buildSQLiteDSN(cachePath, cacheQuery)
 
 	cacheDB, err := sql.Open(sqliteDriver, cacheDSN)

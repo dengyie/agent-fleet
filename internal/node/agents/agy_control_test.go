@@ -249,6 +249,14 @@ func runAGYControlHelper(mode string, args []string) {
 		}
 		fmt.Fprintln(os.Stdout, `{"conversation_id":"","status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini 4 Neon","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.85,"reset_time":"2026-12-12T21:54:13Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.92,"reset_time":"2026-12-07T16:57:22Z"}]}]}}}`)
 
+	case "agy_probe_env_cwd_check":
+		if traceFile := os.Getenv("AGF_TEST_PROBE_TRACE_FILE"); traceFile != "" {
+			cwd, _ := os.Getwd()
+			line := fmt.Sprintf("cwd=%s\nforce=%s\nhome=%s\n", cwd, os.Getenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"), os.Getenv("HOME"))
+			_ = os.WriteFile(traceFile, []byte(line), 0o600)
+		}
+		fmt.Fprintln(os.Stdout, `{"conversation_id":"","status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini 4 Neon","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.80,"reset_time":"2026-12-12T21:54:13Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.90,"reset_time":"2026-12-07T16:57:22Z"}]}]}}}`)
+
 	case "agy_login_mock":
 		fmt.Fprintln(os.Stdout, "\x1b[36mPlease visit https://accounts.google.com/o/oauth2/v2/auth?client_id=test-client&state=abc123\x1b[0m")
 		time.Sleep(15 * time.Second)
@@ -1249,5 +1257,368 @@ func TestSyncIntervalAndDiscoverStatCache(t *testing.T) {
 	entries2 := mgr.DiscoverSessions(context.Background())
 	if len(entries2) != 1 || len(entries2[0].RecentEvents) != 2 {
 		t.Fatalf("expected updated 2 events after file change, got %+v", entries2)
+	}
+}
+
+func TestFindAGYTokenFileNewestAndSymlinkRejection(t *testing.T) {
+	geminiHome := filepath.Join(t.TempDir(), ".gemini")
+	acpDir := filepath.Join(geminiHome, AntigravityAppDataDirName)
+	cliDir := filepath.Join(geminiHome, "antigravity-cli")
+	if err := os.MkdirAll(acpDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cliDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	cliTok := filepath.Join(cliDir, "antigravity-oauth-token")
+	acpTok := filepath.Join(acpDir, "antigravity-oauth-token")
+	acpJSON := filepath.Join(acpDir, "acp_token.json")
+
+	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	writeTok := func(path, body string, mtime time.Time) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. CLI newer than ACP -> picks CLI.
+	writeTok(acpTok, `{"access_token":"acp-old"}`, base)
+	writeTok(acpJSON, `{"access_token":"json-old"}`, base.Add(time.Second))
+	writeTok(cliTok, `{"access_token":"cli-new"}`, base.Add(2*time.Minute))
+	if got := findAGYTokenFile(geminiHome); got != cliTok {
+		t.Fatalf("CLI newer: findAGYTokenFile = %q, want %q", got, cliTok)
+	}
+
+	// 2. ACP newer than CLI -> picks ACP.
+	writeTok(acpTok, `{"access_token":"acp-newest"}`, base.Add(5*time.Minute))
+	if got := findAGYTokenFile(geminiHome); got != acpTok {
+		t.Fatalf("ACP newer: findAGYTokenFile = %q, want %q", got, acpTok)
+	}
+
+	// 3. acp_token.json newer than both -> picks acp_token.json.
+	writeTok(acpJSON, `{"access_token":"json-newest"}`, base.Add(10*time.Minute))
+	if got := findAGYTokenFile(geminiHome); got != acpJSON {
+		t.Fatalf("acp_token.json newer: findAGYTokenFile = %q, want %q", got, acpJSON)
+	}
+
+	// 4. Exact timestamp tie prefers cli > acp > acp_token.json.
+	tie := base.Add(20 * time.Minute)
+	writeTok(cliTok, `{"access_token":"cli-tie"}`, tie)
+	writeTok(acpTok, `{"access_token":"acp-tie"}`, tie)
+	writeTok(acpJSON, `{"access_token":"json-tie"}`, tie)
+	if got := findAGYTokenFile(geminiHome); got != cliTok {
+		t.Fatalf("tie all 3: findAGYTokenFile = %q, want %q", got, cliTok)
+	}
+	_ = os.Remove(cliTok)
+	if got := findAGYTokenFile(geminiHome); got != acpTok {
+		t.Fatalf("tie acp vs acp_token.json: findAGYTokenFile = %q, want %q", got, acpTok)
+	}
+
+	// 5. Reject <=2 byte files, directories, and symlinks even when newer.
+	_ = os.Remove(acpTok)
+	_ = os.Remove(acpJSON)
+	writeTok(cliTok, `{}`, base.Add(30*time.Minute)) // size 2 <= 2
+	if err := os.MkdirAll(acpTok, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	targetFile := filepath.Join(t.TempDir(), "real-token")
+	writeTok(targetFile, `{"access_token":"symlinked"}`, base.Add(40*time.Minute))
+	if symErr := os.Symlink(targetFile, acpJSON); symErr == nil {
+		_ = os.Chtimes(acpJSON, base.Add(40*time.Minute), base.Add(40*time.Minute))
+		if got := findAGYTokenFile(geminiHome); got != "" {
+			t.Fatalf("expected <=2B, dir, and symlink candidates rejected, got %q", got)
+		}
+	} else if got := findAGYTokenFile(geminiHome); got != "" {
+		t.Fatalf("expected <=2B and dir candidates rejected, got %q", got)
+	}
+}
+
+func TestProbeAGYSlotQuotaTokenSyncMarkerLogPruningAndSlot0CWD(t *testing.T) {
+	slotsRoot := filepath.Join(t.TempDir(), "agy-slots")
+	t.Setenv("AGF_AGY_SLOTS_DIR", slotsRoot)
+	t.Setenv("AGF_AGY_DEFAULT_HOME", t.TempDir())
+	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+	t.Setenv("AGF_AGY_BIN", os.Args[0])
+	t.Setenv("AGF_TEST_MODE", "agy_usage_hang")
+
+	// Slot 1: ACP has older token, CLI has newer token -> ProbeAGYSlotQuota must sync CLI -> ACP & usageHome.
+	acpDir1, err := AGYSlotACPDir(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliDir1, err := AGYSlotCLIDir(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	usageHome1, err := AGYSlotUsageHome(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(acpDir1, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cliDir1, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	oldTime := time.Now().Add(-2 * time.Hour)
+	newTime := time.Now().Add(-5 * time.Minute)
+	acpTokPath := filepath.Join(acpDir1, "antigravity-oauth-token")
+	cliTokPath := filepath.Join(cliDir1, "antigravity-oauth-token")
+	if err := os.WriteFile(acpTokPath, []byte(`{"id_token_email":"stale@example.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(acpTokPath, oldTime, oldTime)
+	newestToken := `{"id_token_email":"fresh@example.com"}`
+	if err := os.WriteFile(cliTokPath, []byte(newestToken), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(cliTokPath, newTime, newTime)
+
+	// Populate 14 log files + subdir and 8 crash files + subdir in usageHome.
+	usageCLIDir := filepath.Join(usageHome1, ".gemini", "antigravity-cli")
+	logDir := filepath.Join(usageCLIDir, "log")
+	crashDir := filepath.Join(usageCLIDir, "crashes")
+	if err := os.MkdirAll(filepath.Join(logDir, "keep-subdir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(crashDir, "keep-crash-subdir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	baseLogTime := time.Date(2026, 12, 17, 1, 0, 0, 0, time.UTC)
+	for i := 0; i < 14; i++ {
+		p := filepath.Join(logDir, fmt.Sprintf("run-%02d.log", i))
+		if err := os.WriteFile(p, []byte("log"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ts := baseLogTime.Add(time.Duration(i) * time.Minute)
+		_ = os.Chtimes(p, ts, ts)
+	}
+	for i := 0; i < 8; i++ {
+		p := filepath.Join(crashDir, fmt.Sprintf("crash-%02d.dmp", i))
+		if err := os.WriteFile(p, []byte("crash"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ts := baseLogTime.Add(time.Duration(i) * time.Minute)
+		_ = os.Chtimes(p, ts, ts)
+	}
+
+	q1 := ProbeAGYSlotQuota(context.Background(), 1)
+	if q1 == nil || q1.Status != "ok" {
+		t.Fatalf("ProbeAGYSlotQuota(1) = %+v, want status=ok", q1)
+	}
+
+	// Verify SyncAGYSlotTokens ran before copying to usageHome.
+	if gotACP, err := os.ReadFile(acpTokPath); err != nil || string(gotACP) != newestToken {
+		t.Fatalf("expected SyncAGYSlotTokens to update ACP token to %q, got %q (err=%v)", newestToken, string(gotACP), err)
+	}
+	usageTokPath := filepath.Join(usageCLIDir, "antigravity-oauth-token")
+	if gotUsage, err := os.ReadFile(usageTokPath); err != nil || string(gotUsage) != newestToken {
+		t.Fatalf("expected usageHome token = %q, got %q (err=%v)", newestToken, string(gotUsage), err)
+	}
+
+	// Verify keyring marker created in usageHome.
+	markerPath := filepath.Join(usageCLIDir, "cache", "antigravity-keyring-unavailable")
+	if markerInfo, err := os.Stat(markerPath); err != nil || markerInfo.IsDir() || !markerInfo.ModTime().After(time.Now().Add(365*24*time.Hour)) {
+		t.Fatalf("expected future keyring marker at %q, info=%v err=%v", markerPath, markerInfo, err)
+	}
+
+	// Verify pruning kept newest 10 logs and newest 5 crashes while preserving subdirectories.
+	logEntries, err := os.ReadDir(logDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keptLogs []string
+	var sawLogSubdir bool
+	for _, e := range logEntries {
+		if e.Name() == "keep-subdir" && e.IsDir() {
+			sawLogSubdir = true
+			continue
+		}
+		keptLogs = append(keptLogs, e.Name())
+	}
+	if !sawLogSubdir || len(keptLogs) != 10 {
+		t.Fatalf("expected 10 pruned logs + keep-subdir, got logs=%v sawSubdir=%v", keptLogs, sawLogSubdir)
+	}
+	for _, unwanted := range []string{"run-00.log", "run-01.log", "run-02.log", "run-03.log"} {
+		for _, kept := range keptLogs {
+			if kept == unwanted {
+				t.Fatalf("expected old log %s pruned, still present in %v", unwanted, keptLogs)
+			}
+		}
+	}
+
+	crashEntries, err := os.ReadDir(crashDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keptCrashes []string
+	var sawCrashSubdir bool
+	for _, e := range crashEntries {
+		if e.Name() == "keep-crash-subdir" && e.IsDir() {
+			sawCrashSubdir = true
+			continue
+		}
+		keptCrashes = append(keptCrashes, e.Name())
+	}
+	if !sawCrashSubdir || len(keptCrashes) != 5 {
+		t.Fatalf("expected 5 pruned crashes + keep-crash-subdir, got crashes=%v sawSubdir=%v", keptCrashes, sawCrashSubdir)
+	}
+	for _, unwanted := range []string{"crash-00.dmp", "crash-01.dmp", "crash-02.dmp"} {
+		for _, kept := range keptCrashes {
+			if kept == unwanted {
+				t.Fatalf("expected old crash %s pruned, still present in %v", unwanted, keptCrashes)
+			}
+		}
+	}
+
+	// Verify Slot 0 sets cmd.Dir to agyDefaultUserHome() when AGF_AGY_DEFAULT_HOME is empty (usageHome == "").
+	defaultHome := t.TempDir()
+	traceFile := filepath.Join(t.TempDir(), "slot0-probe.trace")
+	t.Setenv("AGF_AGY_DEFAULT_HOME", "")
+	t.Setenv("HOME", defaultHome)
+	t.Setenv("USERPROFILE", defaultHome)
+	t.Setenv("AGF_TEST_MODE", "agy_probe_env_cwd_check")
+	t.Setenv("AGF_TEST_PROBE_TRACE_FILE", traceFile)
+
+	q0 := ProbeAGYSlotQuota(context.Background(), 0)
+	if q0 == nil || q0.Status != "ok" {
+		t.Fatalf("ProbeAGYSlotQuota(0) with empty AGF_AGY_DEFAULT_HOME = %+v, want status=ok", q0)
+	}
+	traceRaw, err := os.ReadFile(traceFile)
+	if err != nil {
+		t.Fatalf("read slot 0 probe trace: %v", err)
+	}
+	var gotCWD string
+	for _, line := range strings.Split(string(traceRaw), "\n") {
+		if strings.HasPrefix(line, "cwd=") {
+			gotCWD = strings.TrimSpace(strings.TrimPrefix(line, "cwd="))
+		}
+	}
+	wantHomeResolved, _ := filepath.EvalSymlinks(defaultHome)
+	gotCWDResolved, _ := filepath.EvalSymlinks(gotCWD)
+	if !pathsEquivalent(gotCWDResolved, wantHomeResolved) {
+		t.Fatalf("Slot 0 probe cwd = %q (resolved %q), want %q (resolved %q)", gotCWD, gotCWDResolved, defaultHome, wantHomeResolved)
+	}
+}
+
+func TestSyncerDeltaSyncFullSyncIntervalAndReconnectSlotsOnly(t *testing.T) {
+	claudeHome := t.TempDir()
+	t.Setenv("AGF_CLAUDE_HOME", claudeHome)
+	t.Setenv("AGF_CODEX_HOME", t.TempDir())
+	t.Setenv("AGF_HERMES_HOME", t.TempDir())
+	t.Setenv("AGF_AGY_NATIVE_HOME", t.TempDir())
+	t.Setenv("AGF_AGY_SLOTS_DIR", t.TempDir())
+	t.Setenv("AGF_AGY_DEFAULT_HOME", t.TempDir())
+	t.Setenv("AGF_ZCODE_HOME", t.TempDir())
+	t.Setenv("AGF_ZCODE_BRIDGE_FILE", filepath.Join(t.TempDir(), "no-bridge.json"))
+
+	projDir := filepath.Join(claudeHome, "projects", "delta")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s1Path := filepath.Join(projDir, "delta-s1.jsonl")
+	s2Path := filepath.Join(projDir, "delta-s2.jsonl")
+	s1Line1 := mustJSONLine(map[string]any{"sessionId": "delta-s1", "cwd": projDir, "timestamp": "2026-12-17T08:00:00Z", "type": "user", "message": map[string]any{"role": "user", "content": "one"}}) + "\n"
+	s2Line1 := mustJSONLine(map[string]any{"sessionId": "delta-s2", "cwd": projDir, "timestamp": "2026-12-17T08:00:00Z", "type": "user", "message": map[string]any{"role": "user", "content": "two"}}) + "\n"
+	if err := os.WriteFile(s1Path, []byte(s1Line1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s2Path, []byte(s2Line1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	curNow := time.Date(2026, 12, 17, 9, 0, 0, 0, time.UTC)
+	mgr := NewManager(&config.NodeConfig{})
+	emitCh := make(chan protocol.SessionSyncPayload, 8)
+	syncer := NewSyncer(mgr, "node-delta-1", func(p protocol.SessionSyncPayload) {
+		emitCh <- p
+	})
+	syncer.nowFn = func() time.Time { return curNow }
+	syncer.SetInterval(time.Hour)
+
+	// 1. Initial SyncOnce performs full sync (both sessions + AGYSlots).
+	if !syncer.SyncOnce(context.Background()) {
+		t.Fatal("expected initial full sync to emit")
+	}
+	p0 := <-emitCh
+	if len(p0.Sessions) != 2 || len(p0.AGYSlots) != 11 {
+		t.Fatalf("expected 2 sessions and 11 AGYSlots on initial full sync, got sessions=%d slots=%d", len(p0.Sessions), len(p0.AGYSlots))
+	}
+
+	// 2. Unchanged SyncOnce returns false and emits nothing.
+	curNow = curNow.Add(time.Minute)
+	if syncer.SyncOnce(context.Background()) {
+		t.Fatal("expected unchanged SyncOnce to return false")
+	}
+
+	// 3. Mutate only delta-s1 -> delta sync emits ONLY delta-s1 and omits AGYSlots.
+	s1Line2 := mustJSONLine(map[string]any{"sessionId": "delta-s1", "cwd": projDir, "timestamp": "2026-12-17T08:01:00Z", "type": "assistant", "message": map[string]any{"role": "assistant", "content": "one-reply"}}) + "\n"
+	if err := os.WriteFile(s1Path, []byte(s1Line1+s1Line2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	curNow = curNow.Add(time.Minute)
+	if !syncer.SyncOnce(context.Background()) {
+		t.Fatal("expected SyncOnce after single session mutation to emit")
+	}
+	p1 := <-emitCh
+	if len(p1.Sessions) != 1 || p1.Sessions[0].NativeID != "delta-s1" || len(p1.AGYSlots) != 0 {
+		t.Fatalf("expected delta-s1 only with empty AGYSlots, got %+v", p1)
+	}
+
+	// 4. Remove delta-s2 with no other changes -> prunes stale hash without emitting; re-adding delta-s2 emits only delta-s2.
+	if err := os.Remove(s2Path); err != nil {
+		t.Fatal(err)
+	}
+	curNow = curNow.Add(time.Minute)
+	if syncer.SyncOnce(context.Background()) {
+		t.Fatal("expected removal-only scan with unchanged remaining sessions to prune without emitting")
+	}
+	if err := os.WriteFile(s2Path, []byte(s2Line1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	curNow = curNow.Add(time.Minute)
+	if !syncer.SyncOnce(context.Background()) {
+		t.Fatal("expected SyncOnce after re-adding delta-s2 to emit delta-s2")
+	}
+	p2 := <-emitCh
+	if len(p2.Sessions) != 1 || p2.Sessions[0].NativeID != "delta-s2" || len(p2.AGYSlots) != 0 {
+		t.Fatalf("expected re-added delta-s2 only, got %+v", p2)
+	}
+
+	// 5. After fullSyncInterval (15m), SyncOnce triggers a full sync again.
+	curNow = curNow.Add(defaultFullSyncInterval)
+	if !syncer.SyncOnce(context.Background()) {
+		t.Fatal("expected full sync after fullSyncInterval elapsed")
+	}
+	p3 := <-emitCh
+	if len(p3.Sessions) != 2 || len(p3.AGYSlots) != 11 {
+		t.Fatalf("expected 2 sessions and 11 AGYSlots on periodic full sync, got sessions=%d slots=%d", len(p3.Sessions), len(p3.AGYSlots))
+	}
+
+	// 6. On Syncer.Run() reconnect within fullSyncInterval, only lastSlotsHash resets -> slots-only FrameSessionSync.
+	curNow = curNow.Add(time.Minute)
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- syncer.Run(runCtx) }()
+
+	select {
+	case p4 := <-emitCh:
+		if len(p4.Sessions) != 0 || len(p4.AGYSlots) != 11 {
+			cancelRun()
+			t.Fatalf("expected reconnect Run() to emit lightweight slots-only sync, got sessions=%d slots=%d", len(p4.Sessions), len(p4.AGYSlots))
+		}
+	case <-time.After(2 * time.Second):
+		cancelRun()
+		t.Fatal("timed out waiting for reconnect sync in Syncer.Run")
+	}
+	cancelRun()
+	if err := <-runDone; err != nil {
+		t.Fatalf("Syncer.Run error: %v", err)
 	}
 }

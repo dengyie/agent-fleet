@@ -125,6 +125,17 @@ func (t *Transport) EffectiveMode() string {
 	return config.ProxyModeAuto
 }
 
+// ResetPreferred clears any remembered proxy preference in auto mode so the
+// next dial or HTTP request re-probes direct before falling back to system proxy.
+func (t *Transport) ResetPreferred() {
+	if t == nil || t.mode != config.ProxyModeAuto {
+		return
+	}
+	t.mu.Lock()
+	t.preferred = ""
+	t.mu.Unlock()
+}
+
 // DialWS opens a WebSocket connection using the configured proxy strategy.
 func (t *Transport) DialWS(ctx context.Context, urlStr string, headers http.Header) (*websocket.Conn, *http.Response, error) {
 	candidates := t.candidates()

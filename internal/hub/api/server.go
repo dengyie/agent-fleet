@@ -103,6 +103,9 @@ type Server struct {
 	wsShutdownMu sync.Mutex
 	shuttingDown bool
 	wsWG         sync.WaitGroup
+
+	// Test hook invoked before each entry inside processSessionSyncPayload.
+	sessionSyncEntryHook func(ctx context.Context, nodeID string, index int)
 }
 
 type keyedLockEntry struct {

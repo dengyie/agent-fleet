@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -411,6 +412,63 @@ func syncAGYSlotInstallationIDs(slot int) {
 	syncAGYSlotInstallationIDsLocked(cliDir, acpDir, usageHome)
 }
 
+const (
+	maxAGYUsageHomeLogs    = 10
+	maxAGYUsageHomeCrashes = 5
+)
+
+func pruneAGYUsageHomeLogs(usageHome string) {
+	if strings.TrimSpace(usageHome) == "" {
+		return
+	}
+	cliDir := filepath.Join(usageHome, ".gemini", "antigravity-cli")
+	pruneDirNewestRegularFiles(filepath.Join(cliDir, "log"), maxAGYUsageHomeLogs)
+	pruneDirNewestRegularFiles(filepath.Join(cliDir, "crashes"), maxAGYUsageHomeCrashes)
+}
+
+func pruneDirNewestRegularFiles(dir string, keep int) {
+	if keep < 0 {
+		keep = 0
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	type fileEntry struct {
+		path    string
+		modTime time.Time
+		name    string
+	}
+	files := make([]fileEntry, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		fullPath := filepath.Join(dir, entry.Name())
+		info, lerr := os.Lstat(fullPath)
+		if lerr != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			continue
+		}
+		files = append(files, fileEntry{
+			path:    fullPath,
+			modTime: info.ModTime(),
+			name:    entry.Name(),
+		})
+	}
+	if len(files) <= keep {
+		return
+	}
+	sort.Slice(files, func(i, j int) bool {
+		if !files[i].modTime.Equal(files[j].modTime) {
+			return files[i].modTime.After(files[j].modTime)
+		}
+		return files[i].name > files[j].name
+	})
+	for _, stale := range files[keep:] {
+		_ = os.Remove(stale.path)
+	}
+}
+
 // ProbeAGYSlotQuota mirrors t3code's antigravityUsageLimits.ts:
 // `agy usage` ignores GEMINI_HOME and reads its sign-in under `$HOME/.gemini/antigravity-cli/antigravity-oauth-token`.
 // For isolated slots (1..10), we copy the slot's active token into `<usageHome>/.gemini/antigravity-cli/antigravity-oauth-token`
@@ -443,14 +501,17 @@ func ProbeAGYSlotQuota(ctx context.Context, slot int) *protocol.AGYSlotQuota {
 			}
 		}
 		usageHome = uh
-		usageTokenPath := filepath.Join(usageHome, ".gemini", "antigravity-cli", "antigravity-oauth-token")
-		if mkErr := os.MkdirAll(filepath.Dir(usageTokenPath), 0o700); mkErr != nil {
+		usageCLIDir := filepath.Join(usageHome, ".gemini", "antigravity-cli")
+		usageTokenPath := filepath.Join(usageCLIDir, "antigravity-oauth-token")
+		if mkErr := os.MkdirAll(usageCLIDir, 0o700); mkErr != nil {
 			return &protocol.AGYSlotQuota{
 				Status:    "error",
 				Message:   mkErr.Error(),
 				UpdatedAt: time.Now().UTC(),
 			}
 		}
+		_ = ensureAGYKeyringUnavailableMarker(filepath.Join(usageCLIDir, "cache"))
+		SyncAGYSlotTokens(slot)
 		if srcToken := findAGYTokenFile(geminiHome); srcToken != "" {
 			if raw, rErr := os.ReadFile(srcToken); rErr == nil {
 				_ = writePrivateAtomicFile(usageTokenPath, raw)
@@ -460,6 +521,7 @@ func ProbeAGYSlotQuota(ctx context.Context, slot int) *protocol.AGYSlotQuota {
 		}
 		syncAGYSlotInstallationIDs(slot)
 		defer syncAGYSlotInstallationIDs(slot)
+		defer pruneAGYUsageHomeLogs(usageHome)
 	} else if strings.TrimSpace(os.Getenv("AGF_AGY_DEFAULT_HOME")) != "" {
 		usageHome = agyDefaultUserHome()
 	}
@@ -482,6 +544,12 @@ func ProbeAGYSlotQuota(ctx context.Context, slot int) *protocol.AGYSlotQuota {
 	procutil.HideConsoleWindow(cmd)
 	if usageHome != "" {
 		cmd.Dir = usageHome
+	} else if slot == 0 {
+		if defaultHome := agyDefaultUserHome(); defaultHome != "" {
+			if info, statErr := os.Stat(defaultHome); statErr == nil && info.IsDir() {
+				cmd.Dir = defaultHome
+			}
+		}
 	}
 	cmd.Env = probeEnv
 

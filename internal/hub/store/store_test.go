@@ -50,6 +50,14 @@ func TestPragmasAndSchema(t *testing.T) {
 		if strings.ToLower(jm) != "wal" {
 			t.Fatalf("%s expected journal_mode=wal, got %q", name, jm)
 		}
+
+		var syncMode int
+		if err := db.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&syncMode); err != nil {
+			t.Fatalf("%s PRAGMA synchronous: %v", name, err)
+		}
+		if syncMode != 1 {
+			t.Fatalf("%s expected synchronous=1 (NORMAL), got %d", name, syncMode)
+		}
 	}
 
 	var av int
@@ -58,6 +66,22 @@ func TestPragmasAndSchema(t *testing.T) {
 	}
 	if av != 2 {
 		t.Fatalf("expected cache auto_vacuum=2 (INCREMENTAL), got %d", av)
+	}
+
+	var cacheJM string
+	if err := s.cacheDB.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&cacheJM); err != nil {
+		t.Fatalf("cache PRAGMA journal_mode: %v", err)
+	}
+	if strings.ToLower(cacheJM) != "wal" {
+		t.Fatalf("expected cache journal_mode=wal, got %q", cacheJM)
+	}
+
+	var cacheSyncMode int
+	if err := s.cacheDB.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&cacheSyncMode); err != nil {
+		t.Fatalf("cache PRAGMA synchronous: %v", err)
+	}
+	if cacheSyncMode != 1 {
+		t.Fatalf("expected cache synchronous=1 (NORMAL), got %d", cacheSyncMode)
 	}
 
 	expectedTables := []string{

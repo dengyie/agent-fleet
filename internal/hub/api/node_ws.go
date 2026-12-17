@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -179,6 +180,32 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 	}
 	s.publishNodeUpdated(node.ID)
 
+	sessionSyncCh := make(chan protocol.SessionSyncPayload, 32)
+	var syncWG sync.WaitGroup
+	syncWG.Add(1)
+	go func() {
+		defer syncWG.Done()
+		for {
+			if sessCtx.Err() != nil {
+				return
+			}
+			select {
+			case <-sessCtx.Done():
+				return
+			case syncPayload, ok := <-sessionSyncCh:
+				if !ok {
+					return
+				}
+				s.processSessionSyncPayload(sessCtx, node.ID, nc, syncPayload)
+			}
+		}
+	}()
+	defer func() {
+		cancel()
+		close(sessionSyncCh)
+		syncWG.Wait()
+	}()
+
 	for {
 		_, data, err := conn.Read(sessCtx)
 		if err != nil {
@@ -189,7 +216,7 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 			s.logger.Warn("ignoring malformed node frame", "node_id", node.ID, "err", err)
 			continue
 		}
-		s.handleNodeFrame(sessCtx, node.ID, nc, frame)
+		s.handleNodeFrame(sessCtx, node.ID, nc, frame, sessionSyncCh)
 	}
 }
 
@@ -283,7 +310,7 @@ func (s *Server) dispatchQueuedSessionAnswers(nodeID string, expected *realtime.
 	}
 }
 
-func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtime.NodeConn, frame protocol.Frame) {
+func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtime.NodeConn, frame protocol.Frame, sessionSyncCh chan<- protocol.SessionSyncPayload) {
 	switch frame.Type {
 	case protocol.FrameHello:
 		hello, err := protocol.DecodePayload[protocol.HelloPayload](frame)
@@ -498,71 +525,13 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			s.recordNodeBoundaryViolation(nodeID, "session_sync_node_mismatch")
 			return
 		}
-		for _, entry := range syncPayload.Sessions {
-			sess, _, err := s.store.UpsertDiscoveredSession(ctx, nodeID, store.DiscoveredSessionInput{
-				NativeID:      entry.NativeID,
-				RotationGroup: entry.RotationGroup, Effort: entry.Effort, ClientVersion: entry.ClientVersion,
-				StartedAt: entry.StartedAt, EndedAt: entry.EndedAt, Evidence: entry.Evidence, CaptureQuality: entry.CaptureQuality,
-				Engine:       entry.Engine,
-				Project:      entry.Project,
-				Title:        entry.Title,
-				Status:       entry.Status,
-				AccountSlot:  entry.AccountSlot,
-				Model:        entry.Model,
-				Mode:         entry.Mode,
-				WorkDir:      entry.WorkDir,
-				Capabilities: entry.Capabilities,
-				UpdatedAt:    entry.UpdatedAt,
-			})
-			if err != nil {
-				s.logger.Warn("failed to upsert discovered session", "node_id", nodeID, "native_id", entry.NativeID, "err", err)
-				continue
-			}
-			if len(entry.RecentEvents) > 0 {
-				var maxSeq int64
-				cleanEvents := make([]protocol.TranscriptEvent, 0, len(entry.RecentEvents))
-				validEvents := true
-				for _, event := range entry.RecentEvents {
-					if event.SessionID != "" && event.SessionID != sess.ID && event.SessionID != entry.NativeID {
-						validEvents = false
-						break
-					}
-					event.SessionID = sess.ID
-					if clean, keep := sanitizeTranscriptEvent(sess, event); keep {
-						cleanEvents = append(cleanEvents, clean)
-						if clean.Seq > maxSeq {
-							maxSeq = clean.Seq
-						}
-					}
-				}
-				if !validEvents {
-					s.recordNodeBoundaryViolation(nodeID, "session_sync_event_not_owned")
-				} else if err := s.store.AppendCachedEventsWithClass(ctx, cleanEvents, "tail_seed"); err != nil {
-					s.logger.Warn("failed to cache session_sync recent events", "session_id", sess.ID, "err", err)
-				} else if maxSeq > sess.LastSeq {
-					if err := s.store.UpdateSessionStatusForNode(ctx, sess.ID, nodeID, sess.Status, maxSeq); err == nil {
-						sess.LastSeq = maxSeq
-					}
-				}
-			}
-			if sess.Status == protocol.StatusIdle || sess.Status == protocol.StatusError || sess.Status == protocol.StatusStopped {
-				s.clearPendingApprovals(sess.ID)
-				s.clearPendingQuestions(sess.ID)
-			}
-			s.broker.Publish("session.updated", toSessionDTO(sess))
+		if sessionSyncCh == nil {
+			s.processSessionSyncPayload(ctx, nodeID, nc, syncPayload)
+			return
 		}
-		if len(syncPayload.AGYSlots) > 0 {
-			if node, err := s.store.GetNode(ctx, nodeID); err == nil {
-				telemetry := node.Telemetry
-				telemetry.AGYSlots = syncPayload.AGYSlots
-				if err := s.store.UpdateNodeHeartbeat(ctx, nodeID, "online", telemetry, time.Now().UTC()); err != nil {
-					s.logger.Warn("failed to update agy_slots telemetry", "node_id", nodeID, "err", err)
-				} else {
-					s.publishNodeUpdated(nodeID)
-				}
-			} else {
-				s.publishNodeUpdated(nodeID)
-			}
+		select {
+		case sessionSyncCh <- syncPayload:
+		case <-ctx.Done():
 		}
 
 	case protocol.FrameTurnResult:
@@ -963,6 +932,122 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 
 	default:
 		s.logger.Debug("unhandled node frame type", "node_id", nodeID, "type", frame.Type)
+	}
+}
+
+func sessionSyncInterruptReason(ctx context.Context, hub *realtime.NodeHub, nodeID string, nc *realtime.NodeConn) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if hub != nil && !hub.IsCurrent(nodeID, nc) {
+		return realtime.ErrNodeConnectionReplaced
+	}
+	return nil
+}
+
+func (s *Server) logSessionSyncInterrupted(nodeID string, processed, total int, reason error) {
+	s.logger.Warn("session_sync interrupted before completion",
+		"node_id", nodeID,
+		"processed", processed,
+		"total", total,
+		"err", reason,
+	)
+}
+
+func (s *Server) processSessionSyncPayload(ctx context.Context, nodeID string, nc *realtime.NodeConn, syncPayload protocol.SessionSyncPayload) {
+	total := len(syncPayload.Sessions)
+	for i, entry := range syncPayload.Sessions {
+		if reason := sessionSyncInterruptReason(ctx, s.nodeHub, nodeID, nc); reason != nil {
+			s.logSessionSyncInterrupted(nodeID, i, total, reason)
+			return
+		}
+		if s.sessionSyncEntryHook != nil {
+			s.sessionSyncEntryHook(ctx, nodeID, i)
+			if reason := sessionSyncInterruptReason(ctx, s.nodeHub, nodeID, nc); reason != nil {
+				s.logSessionSyncInterrupted(nodeID, i, total, reason)
+				return
+			}
+		}
+		sess, _, err := s.store.UpsertDiscoveredSession(ctx, nodeID, store.DiscoveredSessionInput{
+			NativeID:      entry.NativeID,
+			RotationGroup: entry.RotationGroup, Effort: entry.Effort, ClientVersion: entry.ClientVersion,
+			StartedAt: entry.StartedAt, EndedAt: entry.EndedAt, Evidence: entry.Evidence, CaptureQuality: entry.CaptureQuality,
+			Engine:       entry.Engine,
+			Project:      entry.Project,
+			Title:        entry.Title,
+			Status:       entry.Status,
+			AccountSlot:  entry.AccountSlot,
+			Model:        entry.Model,
+			Mode:         entry.Mode,
+			WorkDir:      entry.WorkDir,
+			Capabilities: entry.Capabilities,
+			UpdatedAt:    entry.UpdatedAt,
+		})
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				s.logSessionSyncInterrupted(nodeID, i, total, err)
+				return
+			}
+			s.logger.Warn("failed to upsert discovered session", "node_id", nodeID, "native_id", entry.NativeID, "err", err)
+			continue
+		}
+		if len(entry.RecentEvents) > 0 {
+			var maxSeq int64
+			cleanEvents := make([]protocol.TranscriptEvent, 0, len(entry.RecentEvents))
+			validEvents := true
+			for _, event := range entry.RecentEvents {
+				if event.SessionID != "" && event.SessionID != sess.ID && event.SessionID != entry.NativeID {
+					validEvents = false
+					break
+				}
+				event.SessionID = sess.ID
+				if clean, keep := sanitizeTranscriptEvent(sess, event); keep {
+					cleanEvents = append(cleanEvents, clean)
+					if clean.Seq > maxSeq {
+						maxSeq = clean.Seq
+					}
+				}
+			}
+			if !validEvents {
+				s.recordNodeBoundaryViolation(nodeID, "session_sync_event_not_owned")
+			} else if err := s.store.AppendCachedEventsWithClass(ctx, cleanEvents, "tail_seed"); err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					s.logSessionSyncInterrupted(nodeID, i, total, err)
+					return
+				}
+				s.logger.Warn("failed to cache session_sync recent events", "session_id", sess.ID, "err", err)
+			} else if maxSeq > sess.LastSeq {
+				if err := s.store.UpdateSessionStatusForNode(ctx, sess.ID, nodeID, sess.Status, maxSeq); err == nil {
+					sess.LastSeq = maxSeq
+				} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					s.logSessionSyncInterrupted(nodeID, i, total, err)
+					return
+				}
+			}
+		}
+		if sess.Status == protocol.StatusIdle || sess.Status == protocol.StatusError || sess.Status == protocol.StatusStopped {
+			s.clearPendingApprovals(sess.ID)
+			s.clearPendingQuestions(sess.ID)
+		}
+		s.broker.Publish("session.updated", toSessionDTO(sess))
+	}
+	if len(syncPayload.AGYSlots) > 0 && ctx.Err() == nil && s.nodeHub.IsCurrent(nodeID, nc) {
+		if node, err := s.store.GetNode(ctx, nodeID); err == nil {
+			if ctx.Err() != nil || !s.nodeHub.IsCurrent(nodeID, nc) {
+				return
+			}
+			telemetry := node.Telemetry
+			telemetry.AGYSlots = syncPayload.AGYSlots
+			if err := s.store.UpdateNodeHeartbeat(ctx, nodeID, "online", telemetry, time.Now().UTC()); err != nil {
+				if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+					s.logger.Warn("failed to update agy_slots telemetry", "node_id", nodeID, "err", err)
+				}
+			} else {
+				s.publishNodeUpdated(nodeID)
+			}
+		} else if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			s.publishNodeUpdated(nodeID)
+		}
 	}
 }
 
