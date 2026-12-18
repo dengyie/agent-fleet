@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Knock out paper plane line behind paws cleanly without painting opaque white -->
+    <mask id="plane-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <rect x="0" y="0" width="1024" height="1024" fill="#FFFFFF"/>
+      <g transform="translate(494 526) rotate(-14)">
+        <path d="M -48 10 C -51 -22, -25 -37, 0 -37 C 25 -37, 51 -22, 48 10 C 45 29, 22 33, 8 23 C 3 19, -3 19, -8 23 C -22 33, -45 29, -48 10 Z" fill="#000000" stroke="#000000" stroke-width="30" stroke-linejoin="round"/>
+      </g>
+      <g transform="translate(710 475) rotate(-14)">
+        <path d="M -48 10 C -51 -22, -25 -37, 0 -37 C 25 -37, 51 -22, 48 10 C 45 29, 22 33, 8 23 C 3 19, -3 19, -8 23 C -22 33, -45 29, -48 10 Z" fill="#000000" stroke="#000000" stroke-width="30" stroke-linejoin="round"/>
+      </g>
+      <path d="M 352 505 C 392 496, 430 502, 448 525 L 435 552 L 352 544 Z" fill="#000000"/>
+    </mask>
+  </defs>
+
+  <!-- 1. Blue Paper Plane + 6 Curved Motion Dashes -->
+  <g fill="none" stroke="#0369FD" stroke-width="35" stroke-linecap="round" stroke-linejoin="round">
+    <g mask="url(#plane-mask)">
+      <!-- Top leading wing edge passing cleanly behind paws -->
+      <path d="M 255 604 L 936 435"/>
+      <!-- Right wing + central valley crease -->
+      <path d="M 936 435 L 756 796 L 515 702 L 936 435"/>
+      <!-- Left wing bottom fold + deep keel -->
+      <path d="M 255 604 L 412 682 L 465 820 L 515 702"/>
+      <!-- Keel flap underside return -->
+      <path d="M 465 820 L 608 742"/>
+    </g>
+
+    <!-- 6 sweeping flight trail dashes -->
+    <path d="M 140 590 L 163 622"/>
+    <path d="M 81 654 L 120 675"/>
+    <path d="M 136 742 Q 138 762 145 781"/>
+    <path d="M 183 827 Q 201 843 223 856"/>
+    <path d="M 277 878 Q 300 884 323 882"/>
+    <path d="M 383 878 Q 405 872 425 862"/>
+  </g>
+
+  <!-- 2. Green Leaf (#50B010) -->
+  <g fill="none" stroke="#50B010" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 437 254 C 419 202, 452 138, 543 133 C 540 216, 491 246, 437 254 Z" stroke-width="26"/>
+    <path d="M 442 248 Q 469 205 503 179" stroke-width="20"/>
+  </g>
+
+  <!-- 3. Orange Mango Cat (#FC7800) -->
+  <g fill="none" stroke="#FC7800" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Continuous unbroken head contour with rounded ear-to-forehead transition & chubby cheeks -->
+    <path d="M 364 528
+             C 322 496, 314 458, 318 420
+             C 322 390, 331 362, 329 326
+             C 327 284, 327 248, 348 250
+             C 372 252, 398 282, 432 283
+             C 478 284, 526 268, 567 245
+             C 588 219, 606 184, 626 184
+             C 647 184, 671 220, 689 264
+             C 704 298, 732 320, 752 352
+             C 769 384, 767 424, 750 458" stroke-width="30"/>
+
+    <!-- Eyes (solid filled tilted ovals matching original 54x61 footprint) -->
+    <ellipse cx="467.5" cy="400.5" rx="27.0" ry="30.5" fill="#FC7800" stroke="none" transform="rotate(-14 467.5 400.5)"/>
+    <ellipse cx="631.2" cy="357.8" rx="26.5" ry="30.0" fill="#FC7800" stroke="none" transform="rotate(-14 631.2 357.8)"/>
+
+    <!-- Nose + cute omega smiling mouth centered cleanly -->
+    <g transform="translate(561 411) rotate(-14)">
+      <path d="M -14 -16 C -16 -24, 16 -24, 14 -16 C 11 -6, 4 0, 0 0 C -4 0, -11 -6, -14 -16 Z"
+            fill="#FC7800" stroke="#FC7800" stroke-width="6"/>
+      <path d="M -39 8 C -30 29, -4 27, 0 3 C 4 27, 30 29, 39 8" stroke-width="23"/>
+    </g>
+
+    <!-- Symmetric curved whiskers aligned cleanly without breaking contour -->
+    <!-- Left pair -->
+    <path d="M 332 454 Q 365 436 398 433" stroke-width="22"/>
+    <path d="M 342 490 Q 375 472 408 467" stroke-width="22"/>
+    <!-- Right pair -->
+    <path d="M 702 356 Q 731 346 756 349" stroke-width="22"/>
+    <path d="M 706 394 Q 735 388 761 395" stroke-width="22"/>
+
+    <!-- Two peeking bean paws overlapping plane top edge cleanly -->
+    <g transform="translate(494 526) rotate(-14)">
+      <path d="M -48 10 C -51 -22, -25 -37, 0 -37 C 25 -37, 51 -22, 48 10 C 45 29, 22 33, 8 23 C 3 19, -3 19, -8 23 C -22 33, -45 29, -48 10 Z" stroke-width="26"/>
+    </g>
+    <g transform="translate(710 475) rotate(-14)">
+      <path d="M -48 10 C -51 -22, -25 -37, 0 -37 C 25 -37, 51 -22, 48 10 C 45 29, 22 33, 8 23 C 3 19, -3 19, -8 23 C -22 33, -45 29, -48 10 Z" stroke-width="26"/>
+    </g>
+  </g>
+</svg>
