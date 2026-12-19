@@ -155,7 +155,8 @@ func New(cfg *config.NodeConfig, agentVersion string) (*Daemon, error) {
 	}
 	d.termMgr = terminal.NewManager(cfgCopy, agents.ValidateContainedWorkDir, d.emitTerminalOutput, d.emitTerminalExit)
 	d.agyLogin.SetSlotEvictor(agentMgr.EvictAGYSlot)
-	d.syncer = agents.NewSyncer(agentMgr, cfgCopy.NodeID, d.emitSessionSync)
+	d.syncer = agents.NewSyncer(agentMgr, cfgCopy.NodeID, nil)
+	d.syncer.SetEmitFunc(d.emitSessionSync)
 	return d, nil
 }
 
@@ -566,13 +567,28 @@ func (d *Daemon) setActiveSession(ctx context.Context, sc *sessionConn) {
 	d.syncMu.Unlock()
 }
 
-func (d *Daemon) emitSessionSync(payload protocol.SessionSyncPayload) {
+func (d *Daemon) emitSessionSync(payload protocol.SessionSyncPayload) error {
+	if d == nil {
+		return errors.New("daemon is nil")
+	}
 	if payload.NodeID == "" && d.cfg != nil {
 		payload.NodeID = d.cfg.NodeID
 	}
+	sendChunk := func(chunk protocol.SessionSyncPayload) error {
+		sentNow, err := d.sendActiveOrQueue(protocol.FrameSessionSync, uuid.NewString(), chunk, false)
+		if err != nil {
+			if !errors.Is(err, context.Canceled) && d.logger != nil {
+				d.logger.Warn("failed to send session_sync", "err", err)
+			}
+			return err
+		}
+		if !sentNow {
+			return errors.New("session_sync skipped: no active hub connection")
+		}
+		return nil
+	}
 	if len(payload.Sessions) <= maxSessionsPerSyncFrame {
-		d.emitActiveFrame(protocol.FrameSessionSync, payload, "session_sync")
-		return
+		return sendChunk(payload)
 	}
 	total := len(payload.Sessions)
 	for start := 0; start < total; start += maxSessionsPerSyncFrame {
@@ -581,7 +597,10 @@ func (d *Daemon) emitSessionSync(payload protocol.SessionSyncPayload) {
 		sc := d.activeConn
 		d.syncMu.Unlock()
 		if sc == nil || ctx == nil || ctx.Err() != nil {
-			return
+			if ctx != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return errors.New("session_sync aborted: no active hub connection")
 		}
 
 		end := start + maxSessionsPerSyncFrame
@@ -595,13 +614,11 @@ func (d *Daemon) emitSessionSync(payload protocol.SessionSyncPayload) {
 		if end == total {
 			chunk.AGYSlots = payload.AGYSlots
 		}
-		if _, err := d.sendActiveOrQueue(protocol.FrameSessionSync, uuid.NewString(), chunk, false); err != nil {
-			if !errors.Is(err, context.Canceled) {
-				d.logger.Warn("failed to send session_sync", "err", err)
-			}
-			return
+		if err := sendChunk(chunk); err != nil {
+			return err
 		}
 	}
+	return nil
 }
 
 func (d *Daemon) emitTerminalOutput(payload protocol.TerminalOutputPayload) {
@@ -2138,7 +2155,7 @@ func (d *Daemon) publishAGYSlotSync(ctx context.Context, slots []protocol.AGYSlo
 	for i := range slots {
 		slots[i].AccountHint = protocol.RedactText(slots[i].AccountHint)
 	}
-	d.emitSessionSync(protocol.SessionSyncPayload{
+	_ = d.emitSessionSync(protocol.SessionSyncPayload{
 		NodeID:   d.cfg.NodeID,
 		Sessions: sessions,
 		AGYSlots: slots,

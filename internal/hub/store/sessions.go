@@ -360,8 +360,10 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 					nextStatus = status
 				}
 			}
-		} else if existing.Status == protocol.StatusRunning && (status == protocol.StatusIdle || status == protocol.StatusWaitingInput) {
-			if entry.Engine == protocol.EngineAGY {
+		} else if entry.Engine == protocol.EngineAGY {
+			canTransition := (existing.Status == protocol.StatusRunning && (status == protocol.StatusIdle || status == protocol.StatusWaitingInput)) ||
+				(existing.Status == protocol.StatusWaitingInput && (status == protocol.StatusIdle || status == protocol.StatusRunning))
+			if canTransition {
 				var hasActiveCommand int
 				if err := tx.QueryRowContext(ctx,
 					`SELECT EXISTS(SELECT 1 FROM commands WHERE session_id = ? AND status IN ('pending', 'dispatched', 'running'))`,
@@ -369,12 +371,21 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 				).Scan(&hasActiveCommand); err != nil {
 					return SessionRecord{}, false, fmt.Errorf("check active commands for agy discovery: %w", err)
 				}
-				if hasActiveCommand == 0 && (updatedAt.After(existing.UpdatedAt) || existing.UpdatedAt.Before(now.Add(-30*time.Second))) {
+				var hasPendingQuestion int
+				if existing.Status == protocol.StatusWaitingInput {
+					if err := tx.QueryRowContext(ctx,
+						`SELECT EXISTS(SELECT 1 FROM pending_session_questions WHERE session_id = ?)`,
+						existing.ID,
+					).Scan(&hasPendingQuestion); err != nil {
+						return SessionRecord{}, false, fmt.Errorf("check pending questions for agy discovery: %w", err)
+					}
+				}
+				if hasActiveCommand == 0 && hasPendingQuestion == 0 && (updatedAt.After(existing.UpdatedAt) || existing.UpdatedAt.Before(now.Add(-30*time.Second))) {
 					nextStatus = status
 				}
-			} else if status == protocol.StatusIdle && existing.UpdatedAt.Before(now.Add(-10*time.Minute)) {
-				nextStatus = protocol.StatusIdle
 			}
+		} else if existing.Status == protocol.StatusRunning && status == protocol.StatusIdle && existing.UpdatedAt.Before(now.Add(-10*time.Minute)) {
+			nextStatus = protocol.StatusIdle
 		}
 		nextUpdatedAt := existing.UpdatedAt
 		if updatedAt.After(nextUpdatedAt) {
@@ -1045,20 +1056,36 @@ func (s *Store) ReconcileStaleCommands(ctx context.Context, cutoff time.Time) (i
 	return totalAffected, nil
 }
 
-// ReconcileStaleRunningSessions transitions stale running sessions without active commands back to idle.
+// ReconcileStaleRunningSessions transitions stale running sessions (and stale AGY
+// waiting_input sessions without pending questions) that have no active commands back to idle.
 func (s *Store) ReconcileStaleRunningSessions(ctx context.Context, cutoff time.Time) (int64, error) {
 	now := time.Now().UTC()
 	res, err := s.writer.ExecContext(ctx,
 		`UPDATE sessions
 		 SET status = ?, updated_at = ?
-		 WHERE status = ?
+		 WHERE (
+		     status = ?
+		     OR (
+		         engine = ?
+		         AND status = ?
+		         AND NOT EXISTS (
+		             SELECT 1 FROM pending_session_questions pq
+		             WHERE pq.session_id = sessions.id
+		         )
+		     )
+		 )
 		   AND updated_at < ?
 		   AND NOT EXISTS (
 		     SELECT 1 FROM commands c
 		     WHERE c.session_id = sessions.id
 		       AND c.status IN ('pending', 'dispatched', 'running')
 		   )`,
-		string(protocol.StatusIdle), formatTime(now), string(protocol.StatusRunning), formatTime(cutoff.UTC()),
+		string(protocol.StatusIdle),
+		formatTime(now),
+		string(protocol.StatusRunning),
+		string(protocol.EngineAGY),
+		string(protocol.StatusWaitingInput),
+		formatTime(cutoff.UTC()),
 	)
 	if err != nil {
 		return 0, fmt.Errorf("reconcile stale running sessions: %w", err)

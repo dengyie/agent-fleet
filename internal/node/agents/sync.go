@@ -188,8 +188,10 @@ type Syncer struct {
 	manager  *Manager
 	nodeID   string
 	emit     func(protocol.SessionSyncPayload)
+	emitErr  func(protocol.SessionSyncPayload) error
 	interval time.Duration
 
+	syncOpMu          sync.Mutex
 	mu                sync.Mutex
 	lastSessionHashes map[string]string
 	lastSlotsHash     string
@@ -249,6 +251,17 @@ func (s *Syncer) SetInterval(d time.Duration) {
 	s.interval = d
 }
 
+// SetEmitFunc sets an error-returning emit callback used by SyncOnce so state is
+// committed only when emission succeeds.
+func (s *Syncer) SetEmitFunc(emit func(protocol.SessionSyncPayload) error) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.emitErr = emit
+}
+
 // Run polls immediately at start and then at the configured interval until ctx is cancelled,
 // while refreshing logged-in AGY slot quotas every 15 minutes when agy is available.
 func (s *Syncer) Run(ctx context.Context) error {
@@ -263,10 +276,15 @@ func (s *Syncer) Run(ctx context.Context) error {
 	s.mu.Lock()
 	s.runCtx = ctx
 	s.postTurnClosed = false
-	s.lastSlotsHash = ""
 	interval := s.interval
 	qInterval := s.quotaInterval
 	s.mu.Unlock()
+
+	s.syncOpMu.Lock()
+	s.mu.Lock()
+	s.lastSlotsHash = ""
+	s.mu.Unlock()
+	s.syncOpMu.Unlock()
 
 	defer func() {
 		s.mu.Lock()
@@ -541,16 +559,32 @@ func (s *Syncer) TriggerPostTurnAGYQuotaRefresh(slot int) {
 }
 
 // SyncOnce discovers sessions and AGY slots, emitting a redacted SessionSyncPayload if state changed.
+// Full/delta tracking state is committed only after emit succeeds.
 func (s *Syncer) SyncOnce(ctx context.Context) bool {
-	if s.manager == nil || s.emit == nil || (ctx != nil && ctx.Err() != nil) {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	mgr := s.manager
+	emitFn := s.emit
+	emitErrFn := s.emitErr
+	s.mu.Unlock()
+	if mgr == nil || (emitFn == nil && emitErrFn == nil) || (ctx != nil && ctx.Err() != nil) {
 		return false
 	}
 
-	scanStartedAt, scanSeq := s.manager.beginSyncScan()
-	discovered := s.manager.DiscoverSessions(ctx)
+	s.syncOpMu.Lock()
+	defer s.syncOpMu.Unlock()
+
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+
+	scanStartedAt, scanSeq := mgr.beginSyncScan()
+	discovered := mgr.DiscoverSessions(ctx)
 	var sessions []protocol.SessionSyncEntry
 	for _, entry := range discovered {
-		if strings.TrimSpace(entry.WorkDir) != "" && s.manager.wasWorkDirActiveSinceScan(entry.Engine, entry.WorkDir, scanStartedAt, scanSeq) {
+		if strings.TrimSpace(entry.WorkDir) != "" && mgr.wasWorkDirActiveSinceScan(entry.Engine, entry.WorkDir, scanStartedAt, scanSeq) {
 			continue
 		}
 		sessions = append(sessions, entry)
@@ -578,6 +612,12 @@ func (s *Syncer) SyncOnce(ctx context.Context) bool {
 	}
 
 	s.mu.Lock()
+	emitFn = s.emit
+	emitErrFn = s.emitErr
+	if (emitFn == nil && emitErrFn == nil) || (ctx != nil && ctx.Err() != nil) {
+		s.mu.Unlock()
+		return false
+	}
 	nowFn := s.nowFn
 	if nowFn == nil {
 		nowFn = time.Now
@@ -591,21 +631,18 @@ func (s *Syncer) SyncOnce(ctx context.Context) bool {
 	isFullSync := s.lastFullSyncAt.IsZero() || now.Sub(s.lastFullSyncAt) >= fullInterval
 	var emitSessions []protocol.SessionSyncEntry
 	var emitSlots []protocol.AGYSlotSummary
+	var slotsChanged bool
 
 	if isFullSync {
 		emitSessions = sessions
 		emitSlots = slots
-		s.lastSessionHashes = currentHashes
-		s.lastSlotsHash = slotsHash
-		s.lastFullSyncAt = now
-		s.mu.Unlock()
 	} else {
 		for i, entry := range sessions {
 			if s.lastSessionHashes[syncSessionKey(entry)] != entryHashes[i] {
 				emitSessions = append(emitSessions, entry)
 			}
 		}
-		slotsChanged := slotsHash != s.lastSlotsHash
+		slotsChanged = slotsHash != s.lastSlotsHash
 		if slotsChanged {
 			emitSlots = slots
 		}
@@ -614,16 +651,29 @@ func (s *Syncer) SyncOnce(ctx context.Context) bool {
 			s.mu.Unlock()
 			return false
 		}
-		s.lastSessionHashes = currentHashes
-		s.lastSlotsHash = slotsHash
-		s.mu.Unlock()
 	}
+	s.mu.Unlock()
 
-	s.emit(protocol.SessionSyncPayload{
+	payload := protocol.SessionSyncPayload{
 		NodeID:   s.nodeID,
 		Sessions: emitSessions,
 		AGYSlots: emitSlots,
-	})
+	}
+	if emitErrFn != nil {
+		if err := emitErrFn(payload); err != nil {
+			return false
+		}
+	} else {
+		emitFn(payload)
+	}
+
+	s.mu.Lock()
+	s.lastSessionHashes = currentHashes
+	s.lastSlotsHash = slotsHash
+	if isFullSync {
+		s.lastFullSyncAt = now
+	}
+	s.mu.Unlock()
 	return true
 }
 
