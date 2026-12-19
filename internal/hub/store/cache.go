@@ -699,6 +699,11 @@ func (s *Store) EvictCache(ctx context.Context, maxAge time.Duration, maxPerSess
 		}
 	}
 
+	var busy, logPages, checkpointed int
+	if err := s.cacheDB.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logPages, &checkpointed); err != nil {
+		return totalDeleted, fmt.Errorf("wal checkpoint cache: %w", err)
+	}
+
 	return totalDeleted, nil
 }
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -604,4 +605,96 @@ func TestCacheFTS5PaginationRedactionAndEviction(t *testing.T) {
 	if statsAfter.EventCount != 0 {
 		t.Fatalf("expected 0 cached events after byte cap drain, got %d", statsAfter.EventCount)
 	}
+}
+
+func TestEvictCacheTruncatesWAL(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	walPath := s.cachePath + "-wal"
+
+	assertWALTruncated := func(stage string) {
+		t.Helper()
+		info, err := os.Stat(walPath)
+		if errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		if err != nil {
+			t.Fatalf("%s stat %s: %v", stage, walPath, err)
+		}
+		if info.Size() != 0 {
+			t.Fatalf("%s expected WAL size 0, got %d", stage, info.Size())
+		}
+	}
+
+	initial := []protocol.TranscriptEvent{
+		{
+			EventID:   "wal-ev-1",
+			SessionID: "s-wal-1",
+			Seq:       1,
+			Kind:      "user_message",
+			Payload:   json.RawMessage(`{"text":"hello wal checkpoint"}`),
+			EmittedAt: now,
+		},
+		{
+			EventID:   "wal-ev-2",
+			SessionID: "s-wal-1",
+			Seq:       2,
+			Kind:      "assistant_message",
+			Payload:   json.RawMessage(`{"text":"checkpointing wal"}`),
+			EmittedAt: now,
+		},
+	}
+	if err := s.AppendCachedEvents(ctx, initial); err != nil {
+		t.Fatalf("AppendCachedEvents initial: %v", err)
+	}
+	infoBefore, err := os.Stat(walPath)
+	if err != nil {
+		t.Fatalf("stat %s after initial append: %v", walPath, err)
+	}
+	if infoBefore.Size() <= 0 {
+		t.Fatalf("expected WAL size > 0 after initial append, got %d", infoBefore.Size())
+	}
+
+	// Permissive thresholds -> deleted == 0, yet WAL must still be checkpointed and truncated.
+	deleted, err := s.EvictCache(ctx, 72*time.Hour, 100, 256*1024*1024)
+	if err != nil {
+		t.Fatalf("EvictCache permissive: %v", err)
+	}
+	if deleted != 0 {
+		t.Fatalf("expected 0 deleted on permissive eviction, got %d", deleted)
+	}
+	assertWALTruncated("after permissive EvictCache")
+
+	// Insert bulk events so WAL grows > 0 again and eviction deletes rows (deleted > 0).
+	bulk := make([]protocol.TranscriptEvent, 0, 120)
+	for i := 1; i <= 120; i++ {
+		bulk = append(bulk, protocol.TranscriptEvent{
+			EventID:   fmt.Sprintf("wal-bulk-%03d", i),
+			SessionID: "s-wal-bulk",
+			Seq:       int64(i),
+			Kind:      "assistant_delta",
+			Payload:   json.RawMessage(fmt.Sprintf(`{"text":"wal bulk chunk %d"}`, i)),
+			EmittedAt: now,
+		})
+	}
+	if err := s.AppendCachedEvents(ctx, bulk); err != nil {
+		t.Fatalf("AppendCachedEvents bulk: %v", err)
+	}
+	infoBulk, err := os.Stat(walPath)
+	if err != nil {
+		t.Fatalf("stat %s after bulk append: %v", walPath, err)
+	}
+	if infoBulk.Size() <= 0 {
+		t.Fatalf("expected WAL size > 0 after bulk append, got %d", infoBulk.Size())
+	}
+
+	deletedBulk, err := s.EvictCache(ctx, 72*time.Hour, 100, 256*1024*1024)
+	if err != nil {
+		t.Fatalf("EvictCache bulk: %v", err)
+	}
+	if deletedBulk != 20 {
+		t.Fatalf("expected 20 deleted on bulk eviction, got %d", deletedBulk)
+	}
+	assertWALTruncated("after bulk EvictCache")
 }

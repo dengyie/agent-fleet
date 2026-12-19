@@ -415,10 +415,12 @@ func TestDaemonEmitSessionSyncChunkingAndCancel(t *testing.T) {
 	slots := []protocol.AGYSlotSummary{{Slot: 1, LoggedIn: true, AccountHint: "a@example.com"}}
 
 	// 1. <= 25 sessions emits a single frame with AGYSlots intact.
-	d.emitSessionSync(protocol.SessionSyncPayload{
+	if err := d.emitSessionSync(protocol.SessionSyncPayload{
 		Sessions: makeEntries(10),
 		AGYSlots: slots,
-	})
+	}); err != nil {
+		t.Fatalf("single-chunk emitSessionSync returned unexpected error: %v", err)
+	}
 	select {
 	case p := <-frameCh:
 		if p.NodeID != "node-chunk-1" || len(p.Sessions) != 10 || len(p.AGYSlots) != 1 {
@@ -433,10 +435,12 @@ func TestDaemonEmitSessionSyncChunkingAndCancel(t *testing.T) {
 	received = nil
 	mu.Unlock()
 
-	d.emitSessionSync(protocol.SessionSyncPayload{
+	if err := d.emitSessionSync(protocol.SessionSyncPayload{
 		Sessions: makeEntries(55),
 		AGYSlots: slots,
-	})
+	}); err != nil {
+		t.Fatalf("3-chunk emitSessionSync returned unexpected error: %v", err)
+	}
 	for i := 0; i < 3; i++ {
 		select {
 		case <-frameCh:
@@ -471,15 +475,38 @@ func TestDaemonEmitSessionSyncChunkingAndCancel(t *testing.T) {
 		t.Fatalf("chunked session IDs out of order or incomplete: len=%d first=%v last=%v", len(allIDs), allIDs[0], allIDs[len(allIDs)-1])
 	}
 
-	// 3. Canceled activeCtx aborts chunk emission early without sending further frames.
+	// 3. Canceled activeCtx aborts chunk & single-chunk emission and returns an error.
 	cancelSess()
-	d.emitSessionSync(protocol.SessionSyncPayload{
+	if err := d.emitSessionSync(protocol.SessionSyncPayload{
 		Sessions: makeEntries(60),
 		AGYSlots: slots,
-	})
+	}); err == nil {
+		t.Fatal("expected non-nil error from multi-chunk emitSessionSync after sessCtx cancel")
+	}
+	if err := d.emitSessionSync(protocol.SessionSyncPayload{
+		Sessions: makeEntries(5),
+		AGYSlots: slots,
+	}); err == nil {
+		t.Fatal("expected non-nil error from single-chunk emitSessionSync after sessCtx cancel")
+	}
+
+	// 4. Nil activeConn returns non-nil error for both single-chunk and multi-chunk sends.
+	d.setActiveSession(context.Background(), nil)
+	if err := d.emitSessionSync(protocol.SessionSyncPayload{
+		Sessions: makeEntries(5),
+		AGYSlots: slots,
+	}); err == nil {
+		t.Fatal("expected non-nil error from single-chunk emitSessionSync when activeConn is nil")
+	}
+	if err := d.emitSessionSync(protocol.SessionSyncPayload{
+		Sessions: makeEntries(60),
+		AGYSlots: slots,
+	}); err == nil {
+		t.Fatal("expected non-nil error from multi-chunk emitSessionSync when activeConn is nil")
+	}
 	select {
 	case extra := <-frameCh:
-		t.Fatalf("expected no frames emitted after sessCtx cancel, got %+v", extra)
+		t.Fatalf("expected no frames emitted after sessCtx cancel / nil activeConn, got %+v", extra)
 	case <-time.After(80 * time.Millisecond):
 	}
 }
