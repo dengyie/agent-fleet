@@ -1,12 +1,14 @@
 package hub
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -311,5 +313,85 @@ func TestAppBeginShutdownRejectsNewNodeWSAndCloseDrainsActiveWS(t *testing.T) {
 	logs := logBuf.String()
 	if strings.Contains(logs, "sql: database is closed") || strings.Contains(logs, "failed to mark node offline") {
 		t.Fatalf("unexpected store closed error in Close() logs:\n%s", logs)
+	}
+}
+
+func TestAppShutdownWithActiveSSEExitsQuickly(t *testing.T) {
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	cfg.Listen = "127.0.0.1:0"
+	cfg.CookieSecure = false
+
+	logBuf := &syncLogBuffer{}
+	logger := slog.New(slog.NewTextHandler(logBuf, nil))
+	app, err := NewApp(cfg, api.BuildInfo{Version: "test-sse-shutdown"}, logger)
+	if err != nil {
+		t.Fatalf("NewApp: %v", err)
+	}
+
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- app.Run(runCtx)
+	}()
+
+	addr := waitForHubListenAddr(t, logBuf, 5*time.Second)
+	baseURL := "http://" + addr
+
+	httpClient := &http.Client{Transport: &http.Transport{}}
+	defer httpClient.CloseIdleConnections()
+
+	// Setup admin user and authenticate.
+	setupBody := `{"username":"admin","password":"StrongPassword123!"}`
+	setupResp, err := httpClient.Post(baseURL+"/api/v1/auth/setup", "application/json", strings.NewReader(setupBody))
+	if err != nil {
+		cancelRun()
+		t.Fatalf("setup admin: %v", err)
+	}
+	cookies := setupResp.Cookies()
+	_, _ = io.Copy(io.Discard, setupResp.Body)
+	_ = setupResp.Body.Close()
+	if setupResp.StatusCode != http.StatusOK {
+		cancelRun()
+		t.Fatalf("setup status = %d", setupResp.StatusCode)
+	}
+
+	sseReq, err := http.NewRequest(http.MethodGet, baseURL+"/api/v1/stream", nil)
+	if err != nil {
+		cancelRun()
+		t.Fatalf("NewRequest stream: %v", err)
+	}
+	for _, c := range cookies {
+		sseReq.AddCookie(c)
+	}
+	sseResp, err := httpClient.Do(sseReq)
+	if err != nil {
+		cancelRun()
+		t.Fatalf("open SSE stream: %v", err)
+	}
+	defer sseResp.Body.Close()
+	if sseResp.StatusCode != http.StatusOK {
+		cancelRun()
+		t.Fatalf("SSE status = %d", sseResp.StatusCode)
+	}
+	if _, err := bufio.NewReader(sseResp.Body).ReadString('\n'); err != nil {
+		cancelRun()
+		t.Fatalf("read initial SSE line: %v", err)
+	}
+
+	start := time.Now()
+	cancelRun()
+
+	select {
+	case runErr := <-runDone:
+		elapsed := time.Since(start)
+		if runErr != nil {
+			t.Fatalf("app.Run returned error on shutdown: %v", runErr)
+		}
+		if elapsed > 5*time.Second {
+			t.Fatalf("app.Run shutdown took %v (> 5s) with active SSE stream; logs:\n%s", elapsed, logBuf.String())
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatalf("app.Run hung past 6s with active SSE stream; logs:\n%s", logBuf.String())
 	}
 }

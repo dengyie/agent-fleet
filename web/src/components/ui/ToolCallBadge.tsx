@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import { Wrench, CheckCircle2, XCircle, Loader2, ChevronRight } from "./UiIcon";
 
 export interface ToolCallBadgeProps {
@@ -11,7 +11,7 @@ export interface ToolCallBadgeProps {
   className?: string;
 }
 
-export const ToolCallBadge: React.FC<ToolCallBadgeProps> = ({
+export const ToolCallBadge: React.FC<ToolCallBadgeProps> = React.memo(({
   name,
   status,
   args,
@@ -22,9 +22,14 @@ export const ToolCallBadge: React.FC<ToolCallBadgeProps> = ({
 }) => {
   const [isOpen, setIsOpen] = useState(false);
 
-  const formattedArgs = typeof args === "object" ? JSON.stringify(args, null, 2) : String(args ?? "");
-  const formattedOutput =
-    typeof output === "object" ? JSON.stringify(output, null, 2) : String(output ?? "");
+  const formattedArgs = useMemo(() => {
+    if (!isOpen) return "";
+    return typeof args === "object" ? JSON.stringify(args, null, 2) : String(args ?? "");
+  }, [isOpen, args]);
+  const formattedOutput = useMemo(() => {
+    if (!isOpen) return "";
+    return typeof output === "object" ? JSON.stringify(output, null, 2) : String(output ?? "");
+  }, [isOpen, output]);
 
   return (
     <div
@@ -106,4 +111,6 @@ export const ToolCallBadge: React.FC<ToolCallBadgeProps> = ({
       )}
     </div>
   );
-};
+});
+
+ToolCallBadge.displayName = "ToolCallBadge";

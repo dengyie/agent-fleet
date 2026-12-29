@@ -410,12 +410,12 @@ type Manager struct {
 	adapters map[protocol.Engine]Adapter
 	sem      chan struct{}
 
-	mu              sync.Mutex
-	sessionLocks    map[string]*sessionLockEntry
-	cancels         map[string]context.CancelFunc
-	turnCounts      map[string]turnCountEntry
-	approvals       map[string]chan protocol.ApprovalDecisionArgs
-	questions       map[string]chan protocol.QuestionAnswerArgs
+	mu                 sync.Mutex
+	sessionLocks       map[string]*sessionLockEntry
+	cancels            map[string]context.CancelFunc
+	turnCounts         map[string]turnCountEntry
+	approvals          map[string]chan protocol.ApprovalDecisionArgs
+	questions          map[string]chan protocol.QuestionAnswerArgs
 	activeTurns        map[string]*activeTurnHandle
 	activeWorkDirs     map[string]activeWorkDirEntry
 	recentTurnEnded    map[activeWorkDirKey]time.Time
@@ -436,14 +436,14 @@ func NewManager(cfg *config.NodeConfig) *Manager {
 	}
 
 	m := &Manager{
-		cfg:            cfg,
-		adapters:       make(map[protocol.Engine]Adapter, 5),
-		sem:            make(chan struct{}, maxParallel),
-		sessionLocks:   make(map[string]*sessionLockEntry),
-		cancels:        make(map[string]context.CancelFunc),
-		turnCounts:     make(map[string]turnCountEntry),
-		approvals:      make(map[string]chan protocol.ApprovalDecisionArgs),
-		questions:      make(map[string]chan protocol.QuestionAnswerArgs),
+		cfg:                cfg,
+		adapters:           make(map[protocol.Engine]Adapter, 5),
+		sem:                make(chan struct{}, maxParallel),
+		sessionLocks:       make(map[string]*sessionLockEntry),
+		cancels:            make(map[string]context.CancelFunc),
+		turnCounts:         make(map[string]turnCountEntry),
+		approvals:          make(map[string]chan protocol.ApprovalDecisionArgs),
+		questions:          make(map[string]chan protocol.QuestionAnswerArgs),
 		activeTurns:        make(map[string]*activeTurnHandle),
 		activeWorkDirs:     make(map[string]activeWorkDirEntry),
 		recentTurnEnded:    make(map[activeWorkDirKey]time.Time),
@@ -1857,7 +1857,14 @@ func maybeHandleStreamQuestion(ctx context.Context, opts RunOptions, stdin io.Wr
 		CreatedAt:     time.Now().UTC(),
 	}
 
-	ans, err := opts.RequestQuestion(ctx, req)
+	var ans protocol.QuestionAnswerArgs
+	var err error
+	if opts.RequestQuestion == nil {
+		ans = protocol.QuestionAnswerArgs{Dismissed: true}
+		err = ErrQuestionDismissed
+	} else {
+		ans, err = opts.RequestQuestion(ctx, req)
+	}
 	dismissed := ans.Dismissed || errors.Is(err, ErrQuestionDismissed) || errors.Is(err, ErrQuestionTimedOut)
 	if err != nil && !errors.Is(err, ErrQuestionDismissed) && !errors.Is(err, ErrQuestionTimedOut) {
 		return true
@@ -2171,11 +2178,44 @@ func streamCLIWithLiveStdinInput(
 		defer onLiveStdin(nil)
 	}
 
+	const maxCLILineBytes = 4 << 20
 	reader := bufio.NewReaderSize(stdout, 64*1024)
 	for {
-		line, readErr := reader.ReadBytes('\n')
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) > 0 && onLine != nil {
+		var lineBuf []byte
+		truncated := false
+		var readErr error
+		for {
+			fragment, ferr := reader.ReadSlice('\n')
+			if errors.Is(ferr, bufio.ErrBufferFull) {
+				if len(lineBuf) < maxCLILineBytes {
+					remaining := maxCLILineBytes - len(lineBuf)
+					if len(fragment) > remaining {
+						lineBuf = append(lineBuf, fragment[:remaining]...)
+						truncated = true
+					} else {
+						lineBuf = append(lineBuf, fragment...)
+					}
+				} else {
+					truncated = true
+				}
+				continue
+			}
+			if len(lineBuf) < maxCLILineBytes {
+				remaining := maxCLILineBytes - len(lineBuf)
+				if len(fragment) > remaining {
+					lineBuf = append(lineBuf, fragment[:remaining]...)
+					truncated = true
+				} else {
+					lineBuf = append(lineBuf, fragment...)
+				}
+			} else {
+				truncated = true
+			}
+			readErr = ferr
+			break
+		}
+		trimmed := bytes.TrimSpace(lineBuf)
+		if !truncated && len(trimmed) > 0 && onLine != nil {
 			onLine(trimmed, stdinWriter)
 		}
 		if stdinPipe != nil && closeStdinOnResult && isCLIStreamResult(trimmed) {

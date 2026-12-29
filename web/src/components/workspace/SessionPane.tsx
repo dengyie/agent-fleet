@@ -71,7 +71,7 @@ function extractText(payload: unknown): string {
 function extractPlanPayload(payload: unknown): { title?: string; items: AgentTaskItem[] } {
   const obj = asRecord(payload);
   let rawList: unknown[] = [];
-  for (const key of ["items", "plan", "steps", "todos"]) {
+  for (const key of ["entries", "items", "plan", "tasks", "steps", "todos"]) {
     if (Array.isArray(obj[key]) && (obj[key] as unknown[]).length > 0) {
       rawList = obj[key] as unknown[];
       break;
@@ -194,10 +194,12 @@ function buildDisplayBlocks(events: TranscriptEvent[]): DisplayBlock[] {
 
     if (ev.kind === "subagent_event") {
       const name =
+        (typeof obj.title === "string" && obj.title) ||
         (typeof obj.name === "string" && obj.name) ||
         (typeof obj.agent === "string" && obj.agent) ||
         (typeof obj.subagent === "string" && obj.subagent) ||
-        (typeof obj.title === "string" && obj.title) ||
+        (typeof obj.agent_id === "string" && obj.agent_id) ||
+        (typeof obj.task_id === "string" && obj.task_id) ||
         (typeof obj.id === "string" && obj.id) ||
         "Subagent";
       const role =
@@ -231,8 +233,18 @@ function buildDisplayBlocks(events: TranscriptEvent[]): DisplayBlock[] {
     }
 
     if (ev.kind === "usage") {
-      const tokensIn = typeof obj.tokens_in === "number" ? obj.tokens_in : undefined;
-      const tokensOut = typeof obj.tokens_out === "number" ? obj.tokens_out : undefined;
+      const tokensIn =
+        typeof obj.tokens_in === "number"
+          ? obj.tokens_in
+          : typeof obj.input_tokens === "number"
+            ? obj.input_tokens
+            : undefined;
+      const tokensOut =
+        typeof obj.tokens_out === "number"
+          ? obj.tokens_out
+          : typeof obj.output_tokens === "number"
+            ? obj.output_tokens
+            : undefined;
       const costUsd = typeof obj.cost_usd === "number" ? obj.cost_usd : undefined;
       if (tokensIn !== undefined || tokensOut !== undefined || costUsd !== undefined) {
         blocks.push({
@@ -282,14 +294,23 @@ function buildDisplayBlocks(events: TranscriptEvent[]): DisplayBlock[] {
     }
 
     if (ev.kind === "thinking" || ev.kind === "reasoning" || ev.kind === "reasoning_delta") {
+      const text = extractText(ev.payload);
       const durationSeconds =
         typeof obj.duration_seconds === "number" ? obj.duration_seconds : undefined;
-      blocks.push({
-        kind: "thinking",
-        key,
-        text: extractText(ev.payload),
-        durationSeconds,
-      });
+      const prev = blocks[blocks.length - 1];
+      if (ev.kind === "reasoning_delta" && prev && prev.kind === "thinking") {
+        prev.text += text;
+        if (durationSeconds !== undefined) {
+          prev.durationSeconds = durationSeconds;
+        }
+      } else {
+        blocks.push({
+          kind: "thinking",
+          key,
+          text,
+          durationSeconds,
+        });
+      }
       continue;
     }
 
@@ -1364,7 +1385,11 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
         model: modelOverride.trim() || session?.model || undefined,
         effort: effortOverride.trim() || session?.effort || undefined,
         mode: modeOverride.trim() || session?.mode || undefined,
-        account_slot: session?.account_slot ?? 0,
+        account_slot:
+          session?.account_slot_explicit ||
+          (typeof session?.account_slot === "number" && session.account_slot > 0)
+            ? (session.account_slot ?? 0)
+            : undefined,
         rotation_group: session?.rotation_group || undefined,
       },
       delivery: "sending",
@@ -2036,7 +2061,13 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
             />
           )}
 
-          <AutoScrollAnchor isStreaming={session.status === "running"} />
+          <AutoScrollAnchor
+            isStreaming={session.status === "running"}
+            contentKey={`${displayBlocks.length}:${(() => {
+              const last = displayBlocks[displayBlocks.length - 1];
+              return last && "text" in last && typeof last.text === "string" ? last.text.length : 0;
+            })()}`}
+          />
         </div>
       </div>
 

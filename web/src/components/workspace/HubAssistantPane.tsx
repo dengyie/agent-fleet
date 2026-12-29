@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../api/client";
@@ -67,6 +67,7 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
 }) => {
   const navigate = useNavigate();
   const location = useLocation();
+  const creatingSessionRef = useRef<string | null>(null);
   const queryClient = useQueryClient();
   const sessionId = session?.id ?? null;
 
@@ -128,6 +129,10 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
   }, [modelProfiles, selectedModelId]);
 
   useEffect(() => {
+    if (creatingSessionRef.current && sessionId === creatingSessionRef.current) {
+      creatingSessionRef.current = null;
+      return;
+    }
     setLiveStream(null);
     setComposerError(null);
     setAttachments([]);
@@ -263,6 +268,7 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
           title: prompt.slice(0, 36),
         });
         targetSession = created.session;
+        creatingSessionRef.current = targetSession.id;
         setPendingPrompt((pending) => pending ? { ...pending, sessionId: targetSession!.id } : pending);
         onSessionCreated(targetSession);
         void queryClient.invalidateQueries({ queryKey: ["assistant-sessions"] });
@@ -323,6 +329,21 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
     },
     onError: (err) => {
       setComposerError(err instanceof Error ? err.message : "保存记忆失败");
+    },
+  });
+
+  const updateMemoryMutation = useMutation({
+    mutationFn: (body: { id: string; key: string; content: string }) =>
+      api.updateMemory(body.id, {
+        scope: "global",
+        key: body.key,
+        content: body.content,
+      }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["memories", "global"] });
+    },
+    onError: (err) => {
+      setComposerError(err instanceof Error ? err.message : "更新记忆失败");
     },
   });
 
@@ -560,7 +581,10 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
               </div>
             )}
 
-            <AutoScrollAnchor isStreaming={isStreaming} />
+            <AutoScrollAnchor
+              isStreaming={isStreaming}
+              contentKey={`${messages.length}:${liveStream?.text?.length ?? 0}:${liveStream?.thinking?.length ?? 0}`}
+            />
           </div>
         </div>
 
@@ -662,7 +686,8 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
               }}
               onEdit={(id, text) => {
                 const orig = memoryById.get(id);
-                upsertMemoryMutation.mutate({
+                updateMemoryMutation.mutate({
+                  id,
                   key: orig?.key || id,
                   content: text,
                 });

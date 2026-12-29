@@ -17,6 +17,17 @@ const (
 	cliGrantTTL   = 5 * time.Minute
 )
 
+// dummyPasswordHash equalizes bcrypt verification time for unknown usernames.
+var dummyPasswordHash = mustDummyPasswordHash()
+
+func mustDummyPasswordHash() string {
+	h, err := auth.HashPassword("agent-fleet-timing-guard-password")
+	if err != nil {
+		return ""
+	}
+	return h
+}
+
 type userDTO struct {
 	ID          string `json:"id"`
 	Username    string `json:"username"`
@@ -135,6 +146,11 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	auth.SetNoStore(w)
+	if !s.allowRateLimited(r, "auth_login", 30, time.Minute) {
+		w.Header().Set("Retry-After", "60")
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "too many login attempts, please retry later")
+		return
+	}
 
 	var req struct {
 		Username string `json:"username"`
@@ -153,6 +169,9 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	user, err := s.store.GetUserByUsername(r.Context(), username)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
+			if dummyPasswordHash != "" {
+				_ = auth.VerifyPassword(dummyPasswordHash, req.Password)
+			}
 			writeError(w, http.StatusUnauthorized, "invalid_credentials", "invalid username or password")
 			return
 		}
@@ -223,6 +242,11 @@ func (s *Server) issueWebSession(w http.ResponseWriter, r *http.Request, user st
 
 func (s *Server) handleCLIStart(w http.ResponseWriter, r *http.Request) {
 	auth.SetNoStore(w)
+	if !s.allowRateLimited(r, "cli_start", 30, time.Minute) {
+		w.Header().Set("Retry-After", "60")
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "too many CLI auth requests, please retry later")
+		return
+	}
 
 	var req struct {
 		DeviceSecret string `json:"device_secret"`

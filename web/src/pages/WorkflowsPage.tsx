@@ -408,8 +408,15 @@ export const WorkflowsPage: React.FC = () => {
       combined.push(entry);
     }
     return combined.sort((a, b) => {
-      if (a.seq !== b.seq) return a.seq - b.seq;
-      return a.emitted_at.localeCompare(b.emitted_at);
+      const tA = Date.parse(a.emitted_at || "");
+      const tB = Date.parse(b.emitted_at || "");
+      if (Number.isFinite(tA) && Number.isFinite(tB) && tA !== tB) {
+        return tA - tB;
+      }
+      if (a.emitted_at !== b.emitted_at) {
+        return (a.emitted_at || "").localeCompare(b.emitted_at || "");
+      }
+      return a.seq - b.seq;
     });
   }, [logsQuery.data?.logs, liveStepLogs]);
 

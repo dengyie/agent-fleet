@@ -134,6 +134,12 @@ func NewService(st *store.Store, kr *hubcrypto.KeyRing) *Service {
 	}
 }
 
+func (s *Service) clientAndPrivacy() (*http.Client, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.httpClient, s.allowPrivate
+}
+
 // SetAllowPrivateForTest toggles private/loopback URL validation for unit tests using httptest servers.
 func (s *Service) SetAllowPrivateForTest(allow bool) {
 	if s == nil {
@@ -335,10 +341,65 @@ func (s *Service) toolListSessions(ctx context.Context, argsBytes []byte) (strin
 	if err != nil {
 		return "", err
 	}
-	if sessions == nil {
-		sessions = []store.SessionRecord{}
+	type mcpSessionView struct {
+		ID                  string                 `json:"id"`
+		NodeID              string                 `json:"node_id,omitempty"`
+		Source              protocol.SessionSource `json:"source"`
+		Engine              protocol.Engine        `json:"engine"`
+		Project             string                 `json:"project,omitempty"`
+		NativeID            string                 `json:"native_id,omitempty"`
+		Title               string                 `json:"title"`
+		Status              protocol.SessionStatus `json:"status"`
+		Model               string                 `json:"model,omitempty"`
+		Mode                string                 `json:"mode,omitempty"`
+		Effort              string                 `json:"effort,omitempty"`
+		AccountSlot         int                    `json:"account_slot,omitempty"`
+		AccountSlotExplicit bool                   `json:"account_slot_explicit,omitempty"`
+		RotationGroup       string                 `json:"rotation_group,omitempty"`
+		FileSearchAvailable bool                   `json:"file_search_available"`
+		Archived            bool                   `json:"archived,omitempty"`
+		CreatedAt           time.Time              `json:"created_at"`
+		UpdatedAt           time.Time              `json:"updated_at"`
 	}
-	return marshalJSONText(map[string]any{"sessions": sessions, "count": len(sessions)})
+	views := make([]mcpSessionView, 0, len(sessions))
+	for _, sess := range sessions {
+		views = append(views, mcpSessionView{
+			ID:                  sess.ID,
+			NodeID:              sess.NodeID,
+			Source:              sess.Source,
+			Engine:              sess.Engine,
+			Project:             sanitizeMCPLabel(sess.Project),
+			NativeID:            protocol.RedactText(sess.NativeID),
+			Title:               protocol.RedactText(sess.Title),
+			Status:              sess.Status,
+			Model:               sess.Model,
+			Mode:                sess.Mode,
+			Effort:              sess.Effort,
+			AccountSlot:         sess.AccountSlot,
+			AccountSlotExplicit: sess.AccountSlotExplicit,
+			RotationGroup:       sess.RotationGroup,
+			FileSearchAvailable: strings.TrimSpace(sess.NodeID) != "" && strings.TrimSpace(sess.WorkDir) != "",
+			Archived:            sess.Archived,
+			CreatedAt:           sess.CreatedAt,
+			UpdatedAt:           sess.UpdatedAt,
+		})
+	}
+	return marshalJSONText(map[string]any{"sessions": views, "count": len(views)})
+}
+
+func sanitizeMCPLabel(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "\\\\") || (len(s) >= 3 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) && s[1] == ':' && (s[2] == '\\' || s[2] == '/')) {
+		clean := strings.TrimRight(strings.ReplaceAll(s, "\\", "/"), "/")
+		if idx := strings.LastIndex(clean, "/"); idx >= 0 && idx+1 < len(clean) {
+			return protocol.RedactText(clean[idx+1:])
+		}
+		return "local project"
+	}
+	return protocol.RedactText(s)
 }
 
 func (s *Service) toolListServices(ctx context.Context, argsBytes []byte) (string, error) {
@@ -425,7 +486,8 @@ func (s *Service) UpsertConnector(ctx context.Context, cfg ConnectorConfig) (Con
 	if cfg.Name == "" {
 		return ConnectorConfig{}, errors.New("connector name must not be empty")
 	}
-	if _, err := monitor.ValidateProbeURL(cfg.URL, s.allowPrivate); err != nil {
+	_, allowPrivate := s.clientAndPrivacy()
+	if _, err := monitor.ValidateProbeURL(cfg.URL, allowPrivate); err != nil {
 		return ConnectorConfig{}, err
 	}
 	if cfg.ID == "" {
@@ -584,7 +646,8 @@ func (s *Service) ProbeConnector(ctx context.Context, id string) (ConnectorConfi
 }
 
 func (s *Service) executeProbe(ctx context.Context, cfg ConnectorConfig) ([]ToolDefinition, error) {
-	if _, err := monitor.ValidateProbeURL(cfg.URL, s.allowPrivate); err != nil {
+	_, allowPrivate := s.clientAndPrivacy()
+	if _, err := monitor.ValidateProbeURL(cfg.URL, allowPrivate); err != nil {
 		return nil, err
 	}
 
@@ -689,7 +752,8 @@ func (s *Service) CallConnectorTool(ctx context.Context, connectorRef, toolName 
 	if !target.Enabled {
 		return "", fmt.Errorf("mcp connector %q is disabled", target.Name)
 	}
-	if _, err := monitor.ValidateProbeURL(target.URL, s.allowPrivate); err != nil {
+	_, allowPrivate := s.clientAndPrivacy()
+	if _, err := monitor.ValidateProbeURL(target.URL, allowPrivate); err != nil {
 		return "", err
 	}
 
@@ -761,7 +825,8 @@ func (s *Service) postProbeJSONRPC(ctx context.Context, cfg ConnectorConfig, ses
 		req.Header.Set("Mcp-Session-Id", sessionID)
 	}
 
-	resp, err := s.httpClient.Do(req)
+	httpClient, _ := s.clientAndPrivacy()
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, "", err
 	}

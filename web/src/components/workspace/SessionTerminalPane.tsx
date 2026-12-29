@@ -25,14 +25,15 @@ function decodeBase64ToBytes(b64: string): Uint8Array {
   return bytes;
 }
 
-function encodeUtf8ToBase64(text: string): string {
-  const bytes = new TextEncoder().encode(text);
+function encodeBytesToBase64(bytes: Uint8Array): string {
   let binary = "";
   for (let i = 0; i < bytes.length; i += 1) {
     binary += String.fromCharCode(bytes[i]);
   }
   return btoa(binary);
 }
+
+const maxTerminalChunkBytes = 12 * 1024;
 
 export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
   sessionId,
@@ -71,22 +72,31 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
   const sendInputChunk = useCallback((text: string) => {
     const tid = activeIdRef.current;
     if (!tid || !text) return;
-    const data_b64 = encodeUtf8ToBase64(text);
-    inputChainRef.current = inputChainRef.current
-      .then(() => api.sendTerminalInput(tid, { data_b64 }))
-      .then(() => undefined)
-      .catch((err) => {
-        setErrorMsg(err instanceof Error ? err.message : "终端输入发送失败");
-      });
+    const rawBytes = new TextEncoder().encode(text);
+    for (let offset = 0; offset < rawBytes.length; offset += maxTerminalChunkBytes) {
+      const slice = rawBytes.subarray(offset, offset + maxTerminalChunkBytes);
+      const data_b64 = encodeBytesToBase64(slice);
+      inputChainRef.current = inputChainRef.current
+        .then(() => api.sendTerminalInput(tid, { data_b64 }))
+        .then(() => undefined)
+        .catch((err) => {
+          setErrorMsg(err instanceof Error ? err.message : "终端输入发送失败");
+        });
+    }
   }, []);
 
   const refreshSnapshot = useCallback(
-    async (tid: string) => {
+    async (tid: string, forceReset = false) => {
       try {
         const snap = await api.getTerminalSnapshot(tid);
         if (activeIdRef.current !== tid) return;
-        if (snap.data_b64 && snap.seq > lastSeqRef.current) {
-          lastSeqRef.current = snap.seq;
+        if (snap.data_b64 && (forceReset || snap.seq >= lastSeqRef.current)) {
+          lastSeqRef.current = forceReset ? snap.seq : Math.max(lastSeqRef.current, snap.seq);
+          if (terminalRef.current) {
+            terminalRef.current.reset();
+          } else {
+            setFallbackLog("");
+          }
           appendBytes(decodeBase64ToBytes(snap.data_b64));
         } else if (snap.seq > lastSeqRef.current) {
           lastSeqRef.current = snap.seq;
@@ -192,54 +202,10 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
     const initCols = term?.cols || 100;
     const initRows = term?.rows || 24;
 
-    void api
-      .openSessionTerminal(sessionId, { cols: initCols, rows: initRows })
-      .then((opened) => {
-        if (cancelled) {
-          void api.closeTerminal(opened.terminal_id).catch(() => undefined);
-          return;
-        }
-        activeIdRef.current = opened.terminal_id;
-        setMeta(opened);
-        setConnState("running");
-        terminalRef.current?.focus();
-        void refreshSnapshot(opened.terminal_id);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setConnState("error");
-        setErrorMsg(
-          err instanceof Error ? err.message : "启动交互终端失败"
-        );
-      });
-
-    return () => {
-      cancelled = true;
-      if (resizeTimer) clearTimeout(resizeTimer);
-      resizeObserver?.disconnect();
-      if (term) {
-        try {
-          term.dispose();
-        } catch {
-          // Ignore dispose errors
-        }
-      }
-      terminalRef.current = null;
-      fitAddonRef.current = null;
-      const tidToClose = activeIdRef.current;
-      activeIdRef.current = null;
-      if (tidToClose) {
-        void api.closeTerminal(tidToClose).catch(() => undefined);
-      }
-    };
-  }, [sessionId, refreshSnapshot, sendInputChunk]);
-
-  // Subscribe to SSE terminal.output & terminal.exit frames for active terminal
-  useEffect(() => {
-    const tid = meta?.terminal_id;
-    if (!tid) return;
-    return subscribeTerminalEvents((ev) => {
-      if (ev.event.terminal_id !== tid) return;
+    // Subscribe before opening/reattaching so early output and exit frames are never dropped.
+    const unsubEvents = subscribeTerminalEvents((ev) => {
+      const tid = activeIdRef.current;
+      if (!tid || ev.event.terminal_id !== tid) return;
       if (ev.type === "output") {
         if (ev.event.seq > 0 && ev.event.seq <= lastSeqRef.current) {
           return;
@@ -260,7 +226,64 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
         appendBytes(new TextEncoder().encode(`\r\n[${msg}]\r\n`));
       }
     });
-  }, [meta?.terminal_id, appendBytes]);
+
+    const attachOrOpen = async () => {
+      try {
+        const listed = await api.listSessionTerminals(sessionId);
+        const existing = listed.terminals?.[0];
+        if (existing && existing.terminal_id) {
+          if (cancelled) return;
+          activeIdRef.current = existing.terminal_id;
+          setMeta(existing);
+          setConnState("running");
+          terminalRef.current?.focus();
+          await refreshSnapshot(existing.terminal_id);
+          return;
+        }
+      } catch {
+        // Fall back to opening a new terminal if listing fails.
+      }
+      const opened = await api.openSessionTerminal(sessionId, {
+        cols: initCols,
+        rows: initRows,
+      });
+      if (cancelled) {
+        return;
+      }
+      activeIdRef.current = opened.terminal_id;
+      setMeta(opened);
+      setConnState("running");
+      terminalRef.current?.focus();
+      void refreshSnapshot(opened.terminal_id);
+    };
+
+    void attachOrOpen().catch((err) => {
+      if (cancelled) return;
+      setConnState("error");
+      setErrorMsg(
+        err instanceof Error ? err.message : "启动交互终端失败"
+      );
+    });
+
+    return () => {
+      cancelled = true;
+      unsubEvents();
+      if (resizeTimer) clearTimeout(resizeTimer);
+      resizeObserver?.disconnect();
+      if (term) {
+        try {
+          term.dispose();
+        } catch {
+          // Ignore dispose errors
+        }
+      }
+      terminalRef.current = null;
+      fitAddonRef.current = null;
+      // Detach cleanly without destroying the remote PTY so toggling the drawer or
+      // switching sessions preserves running shell processes.
+      activeIdRef.current = null;
+    };
+  }, [sessionId, appendBytes, refreshSnapshot, sendInputChunk]);
 
   const handleCloseClick = async () => {
     const tid = activeIdRef.current;
@@ -321,7 +344,7 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
           {meta?.terminal_id && (
             <button
               type="button"
-              onClick={() => void refreshSnapshot(meta.terminal_id)}
+              onClick={() => void refreshSnapshot(meta.terminal_id, true)}
               title="重新拉取终端缓冲区快照"
               className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 px-2 py-1 text-[10.5px] text-zinc-300 hover:bg-zinc-700"
             >
@@ -329,6 +352,14 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
               <span>快照</span>
             </button>
           )}
+          <button
+            type="button"
+            onClick={onClose}
+            title="收起终端（保留后台会话）"
+            className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 px-2 py-1 text-[10.5px] text-zinc-300 hover:bg-zinc-700"
+          >
+            <span>收起</span>
+          </button>
           <button
             type="button"
             disabled={closing}

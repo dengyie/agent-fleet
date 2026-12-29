@@ -1,8 +1,8 @@
 import React, { useMemo, useRef } from "react";
 import DOMPurify from "dompurify";
 import { marked } from "marked";
-import Prism from "prismjs";
-import "prismjs/themes/prism-tomorrow.css";
+import Prism from "../../utils/prismLanguages";
+import { copyToClipboard } from "../../utils/clipboard";
 
 const escapeAttribute = (value: string): string =>
   String(value ?? "")
@@ -25,7 +25,7 @@ export interface StreamMarkdownProps {
   className?: string;
 }
 
-export const StreamMarkdown: React.FC<StreamMarkdownProps> = ({
+export const StreamMarkdown: React.FC<StreamMarkdownProps> = React.memo(({
   content,
   isStreaming = false,
   className = "",
@@ -38,13 +38,13 @@ export const StreamMarkdown: React.FC<StreamMarkdownProps> = ({
 
     renderer.code = function ({ text, lang }: { text: string; lang?: string }) {
       const language = lang && Prism.languages[lang] ? lang : "javascript";
-      let highlighted = text;
+      let highlighted = escapeAttribute(text);
       try {
         if (Prism.languages[language]) {
           highlighted = Prism.highlight(text, Prism.languages[language], language);
         }
       } catch {
-        highlighted = text;
+        highlighted = escapeAttribute(text);
       }
 
       return `
@@ -75,11 +75,13 @@ export const StreamMarkdown: React.FC<StreamMarkdownProps> = ({
     if (!target) return;
     const rawCode = target.getAttribute("data-code");
     if (rawCode) {
-      navigator.clipboard.writeText(decodeURIComponent(rawCode));
-      target.textContent = "Copied";
-      setTimeout(() => {
-        target.textContent = "Copy";
-      }, 2000);
+      void copyToClipboard(decodeURIComponent(rawCode)).then((ok) => {
+        if (!ok) return;
+        target.textContent = "Copied";
+        setTimeout(() => {
+          target.textContent = "Copy";
+        }, 2000);
+      });
     }
   };
 
@@ -98,4 +100,6 @@ export const StreamMarkdown: React.FC<StreamMarkdownProps> = ({
       )}
     </div>
   );
-};
+});
+
+StreamMarkdown.displayName = "StreamMarkdown";

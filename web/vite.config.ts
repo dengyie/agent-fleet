@@ -21,6 +21,13 @@ export default defineConfig({
           if (id.includes("/node_modules/@tanstack/react-query/")) {
             return "vendor-query";
           }
+          if (
+            id.includes("/node_modules/prismjs/") ||
+            id.includes("/node_modules/marked/") ||
+            id.includes("/node_modules/dompurify/")
+          ) {
+            return "vendor-markdown";
+          }
         },
       },
     },
@@ -31,6 +38,7 @@ export default defineConfig({
       "/api": {
         target: "http://127.0.0.1:8790",
         changeOrigin: true,
+        ws: true,
       },
     },
   },

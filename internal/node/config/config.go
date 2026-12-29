@@ -36,7 +36,7 @@ type ProjectConfig struct {
 type AGYPolicyConfig struct {
 	AutoQuotaProbe            *bool `yaml:"auto_quota_probe,omitempty" json:"auto_quota_probe,omitempty"`
 	QuotaProbeIntervalMinutes int   `yaml:"quota_probe_interval_minutes,omitempty" json:"quota_probe_interval_minutes,omitempty"`
-	QuotaProbeJitterSeconds   int   `yaml:"quota_probe_jitter_seconds,omitempty" json:"quota_probe_jitter_seconds,omitempty"`
+	QuotaProbeJitterSeconds   *int  `yaml:"quota_probe_jitter_seconds,omitempty" json:"quota_probe_jitter_seconds,omitempty"`
 	MaxConcurrentActiveSlots  int   `yaml:"max_concurrent_active_slots,omitempty" json:"max_concurrent_active_slots,omitempty"`
 }
 
@@ -172,6 +172,11 @@ func (c *NodeConfig) cloneSnapshot() *NodeConfig {
 		v := *c.AGYPolicy.AutoQuotaProbe
 		autoQuotaProbeCopy = &v
 	}
+	var quotaProbeJitterCopy *int
+	if c.AGYPolicy.QuotaProbeJitterSeconds != nil {
+		v := *c.AGYPolicy.QuotaProbeJitterSeconds
+		quotaProbeJitterCopy = &v
+	}
 	var enableTerminalBrokerCopy *bool
 	if c.EnableTerminalBroker != nil {
 		v := *c.EnableTerminalBroker
@@ -190,7 +195,7 @@ func (c *NodeConfig) cloneSnapshot() *NodeConfig {
 		AGYPolicy: AGYPolicyConfig{
 			AutoQuotaProbe:            autoQuotaProbeCopy,
 			QuotaProbeIntervalMinutes: c.AGYPolicy.QuotaProbeIntervalMinutes,
-			QuotaProbeJitterSeconds:   c.AGYPolicy.QuotaProbeJitterSeconds,
+			QuotaProbeJitterSeconds:   quotaProbeJitterCopy,
 			MaxConcurrentActiveSlots:  c.AGYPolicy.MaxConcurrentActiveSlots,
 		},
 		EnableTerminalBroker: enableTerminalBrokerCopy,
@@ -263,12 +268,23 @@ func (c *NodeConfig) applyAGYPolicyDefaultsLocked() {
 	if c.AGYPolicy.QuotaProbeIntervalMinutes <= 0 {
 		c.AGYPolicy.QuotaProbeIntervalMinutes = DefaultQuotaProbeIntervalMinutes
 	}
-	if c.AGYPolicy.QuotaProbeJitterSeconds <= 0 {
-		c.AGYPolicy.QuotaProbeJitterSeconds = DefaultQuotaProbeJitterSeconds
+	if c.AGYPolicy.QuotaProbeJitterSeconds == nil {
+		v := DefaultQuotaProbeJitterSeconds
+		c.AGYPolicy.QuotaProbeJitterSeconds = &v
 	}
 	if c.AGYPolicy.MaxConcurrentActiveSlots <= 0 {
 		c.AGYPolicy.MaxConcurrentActiveSlots = DefaultMaxConcurrentActiveSlots
 	}
+}
+
+// HasExplicitAGYPolicy reports whether AGY policy fields were explicitly configured.
+func (c *NodeConfig) HasExplicitAGYPolicy() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.AGYPolicy.AutoQuotaProbe != nil
 }
 
 // GetAGYPolicy returns the effective AGY quota and concurrency policy snapshot.
@@ -281,7 +297,7 @@ func (c *NodeConfig) GetAGYPolicy() protocol.AGYPolicySummary {
 
 	if c.AGYPolicy.AutoQuotaProbe == nil &&
 		c.AGYPolicy.QuotaProbeIntervalMinutes <= 0 &&
-		c.AGYPolicy.QuotaProbeJitterSeconds <= 0 &&
+		c.AGYPolicy.QuotaProbeJitterSeconds == nil &&
 		c.AGYPolicy.MaxConcurrentActiveSlots <= 0 {
 		return defaultAGYPolicySummary()
 	}
@@ -294,9 +310,9 @@ func (c *NodeConfig) GetAGYPolicy() protocol.AGYPolicySummary {
 	if interval <= 0 {
 		interval = DefaultQuotaProbeIntervalMinutes
 	}
-	jitter := c.AGYPolicy.QuotaProbeJitterSeconds
-	if jitter < 0 {
-		jitter = DefaultQuotaProbeJitterSeconds
+	jitter := DefaultQuotaProbeJitterSeconds
+	if c.AGYPolicy.QuotaProbeJitterSeconds != nil && *c.AGYPolicy.QuotaProbeJitterSeconds >= 0 {
+		jitter = *c.AGYPolicy.QuotaProbeJitterSeconds
 	}
 	maxActive := c.AGYPolicy.MaxConcurrentActiveSlots
 	if maxActive <= 0 {
@@ -345,7 +361,8 @@ func (c *NodeConfig) SetAGYPolicy(args protocol.AGYSetPolicyArgs) error {
 		c.AGYPolicy.QuotaProbeIntervalMinutes = *args.QuotaProbeIntervalMinutes
 	}
 	if args.QuotaProbeJitterSeconds != nil {
-		c.AGYPolicy.QuotaProbeJitterSeconds = *args.QuotaProbeJitterSeconds
+		v := *args.QuotaProbeJitterSeconds
+		c.AGYPolicy.QuotaProbeJitterSeconds = &v
 	}
 	if args.MaxConcurrentActiveSlots != nil {
 		c.AGYPolicy.MaxConcurrentActiveSlots = *args.MaxConcurrentActiveSlots
@@ -386,8 +403,8 @@ func (c *NodeConfig) Validate() error {
 	if agyPolicy.QuotaProbeIntervalMinutes < 0 || agyPolicy.QuotaProbeIntervalMinutes > 1440 {
 		return fmt.Errorf("%w: quota_probe_interval_minutes %d out of range [0..1440]", ErrInvalidConfig, agyPolicy.QuotaProbeIntervalMinutes)
 	}
-	if agyPolicy.QuotaProbeJitterSeconds < 0 || agyPolicy.QuotaProbeJitterSeconds > 120 {
-		return fmt.Errorf("%w: quota_probe_jitter_seconds %d out of range [0..120]", ErrInvalidConfig, agyPolicy.QuotaProbeJitterSeconds)
+	if agyPolicy.QuotaProbeJitterSeconds != nil && (*agyPolicy.QuotaProbeJitterSeconds < 0 || *agyPolicy.QuotaProbeJitterSeconds > 120) {
+		return fmt.Errorf("%w: quota_probe_jitter_seconds %d out of range [0..120]", ErrInvalidConfig, *agyPolicy.QuotaProbeJitterSeconds)
 	}
 	if agyPolicy.MaxConcurrentActiveSlots < 0 || agyPolicy.MaxConcurrentActiveSlots > 10 {
 		return fmt.Errorf("%w: max_concurrent_active_slots %d out of range [0..10]", ErrInvalidConfig, agyPolicy.MaxConcurrentActiveSlots)

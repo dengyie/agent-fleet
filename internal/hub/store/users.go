@@ -617,12 +617,29 @@ func (s *Store) AuthenticateAPIKey(ctx context.Context, rawToken string) (APIKey
 	}
 
 	now := time.Now().UTC()
-	if _, err := s.writer.ExecContext(ctx,
-		`UPDATE api_keys SET last_used_at = ? WHERE id = ?`,
-		formatTime(now), rec.ID,
-	); err != nil {
-		return APIKeyRecord{}, User{}, fmt.Errorf("update api key last_used_at: %w", err)
+	shouldTouch := rec.LastUsedAt == nil || now.Sub(*rec.LastUsedAt) >= time.Minute
+	s.apiKeyTouchMu.Lock()
+	if s.apiKeyLastTouch == nil {
+		s.apiKeyLastTouch = make(map[string]time.Time)
 	}
-	rec.LastUsedAt = &now
+	if last, ok := s.apiKeyLastTouch[rec.ID]; ok && now.Sub(last) < time.Minute {
+		shouldTouch = false
+	}
+	if shouldTouch {
+		s.apiKeyLastTouch[rec.ID] = now
+	}
+	s.apiKeyTouchMu.Unlock()
+	if shouldTouch {
+		if _, err := s.writer.ExecContext(ctx,
+			`UPDATE api_keys SET last_used_at = ? WHERE id = ?`,
+			formatTime(now), rec.ID,
+		); err != nil {
+			s.apiKeyTouchMu.Lock()
+			delete(s.apiKeyLastTouch, rec.ID)
+			s.apiKeyTouchMu.Unlock()
+			return APIKeyRecord{}, User{}, fmt.Errorf("update api key last_used_at: %w", err)
+		}
+		rec.LastUsedAt = &now
+	}
 	return rec, u, nil
 }

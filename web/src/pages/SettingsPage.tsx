@@ -2,9 +2,9 @@ import React, { useEffect, useMemo, useState } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
+import { copyToClipboard } from "../utils/clipboard";
 import type {
   APIKeyInfo,
-  KomariConfig,
   MCPConnector,
   MemoryRecord,
   ModelProfile,
@@ -177,6 +177,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
   const modelsQuery = useQuery({
     queryKey: ["settings-models"],
     queryFn: api.getModels,
+    enabled: activeTab === "models",
   });
 
   const models = useMemo(
@@ -297,7 +298,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
   const providerAccountsQuery = useQuery({
     queryKey: ["provider-accounts", paFilterProvider],
     queryFn: () => api.listProviderAccounts(paFilterProvider || undefined),
-    enabled: isAdmin,
+    enabled: isAdmin && activeTab === "models",
   });
 
   const providerAccounts = useMemo<ProviderAccountRecord[]>(
@@ -350,7 +351,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
       if (!rawCreds && !paEditingId) {
         throw new Error("请输入 API Key / Token 或 JSON 凭证");
       }
-      let credentials: Record<string, unknown> = {};
+      let credentials: Record<string, unknown> | undefined;
       if (rawCreds) {
         if (rawCreds.startsWith("{")) {
           let parsed: unknown;
@@ -418,6 +419,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
   const nodesQuery = useQuery({
     queryKey: ["nodes"],
     queryFn: api.listNodes,
+    enabled: activeTab === "agy" || activeTab === "automation" || activeTab === "mcp" || activeTab === "system",
   });
 
   const nodes = useMemo(
@@ -431,6 +433,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
   // --- Tab 3: Memories & Schedules state ---
   const [memoryScopeFilter, setMemoryScopeFilter] = useState("");
   const [memorySearch, setMemorySearch] = useState("");
+  const [memEditingId, setMemEditingId] = useState<string | null>(null);
   const [memScope, setMemScope] = useState("global");
   const [memScopeId, setMemScopeId] = useState("");
   const [memKey, setMemKey] = useState("");
@@ -445,6 +448,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
         scope: memoryScopeFilter || undefined,
         q: memorySearch.trim() || undefined,
       }),
+    enabled: activeTab === "automation",
   });
 
   const memories = useMemo<MemoryRecord[]>(
@@ -461,16 +465,21 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
         .split(",")
         .map((t) => t.trim())
         .filter(Boolean);
-      return api.upsertMemory({
+      const body = {
         scope: memScope.trim() || "global",
         scope_id: memScopeId.trim() || undefined,
         key: memKey.trim(),
         content: memContent.trim(),
         tags,
-      });
+      };
+      if (memEditingId) {
+        return api.updateMemory(memEditingId, body);
+      }
+      return api.upsertMemory(body);
     },
     onSuccess: () => {
       setMemError(null);
+      setMemEditingId(null);
       setMemKey("");
       setMemContent("");
       setMemTags("");
@@ -491,6 +500,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
   const schedulesQuery = useQuery({
     queryKey: ["schedules"],
     queryFn: api.listSchedules,
+    enabled: activeTab === "automation",
   });
 
   const schedules = useMemo<ScheduleRecord[]>(
@@ -728,6 +738,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
   const mcpQuery = useQuery({
     queryKey: ["mcp-connectors"],
     queryFn: api.listMCPConnectors,
+    enabled: activeTab === "mcp",
   });
 
   const connectors = useMemo<MCPConnector[]>(
@@ -823,6 +834,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
   const apiKeysQuery = useQuery({
     queryKey: ["api-keys"],
     queryFn: api.listAPIKeys,
+    enabled: activeTab === "mcp" || activeTab === "system",
   });
 
   const apiKeys = useMemo<APIKeyInfo[]>(
@@ -907,17 +919,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
     [nodes]
   );
 
-  // --- Tab 5: Notifications & Komari state ---
+  // --- Tab 5: Notifications state ---
   const notificationsQuery = useQuery({
     queryKey: ["settings-notifications"],
     queryFn: api.getNotifications,
-    enabled: isAdmin,
-  });
-
-  const komariQuery = useQuery({
-    queryKey: ["settings-komari"],
-    queryFn: api.getKomari,
-    enabled: isAdmin,
+    enabled: isAdmin && activeTab === "notifications",
   });
 
   const [notifForm, setNotifForm] = useState<NotificationSettings>({
@@ -983,37 +989,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
     },
   });
 
-  const [komariForm, setKomariForm] = useState<KomariConfig>({
-    enabled: false,
-    base_url: "",
-    api_token: "",
-  });
-  const [showKomariToken, setShowKomariToken] = useState(false);
-  const [komariNotice, setKomariNotice] = useState<string | null>(null);
-  const [komariError, setKomariError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!komariQuery.data) return;
-    setKomariForm({
-      enabled: Boolean(komariQuery.data.enabled),
-      base_url: komariQuery.data.base_url ?? "",
-      api_token: komariQuery.data.api_token ?? "",
-    });
-  }, [komariQuery.data]);
-
-  const saveKomariMutation = useMutation({
-    mutationFn: () => api.saveKomari(komariForm),
-    onSuccess: () => {
-      setKomariError(null);
-      setKomariNotice("Komari 配置已保存");
-      void queryClient.invalidateQueries({ queryKey: ["settings-komari"] });
-      void queryClient.invalidateQueries({ queryKey: ["komari-summary"] });
-    },
-    onError: (err) => {
-      setKomariError(err instanceof Error ? err.message : "保存 Komari 配置失败");
-    },
-  });
-
   // --- Tab 6: Usage Analytics state ---
   const [usageDays, setUsageDays] = useState<number>(30);
   const [usageDim, setUsageDim] = useState<
@@ -1023,6 +998,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
   const usageQuery = useQuery({
     queryKey: ["usage-summary", usageDays],
     queryFn: () => api.getUsageSummary(usageDays),
+    enabled: activeTab === "usage",
   });
 
   const usageReport = usageQuery.data?.summary;
@@ -1090,6 +1066,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
   const systemQuery = useQuery({
     queryKey: ["system-info"],
     queryFn: api.getSystemInfo,
+    enabled: activeTab === "system",
   });
 
   const logoutMutation = useMutation({
@@ -1283,7 +1260,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
             },
             {
               id: "notifications",
-              label: "告警通知 (Notifications & Komari)",
+              label: "告警通知 (Notifications)",
               icon: "bell",
             },
             {
@@ -1809,7 +1786,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
                         onChange={(e) => setPaCredsText(e.target.value)}
                         placeholder={
                           paEditingId
-                            ? "输入新密钥（或 JSON）以替换加密凭据"
+                            ? "留空则保留现有加密密钥"
                             : 'sk-... 或 {"api_key":"sk-..."}'
                         }
                         className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
@@ -1873,7 +1850,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
               <button
                 type="button"
                 onClick={() => {
-                  void navigator.clipboard.writeText("agf agy login -N");
+                  void copyToClipboard("agf agy login -N");
                   setAgyHintCopied(true);
                   setTimeout(() => setAgyHintCopied(false), 1800);
                 }}
@@ -1974,13 +1951,28 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
                     placeholder="标签（逗号分隔，可选）"
                     className="flex-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-800 dark:text-zinc-100"
                   />
+                  {memEditingId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMemEditingId(null);
+                        setMemKey("");
+                        setMemContent("");
+                        setMemTags("");
+                        setMemError(null);
+                      }}
+                      className="rounded-lg border border-zinc-200 dark:border-zinc-700 px-2.5 py-1.5 text-xs text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                    >
+                      取消编辑
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={upsertMemoryMutation.isPending}
                     onClick={() => upsertMemoryMutation.mutate()}
                     className="rounded-lg bg-indigo-600 hover:bg-indigo-500 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
                   >
-                    保存记忆
+                    {memEditingId ? "更新记忆" : "保存记忆"}
                   </button>
                 </div>
               </div>
@@ -2012,11 +2004,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
                           <button
                             type="button"
                             onClick={() => {
+                              setMemEditingId(m.id);
                               setMemScope(m.scope);
                               setMemScopeId(m.scope_id || "");
                               setMemKey(m.key);
                               setMemContent(m.content);
                               setMemTags((m.tags || []).join(", "));
+                              setMemError(null);
                             }}
                             className="rounded px-1.5 py-0.5 text-[11px] text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40"
                           >
@@ -2307,7 +2301,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
                     Hub 对外只读 MCP 端点 (/api/v1/mcp)
                   </h2>
                   <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                    内置 fleet_list_nodes · fleet_list_sessions · fleet_list_services · fleet_list_incidents 只读工具
+                    内置 fleet_list_nodes · fleet_list_sessions 只读工具（返回脱敏安全投影）
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -2317,7 +2311,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
                   <button
                     type="button"
                     onClick={() => {
-                      void navigator.clipboard.writeText(mcpEndpointUrl);
+                      void copyToClipboard(mcpEndpointUrl);
                       setMcpUrlCopied(true);
                       setTimeout(() => setMcpUrlCopied(false), 1600);
                     }}
@@ -2335,7 +2329,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
                 clients={mcpClients}
                 onCopy={(client) => {
                   if (client.snippet) {
-                    void navigator.clipboard.writeText(client.snippet);
+                    void copyToClipboard(client.snippet);
                   }
                 }}
               />
@@ -2370,7 +2364,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
                     <button
                       type="button"
                       onClick={() => {
-                        void navigator.clipboard.writeText(createdPlaintextKey);
+                        void copyToClipboard(createdPlaintextKey);
                         setPlaintextCopied(true);
                         setTimeout(() => setPlaintextCopied(false), 1800);
                       }}
@@ -2677,15 +2671,15 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
           </div>
         )}
 
-        {/* Tab 5: Notifications & Komari */}
+        {/* Tab 5: Notifications */}
         {activeTab === "notifications" &&
           (!isAdmin ? (
             <div className="rounded-2xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/80 dark:bg-amber-950/30 p-6 flex items-center gap-3 text-xs text-amber-800 dark:text-amber-300">
               <UiIcon name="lock" size={18} className="shrink-0" />
               <div>
-                <div className="font-bold">仅管理员可访问告警通知与 Komari 设置</div>
+                <div className="font-bold">仅管理员可访问告警通知设置</div>
                 <p className="mt-1 text-[11px] opacity-85">
-                  当前登录角色为 {user.role}，涉及加密存储的 Telegram Bot Token、Webhook 与 Komari API Token 仅限 admin 角色查看和修改。
+                  当前登录角色为 {user.role}，涉及加密存储的 Telegram Bot Token 与 Webhook 仅限 admin 角色查看和修改。
                 </p>
               </div>
             </div>
@@ -2812,34 +2806,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
                   <label className="flex items-center gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
                     <input
                       type="checkbox"
-                      checked={notifForm.notify_on_incident}
-                      onChange={(e) =>
-                        setNotifForm((p) => ({
-                          ...p,
-                          notify_on_incident: e.target.checked,
-                        }))
-                      }
-                      className="h-3.5 w-3.5 rounded border-zinc-300 text-indigo-600"
-                    />
-                    <span>服务连续故障触发 Incident 时通知 (notify_on_incident)</span>
-                  </label>
-                  <label className="flex items-center gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={notifForm.notify_on_resolve}
-                      onChange={(e) =>
-                        setNotifForm((p) => ({
-                          ...p,
-                          notify_on_resolve: e.target.checked,
-                        }))
-                      }
-                      className="h-3.5 w-3.5 rounded border-zinc-300 text-indigo-600"
-                    />
-                    <span>服务恢复且 Incident 自动关闭时通知 (notify_on_resolve)</span>
-                  </label>
-                  <label className="flex items-center gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
-                    <input
-                      type="checkbox"
                       checked={notifForm.notify_on_node_offline}
                       onChange={(e) =>
                         setNotifForm((p) => ({
@@ -2910,92 +2876,26 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
               </div>
             </div>
 
-            {/* Komari External Monitor Settings */}
-            <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-4">
-              <div>
+            {/* Monitoring Boundary Notice */}
+            <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-3">
+              <div className="flex items-center gap-2">
+                <UiIcon name="globe" size={15} className="text-sky-500" />
                 <h2 className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
-                  Komari 外部探针集成 (Read-Only)
+                  主机与服务 4D 监控已归口 MangoHub
                 </h2>
-                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                  连接 Komari `/api/public` 或 `/api/nodes` 接口，辅助服务 4 维健康中的 `external_availability` 判定
-                </p>
               </div>
-
-              {komariError && (
-                <div className="rounded-xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
-                  {komariError}
-                </div>
-              )}
-              {komariNotice && (
-                <div className="rounded-xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/30 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
-                  {komariNotice}
-                </div>
-              )}
-
-              <div className="space-y-3">
-                <label className="flex items-center gap-2 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/40 px-3 py-2.5 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={komariForm.enabled}
-                    onChange={(e) =>
-                      setKomariForm((p) => ({ ...p, enabled: e.target.checked }))
-                    }
-                    className="h-3.5 w-3.5 rounded border-zinc-300 text-indigo-600"
-                  />
-                  <span>启用 Komari 探针状态同步</span>
-                </label>
-
-                <div>
-                  <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
-                    Komari Base URL
-                  </label>
-                  <input
-                    type="text"
-                    value={komariForm.base_url}
-                    onChange={(e) =>
-                      setKomariForm((p) => ({ ...p, base_url: e.target.value }))
-                    }
-                    placeholder="https://komari.example.com"
-                    className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-900 dark:text-zinc-100"
-                  />
-                </div>
-
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="text-[11px] font-medium text-zinc-600 dark:text-zinc-400">
-                      API Token (可选，Bearer 鉴权)
-                    </label>
-                    <button
-                      type="button"
-                      onClick={() => setShowKomariToken((v) => !v)}
-                      className="text-[10.5px] text-indigo-500 hover:underline"
-                    >
-                      {showKomariToken ? "隐藏" : "显示"}
-                    </button>
-                  </div>
-                  <input
-                    type={showKomariToken ? "text" : "password"}
-                    value={komariForm.api_token}
-                    onChange={(e) =>
-                      setKomariForm((p) => ({ ...p, api_token: e.target.value }))
-                    }
-                    placeholder="留空则请求 /api/public"
-                    className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-900 dark:text-zinc-100"
-                  />
-                </div>
-
-                <button
-                  type="button"
-                  disabled={saveKomariMutation.isPending}
-                  onClick={() => saveKomariMutation.mutate()}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
-                >
-                  {saveKomariMutation.isPending && (
-                    <UiIcon name="loader" size={13} className="animate-spin" />
-                  )}
-                  <span>保存 Komari 配置</span>
-                </button>
-              </div>
+              <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
+                Komari 外部探针同步、主机指标与 4 维服务告警规则已统一在 MangoHub 管理，AgentFleet 仅保留计算节点离线、工具审批提问与工作流终态通知。
+              </p>
+              <a
+                href="https://vps.mangoqwq.com"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3.5 py-2 text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40"
+              >
+                <span>前往 MangoHub (vps.mangoqwq.com)</span>
+                <UiIcon name="external-link" size={12} />
+              </a>
             </div>
           </div>
           ))}

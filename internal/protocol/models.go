@@ -756,10 +756,11 @@ type GitRevertResponse struct {
 }
 
 type TerminalOpenRequest struct {
-	SessionID string `json:"session_id,omitempty"`
-	WorkDir   string `json:"work_dir,omitempty"`
-	Cols      int    `json:"cols,omitempty"`
-	Rows      int    `json:"rows,omitempty"`
+	TerminalID string `json:"terminal_id,omitempty"`
+	SessionID  string `json:"session_id,omitempty"`
+	WorkDir    string `json:"work_dir,omitempty"`
+	Cols       int    `json:"cols,omitempty"`
+	Rows       int    `json:"rows,omitempty"`
 }
 
 type TerminalOpenResponse struct {

@@ -210,10 +210,16 @@ type Service struct {
 
 	revMu             sync.Mutex
 	approvalRevisions map[string]int64
+	approvalRevOrder  []string
 
 	msgMu     sync.Mutex
 	msgTokens map[string]idempotencyEntry
-	msgInFly  map[string]*sync.Mutex
+	msgInFly  map[string]*inFlightEntry
+}
+
+type inFlightEntry struct {
+	mu   sync.Mutex
+	refs int
 }
 
 type cachedAccountClient struct {
@@ -231,7 +237,7 @@ func NewService(st *store.Store, kr *hubcrypto.KeyRing, broker *realtime.Broker)
 		clients:           make(map[string]*cachedAccountClient),
 		approvalRevisions: make(map[string]int64),
 		msgTokens:         make(map[string]idempotencyEntry),
-		msgInFly:          make(map[string]*sync.Mutex),
+		msgInFly:          make(map[string]*inFlightEntry),
 	}
 }
 
@@ -762,9 +768,8 @@ func (s *Service) SendMessage(ctx context.Context, accountID, sessionID, text, c
 		} else if hit {
 			return cached, nil
 		}
-		lock := s.acquireInFlightLock(tokenKey)
-		lock.Lock()
-		defer lock.Unlock()
+		release := s.acquireInFlightLock(tokenKey)
+		defer release()
 		if cached, hit, err := s.checkIdempotency(tokenKey, sessionID, textHash); err != nil {
 			return nil, err
 		} else if hit {
@@ -972,27 +977,52 @@ func (s *Service) storeIdempotency(key, sessionID, textHash string, result map[s
 	}
 }
 
-func (s *Service) acquireInFlightLock(key string) *sync.Mutex {
+func (s *Service) acquireInFlightLock(key string) func() {
 	s.msgMu.Lock()
-	defer s.msgMu.Unlock()
-	if len(s.msgInFly) >= maxIdempotencyCache {
-		clear(s.msgInFly)
+	if s.msgInFly == nil {
+		s.msgInFly = make(map[string]*inFlightEntry)
 	}
-	mu, ok := s.msgInFly[key]
+	entry, ok := s.msgInFly[key]
 	if !ok {
-		mu = &sync.Mutex{}
-		s.msgInFly[key] = mu
+		entry = &inFlightEntry{}
+		s.msgInFly[key] = entry
 	}
-	return mu
+	entry.refs++
+	s.msgMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		s.msgMu.Lock()
+		entry.refs--
+		if entry.refs <= 0 {
+			delete(s.msgInFly, key)
+		}
+		s.msgMu.Unlock()
+	}
 }
 
 func (s *Service) rememberApprovalRevision(accountID, approvalID string, rev int64) {
+	key := accountID + "\x00" + approvalID
 	s.revMu.Lock()
 	defer s.revMu.Unlock()
-	if len(s.approvalRevisions) >= maxIdempotencyCache {
-		clear(s.approvalRevisions)
+	if _, exists := s.approvalRevisions[key]; !exists {
+		if len(s.approvalRevisions) >= maxIdempotencyCache && len(s.approvalRevOrder) > 0 {
+			dropCount := maxIdempotencyCache / 4
+			if dropCount < 1 {
+				dropCount = 1
+			}
+			if dropCount > len(s.approvalRevOrder) {
+				dropCount = len(s.approvalRevOrder)
+			}
+			for _, oldKey := range s.approvalRevOrder[:dropCount] {
+				delete(s.approvalRevisions, oldKey)
+			}
+			s.approvalRevOrder = append([]string(nil), s.approvalRevOrder[dropCount:]...)
+		}
+		s.approvalRevOrder = append(s.approvalRevOrder, key)
 	}
-	s.approvalRevisions[accountID+"\x00"+approvalID] = rev
+	s.approvalRevisions[key] = rev
 }
 
 func (s *Service) getApprovalRevision(accountID, approvalID string) int64 {

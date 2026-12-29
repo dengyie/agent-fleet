@@ -39,7 +39,7 @@ const CAPABILITY_DIMENSIONS: Array<{ key: string; label: string }> = [
 ];
 
 function effectiveCapabilityEvidence(
-  dim: string,
+  _dim: string,
   ev?: CapabilityEvidence
 ): CapabilityEvidence {
   if (!ev) {
@@ -47,13 +47,6 @@ function effectiveCapabilityEvidence(
       status: "unknown",
       source: "not_reported",
       reason: "未上报该维度能力",
-    };
-  }
-  if ((dim === "file_broker" || dim === "terminal_broker") && ev.status === "supported") {
-    return {
-      status: "unsupported",
-      source: ev.source || "guard",
-      reason: ev.reason || "Broker 能力尚未启用",
     };
   }
   return ev;

@@ -449,33 +449,58 @@ func extractHermesStderrSessionID(stderrText string) string {
 	return ""
 }
 
-func (a *HermesAdapter) DiscoverSessions(ctx context.Context, projects []config.ProjectConfig) ([]protocol.SessionSyncEntry, error) {
-	sessionsRoot := filepath.Join(resolveHomeDir("AGF_HERMES_HOME", ".hermes"), "sessions")
-	if _, err := os.Stat(sessionsRoot); err != nil {
-		return nil, nil
+func hermesSessionsRoots() []string {
+	realRoot := filepath.Join(resolveHomeDir("AGF_HERMES_HOME", ".hermes"), "sessions")
+	roots := []string{realRoot}
+	if os.Getenv("AGF_HERMES_HOME") == "" || strings.TrimSpace(os.Getenv("AGF_HERMES_MANAGED_HOME")) != "" {
+		managedRoot := filepath.Join(hermesManagedHomeDir(), "sessions")
+		if !strings.EqualFold(filepath.Clean(managedRoot), filepath.Clean(realRoot)) {
+			roots = append(roots, managedRoot)
+		}
 	}
+	return roots
+}
 
-	files := collectRecentFiles(ctx, sessionsRoot, []string{".jsonl"}, nil, discoveryMaxFiles, discoveryMaxAge())
-	var entries []protocol.SessionSyncEntry
-	seen := make(map[string]struct{}, len(files))
+func (a *HermesAdapter) DiscoverSessions(ctx context.Context, projects []config.ProjectConfig) ([]protocol.SessionSyncEntry, error) {
+	byNativeID := make(map[string]protocol.SessionSyncEntry)
+	order := make([]string, 0)
 
-	for _, path := range files {
+	for _, sessionsRoot := range hermesSessionsRoots() {
 		if ctx.Err() != nil {
 			break
 		}
-		entry, ok := cachedSessionParse(path, 0, projects, func() (protocol.SessionSyncEntry, bool) {
-			return parseHermesSessionFile(path, projects)
-		})
-		if !ok {
+		if _, err := os.Stat(sessionsRoot); err != nil {
 			continue
 		}
-		if _, dup := seen[entry.NativeID]; dup {
-			continue
+		files := collectRecentFiles(ctx, sessionsRoot, []string{".jsonl"}, nil, discoveryMaxFiles, discoveryMaxAge())
+		for _, path := range files {
+			if ctx.Err() != nil {
+				break
+			}
+			entry, ok := cachedSessionParse(path, 0, projects, func() (protocol.SessionSyncEntry, bool) {
+				return parseHermesSessionFile(path, projects)
+			})
+			if !ok {
+				continue
+			}
+			if prev, dup := byNativeID[entry.NativeID]; dup {
+				if entry.UpdatedAt.After(prev.UpdatedAt) {
+					byNativeID[entry.NativeID] = entry
+				}
+				continue
+			}
+			byNativeID[entry.NativeID] = entry
+			order = append(order, entry.NativeID)
 		}
-		seen[entry.NativeID] = struct{}{}
-		entries = append(entries, entry)
 	}
 
+	if len(order) == 0 {
+		return nil, nil
+	}
+	entries := make([]protocol.SessionSyncEntry, 0, len(order))
+	for _, id := range order {
+		entries = append(entries, byNativeID[id])
+	}
 	return entries, nil
 }
 
@@ -483,8 +508,13 @@ func (a *HermesAdapter) ReadHistory(ctx context.Context, req protocol.ReadHistor
 	if strings.TrimSpace(req.NativeID) == "" {
 		return protocol.ReadHistoryResponse{SessionID: req.SessionID, Events: []protocol.TranscriptEvent{}}, nil
 	}
-	sessionsRoot := filepath.Join(resolveHomeDir("AGF_HERMES_HOME", ".hermes"), "sessions")
-	path := findJSONLByNativeID(ctx, sessionsRoot, req.NativeID, "session_id", "sessionId", "id")
+	var path string
+	for _, sessionsRoot := range hermesSessionsRoots() {
+		if p := findJSONLByNativeID(ctx, sessionsRoot, req.NativeID, "session_id", "sessionId", "id"); p != "" {
+			path = p
+			break
+		}
+	}
 	if path == "" {
 		return protocol.ReadHistoryResponse{}, fmt.Errorf("hermes session %q not found", req.NativeID)
 	}

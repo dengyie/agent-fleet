@@ -92,6 +92,12 @@ type Server struct {
 	securityTelemetryMu sync.Mutex
 	securityTelemetryAt map[string]time.Time
 
+	rateLimitMu sync.Mutex
+	rateLimits  map[string]*rateLimitBucket
+
+	releaseHashMu sync.RWMutex
+	releaseHashes map[string]cachedReleaseHash
+
 	approvalsMu      sync.RWMutex
 	pendingApprovals map[string]map[string]protocol.ApprovalRequestPayload
 	questionsMu      sync.RWMutex
@@ -111,6 +117,48 @@ type Server struct {
 type keyedLockEntry struct {
 	mu   sync.Mutex
 	refs int
+}
+
+type rateLimitBucket struct {
+	windowStart time.Time
+	count       int
+}
+
+type cachedReleaseHash struct {
+	size            int64
+	modTimeUnixNano int64
+	sha256          string
+}
+
+func (s *Server) allowRateLimited(r *http.Request, scope string, limit int, window time.Duration) bool {
+	if limit <= 0 || window <= 0 {
+		return true
+	}
+	key := scope + "\x00" + clientIP(r)
+	now := time.Now().UTC()
+
+	s.rateLimitMu.Lock()
+	defer s.rateLimitMu.Unlock()
+	if s.rateLimits == nil {
+		s.rateLimits = make(map[string]*rateLimitBucket)
+	}
+	if len(s.rateLimits) >= 4096 {
+		for k, b := range s.rateLimits {
+			if now.Sub(b.windowStart) >= window {
+				delete(s.rateLimits, k)
+			}
+		}
+	}
+	b, ok := s.rateLimits[key]
+	if !ok || now.Sub(b.windowStart) >= window {
+		s.rateLimits[key] = &rateLimitBucket{windowStart: now, count: 1}
+		return true
+	}
+	if b.count >= limit {
+		return false
+	}
+	b.count++
+	return true
 }
 
 type keyedLockMap struct {
@@ -202,6 +250,8 @@ func NewServer(deps ServerDependencies) (*Server, error) {
 		mux:                 http.NewServeMux(),
 		drainLocks:          newKeyedLockMap(),
 		securityTelemetryAt: make(map[string]time.Time),
+		rateLimits:          make(map[string]*rateLimitBucket),
+		releaseHashes:       make(map[string]cachedReleaseHash),
 		pendingApprovals:    make(map[string]map[string]protocol.ApprovalRequestPayload),
 		pendingQuestions:    make(map[string]map[string]pendingQuestion),
 		activeTerminals:     make(map[string]activeTerminalMeta),
@@ -528,6 +578,7 @@ func (s *Server) DispatchWorkflowStep(ctx context.Context, job store.JobRecord, 
 	}
 
 	cmdRec, _, err := s.store.CreateOrGetCommand(ctx, store.CommandRecord{
+		ID:          strings.TrimSpace(step.CommandID),
 		ClientToken: "wf-step-" + step.ID + "-" + uuid.NewString(),
 		NodeID:      nodeID,
 		SessionID:   job.SessionID,
@@ -540,7 +591,9 @@ func (s *Server) DispatchWorkflowStep(ctx context.Context, job store.JobRecord, 
 		return "", err
 	}
 
-	s.tryDispatchCommandCtx(ctx, cmdRec)
+	if !s.tryDispatchCommandCtx(ctx, cmdRec) {
+		return cmdRec.ID, fmt.Errorf("failed to dispatch workflow step to node %q: %w", nodeID, realtime.ErrNodeOffline)
+	}
 	return cmdRec.ID, nil
 }
 
@@ -733,7 +786,7 @@ func (s *Server) shouldEnforceCSRFOrigin(r *http.Request) bool {
 		return false
 	}
 	authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
-	if len(authHdr) >= 7 && strings.EqualFold(authHdr[:7], "Bearer ") {
+	if len(authHdr) >= 7 && strings.EqualFold(authHdr[:7], "Bearer ") && strings.HasPrefix(strings.TrimSpace(authHdr[7:]), "af_") {
 		return false
 	}
 	return true

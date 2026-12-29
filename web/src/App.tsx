@@ -1,16 +1,26 @@
-import React, { useMemo } from "react";
+import React, { Suspense, useMemo } from "react";
 import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "./api/client";
 import { UiIcon } from "./components/ui/UiIcon";
 import { AppShell } from "./layout/AppShell";
-import { FleetPage } from "./pages/FleetPage";
 import { CliAuthorizePage, LoginPage } from "./pages/LoginPage";
-import { MusePage } from "./pages/MusePage";
-import { SettingsPage } from "./pages/SettingsPage";
 import { SettingsOverlay } from "./components/settings/SettingsOverlay";
-import { WorkflowsPage } from "./pages/WorkflowsPage";
 import { WorkspacePage } from "./pages/WorkspacePage";
+
+const FleetPage = React.lazy(() => import("./pages/FleetPage"));
+const MusePage = React.lazy(() => import("./pages/MusePage"));
+const SettingsPage = React.lazy(() => import("./pages/SettingsPage"));
+const WorkflowsPage = React.lazy(() => import("./pages/WorkflowsPage"));
+
+const RouteFallback: React.FC = () => (
+  <div className="flex h-full min-h-[200px] items-center justify-center text-zinc-500 dark:text-zinc-400">
+    <div className="flex items-center gap-2 text-xs">
+      <UiIcon name="loader" size={16} className="animate-spin text-indigo-500" />
+      <span>正在加载页面...</span>
+    </div>
+  </div>
+);
 
 const AuthenticatedApp: React.FC = () => {
   const location = useLocation();
@@ -47,14 +57,16 @@ const AuthenticatedApp: React.FC = () => {
 
   return (
     <AppShell user={auth.user}>
-      <Routes location={pageLocation}>
-        <Route path="/" element={<Navigate to="/workspace" replace />} />
-        <Route path="/workspace" element={<WorkspacePage user={auth.user} />} />
-        <Route path="/workflows" element={<WorkflowsPage />} />
-        <Route path="/fleet" element={<FleetPage user={auth.user} />} />
-        <Route path="/muse" element={<MusePage />} />
-        <Route path="*" element={<Navigate to="/workspace" replace />} />
-      </Routes>
+      <Suspense fallback={<RouteFallback />}>
+        <Routes location={pageLocation}>
+          <Route path="/" element={<Navigate to="/workspace" replace />} />
+          <Route path="/workspace" element={<WorkspacePage user={auth.user} />} />
+          <Route path="/workflows" element={<WorkflowsPage />} />
+          <Route path="/fleet" element={<FleetPage user={auth.user} />} />
+          <Route path="/muse" element={<MusePage />} />
+          <Route path="*" element={<Navigate to="/workspace" replace />} />
+        </Routes>
+      </Suspense>
       {settingsOpen && (
         <SettingsOverlay
           onClose={() => {
@@ -62,7 +74,9 @@ const AuthenticatedApp: React.FC = () => {
             else navigate("/workspace", { replace: true });
           }}
         >
-          <SettingsPage user={auth.user} />
+          <Suspense fallback={<RouteFallback />}>
+            <SettingsPage user={auth.user} />
+          </Suspense>
         </SettingsOverlay>
       )}
     </AppShell>

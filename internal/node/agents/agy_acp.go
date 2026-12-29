@@ -103,6 +103,79 @@ func (p *agyRuntimePool) Evict(sessionID string, slot int) {
 	}
 }
 
+func (p *agyRuntimePool) EvictIfIdle(sessionID string, slot int, expected *agySessionRuntime) bool {
+	if p == nil || expected == nil || strings.TrimSpace(sessionID) == "" {
+		return false
+	}
+	key := agyPoolKey(sessionID, slot)
+	p.mu.Lock()
+	rt := p.sessions[key]
+	if rt != expected {
+		p.mu.Unlock()
+		return false
+	}
+	expected.mu.Lock()
+	busy := expected.activeTurn != nil || expected.inUse || expected.closed
+	if !busy {
+		expected.closed = true
+		if expected.idleTimer != nil {
+			expected.idleTimer.Stop()
+			expected.idleTimer = nil
+		}
+	}
+	expected.mu.Unlock()
+	if busy {
+		p.mu.Unlock()
+		return false
+	}
+	delete(p.sessions, key)
+	p.mu.Unlock()
+	expected.Close()
+	return true
+}
+
+func (p *agyRuntimePool) Acquire(sessionID string, slot int, match func(*agySessionRuntime) bool) *agySessionRuntime {
+	if p == nil || strings.TrimSpace(sessionID) == "" {
+		return nil
+	}
+	key := agyPoolKey(sessionID, slot)
+	p.mu.Lock()
+	rt := p.sessions[key]
+	if rt == nil {
+		p.mu.Unlock()
+		return nil
+	}
+	if match != nil && !match(rt) {
+		delete(p.sessions, key)
+		p.mu.Unlock()
+		rt.Close()
+		return nil
+	}
+	rt.mu.Lock()
+	if rt.closed {
+		rt.mu.Unlock()
+		delete(p.sessions, key)
+		p.mu.Unlock()
+		return nil
+	}
+	if !rt.isConnAlive() {
+		rt.closed = true
+		rt.mu.Unlock()
+		delete(p.sessions, key)
+		p.mu.Unlock()
+		rt.Close()
+		return nil
+	}
+	rt.inUse = true
+	if rt.idleTimer != nil {
+		rt.idleTimer.Stop()
+		rt.idleTimer = nil
+	}
+	rt.mu.Unlock()
+	p.mu.Unlock()
+	return rt
+}
+
 // EvictSlot closes every cached ACP runtime belonging to the given slot (used on logout/re-auth).
 func (p *agyRuntimePool) EvictSlot(slot int) {
 	if p == nil {
@@ -158,6 +231,7 @@ type agySessionRuntime struct {
 
 	mu            sync.Mutex
 	activeTurn    *agyActiveTurnState
+	inUse         bool
 	currentModel  string
 	currentMode   string
 	configOptions []acpConfigOption
@@ -271,6 +345,18 @@ func (s *agyActiveTurnState) emitText(kind, text string) {
 	}
 }
 
+func (rt *agySessionRuntime) isConnAlive() bool {
+	if rt == nil || rt.conn == nil {
+		return false
+	}
+	select {
+	case <-rt.conn.Closed():
+		return false
+	default:
+		return true
+	}
+}
+
 func (rt *agySessionRuntime) IsAlive() bool {
 	if rt == nil || rt.conn == nil {
 		return false
@@ -281,12 +367,7 @@ func (rt *agySessionRuntime) IsAlive() bool {
 	if closed {
 		return false
 	}
-	select {
-	case <-rt.conn.Closed():
-		return false
-	default:
-		return true
-	}
+	return rt.isConnAlive()
 }
 
 func (rt *agySessionRuntime) Close() {
@@ -341,7 +422,7 @@ func (rt *agySessionRuntime) resetIdleTimer(ttl time.Duration, onExpire func()) 
 	rt.onIdleExpire = onExpire
 	rt.idleTimer = time.AfterFunc(ttl, func() {
 		rt.mu.Lock()
-		busy := rt.activeTurn != nil || rt.closed
+		busy := rt.activeTurn != nil || rt.inUse || rt.closed
 		cb := rt.onIdleExpire
 		rt.mu.Unlock()
 		if busy {
@@ -1457,17 +1538,13 @@ func runAGYACPWithPool(ctx context.Context, pool *agyRuntimePool, slot int, opts
 	poolSessionKey := strings.TrimSpace(opts.SessionID)
 	var rt *agySessionRuntime
 	if pool != nil && poolSessionKey != "" {
-		if candidate := pool.Get(poolSessionKey, slot); candidate != nil {
+		rt = pool.Acquire(poolSessionKey, slot, func(candidate *agySessionRuntime) bool {
 			// Verify the pooled runtime matches the requested nativeID and workDir.
 			sameNative := opts.NativeID == "" || candidate.nativeID == opts.NativeID
 			sameDir := opts.WorkDir == "" || candidate.workDir == "" || pathsEquivalent(candidate.workDir, opts.WorkDir)
 			sameBin := candidate.binary == ResolveAGYBinary()
-			if sameNative && sameDir && sameBin {
-				rt = candidate
-			} else {
-				pool.Evict(poolSessionKey, slot)
-			}
-		}
+			return sameNative && sameDir && sameBin
+		})
 	}
 
 	var err error
@@ -1476,13 +1553,29 @@ func runAGYACPWithPool(ctx context.Context, pool *agyRuntimePool, slot int, opts
 		if err != nil {
 			return res, nil, err
 		}
+		rt.mu.Lock()
+		rt.inUse = true
+		rt.mu.Unlock()
 		if pool != nil && poolSessionKey != "" {
 			pool.Put(poolSessionKey, slot, rt)
 		}
 	}
 
+	released := false
+	releaseInUse := func() {
+		if released {
+			return
+		}
+		released = true
+		rt.mu.Lock()
+		rt.inUse = false
+		rt.mu.Unlock()
+	}
+	defer releaseInUse()
+
 	turnRes, failure, runErr := rt.RunTurn(ctx, opts, emit)
 	if runErr != nil {
+		releaseInUse()
 		if failure != nil && failure.ThreadBroken {
 			if pool != nil && poolSessionKey != "" {
 				pool.Evict(poolSessionKey, slot)
@@ -1501,9 +1594,11 @@ func runAGYACPWithPool(ctx context.Context, pool *agyRuntimePool, slot int, opts
 		return turnRes, failure, runErr
 	}
 
+	releaseInUse()
 	if pool != nil && poolSessionKey != "" {
+		rtRef := rt
 		rt.resetIdleTimer(pool.idleTTL, func() {
-			pool.Evict(poolSessionKey, slot)
+			pool.EvictIfIdle(poolSessionKey, slot, rtRef)
 		})
 	} else {
 		rt.Close()

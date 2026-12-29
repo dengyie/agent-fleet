@@ -12,6 +12,7 @@ import (
 	"github.com/dengyie/agent-fleet/internal/hub/realtime"
 	"github.com/dengyie/agent-fleet/internal/hub/store"
 	"github.com/dengyie/agent-fleet/internal/protocol"
+	"github.com/google/uuid"
 )
 
 const (
@@ -66,6 +67,12 @@ type jobLockEntry struct {
 	refs int
 }
 
+type earlyCommandResult struct {
+	status string
+	output json.RawMessage
+	errMsg string
+}
+
 // Engine coordinates DAG validation, step scheduling, command result handling, and operator transitions.
 type Engine struct {
 	db         *store.Store
@@ -74,6 +81,10 @@ type Engine struct {
 
 	locksMu  sync.Mutex
 	jobLocks map[string]*jobLockEntry
+
+	inFlightMu   sync.Mutex
+	inFlightCmds map[string]struct{}
+	earlyResults map[string]earlyCommandResult
 
 	logMu        sync.RWMutex
 	stepLogs     map[string][]protocol.WorkflowStepLogPayload
@@ -86,11 +97,13 @@ type Engine struct {
 // NewEngine constructs a workflow Engine backed by db, dispatcher, and realtime broker.
 func NewEngine(db *store.Store, dispatcher Dispatcher, broker *realtime.Broker) *Engine {
 	return &Engine{
-		db:         db,
-		dispatcher: dispatcher,
-		broker:     broker,
-		jobLocks:   make(map[string]*jobLockEntry),
-		stepLogs:   make(map[string][]protocol.WorkflowStepLogPayload),
+		db:           db,
+		dispatcher:   dispatcher,
+		broker:       broker,
+		jobLocks:     make(map[string]*jobLockEntry),
+		inFlightCmds: make(map[string]struct{}),
+		earlyResults: make(map[string]earlyCommandResult),
+		stepLogs:     make(map[string][]protocol.WorkflowStepLogPayload),
 	}
 }
 
@@ -252,32 +265,62 @@ func (e *Engine) OnCommandResult(ctx context.Context, commandID string, status s
 	step, err := e.db.GetJobStepByCommandID(ctx, commandID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return false, nil
+			e.inFlightMu.Lock()
+			if _, pending := e.inFlightCmds[commandID]; pending {
+				if e.earlyResults == nil {
+					e.earlyResults = make(map[string]earlyCommandResult)
+				}
+				e.earlyResults[commandID] = earlyCommandResult{
+					status: status,
+					output: output,
+					errMsg: errMsg,
+				}
+				e.inFlightMu.Unlock()
+				return true, nil
+			}
+			e.inFlightMu.Unlock()
+
+			// Re-query once to avoid missing a commit that landed right as the in-flight entry was cleared.
+			step, err = e.db.GetJobStepByCommandID(ctx, commandID)
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					return false, nil
+				}
+				return false, err
+			}
+		} else {
+			return false, err
 		}
-		return false, err
 	}
 
 	unlock := e.lockJob(step.JobID)
 	defer unlock()
 
-	job, steps, err := e.db.GetJob(ctx, step.JobID)
-	if err != nil {
+	if err := e.applyCommandResultLocked(ctx, step.JobID, step.ID, status, output, errMsg); err != nil {
 		return true, err
+	}
+	return true, nil
+}
+
+func (e *Engine) applyCommandResultLocked(ctx context.Context, jobID, stepID, status string, output json.RawMessage, errMsg string) error {
+	job, steps, err := e.db.GetJob(ctx, jobID)
+	if err != nil {
+		return err
 	}
 
 	// Re-locate the step inside the lock and ignore duplicate or post-termination deliveries.
 	var currentStep *store.JobStepRecord
 	for i := range steps {
-		if steps[i].ID == step.ID {
+		if steps[i].ID == stepID {
 			currentStep = &steps[i]
 			break
 		}
 	}
 	if currentStep == nil {
-		return true, nil
+		return nil
 	}
 	if isTerminalJobStatus(job.Status) || isTerminalStepStatus(currentStep.Status) {
-		return true, nil
+		return nil
 	}
 
 	now := time.Now().UTC()
@@ -294,22 +337,22 @@ func (e *Engine) OnCommandResult(ctx context.Context, commandID string, status s
 			msg = fmt.Sprintf("step %s failed (%s)", currentStep.StepKey, status)
 		}
 		if err := e.db.UpdateJobStep(ctx, currentStep.ID, "failed", "", output, artifactIDs, msg, nil, &now); err != nil {
-			return true, err
+			return err
 		}
 		if err := e.failJobAndSkipPending(ctx, job, steps, *currentStep, msg, now); err != nil {
-			return true, err
+			return err
 		}
-		return true, nil
+		return nil
 	}
 
 	if err := e.db.UpdateJobStep(ctx, currentStep.ID, "succeeded", "", output, artifactIDs, "", nil, &now); err != nil {
-		return true, err
+		return err
 	}
 
 	// Reload steps with the updated output, artifact IDs, and succeeded status.
 	steps, err = e.db.ListJobSteps(ctx, job.ID)
 	if err != nil {
-		return true, err
+		return err
 	}
 
 	if allStepsSucceeded(steps) {
@@ -318,27 +361,27 @@ func (e *Engine) OnCommandResult(ctx context.Context, commandID string, status s
 			valState = "passed"
 		}
 		if err := e.db.UpdateJobStates(ctx, job.ID, "succeeded", "succeeded", valState, "pending", "", &now); err != nil {
-			return true, err
+			return err
 		}
 		updatedJob, updatedSteps, err := e.db.GetJob(ctx, job.ID)
 		if err != nil {
-			return true, err
+			return err
 		}
 		e.publishUpdated(updatedJob, updatedSteps)
 		e.notifyTerminalHook(updatedJob)
-		return true, nil
+		return nil
 	}
 
 	if err := e.dispatchReadySteps(ctx, job, steps); err != nil {
-		return true, err
+		return err
 	}
 
 	updatedJob, updatedSteps, err := e.db.GetJob(ctx, job.ID)
 	if err != nil {
-		return true, err
+		return err
 	}
 	e.publishUpdated(updatedJob, updatedSteps)
-	return true, nil
+	return nil
 }
 
 // AcceptJob records explicit operator acceptance for a job whose execution has succeeded.
@@ -548,6 +591,22 @@ func (e *Engine) dispatchReadySteps(ctx context.Context, job store.JobRecord, st
 		return nil
 	}
 
+	// Pre-assign command IDs in memory and track them as in-flight so fast
+	// OnCommandResult callbacks never race ahead of DispatchStep returning or
+	// violate job_steps.command_id's foreign key to commands(id).
+	preAssigned := make([]string, len(ready))
+	e.inFlightMu.Lock()
+	if e.inFlightCmds == nil {
+		e.inFlightCmds = make(map[string]struct{})
+	}
+	for i := range ready {
+		// Always allocate a fresh command ID per dispatch attempt so retries never reuse a prior attempt's commands.id.
+		ready[i].CommandID = uuid.NewString()
+		preAssigned[i] = ready[i].CommandID
+		e.inFlightCmds[preAssigned[i]] = struct{}{}
+	}
+	e.inFlightMu.Unlock()
+
 	outcomes := make([]dispatchOutcome, len(ready))
 	var wg sync.WaitGroup
 	for i, st := range ready {
@@ -588,6 +647,30 @@ func (e *Engine) dispatchReadySteps(ctx context.Context, job store.JobRecord, st
 		}
 	}
 
+	type pendingEarlyResult struct {
+		stepID string
+		result earlyCommandResult
+	}
+	var poppedEarly []pendingEarlyResult
+	e.inFlightMu.Lock()
+	for _, out := range outcomes {
+		if out.err != nil {
+			continue
+		}
+		if res, ok := e.earlyResults[out.step.CommandID]; ok {
+			poppedEarly = append(poppedEarly, pendingEarlyResult{stepID: out.step.ID, result: res})
+		} else if out.commandID != out.step.CommandID {
+			if res, ok := e.earlyResults[out.commandID]; ok {
+				poppedEarly = append(poppedEarly, pendingEarlyResult{stepID: out.step.ID, result: res})
+			}
+		}
+	}
+	for _, cmdID := range preAssigned {
+		delete(e.inFlightCmds, cmdID)
+		delete(e.earlyResults, cmdID)
+	}
+	e.inFlightMu.Unlock()
+
 	if firstErr != nil {
 		latestSteps, err := e.db.ListJobSteps(ctx, job.ID)
 		if err != nil {
@@ -602,6 +685,12 @@ func (e *Engine) dispatchReadySteps(ctx context.Context, job store.JobRecord, st
 			return err
 		}
 	}
+
+	for _, early := range poppedEarly {
+		if err := e.applyCommandResultLocked(ctx, job.ID, early.stepID, early.result.status, early.result.output, early.result.errMsg); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -610,8 +699,20 @@ func (e *Engine) failJobAndSkipPending(ctx context.Context, job store.JobRecord,
 		if st.ID == failedStep.ID {
 			continue
 		}
-		if st.Status == "pending" {
+		switch st.Status {
+		case "pending":
 			if err := e.db.UpdateJobStep(ctx, st.ID, "skipped", "", nil, nil, "skipped due to upstream failure", nil, &now); err != nil {
+				return err
+			}
+		case "running":
+			targetNode := strings.TrimSpace(st.NodeID)
+			if targetNode == "" {
+				targetNode = strings.TrimSpace(job.NodeID)
+			}
+			if e.dispatcher != nil && targetNode != "" && strings.TrimSpace(st.CommandID) != "" {
+				_ = e.dispatcher.CancelStep(ctx, targetNode, st.CommandID, job.ID, st.ID)
+			}
+			if err := e.db.UpdateJobStep(ctx, st.ID, "cancelled", st.CommandID, nil, nil, "cancelled due to sibling step failure", nil, &now); err != nil {
 				return err
 			}
 		}

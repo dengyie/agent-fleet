@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -67,6 +68,13 @@ type Store struct {
 	writer    *sql.DB
 	reader    *sql.DB
 	cacheDB   *sql.DB
+
+	apiKeyTouchMu   sync.Mutex
+	apiKeyLastTouch map[string]time.Time
+
+	cursorGenMu    sync.RWMutex
+	cachedCacheGen string
+	cachedDirGen   string
 }
 
 // Open initializes the SQLite databases in dataDir, configures pragmas and connection pools,
@@ -113,12 +121,13 @@ func Open(dataDir string) (*Store, error) {
 	cacheDB.SetMaxIdleConns(1)
 
 	s := &Store{
-		dataDir:   dataDir,
-		corePath:  corePath,
-		cachePath: cachePath,
-		writer:    writer,
-		reader:    reader,
-		cacheDB:   cacheDB,
+		dataDir:         dataDir,
+		corePath:        corePath,
+		cachePath:       cachePath,
+		writer:          writer,
+		reader:          reader,
+		cacheDB:         cacheDB,
+		apiKeyLastTouch: make(map[string]time.Time),
 	}
 
 	if err := s.initAndMigrate(); err != nil {
@@ -181,6 +190,17 @@ func (s *Store) initAndMigrate() error {
 	return nil
 }
 
+func (s *Store) invalidateCursorGenerations(directory, cache bool) {
+	s.cursorGenMu.Lock()
+	if directory {
+		s.cachedDirGen = ""
+	}
+	if cache {
+		s.cachedCacheGen = ""
+	}
+	s.cursorGenMu.Unlock()
+}
+
 func (s *Store) rotateCursorGenerations(ctx context.Context, directory, cache bool) error {
 	if cache {
 		cacheTx, err := s.cacheDB.BeginTx(ctx, nil)
@@ -194,6 +214,7 @@ func (s *Store) rotateCursorGenerations(ctx context.Context, directory, cache bo
 		if err := cacheTx.Commit(); err != nil {
 			return err
 		}
+		s.invalidateCursorGenerations(false, true)
 	}
 	if directory {
 		coreTx, err := s.writer.BeginTx(ctx, nil)
@@ -204,7 +225,10 @@ func (s *Store) rotateCursorGenerations(ctx context.Context, directory, cache bo
 			_ = coreTx.Rollback()
 			return err
 		}
-		return coreTx.Commit()
+		if err := coreTx.Commit(); err != nil {
+			return err
+		}
+		s.invalidateCursorGenerations(true, false)
 	}
 	return nil
 }
@@ -502,8 +526,18 @@ func (s *Store) PruneCoreTables(ctx context.Context, now time.Time) (int64, erro
 	}{
 		{
 			name:  "commands",
-			query: `DELETE FROM commands WHERE status IN ('succeeded', 'failed', 'cancelled', 'timed_out') AND COALESCE(finished_at, updated_at, created_at) < ? AND NOT EXISTS (SELECT 1 FROM session_message_operations op WHERE op.command_id = commands.id AND op.projection_pending = 1)`,
+			query: `DELETE FROM commands WHERE status IN ('succeeded', 'failed', 'cancelled', 'timed_out', 'rejected', 'dispatch_unknown') AND COALESCE(finished_at, updated_at, created_at) < ? AND NOT EXISTS (SELECT 1 FROM session_message_operations op WHERE op.command_id = commands.id AND op.projection_pending = 1)`,
 			args:  []any{cutoff30d},
+		},
+		{
+			name:  "prompt_queue",
+			query: `DELETE FROM prompt_queue WHERE status IN ('dispatched', 'done', 'cancelled', 'failed') AND updated_at < ?`,
+			args:  []any{cutoff30d},
+		},
+		{
+			name:  "incidents",
+			query: `DELETE FROM incidents WHERE status = 'resolved' AND COALESCE(resolved_at, opened_at) < ?`,
+			args:  []any{cutoff90d},
 		},
 		{
 			name:  "audit_log",

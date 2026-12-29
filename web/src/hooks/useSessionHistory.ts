@@ -2,15 +2,22 @@ import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiError } from "../api/client";
 import { mergeSessionEvents } from "../api/sessionEvents";
-import type { SessionEventsResponse } from "../api/types";
+import type { SessionEventsResponse, TranscriptEvent } from "../api/types";
 
 export function useSessionHistory(sessionId: string | null) {
   const client = useQueryClient();
   const key = ["session-events", sessionId] as const;
   const olderRequest = useRef<{ controller: AbortController; done: Promise<void> } | null>(null);
-  useEffect(() => () => olderRequest.current?.controller.abort(), [sessionId]);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
+  useEffect(() => {
+    setLoadingOlder(false);
+    setHistoryError(null);
+    return () => {
+      olderRequest.current?.controller.abort();
+      olderRequest.current = null;
+    };
+  }, [sessionId]);
   const query = useQuery({
     queryKey: key,
     enabled: Boolean(sessionId),
@@ -24,15 +31,19 @@ export function useSessionHistory(sessionId: string | null) {
       // A cold native source can return a live cursor while unavailable. Keep
       // that cursor for incremental reads, but re-anchor from tail once the
       // node comes back so native history is seeded without a full reload.
-      const needsColdReanchor = Boolean(previous?.cold_source === "unavailable" && previous.history_gap && previous.events.length === 0);
+      const needsColdReanchor = Boolean(
+        previous?.cold_source === "unavailable" &&
+        previous.history_gap &&
+        !previous.events.some(e => e.kind !== "user_message")
+      );
       if (!previous?.live_cursor || needsColdReanchor) return api.getSessionEvents(sessionId!, undefined, signal);
       let cursor = previous.live_cursor;
-      let events = previous.events;
+      let fetchedEvents: TranscriptEvent[] = [];
       let historyGap = previous.history_gap;
       try {
         while (true) {
           const page = await api.getSessionEvents(sessionId!, { after_cursor: cursor }, signal);
-          events = mergeSessionEvents(events, page.events);
+          fetchedEvents = mergeSessionEvents(fetchedEvents, page.events);
           historyGap = historyGap || page.history_gap;
           const next = page.next_after_cursor || page.live_cursor;
           if (page.has_more && (!next || next === cursor)) throw new Error("实时分页未返回新的位置，请重新加载历史");
@@ -40,7 +51,7 @@ export function useSessionHistory(sessionId: string | null) {
           if (!page.has_more) {
             // Another pane can load this session's older page while we await I/O.
             const current = client.getQueryData<SessionEventsResponse>(key) ?? previous;
-            return { ...current, events: mergeSessionEvents(current.events, events), live_cursor: cursor, history_gap: current.history_gap || historyGap };
+            return { ...current, events: mergeSessionEvents(current.events, fetchedEvents), live_cursor: cursor, history_gap: current.history_gap || historyGap };
           }
         }
       } catch (error) {
@@ -69,7 +80,7 @@ export function useSessionHistory(sessionId: string | null) {
         events: mergeSessionEvents(page.events, current.events),
         before_cursor: page.before_cursor,
         has_more: page.has_more,
-        history_gap: page.history_gap,
+        history_gap: current.history_gap || page.history_gap,
         cold_source: page.cold_source,
       } : page);
     } catch (error) {
@@ -83,9 +94,11 @@ export function useSessionHistory(sessionId: string | null) {
         }
       } else setHistoryError(error instanceof Error ? error.message : "加载更早历史失败");
     } finally {
-      olderRequest.current = null;
+      if (olderRequest.current?.controller === controller) {
+        olderRequest.current = null;
+        setLoadingOlder(false);
+      }
       finish();
-      if (!controller.signal.aborted) setLoadingOlder(false);
     }
   };
   return { query, loadOlder, loadingOlder, historyError };

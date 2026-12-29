@@ -103,6 +103,7 @@ type brokerSubscriber struct {
 type Broker struct {
 	mu         sync.Mutex
 	generation string
+	closed     bool
 	nextID     uint64
 	ring       []Event
 	ringHead   int
@@ -170,6 +171,11 @@ func (b *Broker) SubscribeWithOptionsAndSequence(filter SubscribeFilter) (string
 
 	b.mu.Lock()
 	b.ensureInitializedLocked()
+	if b.closed {
+		b.mu.Unlock()
+		close(ch)
+		return id, ch, nil, 0, func() {}
+	}
 
 	lastEventID := normalized.LastEventID
 	replayRequested := lastEventID > 0 || normalized.LastEventCursor != ""
@@ -337,6 +343,9 @@ func (b *Broker) Publish(eventType string, payload any) {
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
 	b.ensureInitializedLocked()
 
 	b.nextID++
@@ -366,6 +375,20 @@ func (b *Broker) Publish(eventType string, payload any) {
 			close(sub.ch)
 		}
 	}
+}
+
+// CloseAll closes all active subscriber channels and prevents further publishes/subscriptions.
+func (b *Broker) CloseAll() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.closed = true
+	for id, sub := range b.subs {
+		delete(b.subs, id)
+		close(sub.ch)
+	}
+	b.mu.Unlock()
 }
 
 // NodeConn represents an active WebSocket session for a single enrolled node.

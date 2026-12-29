@@ -57,6 +57,7 @@ func (a *CodexAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit Ev
 		return seq
 	}
 
+	var startedToolCalls map[string]bool
 	_, err := streamCLIWithLiveStdin(ctx, bin, args, opts.WorkDir, nil, opts.shouldEnableStreamStdin(), opts.onLiveStdin, func(line []byte, stdin io.Writer) {
 		var obj map[string]any
 		if uerr := json.Unmarshal(line, &obj); uerr != nil {
@@ -105,7 +106,10 @@ func (a *CodexAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit Ev
 			}
 
 		case "item.started", "item.updated", "item.completed":
-			a.handleCodexItem(opts.SessionID, evType, obj, ts, &res, nextSeq, emit)
+			if startedToolCalls == nil {
+				startedToolCalls = make(map[string]bool)
+			}
+			a.handleCodexItem(opts.SessionID, evType, obj, ts, &res, nextSeq, emit, startedToolCalls)
 
 		case "turn.completed":
 			extractAndEmitUsage(opts.SessionID, obj, ts, &res, nextSeq, emit, true)
@@ -151,7 +155,7 @@ func codexExecModeArgs(mode string, isResume bool) []string {
 	}
 }
 
-func (a *CodexAdapter) handleCodexItem(sessionID, evType string, obj map[string]any, ts time.Time, res *RunResult, nextSeq func() int64, emit EventEmitter) {
+func (a *CodexAdapter) handleCodexItem(sessionID, evType string, obj map[string]any, ts time.Time, res *RunResult, nextSeq func() int64, emit EventEmitter, startedToolCalls map[string]bool) {
 	item, ok := obj["item"].(map[string]any)
 	if !ok {
 		return
@@ -189,7 +193,23 @@ func (a *CodexAdapter) handleCodexItem(sessionID, evType string, obj map[string]
 		if toolName == "" {
 			toolName = itemType
 		}
-		if evType == "item.started" || evType == "item.completed" {
+		if evType == "item.started" {
+			if itemID != "" {
+				startedToolCalls[itemID] = true
+			}
+			args := item["arguments"]
+			if args == nil {
+				args = item["command"]
+			}
+			if args == nil {
+				args = item["changes"]
+			}
+			emit(newTranscriptEvent(sessionID, nextSeq(), "tool_call", map[string]any{
+				"call_id":   itemID,
+				"tool_name": toolName,
+				"arguments": args,
+			}, ts))
+		} else if evType == "item.completed" && (itemID == "" || !startedToolCalls[itemID]) {
 			args := item["arguments"]
 			if args == nil {
 				args = item["command"]

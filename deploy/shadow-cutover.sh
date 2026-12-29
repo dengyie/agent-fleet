@@ -14,6 +14,7 @@ V6_LISTEN_ADDR="${V6_LISTEN_ADDR:-127.0.0.1:8791}"
 V6_BASE_URL="http://${V6_LISTEN_ADDR}"
 
 V5_DB_PATH="${V5_DB_PATH:-/opt/agent-fleet/data/fleet.db}"
+V5_DIR="${V5_DIR:-$(dirname "${V5_DB_PATH}")}"
 V5_PORT="${V5_PORT:-8790}"
 V6_PORT="${V6_PORT:-8791}"
 
@@ -60,10 +61,10 @@ fi
 [[ -f "${V6_WEB_DIR}/index.html" ]] || die "Frontend bundle missing at ${V6_WEB_DIR}/index.html (set SRC_WEB_DIR=/path/to/web/dist or pre-stage it)"
 [[ -f "${V6_CONFIG}" ]] || die "Hub config missing at ${V6_CONFIG}"
 
-log "Step 2/6: Running v5 -> v6 migration dry-run then live import (source=${V5_DB_PATH})"
-[[ -f "${V5_DB_PATH}" ]] || die "v5 database not found at ${V5_DB_PATH}"
-"${V6_BIN}" --config "${V6_CONFIG}" migrate-v5 --source "${V5_DB_PATH}" --dry-run
-"${V6_BIN}" --config "${V6_CONFIG}" migrate-v5 --source "${V5_DB_PATH}"
+log "Step 2/6: Running v5 -> v6 migration dry-run then live import (v5_dir=${V5_DIR})"
+[[ -d "${V5_DIR}" ]] || die "v5 directory not found at ${V5_DIR}"
+"${V6_BIN}" --config "${V6_CONFIG}" migrate-v5 --v5-dir "${V5_DIR}" --dry-run
+"${V6_BIN}" --config "${V6_CONFIG}" migrate-v5 --v5-dir "${V5_DIR}"
 
 log "Step 3/6: Deploying ${V6_SERVICE_NAME} on ${V6_LISTEN_ADDR}"
 if [[ -f "${SRC_SERVICE_TEMPLATE}" ]]; then

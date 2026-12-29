@@ -49,6 +49,11 @@ func toNodeDTO(n store.NodeRecord, online bool) nodeDTO {
 }
 
 func (s *Server) handleNodeEnroll(w http.ResponseWriter, r *http.Request) {
+	if !s.allowRateLimited(r, "node_enroll", 30, time.Minute) {
+		w.Header().Set("Retry-After", "60")
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "too many enroll attempts, please retry later")
+		return
+	}
 	var req protocol.EnrollRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", "invalid enrollment JSON")
@@ -91,10 +96,12 @@ func (s *Server) handleNodeEnroll(w http.ResponseWriter, r *http.Request) {
 		UpdatedAt: now,
 	}
 
+	var keyRotated bool
 	if existing, err := s.store.GetNodeByName(r.Context(), req.NodeName); err == nil {
 		node.ID = existing.ID
 		node.CreatedAt = existing.CreatedAt
 		node.LastSeenAt = existing.LastSeenAt
+		keyRotated = existing.PublicKey != req.PublicKey
 	} else if !errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to check existing node")
 		return
@@ -108,6 +115,9 @@ func (s *Server) handleNodeEnroll(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to save enrolled node")
 		return
+	}
+	if keyRotated {
+		s.nodeHub.Disconnect(saved.ID, "node_reenrolled_key_rotated")
 	}
 
 	s.broker.Publish("node.updated", toNodeDTO(saved, s.nodeHub.IsOnline(saved.ID)))

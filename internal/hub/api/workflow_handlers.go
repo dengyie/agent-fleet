@@ -53,9 +53,7 @@ func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
 		return
 	}
-	if strings.TrimSpace(req.CreatedBy) == "" {
-		req.CreatedBy = p.User.ID
-	}
+	req.CreatedBy = p.User.ID
 
 	job, steps, err := s.workflow.CreateAndStartJob(r.Context(), req)
 	if err != nil {

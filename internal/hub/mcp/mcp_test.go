@@ -175,12 +175,13 @@ func TestJSONRPCToolsCallReadOnlyAndErrors(t *testing.T) {
 	}
 
 	if _, err := st.UpsertSession(ctx, store.SessionRecord{
-		ID:     "sess-1",
-		NodeID: "node-1",
-		Source: protocol.SourceNativeAgent,
-		Engine: protocol.EngineClaudeCode,
-		Title:  "Refactor MCP",
-		Status: protocol.StatusRunning,
+		ID:      "sess-1",
+		NodeID:  "node-1",
+		Source:  protocol.SourceNativeAgent,
+		Engine:  protocol.EngineClaudeCode,
+		WorkDir: "/secret/host/repo",
+		Title:   "Refactor MCP",
+		Status:  protocol.StatusRunning,
 	}); err != nil {
 		t.Fatalf("UpsertSession: %v", err)
 	}
@@ -260,6 +261,9 @@ func TestJSONRPCToolsCallReadOnlyAndErrors(t *testing.T) {
 
 	// fleet_list_sessions
 	sessionsText := callTool(11, "fleet_list_sessions", `{"node_id":"node-1"}`)
+	if strings.Contains(sessionsText, "work_dir") || strings.Contains(sessionsText, "/secret/host/repo") {
+		t.Fatalf("fleet_list_sessions leaked work_dir: %s", sessionsText)
+	}
 	var sessOut struct {
 		Count    int                   `json:"count"`
 		Sessions []store.SessionRecord `json:"sessions"`

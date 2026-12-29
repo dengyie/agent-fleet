@@ -394,16 +394,33 @@ func (m *Manager) RunOnce(ctx context.Context) error {
 		komariSummary = &s
 	}
 
-	var errs []error
+	const maxConcurrentProbes = 8
+	sem := make(chan struct{}, maxConcurrentProbes)
+	var (
+		wg    sync.WaitGroup
+		errMu sync.Mutex
+		errs  []error
+	)
 	for _, svc := range services {
 		if ctx.Err() != nil {
+			errMu.Lock()
 			errs = append(errs, ctx.Err())
+			errMu.Unlock()
 			break
 		}
-		if _, checkErr := m.checkServiceWithKomari(ctx, svc.ID, komariSummary); checkErr != nil {
-			errs = append(errs, checkErr)
-		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(serviceID string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if _, checkErr := m.checkServiceWithKomari(ctx, serviceID, komariSummary); checkErr != nil {
+				errMu.Lock()
+				errs = append(errs, checkErr)
+				errMu.Unlock()
+			}
+		}(svc.ID)
 	}
+	wg.Wait()
 	if _, staleErr := m.EvaluateStale(ctx, m.nowFn()); staleErr != nil {
 		errs = append(errs, staleErr)
 	}

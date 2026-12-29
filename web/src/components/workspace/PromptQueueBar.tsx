@@ -62,7 +62,6 @@ export const PromptQueueBar: React.FC<PromptQueueBarProps> = ({
 
   const invalidateQueue = () => {
     void queryClient.invalidateQueries({ queryKey: ["session-queue", sessionId] });
-    void queryClient.refetchQueries({ queryKey: ["session-queue", sessionId] });
     void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
   };
 
@@ -110,15 +109,18 @@ export const PromptQueueBar: React.FC<PromptQueueBarProps> = ({
   });
 
   const handleMove = (item: PromptQueueItem, direction: -1 | 1) => {
-    const idx = items.findIndex((i) => i.id === item.id);
+    const movable = items.filter((i) => i.status === "queued" || i.status === "paused");
+    const idx = movable.findIndex((i) => i.id === item.id);
     const swapIdx = idx + direction;
-    if (idx < 0 || swapIdx < 0 || swapIdx >= items.length) return;
-    const neighbor = items[swapIdx];
+    if (idx < 0 || swapIdx < 0 || swapIdx >= movable.length) return;
+    const neighbor = movable[swapIdx];
     const targetPos =
       neighbor.position !== item.position
         ? neighbor.position
         : Math.max(1, item.position + direction);
+    const neighborPos = neighbor.position !== item.position ? item.position : Math.max(1, neighbor.position - direction);
     updateMutation.mutate({ itemId: item.id, patch: { position: targetPos } });
+    updateMutation.mutate({ itemId: neighbor.id, patch: { position: neighborPos } });
   };
 
   const showBar =

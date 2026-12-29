@@ -337,6 +337,10 @@ func (s *Server) handleServiceAction(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_action", "action must be 'inspect' or 'restart'")
 		return
 	}
+	if action == "restart" && p.User.Role != "admin" {
+		writeError(w, http.StatusForbidden, "forbidden", "admin role required to restart host services")
+		return
+	}
 
 	if strings.TrimSpace(svc.NodeID) == "" {
 		writeError(w, http.StatusBadRequest, "invalid_service", "service has no target node_id")

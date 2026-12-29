@@ -19,6 +19,7 @@ const (
 	acpConnMaxFrameBytes = 16 << 20
 	acpMaxStderrTail     = 32 * 1024
 	acpMaxPendingCalls   = 32
+	acpMaxCanceledIDs    = 256
 )
 
 type acpCallReply struct {
@@ -55,9 +56,10 @@ type acpConn struct {
 
 	writeMu sync.Mutex
 
-	pendingMu sync.Mutex
-	pending   map[string]chan acpCallReply
-	nextID    atomic.Uint64
+	pendingMu   sync.Mutex
+	pending     map[string]chan acpCallReply
+	canceledIDs map[string]struct{}
+	nextID      atomic.Uint64
 
 	stderrMu   sync.Mutex
 	stderrTail []byte
@@ -78,14 +80,15 @@ type acpConn struct {
 func newACPConn(input io.ReadCloser, output io.WriteCloser, stderr io.ReadCloser, opts acpConnOptions) *acpConn {
 	reqCtx, reqCancel := context.WithCancel(context.Background())
 	c := &acpConn{
-		input:     input,
-		output:    output,
-		opts:      opts,
-		pending:   make(map[string]chan acpCallReply),
-		done:      make(chan struct{}),
-		reqCtx:    reqCtx,
-		reqCancel: reqCancel,
-		notifCh:   make(chan acpNotifItem, 256),
+		input:       input,
+		output:      output,
+		opts:        opts,
+		pending:     make(map[string]chan acpCallReply),
+		canceledIDs: make(map[string]struct{}),
+		done:        make(chan struct{}),
+		reqCtx:      reqCtx,
+		reqCancel:   reqCancel,
+		notifCh:     make(chan acpNotifItem, 256),
 	}
 
 	c.notifWG.Add(1)
@@ -273,6 +276,13 @@ func (c *acpConn) Call(ctx context.Context, method string, params any) (json.Raw
 	case <-ctx.Done():
 		c.pendingMu.Lock()
 		delete(c.pending, idKey)
+		if c.canceledIDs == nil {
+			c.canceledIDs = make(map[string]struct{})
+		}
+		if len(c.canceledIDs) >= acpMaxCanceledIDs {
+			clear(c.canceledIDs)
+		}
+		c.canceledIDs[idKey] = struct{}{}
 		c.pendingMu.Unlock()
 		return nil, ctx.Err()
 	case <-c.done:
@@ -433,11 +443,18 @@ func (c *acpConn) readLoop() {
 		idKey := string(bytes.TrimSpace(f.ID))
 		c.pendingMu.Lock()
 		ch, ok := c.pending[idKey]
+		wasCanceled := false
 		if ok {
 			delete(c.pending, idKey)
+		} else if _, found := c.canceledIDs[idKey]; found {
+			delete(c.canceledIDs, idKey)
+			wasCanceled = true
 		}
 		c.pendingMu.Unlock()
 		if !ok {
+			if wasCanceled {
+				continue
+			}
 			// Unknown or duplicate response ID is a protocol violation.
 			c.closeWithError(acpError("response_id_mismatch"))
 			return
@@ -452,7 +469,7 @@ func (c *acpConn) readLoop() {
 			}
 			continue
 		}
-		if len(f.Result) == 0 || bytes.Equal(bytes.TrimSpace(f.Result), []byte("null")) {
+		if len(f.Result) == 0 {
 			ch <- acpCallReply{err: acpError("invalid_result")}
 			continue
 		}

@@ -147,10 +147,21 @@ func (m *Manager) Open(ctx context.Context, req protocol.TerminalOpenRequest) (p
 	cols := clampDimension(req.Cols, defaultCols, minCols, maxCols)
 	rows := clampDimension(req.Rows, defaultRows, minRows, maxRows)
 
+	requestedID := strings.TrimSpace(req.TerminalID)
+	if requestedID != "" && !isValidTerminalID(requestedID) {
+		return protocol.TerminalOpenResponse{}, errors.New("invalid terminal_id")
+	}
+
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
 		return protocol.TerminalOpenResponse{}, errors.New("terminal manager is closed")
+	}
+	if requestedID != "" {
+		if _, exists := m.terminals[requestedID]; exists {
+			m.mu.Unlock()
+			return protocol.TerminalOpenResponse{}, errors.New("terminal_id already exists")
+		}
 	}
 	if m.activeCountLocked()+m.openingCount >= m.maxTerms {
 		m.mu.Unlock()
@@ -174,7 +185,14 @@ func (m *Manager) Open(ctx context.Context, req protocol.TerminalOpenRequest) (p
 		return protocol.TerminalOpenResponse{}, errors.New("terminal manager is closed")
 	}
 
-	id := newTerminalID()
+	id := requestedID
+	if id == "" {
+		id = newTerminalID()
+	} else if _, exists := m.terminals[id]; exists {
+		m.mu.Unlock()
+		_ = proc.Close()
+		return protocol.TerminalOpenResponse{}, errors.New("terminal_id already exists")
+	}
 	sess := &termSession{
 		id:          id,
 		sessionID:   strings.TrimSpace(req.SessionID),
@@ -550,6 +568,7 @@ func (m *Manager) emitLoop(sess *termSession, chunkCh <-chan []byte) {
 	flushAllPending()
 
 	exitCode, waitErr := sess.pty.Wait()
+	_ = sess.pty.Close()
 	if waitErr != nil && exitCode == 0 {
 		exitCode = -1
 	}
@@ -618,6 +637,19 @@ func writeAll(w io.Writer, data []byte) error {
 		}
 	}
 	return nil
+}
+
+func isValidTerminalID(id string) bool {
+	if len(id) == 0 || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 func newTerminalID() string {

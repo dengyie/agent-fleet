@@ -242,6 +242,7 @@ export interface SessionSummary {
   created_at?: string;
   last_seq?: number;
   account_slot?: number;
+  account_slot_explicit?: boolean;
   rotation_group?: string;
   model?: string;
   effort?: string;

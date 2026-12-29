@@ -11,7 +11,7 @@ export function useSessionDirectory() {
     getNextPageParam: page => page.has_more && page.next_cursor ? page.next_cursor : undefined,
     retry: false,
   });
-  const sessions = useMemo(() => [...new Map((query.data?.pages.flatMap(page => page.sessions) ?? []).map(session => [session.id, session])).values()], [query.data]);
+  const sessions = useMemo(() => [...new Map((query.data?.pages.flatMap(page => page?.sessions ?? []) ?? []).map(session => [session.id, session])).values()], [query.data]);
   const reset = () => client.resetQueries({ queryKey: ["session-directory"], exact: true });
   return { ...query, sessions, reset };
 }

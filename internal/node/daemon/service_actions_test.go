@@ -234,6 +234,8 @@ func TestServiceActionsRejectInvalidServiceNames(t *testing.T) {
 		" leading",
 		"trailing ",
 		"foo/bar",
+		"--host=evil",
+		"-f",
 		`foo\bar`,
 		"foo&bar",
 		"foo|bar",

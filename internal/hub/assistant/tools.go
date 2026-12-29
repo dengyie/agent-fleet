@@ -287,7 +287,57 @@ func (b *ToolBroker) execListSessions(ctx context.Context, argsBytes []byte) (st
 	if err != nil {
 		return "", err
 	}
-	return marshalToolResult(map[string]any{"sessions": sessions, "count": len(sessions)})
+	type assistantSessionView struct {
+		ID                  string                 `json:"id"`
+		NodeID              string                 `json:"node_id,omitempty"`
+		Source              protocol.SessionSource `json:"source"`
+		Engine              protocol.Engine        `json:"engine"`
+		Project             string                 `json:"project,omitempty"`
+		NativeID            string                 `json:"native_id,omitempty"`
+		Title               string                 `json:"title"`
+		Status              protocol.SessionStatus `json:"status"`
+		Model               string                 `json:"model,omitempty"`
+		Mode                string                 `json:"mode,omitempty"`
+		Effort              string                 `json:"effort,omitempty"`
+		AccountSlot         int                    `json:"account_slot,omitempty"`
+		AccountSlotExplicit bool                   `json:"account_slot_explicit,omitempty"`
+		RotationGroup       string                 `json:"rotation_group,omitempty"`
+		FileSearchAvailable bool                   `json:"file_search_available"`
+		Archived            bool                   `json:"archived,omitempty"`
+		UpdatedAt           any                    `json:"updated_at"`
+	}
+	views := make([]assistantSessionView, 0, len(sessions))
+	for _, sess := range sessions {
+		proj := strings.TrimSpace(sess.Project)
+		if strings.HasPrefix(proj, "/") || strings.HasPrefix(proj, "\\\\") || (len(proj) >= 3 && ((proj[0] >= 'a' && proj[0] <= 'z') || (proj[0] >= 'A' && proj[0] <= 'Z')) && proj[1] == ':' && (proj[2] == '\\' || proj[2] == '/')) {
+			clean := strings.TrimRight(strings.ReplaceAll(proj, "\\", "/"), "/")
+			if idx := strings.LastIndex(clean, "/"); idx >= 0 && idx+1 < len(clean) {
+				proj = clean[idx+1:]
+			} else {
+				proj = "local project"
+			}
+		}
+		views = append(views, assistantSessionView{
+			ID:                  sess.ID,
+			NodeID:              sess.NodeID,
+			Source:              sess.Source,
+			Engine:              sess.Engine,
+			Project:             protocol.RedactText(proj),
+			NativeID:            protocol.RedactText(sess.NativeID),
+			Title:               protocol.RedactText(sess.Title),
+			Status:              sess.Status,
+			Model:               sess.Model,
+			Mode:                sess.Mode,
+			Effort:              sess.Effort,
+			AccountSlot:         sess.AccountSlot,
+			AccountSlotExplicit: sess.AccountSlotExplicit,
+			RotationGroup:       sess.RotationGroup,
+			FileSearchAvailable: strings.TrimSpace(sess.NodeID) != "" && strings.TrimSpace(sess.WorkDir) != "",
+			Archived:            sess.Archived,
+			UpdatedAt:           sess.UpdatedAt,
+		})
+	}
+	return marshalToolResult(map[string]any{"sessions": views, "count": len(views)})
 }
 
 func (b *ToolBroker) execSearchTranscripts(ctx context.Context, argsBytes []byte) (string, error) {
@@ -308,7 +358,21 @@ func (b *ToolBroker) execSearchTranscripts(ctx context.Context, argsBytes []byte
 	if err != nil {
 		return "", err
 	}
-	return marshalToolResult(map[string]any{"events": events, "count": len(events)})
+	const maxSearchResultBytes = 16 * 1024
+	for len(events) > 0 {
+		out, merr := marshalToolResult(map[string]any{"events": events, "count": len(events)})
+		if merr != nil {
+			return "", merr
+		}
+		if len(out) <= maxSearchResultBytes || len(events) == 1 {
+			if len(out) > maxSearchResultBytes {
+				return marshalToolResult(map[string]any{"events": events[:0], "count": 0, "truncated": true})
+			}
+			return out, nil
+		}
+		events = events[:len(events)/2]
+	}
+	return marshalToolResult(map[string]any{"events": events, "count": 0})
 }
 
 func (b *ToolBroker) execListMemories(ctx context.Context, argsBytes []byte) (string, error) {
