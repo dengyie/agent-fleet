@@ -22,6 +22,7 @@ export interface DiffViewerProps {
   /** Context lines kept visible around each collapsed gap (default 3). */
   contextSize?: number;
   showLineNumbers?: boolean;
+  onSelectLine?: (file: string, lineNumber: number) => void;
   className?: string;
 }
 
@@ -104,6 +105,7 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
   files = [],
   contextSize = 3,
   showLineNumbers = true,
+  onSelectLine,
   className = "",
 }) => {
   const multiFile = files.length > 0;
@@ -221,8 +223,27 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
           }
 
           const meta = LINE_STYLE[row.line!.type] || LINE_STYLE.context;
+          const lineNo = Number(row.newNo || row.oldNo || 1);
+          const selectable = Boolean(onSelectLine && activeFilename);
           return (
-            <div key={row.key} className={`flex ${meta.row}`}>
+            <div
+              key={row.key}
+              role={selectable ? "button" : undefined}
+              tabIndex={selectable ? 0 : undefined}
+              onClick={selectable ? () => onSelectLine!(activeFilename!, lineNo) : undefined}
+              onKeyDown={
+                selectable
+                  ? (e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        onSelectLine!(activeFilename!, lineNo);
+                      }
+                    }
+                  : undefined
+              }
+              title={selectable ? `点击定位批注 ${activeFilename}:L${lineNo}` : undefined}
+              className={`flex ${meta.row} ${selectable ? "cursor-pointer hover:bg-indigo-500/10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-indigo-500" : ""}`}
+            >
               {showLineNumbers && (
                 <span className="w-16 shrink-0 select-none px-2 text-right text-[11px] text-zinc-400 dark:text-zinc-600 tabular-nums">
                   {row.oldNo === "" ? "" : row.oldNo} {row.newNo === "" ? "" : row.newNo}

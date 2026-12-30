@@ -200,9 +200,17 @@ func TestReconnectReplayContinuesAfterCapabilityRejectedCommand(t *testing.T) {
 	if signed.Payload.CommandID == defaultCommandID {
 		t.Fatal("capability-rejected command was written to old node")
 	}
-	defaultCommand, err := env.app.Store().GetCommand(ctx, defaultCommandID)
-	if err != nil || defaultCommand.Status != "rejected" || defaultCommand.ErrorCode != "node_capability_required" {
-		t.Fatalf("explicit slot-zero command did not converge to rejection: %+v err=%v", defaultCommand, err)
+	var defaultCommand store.CommandRecord
+	rejectDeadline := time.Now().Add(3 * time.Second)
+	for {
+		defaultCommand, err = env.app.Store().GetCommand(ctx, defaultCommandID)
+		if err == nil && defaultCommand.Status == "rejected" && defaultCommand.ErrorCode == "node_capability_required" {
+			break
+		}
+		if time.Now().After(rejectDeadline) {
+			t.Fatalf("explicit slot-zero command did not converge to rejection: %+v err=%v", defaultCommand, err)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 

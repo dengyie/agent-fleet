@@ -46,6 +46,8 @@ func (a *ClaudeAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit E
 	if strings.TrimSpace(opts.Model) != "" {
 		args = append(args, "--model", opts.Model)
 	}
+	args = append(args, claudeModeArgs(opts.Mode)...)
+	args = append(args, claudeEffortArgs(opts.Effort)...)
 	var initialInput []byte
 	if opts.shouldEnableStreamStdin() {
 		initialInput = append(streamJSONUserPrompt(opts.Prompt), '\n')
@@ -148,6 +150,30 @@ func (a *ClaudeAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit E
 		return res, err
 	}
 	return res, nil
+}
+
+func claudeModeArgs(mode string) []string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "plan", "read-only", "readonly":
+		return []string{"--permission-mode", "plan"}
+	case "full-access", "full_access", "yolo", "bypass", "bypasspermissions":
+		return []string{"--permission-mode", "bypassPermissions"}
+	case "accept-edits", "acceptedits":
+		return []string{"--permission-mode", "acceptEdits"}
+	default:
+		return nil
+	}
+}
+
+func claudeEffortArgs(effort string) []string {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "low", "medium", "high", "max":
+		return []string{"--effort", strings.ToLower(strings.TrimSpace(effort))}
+	case "xhigh":
+		return []string{"--effort", "max"}
+	default:
+		return nil
+	}
 }
 
 func (a *ClaudeAdapter) handleStreamEvent(sessionID string, obj map[string]any, ts time.Time, nextSeq func() int64, emit EventEmitter) {

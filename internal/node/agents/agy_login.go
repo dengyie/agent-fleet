@@ -536,7 +536,7 @@ func (m *AGYLoginManager) monitorAttempt(
 					}
 				}
 				outMu.Unlock()
-			} else if rerr != nil && !urlSent {
+			} else if rerr != nil {
 				outMu.Lock()
 				if !urlSent {
 					if foundURL := extractCompleteGoogleOAuthURL(streamBuf.String(), true); foundURL != "" {

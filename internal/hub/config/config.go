@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -23,16 +24,17 @@ const (
 
 // Config holds the runtime configuration for fleet-hub.
 type Config struct {
-	Listen                   string `yaml:"listen"`
-	DataDir                  string `yaml:"data_dir"`
-	WebDir                   string `yaml:"web_dir"`
-	ReleasesDir              string `yaml:"releases_dir"`
-	ArtifactsDir             string `yaml:"artifacts_dir"`
-	PublicURL                string `yaml:"public_url"`
-	CookieSecure             bool   `yaml:"cookie_secure"`
-	CacheRetentionDays       int    `yaml:"cache_retention_days"`
-	CacheMaxEventsPerSession int    `yaml:"cache_max_events_per_session"`
-	CacheMaxBytes            int64  `yaml:"cache_max_bytes"`
+	Listen                   string   `yaml:"listen"`
+	DataDir                  string   `yaml:"data_dir"`
+	WebDir                   string   `yaml:"web_dir"`
+	ReleasesDir              string   `yaml:"releases_dir"`
+	ArtifactsDir             string   `yaml:"artifacts_dir"`
+	PublicURL                string   `yaml:"public_url"`
+	TrustedProxies           []string `yaml:"trusted_proxies"`
+	CookieSecure             bool     `yaml:"cookie_secure"`
+	CacheRetentionDays       int      `yaml:"cache_retention_days"`
+	CacheMaxEventsPerSession int      `yaml:"cache_max_events_per_session"`
+	CacheMaxBytes            int64    `yaml:"cache_max_bytes"`
 }
 
 // Default returns a Config populated with safe local development defaults.
@@ -106,6 +108,16 @@ func (c *Config) ApplyEnv() {
 	if v := strings.TrimSpace(os.Getenv("FLEET_PUBLIC_URL")); v != "" {
 		c.PublicURL = v
 	}
+	if v := strings.TrimSpace(os.Getenv("FLEET_TRUSTED_PROXIES")); v != "" {
+		parts := strings.Split(v, ",")
+		out := make([]string, 0, len(parts))
+		for _, part := range parts {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		c.TrustedProxies = out
+	}
 	if v := strings.TrimSpace(os.Getenv("FLEET_COOKIE_SECURE")); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			c.CookieSecure = b
@@ -151,6 +163,18 @@ func (c *Config) Validate() error {
 	}
 	if strings.TrimSpace(c.DataDir) == "" {
 		return errors.New("data_dir must not be empty")
+	}
+	for _, raw := range c.TrustedProxies {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		if _, err := netip.ParsePrefix(entry); err == nil {
+			continue
+		}
+		if _, err := netip.ParseAddr(entry); err != nil {
+			return fmt.Errorf("invalid trusted_proxies entry %q: expected IP or CIDR", entry)
+		}
 	}
 	return nil
 }

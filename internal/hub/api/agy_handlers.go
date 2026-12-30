@@ -335,7 +335,14 @@ func (s *Server) handleSetNodeAGYSlotConfig(w http.ResponseWriter, r *http.Reque
 		"gcp_location":     args.GCPLocation,
 		"proxy_configured": args.ProxyURL != "" && !args.ClearProxy,
 	}
-	s.dispatchNodeAGYCommand(w, r, p, node, "agy.set_slot_config", args, auditDetail)
+	persistedArgs := args
+	if persistedArgs.APIKey != "" {
+		persistedArgs.APIKey = "[REDACTED]"
+	}
+	if persistedArgs.ProxyURL != "" {
+		persistedArgs.ProxyURL = protocol.RedactText(persistedArgs.ProxyURL)
+	}
+	s.dispatchNodeAGYCommandWithWireArgs(w, r, p, node, "agy.set_slot_config", persistedArgs, args, auditDetail, nil)
 }
 
 func (s *Server) handleSetNodeAGYPolicy(w http.ResponseWriter, r *http.Request) {
@@ -432,17 +439,39 @@ func (s *Server) dispatchNodeAGYCommandWithExtra(
 	auditDetail map[string]any,
 	extraResp map[string]any,
 ) {
-	argsBytes, err := json.Marshal(args)
+	s.dispatchNodeAGYCommandWithWireArgs(w, r, p, node, action, args, nil, auditDetail, extraResp)
+}
+
+func (s *Server) dispatchNodeAGYCommandWithWireArgs(
+	w http.ResponseWriter,
+	r *http.Request,
+	p auth.Principal,
+	node store.NodeRecord,
+	action string,
+	persistedArgs any,
+	wireArgs any,
+	auditDetail map[string]any,
+	extraResp map[string]any,
+) {
+	persistedBytes, err := json.Marshal(persistedArgs)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to encode command args")
 		return
+	}
+	wireBytes := persistedBytes
+	if wireArgs != nil {
+		wireBytes, err = json.Marshal(wireArgs)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to encode command wire args")
+			return
+		}
 	}
 
 	cmdRec, _, err := s.store.CreateOrGetCommand(r.Context(), store.CommandRecord{
 		ClientToken: "agy-" + uuid.NewString(),
 		NodeID:      node.ID,
 		Action:      action,
-		Args:        argsBytes,
+		Args:        persistedBytes,
 		Status:      "pending",
 		CreatedBy:   p.User.ID,
 	})
@@ -451,7 +480,7 @@ func (s *Server) dispatchNodeAGYCommandWithExtra(
 		return
 	}
 
-	dispatched := s.tryDispatchCommand(r, cmdRec)
+	dispatched := s.tryDispatchCommandWithArgs(r, cmdRec, wireBytes)
 	status := commandHTTPStatus(cmdRec.Status)
 	if dispatched {
 		status = "dispatched"

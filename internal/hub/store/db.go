@@ -23,7 +23,7 @@ var migrationsFS embed.FS
 const (
 	sqliteDriver                   = "sqlite"
 	timeFormat                     = "2006-01-02T15:04:05.000000000Z"
-	coreSchemaCompatibilityCeiling = 12
+	coreSchemaCompatibilityCeiling = 13
 )
 
 var (
@@ -53,6 +53,7 @@ var coreMigrations = []migration{
 	{version: 10, file: "migrations/010_turn_receipt_recovery.sql"},
 	{version: 11, file: "migrations/011_session_account_slot_presence.sql"},
 	{version: 12, file: "migrations/012_turn_checkpoints.sql"},
+	{version: 13, file: "migrations/013_pending_approvals.sql"},
 }
 
 var cacheMigrations = []migration{
@@ -258,7 +259,7 @@ func maxMigrationVersion(migrations []migration) int {
 func validateCoreSchema(ctx context.Context, db *sql.DB) error {
 	if err := requireSQLiteObjects(ctx, db, []string{
 		"table:sessions", "table:commands", "table:prompt_queue", "table:turn_results", "table:session_message_operations",
-		"table:session_directory", "table:directory_metadata", "table:pending_session_questions",
+		"table:session_directory", "table:directory_metadata", "table:pending_session_questions", "table:pending_approvals",
 	}); err != nil {
 		return err
 	}
@@ -272,6 +273,9 @@ func validateCoreSchema(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	if err := requireSQLiteColumns(ctx, db, "pending_session_questions", []string{"session_id", "request_id", "question_generation", "question_json", "created_at", "updated_at"}); err != nil {
+		return err
+	}
+	if err := requireSQLiteColumns(ctx, db, "pending_approvals", []string{"session_id", "request_id", "approval_json", "created_at", "updated_at"}); err != nil {
 		return err
 	}
 	return requireSQLiteColumns(ctx, db, "session_directory", []string{"seq", "session_id"})

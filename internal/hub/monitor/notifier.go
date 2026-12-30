@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	hubcrypto "github.com/dengyie/agent-fleet/internal/hub/crypto"
@@ -64,11 +65,39 @@ type NotifierConfig struct {
 
 // Notifier sends encrypted-config-backed Telegram and Webhook alerts.
 type Notifier struct {
+	mu              sync.RWMutex
 	store           *store.Store
 	keyRing         *hubcrypto.KeyRing
 	httpClient      *http.Client
 	telegramBaseURL string
 	allowPrivate    bool
+}
+
+// AllowPrivate reports whether this Notifier permits private/loopback webhook destinations.
+func (n *Notifier) AllowPrivate() bool {
+	if n == nil {
+		return false
+	}
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.allowPrivate
+}
+
+// SetAllowPrivateForTest toggles private/loopback delivery in tests in a race-safe way.
+func (n *Notifier) SetAllowPrivateForTest(allow bool) {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	n.allowPrivate = allow
+	n.httpClient = SafeHTTPClient(defaultProbeTimeout, allow)
+	n.mu.Unlock()
+}
+
+func (n *Notifier) httpClientSnapshot() *http.Client {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.httpClient
 }
 
 // NewNotifier constructs a Notifier with SSRF-hardened HTTP delivery by default.
@@ -182,7 +211,7 @@ func (n *Notifier) sendAlert(ctx context.Context, cfg NotificationSettings, even
 
 func (n *Notifier) sendTelegram(ctx context.Context, token, chatID string, event AlertEvent) error {
 	endpoint := fmt.Sprintf("%s/bot%s/sendMessage", n.telegramBaseURL, url.PathEscape(token))
-	if _, err := ValidateProbeURL(endpoint, n.allowPrivate); err != nil {
+	if _, err := ValidateProbeURL(endpoint, n.AllowPrivate()); err != nil {
 		return err
 	}
 
@@ -197,7 +226,7 @@ func (n *Notifier) sendTelegram(ctx context.Context, token, chatID string, event
 }
 
 func (n *Notifier) sendWebhook(ctx context.Context, webhookURL string, event AlertEvent) error {
-	if _, err := ValidateProbeURL(webhookURL, n.allowPrivate); err != nil {
+	if _, err := ValidateProbeURL(webhookURL, n.AllowPrivate()); err != nil {
 		return err
 	}
 	return n.postJSON(ctx, webhookURL, event)
@@ -215,7 +244,7 @@ func (n *Notifier) postJSON(ctx context.Context, targetURL string, payload any) 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "AgentFleet-Monitor/1.0")
 
-	resp, err := n.httpClient.Do(req)
+	resp, err := n.httpClientSnapshot().Do(req)
 	if err != nil {
 		return err
 	}

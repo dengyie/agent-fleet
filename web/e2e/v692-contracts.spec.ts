@@ -194,6 +194,9 @@ test.describe("v6.9.2 contract & monitoring convergence regressions", () => {
     expect(createPayload).toMatchObject({ engine: "agy", rotation_group: "pro" });
     expect("account_slot" in (createPayload ?? {})).toBe(false);
 
+    await expect(dialog).toBeHidden();
+    await expect(page.getByRole("heading", { name: "AGY Group Session" })).toBeVisible();
+
     const composer = page.locator("textarea").last();
     await composer.fill("Hello rotation group");
     await composer.press("Enter");

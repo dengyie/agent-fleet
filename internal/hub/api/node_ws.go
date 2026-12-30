@@ -335,6 +335,7 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			s.logger.Warn("node hello arrived after connection was closed or initialized", "node_id", nodeID)
 			return
 		}
+		s.reconcileNodeTerminals(ctx, nodeID, hello.ActiveTerminals)
 		// Queue replay starts only after this connection's Hello. Missing
 		// protocol capabilities therefore fail closed for explicit slot zero.
 		s.spawnNodeWSTask(func() { s.dispatchQueuedSessionMessages(nodeID, nc) })

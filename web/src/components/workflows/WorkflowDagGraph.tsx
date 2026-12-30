@@ -1,4 +1,4 @@
-import React, { useMemo } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import type { NodeRecord, WorkflowStep } from "../../api/types";
 import { formatEngine } from "../../utils/format";
 import { Tag, type TagTone } from "../ui/Tag";
@@ -34,10 +34,14 @@ interface DagEdge {
   status: "running" | "succeeded" | "failed" | "pending";
 }
 
-function formatStepDuration(startedAt?: string, finishedAt?: string): string | undefined {
+function formatStepDuration(
+  startedAt?: string,
+  finishedAt?: string,
+  nowMs: number = Date.now()
+): string | undefined {
   if (!startedAt) return undefined;
   const start = Date.parse(startedAt);
-  const end = finishedAt ? Date.parse(finishedAt) : Date.now();
+  const end = finishedAt ? Date.parse(finishedAt) : nowMs;
   if (Number.isNaN(start) || Number.isNaN(end) || end < start) return undefined;
   const sec = Math.floor((end - start) / 1000);
   if (sec < 60) return `${sec}s`;
@@ -270,6 +274,20 @@ export const WorkflowDagGraph: React.FC<WorkflowDagGraphProps> = ({
   }, [nodes]);
 
   const layout = useMemo(() => computeDagLayout(steps), [steps]);
+  const hasRunningStep = useMemo(
+    () => steps.some((s) => s.status === "running"),
+    [steps]
+  );
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!hasRunningStep) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [hasRunningStep]);
 
   if (steps.length === 0) {
     return (
@@ -407,7 +425,11 @@ export const WorkflowDagGraph: React.FC<WorkflowDagGraphProps> = ({
             const { step } = node;
             const meta = statusMeta(step.status);
             const selected = selectedStepId === step.id;
-            const duration = formatStepDuration(step.started_at, step.finished_at);
+            const duration = formatStepDuration(
+              step.started_at,
+              step.finished_at,
+              nowMs
+            );
             const nodeName = step.node_id
               ? nodeNameById.get(step.node_id) || step.node_id
               : "";

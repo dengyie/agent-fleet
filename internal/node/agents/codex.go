@@ -43,6 +43,7 @@ func (a *CodexAdapter) StartOrSend(ctx context.Context, opts RunOptions, emit Ev
 	if strings.TrimSpace(opts.Model) != "" {
 		args = append(args, "--model", opts.Model)
 	}
+	args = append(args, codexEffortArgs(opts.Effort)...)
 	args = append(args, "--", opts.Prompt)
 
 	res := RunResult{
@@ -152,6 +153,15 @@ func codexExecModeArgs(mode string, isResume bool) []string {
 			return []string{"-c", `sandbox_mode="workspace-write"`}
 		}
 		return []string{"--sandbox", "workspace-write"}
+	}
+}
+
+func codexEffortArgs(effort string) []string {
+	switch norm := strings.ToLower(strings.TrimSpace(effort)); norm {
+	case "minimal", "low", "medium", "high", "xhigh":
+		return []string{"-c", fmt.Sprintf("model_reasoning_effort=%q", norm)}
+	default:
+		return nil
 	}
 }
 

@@ -102,6 +102,54 @@ func (s *Store) CreateUser(ctx context.Context, u User) (User, error) {
 	return u, nil
 }
 
+// CreateFirstAdminUser atomically verifies that no users exist and inserts the
+// initial admin account, preventing concurrent setup races.
+func (s *Store) CreateFirstAdminUser(ctx context.Context, u User) (User, error) {
+	now := time.Now().UTC()
+	if u.ID == "" {
+		u.ID = uuid.NewString()
+	}
+	u.Role = "admin"
+	u.Disabled = false
+	if u.CreatedAt.IsZero() {
+		u.CreatedAt = now
+	}
+	if u.UpdatedAt.IsZero() {
+		u.UpdatedAt = u.CreatedAt
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return User{}, fmt.Errorf("begin create first admin: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	var count int64
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM users").Scan(&count); err != nil {
+		return User{}, fmt.Errorf("count users for setup: %w", err)
+	}
+	if count > 0 {
+		return User{}, fmt.Errorf("%w: admin account already exists", ErrConflict)
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO users (id, username, display_name, password_hash, role, disabled, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
+		u.ID, u.Username, u.DisplayName, u.PasswordHash, u.Role, formatTime(u.CreatedAt), formatTime(u.UpdatedAt),
+	); err != nil {
+		if isUniqueConstraintErr(err) {
+			return User{}, fmt.Errorf("%w: username %q already exists", ErrConflict, u.Username)
+		}
+		return User{}, fmt.Errorf("create first admin user: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return User{}, fmt.Errorf("commit create first admin: %w", err)
+	}
+	return u, nil
+}
+
 func scanUser(row interface{ Scan(...any) error }) (User, error) {
 	var (
 		u         User

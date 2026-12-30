@@ -31,6 +31,7 @@ export const GitWorkbenchPanel: React.FC<GitWorkbenchPanelProps> = ({
   const [selectedBranch, setSelectedBranch] = useState("");
   const [newBranchName, setNewBranchName] = useState("");
   const [commitMessage, setCommitMessage] = useState("");
+  const [selectedFiles, setSelectedFiles] = useState<string[]>([]);
   const [selectedRemote, setSelectedRemote] = useState("");
   const [pushConfirmOpen, setPushConfirmOpen] = useState(false);
   const [revertBackupTarget, setRevertBackupTarget] =
@@ -51,6 +52,7 @@ export const GitWorkbenchPanel: React.FC<GitWorkbenchPanelProps> = ({
     setNotice(null);
     setError(null);
     setCommitMessage("");
+    setSelectedFiles([]);
     setNewBranchName("");
     setSelectedBranch("");
     setSelectedRemote("");
@@ -95,11 +97,15 @@ export const GitWorkbenchPanel: React.FC<GitWorkbenchPanelProps> = ({
   });
 
   const commitMutation = useMutation({
-    mutationFn: (vars: { message: string }) =>
-      api.commitSessionGit(sessionId, { message: vars.message }),
+    mutationFn: (vars: { message: string; files?: string[] }) =>
+      api.commitSessionGit(sessionId, {
+        message: vars.message,
+        ...(vars.files && vars.files.length > 0 ? { files: vars.files } : {}),
+      }),
     onSuccess: (res) => {
       setError(null);
       setCommitMessage("");
+      setSelectedFiles([]);
       setNotice(
         `已提交 ${res.short_sha} 至 ${res.branch}: ${res.message}`
       );
@@ -183,6 +189,36 @@ export const GitWorkbenchPanel: React.FC<GitWorkbenchPanelProps> = ({
     }
     return list;
   }, [gitStatus]);
+
+  const selectableFiles = useMemo(() => {
+    if (!gitStatus) return [];
+    const byPath = new Map<string, { path: string; tags: string[] }>();
+    const add = (p: string, tag: string) => {
+      const existing = byPath.get(p);
+      if (existing) {
+        if (!existing.tags.includes(tag)) existing.tags.push(tag);
+      } else {
+        byPath.set(p, { path: p, tags: [tag] });
+      }
+    };
+    for (const f of gitStatus.staged ?? []) add(f.path, "staged");
+    for (const f of gitStatus.unstaged ?? []) add(f.path, "unstaged");
+    for (const p of gitStatus.untracked ?? []) add(p, "untracked");
+    return Array.from(byPath.values());
+  }, [gitStatus]);
+
+  const validSelectedFiles = useMemo(() => {
+    const valid = new Set(selectableFiles.map((f) => f.path));
+    return selectedFiles.filter((p) => valid.has(p));
+  }, [selectableFiles, selectedFiles]);
+
+  const toggleFileSelection = (filePath: string) => {
+    setSelectedFiles((prev) =>
+      prev.includes(filePath)
+        ? prev.filter((p) => p !== filePath)
+        : [...prev, filePath]
+    );
+  };
 
   if (statusQuery.isLoading) {
     return (
@@ -432,6 +468,67 @@ export const GitWorkbenchPanel: React.FC<GitWorkbenchPanelProps> = ({
           className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none resize-y"
         />
 
+        {selectableFiles.length > 0 && (
+          <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/40 p-2.5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <span className="font-medium text-zinc-600 dark:text-zinc-300">
+                {validSelectedFiles.length > 0
+                  ? `已选择 ${validSelectedFiles.length} / ${selectableFiles.length} 个文件`
+                  : `选择提交文件（未勾选默认提交全部 ${selectableFiles.length} 个变更）`}
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSelectedFiles(selectableFiles.map((f) => f.path))
+                  }
+                  className="text-indigo-600 dark:text-indigo-400 hover:underline font-medium"
+                >
+                  全选
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedFiles([])}
+                  className="text-zinc-500 dark:text-zinc-400 hover:underline"
+                >
+                  取消全选
+                </button>
+              </div>
+            </div>
+            <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
+              {selectableFiles.map((item) => {
+                const checked = validSelectedFiles.includes(item.path);
+                return (
+                  <label
+                    key={item.path}
+                    className="flex items-center gap-2 rounded-md px-1.5 py-1 text-[11px] hover:bg-zinc-100 dark:hover:bg-zinc-800/70 cursor-pointer"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleFileSelection(item.path)}
+                      className="h-3.5 w-3.5 rounded border-zinc-300 text-indigo-600 focus:ring-indigo-500 shrink-0"
+                    />
+                    <span className="min-w-0 flex-1 truncate font-mono text-zinc-800 dark:text-zinc-200" title={item.path}>
+                      {item.path}
+                    </span>
+                    <span className="shrink-0 flex items-center gap-1">
+                      {item.tags.map((t) => (
+                        <span
+                          key={t}
+                          className="rounded bg-zinc-200/70 dark:bg-zinc-800 px-1 py-0.5 font-mono text-[9.5px] text-zinc-500 dark:text-zinc-400"
+                        >
+                          {t}
+                        </span>
+                      ))}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
             {(gitStatus.remote_names ?? []).length > 1 && (
@@ -454,9 +551,15 @@ export const GitWorkbenchPanel: React.FC<GitWorkbenchPanelProps> = ({
             <button
               type="button"
               disabled={!commitMessage.trim() || commitMutation.isPending}
-              onClick={() =>
-                commitMutation.mutate({ message: commitMessage.trim() })
-              }
+              onClick={() => {
+                const isSubset =
+                  validSelectedFiles.length > 0 &&
+                  validSelectedFiles.length < selectableFiles.length;
+                commitMutation.mutate({
+                  message: commitMessage.trim(),
+                  files: isSubset ? validSelectedFiles : undefined,
+                });
+              }}
               className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 px-3 py-1.5 text-[11px] font-semibold text-white disabled:opacity-45"
             >
               {commitMutation.isPending ? (

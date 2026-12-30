@@ -8,6 +8,7 @@ export interface CommandItem {
   icon?: UiIconName;
   group?: string;
   shortcut?: string;
+  alwaysInclude?: boolean;
 }
 
 export interface CommandPaletteProps {
@@ -15,6 +16,7 @@ export interface CommandPaletteProps {
   isOpen: boolean;
   onClose?: () => void;
   onSelect?: (item: CommandItem) => void;
+  onQueryChange?: (query: string) => void;
   placeholder?: string;
   className?: string;
 }
@@ -24,18 +26,26 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   isOpen,
   onClose,
   onSelect,
+  onQueryChange,
   placeholder = "Type a command or search...",
   className = "",
 }) => {
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const onQueryChangeRef = useRef(onQueryChange);
+
+  useEffect(() => {
+    onQueryChangeRef.current = onQueryChange;
+  }, [onQueryChange]);
 
   const filtered = useMemo(() => {
     if (!query.trim()) return items;
     const q = query.toLowerCase();
     return items.filter(
       (i) =>
+        i.alwaysInclude ||
         i.label.toLowerCase().includes(q) ||
         (i.hint && i.hint.toLowerCase().includes(q)) ||
         (i.group && i.group.toLowerCase().includes(q))
@@ -45,12 +55,21 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   useEffect(() => {
     if (isOpen) {
       setQuery("");
+      onQueryChangeRef.current?.("");
       setActiveIndex(0);
       setTimeout(() => inputRef.current?.focus(), 0);
     }
   }, [isOpen]);
 
-  useEffect(() => setActiveIndex(0), [query]);
+  useEffect(() => {
+    setActiveIndex(0);
+    onQueryChangeRef.current?.(query);
+  }, [query]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    itemRefs.current[activeIndex]?.scrollIntoView?.({ block: "nearest" });
+  }, [activeIndex, isOpen]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -125,6 +144,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                     </div>
                   )}
                   <button
+                    ref={(el) => {
+                      itemRefs.current[idx] = el;
+                    }}
                     type="button"
                     role="option"
                     aria-selected={isActive}

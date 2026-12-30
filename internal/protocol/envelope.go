@@ -43,6 +43,7 @@ type HelloPayload struct {
 	NodeName             string                        `json:"node_name"`
 	Telemetry            NodeTelemetry                 `json:"telemetry"`
 	ProtocolCapabilities map[string]CapabilityEvidence `json:"protocol_capabilities,omitempty"`
+	ActiveTerminals      []TerminalOpenResponse        `json:"active_terminals,omitempty"`
 }
 
 type RPCRequest struct {

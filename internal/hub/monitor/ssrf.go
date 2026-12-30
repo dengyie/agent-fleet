@@ -25,6 +25,48 @@ var ErrSSRFBlocked = errors.New("probe target blocked by SSRF policy")
 // ValidateProbeURL validates that rawURL is an http/https URL and, unless allowPrivate is true,
 // ensures its literal IP or resolved DNS addresses are publicly routable.
 func ValidateProbeURL(rawURL string, allowPrivate bool) (*url.URL, error) {
+	u, err := parseHTTPProbeURL(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateProbeHost(u.Hostname(), allowPrivate); err != nil {
+		return nil, err
+	}
+	return u, nil
+}
+
+// ValidateConfiguredURL validates a user-configured http/https URL at save time
+// without performing external DNS lookups, so offline/CI/proxied environments
+// never reject unresolvable public hostnames while literal private IPs and
+// local/internal hostnames are still blocked immediately unless allowPrivate is true.
+func ValidateConfiguredURL(rawURL string, allowPrivate bool) (*url.URL, error) {
+	u, err := parseHTTPProbeURL(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	if allowPrivate {
+		return u, nil
+	}
+	host := u.Hostname()
+	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
+		if err := validateAddr(addr); err != nil {
+			return nil, err
+		}
+		return u, nil
+	}
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "localhost" ||
+		h == "ip6-localhost" ||
+		h == "ip6-loopback" ||
+		strings.HasSuffix(h, ".localhost") ||
+		strings.HasSuffix(h, ".local") ||
+		strings.HasSuffix(h, ".internal") {
+		return nil, fmt.Errorf("%w: disallowed local host %q", ErrSSRFBlocked, host)
+	}
+	return u, nil
+}
+
+func parseHTTPProbeURL(rawURL string) (*url.URL, error) {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
 		return nil, fmt.Errorf("%w: url must not be empty", ErrSSRFBlocked)
@@ -40,8 +82,7 @@ func ValidateProbeURL(rawURL string, allowPrivate bool) (*url.URL, error) {
 		return nil, fmt.Errorf("%w: unsupported scheme %q", ErrSSRFBlocked, u.Scheme)
 	}
 
-	host := u.Hostname()
-	if host == "" {
+	if u.Hostname() == "" {
 		return nil, fmt.Errorf("%w: missing host", ErrSSRFBlocked)
 	}
 
@@ -50,10 +91,6 @@ func ValidateProbeURL(rawURL string, allowPrivate bool) (*url.URL, error) {
 		if convErr != nil || port < 1 || port > 65535 {
 			return nil, fmt.Errorf("%w: invalid port %q", ErrSSRFBlocked, portStr)
 		}
-	}
-
-	if err := validateProbeHost(host, allowPrivate); err != nil {
-		return nil, err
 	}
 	return u, nil
 }

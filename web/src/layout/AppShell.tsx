@@ -33,8 +33,23 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteQuery, setPaletteQuery] = useState("");
+  const [debouncedPaletteQuery, setDebouncedPaletteQuery] = useState("");
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const accountMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const trimmed = paletteQuery.trim();
+    const timer = setTimeout(() => setDebouncedPaletteQuery(trimmed), 250);
+    return () => clearTimeout(timer);
+  }, [paletteQuery]);
+
+  const paletteSearchQuery = useQuery({
+    queryKey: ["palette-session-search", debouncedPaletteQuery],
+    queryFn: () => api.searchSessions(debouncedPaletteQuery, 8),
+    enabled: paletteOpen && debouncedPaletteQuery.length >= 2,
+    staleTime: 10_000,
+  });
 
   const navigate = useNavigate();
   const location = useLocation();
@@ -118,13 +133,74 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
       },
     ];
 
+    const seenSessionIds = new Set<string>();
     for (const s of sessionsData?.sessions ?? []) {
+      seenSessionIds.add(s.id);
       items.push({
         id: `session:${s.id}`,
         label: s.title || s.id,
         hint: `${formatEngine(s.engine)}${s.project ? ` · ${s.project}` : ""}`,
         icon: "terminal",
         group: "会话",
+      });
+    }
+
+    const extractSnippet = (payload: unknown): string => {
+      let raw = "";
+      if (typeof payload === "string") {
+        raw = payload;
+      } else if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+        const rec = payload as Record<string, unknown>;
+        for (const k of ["text", "content", "message", "summary"]) {
+          if (typeof rec[k] === "string" && (rec[k] as string).trim()) {
+            raw = rec[k] as string;
+            break;
+          }
+        }
+        if (!raw) {
+          try {
+            raw = JSON.stringify(rec);
+          } catch {
+            raw = "";
+          }
+        }
+      }
+      const normalized = raw.replace(/\s+/g, " ").trim();
+      if (normalized.length > 80) {
+        return `${normalized.slice(0, 77)}...`;
+      }
+      return normalized;
+    };
+
+    const searchSessionsById = new Map(
+      (paletteSearchQuery.data?.sessions ?? []).map((s) => [s.id, s])
+    );
+
+    for (const ev of paletteSearchQuery.data?.events ?? []) {
+      if (seenSessionIds.has(ev.session_id)) continue;
+      seenSessionIds.add(ev.session_id);
+      const matchedSession = searchSessionsById.get(ev.session_id);
+      const snippet = extractSnippet(ev.payload);
+      items.push({
+        id: `session:${ev.session_id}`,
+        label: matchedSession?.title || snippet || ev.session_id.slice(0, 8),
+        hint: snippet || `${ev.kind} · ${ev.session_id.slice(0, 8)}`,
+        icon: "search",
+        group: "全文检索结果",
+        alwaysInclude: true,
+      });
+    }
+
+    for (const s of paletteSearchQuery.data?.sessions ?? []) {
+      if (seenSessionIds.has(s.id)) continue;
+      seenSessionIds.add(s.id);
+      items.push({
+        id: `session:${s.id}`,
+        label: s.title || s.id,
+        hint: `${formatEngine(s.engine)}${s.project ? ` · ${s.project}` : ""}`,
+        icon: "search",
+        group: "全文检索结果",
+        alwaysInclude: true,
       });
     }
 
@@ -138,8 +214,27 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
       });
     }
 
+    const settingsShortcuts: Array<{ tab: string; label: string; hint: string }> = [
+      { tab: "models", label: "设置 · 模型源", hint: "LLM 模型与供应商凭据" },
+      { tab: "agy", label: "设置 · AGY 1–10 账号位", hint: "槽位轮换与探测策略" },
+      { tab: "automation", label: "设置 · 记忆与定时", hint: "全局记忆与定时任务" },
+      { tab: "mcp", label: "设置 · MCP 与 GitHub", hint: "API Key、连接器与 gh" },
+      { tab: "notifications", label: "设置 · 告警通知", hint: "审批、工作流与离线提醒" },
+      { tab: "usage", label: "设置 · 用量统计", hint: "Token 与多引擎额度" },
+      { tab: "system", label: "设置 · 系统与缓存", hint: "版本与缓存策略" },
+    ];
+    for (const sc of settingsShortcuts) {
+      items.push({
+        id: `settings:${sc.tab}`,
+        label: sc.label,
+        hint: sc.hint,
+        icon: "sliders",
+        group: "设置",
+      });
+    }
+
     return items;
-  }, [sessionsData, nodesData]);
+  }, [sessionsData, nodesData, paletteSearchQuery.data]);
 
   const handlePaletteSelect = (item: CommandItem) => {
     if (item.id.startsWith("nav:")) {
@@ -154,8 +249,14 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
       navigate(`/workspace?session=${encodeURIComponent(item.id.slice(8))}`);
       return;
     }
+    if (item.id.startsWith("settings:")) {
+      navigate(`/settings?tab=${encodeURIComponent(item.id.slice(9))}`, {
+        state: { backgroundLocation: location },
+      });
+      return;
+    }
     if (item.id.startsWith("node:")) {
-      navigate("/fleet");
+      navigate(`/fleet?node=${encodeURIComponent(item.id.slice(5))}`);
     }
   };
 
@@ -351,6 +452,7 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
         onClose={() => setPaletteOpen(false)}
         items={commandItems}
         onSelect={handlePaletteSelect}
+        onQueryChange={setPaletteQuery}
         placeholder="输入页面、会话名称或节点名..."
       />
     </div>

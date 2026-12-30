@@ -301,9 +301,15 @@ export const DiffReviewDrawer: React.FC<DiffReviewDrawerProps> = ({
   if (!isOpen) return null;
 
   return (
+    <>
+    <div
+      className="fixed inset-0 z-30 bg-black/30 xl:hidden"
+      onClick={onClose}
+      aria-hidden="true"
+    />
     <aside
       aria-label="Diff 与代码评审"
-      className="flex h-full w-full lg:w-[440px] xl:w-[480px] shrink-0 flex-col border-l border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900"
+      className="fixed inset-y-0 right-0 z-40 flex h-full w-[min(92vw,480px)] shrink-0 flex-col border-l border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-2xl xl:static xl:z-auto xl:w-[440px] 2xl:w-[480px] xl:shadow-none"
     >
       {/* Header */}
       <div className="flex items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 px-4 py-3 shrink-0">
@@ -450,7 +456,14 @@ export const DiffReviewDrawer: React.FC<DiffReviewDrawerProps> = ({
             description="当 Agent 完成一轮任务后，此处将展示该轮次的代码 Diff 与变更统计。"
           />
         ) : parsedFiles.length > 0 ? (
-          <DiffViewer files={parsedFiles} />
+          <DiffViewer
+            files={parsedFiles}
+            onSelectLine={(file, lineNo) => {
+              setFilePath(file);
+              setLineStart(String(lineNo));
+              setActionNotice(`已定位批注行: ${file}:L${lineNo}`);
+            }}
+          />
         ) : diffStats.length > 0 ? (
           <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 divide-y divide-zinc-100 dark:divide-zinc-800">
             {diffStats.map((st) => (
@@ -590,6 +603,9 @@ export const DiffReviewDrawer: React.FC<DiffReviewDrawerProps> = ({
                   aria-label="批注文件路径"
                   className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2 py-1.5 text-[11px] font-mono text-zinc-800 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
                 >
+                  {filePath && !candidateFiles.includes(filePath) && (
+                    <option value={filePath}>{filePath}</option>
+                  )}
                   {candidateFiles.map((f) => (
                     <option key={f} value={f}>
                       {f}
@@ -660,6 +676,7 @@ export const DiffReviewDrawer: React.FC<DiffReviewDrawerProps> = ({
         </>
       )}
     </aside>
+    </>
   );
 };
 

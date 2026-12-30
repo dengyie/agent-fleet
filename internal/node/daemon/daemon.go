@@ -312,6 +312,9 @@ func (d *Daemon) runSession(ctx context.Context) error {
 			protocol.CapabilitySessionAccountSlotPresence: {Status: protocol.CapSupported, Source: "protocol_contract"},
 		},
 	}
+	if d.termMgr != nil {
+		hello.ActiveTerminals = d.termMgr.ListRunning()
+	}
 	if err := sc.sendFrame(ctx, protocol.FrameHello, uuid.NewString(), hello); err != nil {
 		return fmt.Errorf("send hello: %w", err)
 	}

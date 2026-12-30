@@ -12,6 +12,7 @@ import type {
 } from "../../api/types";
 import { copyToClipboard } from "../../utils/clipboard";
 import { formatRelativeTime } from "../../utils/format";
+import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { StatusIndicator } from "../ui/StatusIndicator";
 import { Tag } from "../ui/Tag";
 import { ToggleSwitch } from "../ui/ToggleSwitch";
@@ -274,6 +275,14 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
   const [slotConfigModal, setSlotConfigModal] = useState<SlotConfigModalState | null>(null);
   const [policyDrafts, setPolicyDrafts] = useState<Record<string, NodePolicyDraft>>({});
   const [savingPolicyNodeId, setSavingPolicyNodeId] = useState<string | null>(null);
+  const [slotFilter, setSlotFilter] = useState<"all" | "logged_in" | "abnormal">("all");
+  const [selectedNodeFilter, setSelectedNodeFilter] = useState<string>("all");
+  const [confirmLogoutTarget, setConfirmLogoutTarget] = useState<{
+    nodeId: string;
+    nodeName: string;
+    slot: number;
+    accountHint?: string;
+  } | null>(null);
 
   const sortedNodes = useMemo(() => {
     return [...nodes].sort((a, b) => {
@@ -281,6 +290,12 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
       return a.status === "online" ? -1 : 1;
     });
   }, [nodes]);
+
+  const visibleNodes = useMemo(() => {
+    if (selectedNodeFilter === "all") return sortedNodes;
+    const filtered = sortedNodes.filter((n) => n.id === selectedNodeFilter);
+    return filtered.length > 0 ? filtered : sortedNodes;
+  }, [sortedNodes, selectedNodeFilter]);
 
   const refreshQuotaMutation = useMutation({
     mutationFn: ({ nodeId, slot }: { nodeId: string; slot?: number }) => {
@@ -349,6 +364,7 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
     },
     onSettled: () => {
       setLoggingOutKey(null);
+      setConfirmLogoutTarget(null);
     },
   });
 
@@ -628,7 +644,66 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
         </div>
       )}
 
-      {sortedNodes.map((node) => {
+      {/* Slot Status & Node Filters */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/40 px-3 py-2">
+        <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="槽位状态筛选">
+          {(
+            [
+              { id: "all", label: "全部" },
+              { id: "logged_in", label: "已登录" },
+              { id: "abnormal", label: "异常" },
+            ] as const
+          ).map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              aria-pressed={slotFilter === opt.id}
+              onClick={() => setSlotFilter(opt.id)}
+              className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                slotFilter === opt.id
+                  ? "bg-indigo-600 text-white"
+                  : "border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 hover:border-indigo-300"
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+
+        {sortedNodes.length > 1 && (
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="节点筛选">
+            <button
+              type="button"
+              aria-pressed={selectedNodeFilter === "all"}
+              onClick={() => setSelectedNodeFilter("all")}
+              className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+                selectedNodeFilter === "all"
+                  ? "bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900"
+                  : "border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 hover:border-indigo-300"
+              }`}
+            >
+              全部节点
+            </button>
+            {sortedNodes.map((n) => (
+              <button
+                key={n.id}
+                type="button"
+                aria-pressed={selectedNodeFilter === n.id}
+                onClick={() => setSelectedNodeFilter(n.id)}
+                className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+                  selectedNodeFilter === n.id
+                    ? "bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900"
+                    : "border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 hover:border-indigo-300"
+                }`}
+              >
+                {n.name}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {visibleNodes.map((node) => {
         const isOnline = node.status === "online";
         const slots = node.telemetry?.agy_slots ?? [];
         const slotMap = new Map<number, AGYSlotSummary>();
@@ -838,7 +913,33 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
 
             {/* Slots #0 (Default Host) & #1..#10 Matrix */}
             <div className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
-              {AGY_ALL_SLOTS.map((slotNum) => {
+              {(() => {
+                const filteredSlots = AGY_ALL_SLOTS.filter((slotNum) => {
+                  const s = slotMap.get(slotNum);
+                  if (slotFilter === "logged_in") {
+                    return Boolean(s?.logged_in);
+                  }
+                  if (slotFilter === "abnormal") {
+                    const qst = s?.quota?.status?.trim().toLowerCase() ?? "";
+                    return (
+                      (Boolean(s?.logged_in) && !isHealthyAGYSlot(s)) ||
+                      qst === "ineligible" ||
+                      qst === "unsupported_region" ||
+                      qst === "auth_failed" ||
+                      qst === "unauthorized" ||
+                      qst === "error"
+                    );
+                  }
+                  return true;
+                });
+                if (filteredSlots.length === 0) {
+                  return (
+                    <div className="px-4 py-6 text-center text-xs text-zinc-400">
+                      当前筛选条件下暂无匹配的槽位
+                    </div>
+                  );
+                }
+                return filteredSlots.map((slotNum) => {
                 const isDefaultHostSlot = slotNum === 0;
                 const slot = slotMap.get(slotNum);
                 const status = getSlotStatus(slot);
@@ -1074,9 +1175,11 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
                               type="button"
                               disabled={!isOnline || logoutMutation.isPending}
                               onClick={() =>
-                                logoutMutation.mutate({
+                                setConfirmLogoutTarget({
                                   nodeId: node.id,
+                                  nodeName: node.name,
                                   slot: slotNum,
+                                  accountHint: slot.account_hint,
                                 })
                               }
                               title={`登出 Slot #${slotNum} 账号`}
@@ -1119,7 +1222,8 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
                     </div>
                   </div>
                 );
-              })}
+              });
+              })()}
             </div>
           </div>
         );
@@ -1545,6 +1649,36 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        isOpen={Boolean(confirmLogoutTarget)}
+        tone="danger"
+        title={
+          confirmLogoutTarget
+            ? `确认登出 Slot #${confirmLogoutTarget.slot}`
+            : "确认登出槽位"
+        }
+        description={
+          confirmLogoutTarget
+            ? `确定要登出节点「${confirmLogoutTarget.nodeName}」的 Slot #${confirmLogoutTarget.slot}${
+                confirmLogoutTarget.accountHint
+                  ? ` (${confirmLogoutTarget.accountHint})`
+                  : ""
+              } 吗？登出后需重新授权才能继续使用该槽位。`
+            : ""
+        }
+        confirmText="确认登出"
+        cancelText="取消"
+        loading={logoutMutation.isPending}
+        onCancel={() => setConfirmLogoutTarget(null)}
+        onConfirm={() => {
+          if (!confirmLogoutTarget) return;
+          logoutMutation.mutate({
+            nodeId: confirmLogoutTarget.nodeId,
+            slot: confirmLogoutTarget.slot,
+          });
+        }}
+      />
     </div>
   );
 };

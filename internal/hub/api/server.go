@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -95,6 +96,8 @@ type Server struct {
 	rateLimitMu sync.Mutex
 	rateLimits  map[string]*rateLimitBucket
 
+	trustedProxies []netip.Prefix
+
 	releaseHashMu sync.RWMutex
 	releaseHashes map[string]cachedReleaseHash
 
@@ -134,7 +137,7 @@ func (s *Server) allowRateLimited(r *http.Request, scope string, limit int, wind
 	if limit <= 0 || window <= 0 {
 		return true
 	}
-	key := scope + "\x00" + clientIP(r)
+	key := scope + "\x00" + s.requestClientIP(r)
 	now := time.Now().UTC()
 
 	s.rateLimitMu.Lock()
@@ -251,6 +254,7 @@ func NewServer(deps ServerDependencies) (*Server, error) {
 		drainLocks:          newKeyedLockMap(),
 		securityTelemetryAt: make(map[string]time.Time),
 		rateLimits:          make(map[string]*rateLimitBucket),
+		trustedProxies:      parseTrustedProxies(deps.Config.TrustedProxies),
 		releaseHashes:       make(map[string]cachedReleaseHash),
 		pendingApprovals:    make(map[string]map[string]protocol.ApprovalRequestPayload),
 		pendingQuestions:    make(map[string]map[string]pendingQuestion),
@@ -258,6 +262,9 @@ func NewServer(deps ServerDependencies) (*Server, error) {
 	}
 	if err := s.restorePendingQuestions(context.Background()); err != nil {
 		return nil, fmt.Errorf("restore pending questions: %w", err)
+	}
+	if err := s.restorePendingApprovals(context.Background()); err != nil {
+		return nil, fmt.Errorf("restore pending approvals: %w", err)
 	}
 	if s.workflow == nil {
 		s.workflow = workflow.NewEngine(s.store, s, s.broker)
@@ -802,9 +809,14 @@ func (s *Server) isAllowedOrigin(r *http.Request) bool {
 		return false
 	}
 
+	trusted := s.isTrustedProxy(r)
 	reqScheme := "http"
-	if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); proto != "" {
-		reqScheme = strings.TrimSpace(strings.Split(proto, ",")[0])
+	if trusted {
+		if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); proto != "" {
+			reqScheme = strings.TrimSpace(strings.Split(proto, ",")[0])
+		} else if r.TLS != nil {
+			reqScheme = "https"
+		}
 	} else if r.TLS != nil {
 		reqScheme = "https"
 	}
@@ -812,10 +824,12 @@ func (s *Server) isAllowedOrigin(r *http.Request) bool {
 	if r.Host != "" && strings.EqualFold(originURL.Scheme, reqScheme) && strings.EqualFold(originURL.Host, r.Host) {
 		return true
 	}
-	if fwdHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); fwdHost != "" {
-		firstFwd := strings.TrimSpace(strings.Split(fwdHost, ",")[0])
-		if firstFwd != "" && strings.EqualFold(originURL.Scheme, reqScheme) && strings.EqualFold(originURL.Host, firstFwd) {
-			return true
+	if trusted {
+		if fwdHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); fwdHost != "" {
+			firstFwd := strings.TrimSpace(strings.Split(fwdHost, ",")[0])
+			if firstFwd != "" && strings.EqualFold(originURL.Scheme, reqScheme) && strings.EqualFold(originURL.Host, firstFwd) {
+				return true
+			}
 		}
 	}
 	if pub := strings.TrimSpace(s.cfg.PublicURL); pub != "" {
@@ -865,12 +879,12 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/v1/nodes/{id}/upgrade", adminWrap(s.handleUpgradeNode))
 	s.mux.Handle("POST /api/v1/nodes/{id}/agy/refresh-quota", authWrap(s.handleRefreshNodeAGYQuota))
 	s.mux.Handle("POST /api/v1/nodes/{id}/agy/group", authWrap(s.handleSetNodeAGYGroup))
-	s.mux.Handle("POST /api/v1/nodes/{id}/agy/login/start", authWrap(s.handleStartNodeAGYLogin))
-	s.mux.Handle("POST /api/v1/nodes/{id}/agy/login/respond", authWrap(s.handleRespondNodeAGYLogin))
-	s.mux.Handle("POST /api/v1/nodes/{id}/agy/login/cancel", authWrap(s.handleCancelNodeAGYLogin))
-	s.mux.Handle("POST /api/v1/nodes/{id}/agy/logout", authWrap(s.handleLogoutNodeAGY))
-	s.mux.Handle("POST /api/v1/nodes/{id}/agy/slot-config", authWrap(s.handleSetNodeAGYSlotConfig))
-	s.mux.Handle("PUT /api/v1/nodes/{id}/agy/policy", authWrap(s.handleSetNodeAGYPolicy))
+	s.mux.Handle("POST /api/v1/nodes/{id}/agy/login/start", adminWrap(s.handleStartNodeAGYLogin))
+	s.mux.Handle("POST /api/v1/nodes/{id}/agy/login/respond", adminWrap(s.handleRespondNodeAGYLogin))
+	s.mux.Handle("POST /api/v1/nodes/{id}/agy/login/cancel", adminWrap(s.handleCancelNodeAGYLogin))
+	s.mux.Handle("POST /api/v1/nodes/{id}/agy/logout", adminWrap(s.handleLogoutNodeAGY))
+	s.mux.Handle("POST /api/v1/nodes/{id}/agy/slot-config", adminWrap(s.handleSetNodeAGYSlotConfig))
+	s.mux.Handle("PUT /api/v1/nodes/{id}/agy/policy", adminWrap(s.handleSetNodeAGYPolicy))
 	s.mux.Handle("DELETE /api/v1/nodes/{id}", adminWrap(s.handleDeleteNode))
 
 	// Operator command status endpoint.
@@ -1102,17 +1116,25 @@ func (s *Server) baseURL(r *http.Request) string {
 	if s.cfg.PublicURL != "" {
 		return strings.TrimRight(s.cfg.PublicURL, "/")
 	}
+	trusted := s.isTrustedProxy(r)
 	scheme := "http"
-	if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); proto != "" {
-		scheme = strings.Split(proto, ",")[0]
-		scheme = strings.TrimSpace(scheme)
+	if trusted {
+		if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); proto != "" {
+			scheme = strings.Split(proto, ",")[0]
+			scheme = strings.TrimSpace(scheme)
+		} else if r.TLS != nil {
+			scheme = "https"
+		}
 	} else if r.TLS != nil {
 		scheme = "https"
 	}
-	host := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
-	if host != "" {
-		host = strings.TrimSpace(strings.Split(host, ",")[0])
-	} else {
+	var host string
+	if trusted {
+		if fwd := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); fwd != "" {
+			host = strings.TrimSpace(strings.Split(fwd, ",")[0])
+		}
+	}
+	if host == "" {
 		host = r.Host
 	}
 	if host == "" {
@@ -1135,7 +1157,7 @@ func (s *Server) recordAudit(ctx context.Context, r *http.Request, actor *store.
 	}
 	var addr string
 	if r != nil {
-		addr = clientIP(r)
+		addr = s.requestClientIP(r)
 	}
 	_ = s.store.AppendAudit(ctx, store.AuditEntry{
 		ActorID:    actorID,
@@ -1184,6 +1206,69 @@ func decodeOptionalJSON(r *http.Request, dst any) error {
 		return nil
 	}
 	return json.Unmarshal(raw, dst)
+}
+
+func parseTrustedProxies(raw []string) []netip.Prefix {
+	defaults := []string{"127.0.0.1/8", "::1/128"}
+	out := make([]netip.Prefix, 0, len(defaults)+len(raw))
+	for _, entry := range append(defaults, raw...) {
+		trimmed := strings.TrimSpace(entry)
+		if trimmed == "" {
+			continue
+		}
+		if p, err := netip.ParsePrefix(trimmed); err == nil {
+			out = append(out, p)
+			continue
+		}
+		if addr, err := netip.ParseAddr(trimmed); err == nil {
+			out = append(out, netip.PrefixFrom(addr.Unmap(), addr.Unmap().BitLen()))
+		}
+	}
+	return out
+}
+
+func (s *Server) isTrustedProxy(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	addr, err := netip.ParseAddr(strings.TrimSpace(host))
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	proxies := s.trustedProxies
+	if len(proxies) == 0 {
+		return addr.IsLoopback()
+	}
+	for _, p := range proxies {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) requestClientIP(r *http.Request) string {
+	if s.isTrustedProxy(r) {
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			first := strings.TrimSpace(strings.Split(xff, ",")[0])
+			if first != "" {
+				return first
+			}
+		}
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			return xri
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil && host != "" {
+		return host
+	}
+	return r.RemoteAddr
 }
 
 func clientIP(r *http.Request) string {
