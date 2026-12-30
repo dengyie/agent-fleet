@@ -4,6 +4,9 @@ import { UiIcon } from "./UiIcon";
 export interface DiffLine {
   type: "add" | "remove" | "context";
   content: string;
+  oldNo?: number;
+  newNo?: number;
+  isHunkHeader?: boolean;
 }
 
 export interface DiffFile {
@@ -39,7 +42,7 @@ interface HiddenLine {
 }
 
 interface RenderRow {
-  kind: "line" | "collapsed";
+  kind: "line" | "collapsed" | "hunk";
   line?: DiffLine;
   oldNo?: number | "";
   newNo?: number | "";
@@ -82,9 +85,20 @@ const buildRows = (lines: DiffLine[], contextSize: number): RenderRow[] => {
     contextRun = [];
   };
 
-  lines.forEach((line) => {
-    if (line.type !== "add") oldNo += 1;
-    if (line.type !== "remove") newNo += 1;
+  lines.forEach((line, idx) => {
+    if (line.isHunkHeader) {
+      flushContext(false);
+      rows.push({ kind: "hunk", line, key: `h-${idx}-${rows.length}` });
+      return;
+    }
+    const lineOldNo = typeof line.oldNo === "number" ? line.oldNo : undefined;
+    const lineNewNo = typeof line.newNo === "number" ? line.newNo : undefined;
+    if (line.type !== "add") {
+      oldNo = lineOldNo ?? oldNo + 1;
+    }
+    if (line.type !== "remove") {
+      newNo = lineNewNo ?? newNo + 1;
+    }
 
     if (line.type === "context") {
       contextRun.push({ line, oldNo, newNo });
@@ -182,6 +196,17 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
         {activeLines.length === 0 && <div className="p-4 text-center text-xs text-zinc-400">No changes</div>}
 
         {rows.map((row) => {
+          if (row.kind === "hunk") {
+            return (
+              <div
+                key={row.key}
+                className="flex items-center bg-sky-50/70 dark:bg-sky-950/30 px-3 py-1 text-[11px] font-mono text-sky-700 dark:text-sky-300 select-none border-y border-sky-100 dark:border-sky-900/40"
+              >
+                <span className="truncate">{row.line!.content}</span>
+              </div>
+            );
+          }
+
           if (row.kind === "collapsed") {
             const isExpanded = expandedGaps.has(row.key);
             if (!isExpanded) {

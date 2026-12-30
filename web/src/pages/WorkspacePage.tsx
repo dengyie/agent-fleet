@@ -153,17 +153,40 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
     return sessions[0];
   }, [sessions, paramSessionId, sessionById, justCreatedSession, selectedQuery.data]);
 
+  const secondarySelectedQuery = useQuery({
+    queryKey: ["session-detail", secondarySessionId],
+    queryFn: ({ signal }) => api.getSession(secondarySessionId!, signal),
+    enabled: Boolean(
+      splitMode &&
+        secondarySessionId &&
+        !directory.isPending &&
+        !sessionById.has(secondarySessionId)
+    ),
+    retry: false,
+  });
+
   const secondarySession = useMemo(() => {
-    if (!splitMode || sessions.length === 0) return null;
+    if (!splitMode) return null;
     if (secondarySessionId && sessionById.has(secondarySessionId)) {
       return sessionById.get(secondarySessionId)!;
     }
+    if (secondarySessionId && secondarySelectedQuery.data?.session) {
+      return secondarySelectedQuery.data.session;
+    }
+    if (sessions.length === 0) return null;
     return (
       sessions.find((s) => s.id !== primarySession?.id) ??
       sessions[0] ??
       null
     );
-  }, [splitMode, sessions, secondarySessionId, sessionById, primarySession]);
+  }, [
+    splitMode,
+    sessions,
+    secondarySessionId,
+    sessionById,
+    secondarySelectedQuery.data,
+    primarySession,
+  ]);
 
   const activeAssistantSession = useMemo(() => {
     if (assistantSessions.length === 0) return null;

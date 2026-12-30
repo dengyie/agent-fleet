@@ -52,6 +52,8 @@ export function parseUnifiedDiff(patch?: string): DiffFile[] {
   const files: DiffFile[] = [];
   let current: DiffFile | null = null;
   let inHunk = false;
+  let oldLine = 1;
+  let newLine = 1;
 
   const pushCurrent = () => {
     if (current && (current.lines.length > 0 || current.filename)) {
@@ -69,6 +71,8 @@ export function parseUnifiedDiff(patch?: string): DiffFile[] {
     if (raw.startsWith("diff --git ")) {
       pushCurrent();
       inHunk = false;
+      oldLine = 1;
+      newLine = 1;
       const filename = parseDiffGitFilename(raw.slice("diff --git ".length));
       current = { filename, language: detectLanguage(filename), lines: [] };
       continue;
@@ -102,7 +106,15 @@ export function parseUnifiedDiff(patch?: string): DiffFile[] {
       if (!current) {
         current = { filename: "patch", lines: [] };
       }
-      current.lines.push({ type: "context", content: raw });
+      const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(raw);
+      if (match) {
+        oldLine = Math.max(0, Number.parseInt(match[1], 10) || 1);
+        newLine = Math.max(0, Number.parseInt(match[2], 10) || 1);
+      } else {
+        oldLine = 1;
+        newLine = 1;
+      }
+      current.lines.push({ type: "context", content: raw, isHunkHeader: true });
       continue;
     }
 
@@ -122,13 +134,19 @@ export function parseUnifiedDiff(patch?: string): DiffFile[] {
     const prefix = raw[0];
     let line: DiffLine;
     if (prefix === "+") {
-      line = { type: "add", content: raw.slice(1) };
+      line = { type: "add", content: raw.slice(1), newNo: newLine };
+      newLine += 1;
     } else if (prefix === "-") {
-      line = { type: "remove", content: raw.slice(1) };
+      line = { type: "remove", content: raw.slice(1), oldNo: oldLine };
+      oldLine += 1;
     } else if (prefix === " ") {
-      line = { type: "context", content: raw.slice(1) };
+      line = { type: "context", content: raw.slice(1), oldNo: oldLine, newNo: newLine };
+      oldLine += 1;
+      newLine += 1;
     } else {
-      line = { type: "context", content: raw };
+      line = { type: "context", content: raw, oldNo: oldLine, newNo: newLine };
+      oldLine += 1;
+      newLine += 1;
     }
     current.lines.push(line);
   }

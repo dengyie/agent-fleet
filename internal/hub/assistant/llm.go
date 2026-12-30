@@ -462,6 +462,46 @@ func (s *Service) Chat(ctx context.Context, req ChatRequest, onEvent func(protoc
 			},
 		)
 		if err != nil {
+			if iter > 0 && (len(executedTools) > 0 || totalIn+totalOut > 0) {
+				persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer persistCancel()
+				partialMeta := map[string]any{
+					"provider":      profile.Provider,
+					"model":         profile.Model,
+					"tokens_in":     totalIn,
+					"tokens_out":    totalOut,
+					"tool_calls":    totalTools,
+					"partial_error": err.Error(),
+				}
+				if finalThinking != "" {
+					partialMeta["thinking"] = finalThinking
+				}
+				partialMetaJSON, _ := json.Marshal(partialMeta)
+				var partialToolsJSON json.RawMessage
+				if len(executedTools) > 0 {
+					if encoded, mErr := json.Marshal(executedTools); mErr == nil {
+						partialToolsJSON = encoded
+					}
+				}
+				partialContent := finalContent
+				if strings.TrimSpace(partialContent) == "" {
+					partialContent = fmt.Sprintf("Assistant stopped after %d tool call(s) due to error: %s", totalTools, err.Error())
+				}
+				_, _ = s.store.AppendAssistantMessage(persistCtx, store.AssistantMessageRecord{
+					SessionID:    sessionID,
+					Role:         "assistant",
+					Content:      partialContent,
+					MetadataJSON: partialMetaJSON,
+					ToolCalls:    partialToolsJSON,
+				})
+				_ = s.store.RecordUsage(persistCtx, store.UsageRecord{
+					SessionID: sessionID,
+					Provider:  profile.Provider,
+					Model:     profile.Model,
+					TokensIn:  totalIn,
+					TokensOut: totalOut,
+				})
+			}
 			return ChatResult{}, err
 		}
 
@@ -829,6 +869,10 @@ func (s *Service) streamOpenAI(
 	}
 
 	respBody, err := s.doSSEPost(ctx, endpoint, headers, bodyMap)
+	if err != nil && shouldRetryWithoutStreamOptions(err) {
+		delete(bodyMap, "stream_options")
+		respBody, err = s.doSSEPost(ctx, endpoint, headers, bodyMap)
+	}
 	if err != nil {
 		return llmTurnResponse{}, err
 	}
@@ -1265,6 +1309,20 @@ func (s *Service) doSSEPost(ctx context.Context, endpoint string, headers map[st
 		return nil, fmt.Errorf("llm http %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
 	}
 	return resp.Body, nil
+}
+
+func shouldRetryWithoutStreamOptions(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	if !strings.Contains(msg, "llm http 400:") && !strings.Contains(msg, "llm http 422:") {
+		return false
+	}
+	return strings.Contains(msg, "stream_options") ||
+		strings.Contains(msg, "unknown") ||
+		strings.Contains(msg, "unrecognized") ||
+		strings.Contains(msg, "extra_forbidden")
 }
 
 func consumeSSE(r io.Reader, handle func(eventName, data string) (done bool, err error)) error {

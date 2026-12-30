@@ -1270,6 +1270,8 @@ func (s *Server) handleSearchSessions(w http.ResponseWriter, r *http.Request) {
 		events = []protocol.TranscriptEvent{}
 	}
 	cleanEvents := make([]protocol.TranscriptEvent, 0, len(events))
+	matchedSessions := make([]SessionDTO, 0)
+	seenMatchedSessions := make(map[string]struct{})
 	sessionCache := make(map[string]store.SessionRecord)
 	for _, event := range events {
 		sess, ok := sessionCache[event.SessionID]
@@ -1283,10 +1285,15 @@ func (s *Server) handleSearchSessions(w http.ResponseWriter, r *http.Request) {
 		}
 		if clean, keep := sanitizeTranscriptEvent(sess, event); keep {
 			cleanEvents = append(cleanEvents, clean)
+			if _, seen := seenMatchedSessions[sess.ID]; !seen {
+				seenMatchedSessions[sess.ID] = struct{}{}
+				matchedSessions = append(matchedSessions, toSessionDTO(sess))
+			}
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"events": cleanEvents,
+		"events":   cleanEvents,
+		"sessions": matchedSessions,
 	})
 }
 
@@ -1567,20 +1574,32 @@ func (s *Server) handleUpdateSessionRuntime(w http.ResponseWriter, r *http.Reque
 	}
 
 	var req struct {
-		AccountSlot   *int   `json:"account_slot"`
-		RotationGroup string `json:"rotation_group"`
-		Model         string `json:"model"`
-		Effort        string `json:"effort"`
-		Mode          string `json:"mode"`
+		AccountSlot   *int    `json:"account_slot"`
+		RotationGroup *string `json:"rotation_group"`
+		Model         *string `json:"model"`
+		Effort        *string `json:"effort"`
+		Mode          *string `json:"mode"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
 		return
 	}
-	req.RotationGroup = strings.TrimSpace(req.RotationGroup)
-	req.Model = strings.TrimSpace(req.Model)
-	req.Effort = strings.TrimSpace(req.Effort)
-	req.Mode = strings.TrimSpace(req.Mode)
+	if req.RotationGroup != nil {
+		trimmed := strings.TrimSpace(*req.RotationGroup)
+		req.RotationGroup = &trimmed
+	}
+	if req.Model != nil {
+		trimmed := strings.TrimSpace(*req.Model)
+		req.Model = &trimmed
+	}
+	if req.Effort != nil {
+		trimmed := strings.TrimSpace(*req.Effort)
+		req.Effort = &trimmed
+	}
+	if req.Mode != nil {
+		trimmed := strings.TrimSpace(*req.Mode)
+		req.Mode = &trimmed
+	}
 
 	accountSlot := 0
 	accountSlotExplicit := req.AccountSlot != nil
@@ -1591,16 +1610,24 @@ func (s *Server) handleUpdateSessionRuntime(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, "invalid_request", "account_slot must be non-negative")
 		return
 	}
-	if len([]rune(req.RotationGroup)) > 24 {
+	if req.RotationGroup != nil && len([]rune(*req.RotationGroup)) > 24 {
 		writeError(w, http.StatusBadRequest, "invalid_request", "rotation_group must be at most 24 characters")
 		return
 	}
-	if !accountSlotExplicit && req.RotationGroup == "" && req.Model == "" && req.Effort == "" && req.Mode == "" {
+	if !accountSlotExplicit && req.RotationGroup == nil && req.Model == nil && req.Effort == nil && req.Mode == nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", "at least one runtime field is required")
 		return
 	}
 
-	if err := s.store.UpdateSessionRuntimeMetaWithPresence(r.Context(), sess.ID, accountSlot, accountSlotExplicit, req.RotationGroup, req.Model, req.Effort, req.Mode); err != nil {
+	patch := store.SessionRuntimePatch{
+		AccountSlot:         req.AccountSlot,
+		AccountSlotExplicit: accountSlotExplicit,
+		RotationGroup:       req.RotationGroup,
+		Model:               req.Model,
+		Effort:              req.Effort,
+		Mode:                req.Mode,
+	}
+	if err := s.store.PatchSessionRuntimeMeta(r.Context(), sess.ID, patch); err != nil {
 		if errors.Is(err, store.ErrNativeAccountPinned) {
 			writeError(w, http.StatusConflict, "session_account_pinned", "native session account cannot be changed")
 			return
@@ -1620,13 +1647,23 @@ func (s *Server) handleUpdateSessionRuntime(w http.ResponseWriter, r *http.Reque
 	}
 	dto := toSessionDTO(refreshed)
 	s.broker.Publish("session.updated", dto)
-	s.recordAudit(r.Context(), r, &p.User, "session.runtime_update", "session", sess.ID, map[string]any{
-		"account_slot":   accountSlot,
-		"rotation_group": req.RotationGroup,
-		"model":          req.Model,
-		"effort":         req.Effort,
-		"mode":           req.Mode,
-	})
+	auditDetail := map[string]any{}
+	if req.AccountSlot != nil {
+		auditDetail["account_slot"] = accountSlot
+	}
+	if req.RotationGroup != nil {
+		auditDetail["rotation_group"] = *req.RotationGroup
+	}
+	if req.Model != nil {
+		auditDetail["model"] = *req.Model
+	}
+	if req.Effort != nil {
+		auditDetail["effort"] = *req.Effort
+	}
+	if req.Mode != nil {
+		auditDetail["mode"] = *req.Mode
+	}
+	s.recordAudit(r.Context(), r, &p.User, "session.runtime_update", "session", sess.ID, auditDetail)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"session": dto,
 	})

@@ -1268,13 +1268,14 @@ func (s *Server) handleStreamEventsBatch(ctx context.Context, nodeID string, eve
 		s.logger.Warn("failed to cache stream events", "node_id", nodeID, "err", err)
 		return
 	}
-	for i := range events {
-		cursor, cursorErr := s.sessions.EncodeEventCursor(ctx, events[i].SessionID, events[i].HubCursor)
-		if cursorErr != nil {
-			s.logger.Warn("failed to encode ingested event cursor", "session_id", events[i].SessionID, "err", cursorErr)
-			continue
+	if cursors, cursorErr := s.sessions.EncodeEventCursors(ctx, events); cursorErr != nil {
+		s.logger.Warn("failed to encode ingested event cursors", "node_id", nodeID, "err", cursorErr)
+	} else {
+		for i := range events {
+			if i < len(cursors) {
+				events[i].Cursor = cursors[i]
+			}
 		}
-		events[i].Cursor = cursor
 	}
 
 	var updatedSessions []store.SessionRecord

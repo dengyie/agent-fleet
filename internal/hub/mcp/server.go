@@ -172,11 +172,18 @@ func (s *Service) HandleJSONRPC(ctx context.Context, rawBody []byte) (int, any) 
 		return http.StatusBadRequest, rpcErrorResp(reqID, codeInvalidRequest, "invalid JSON-RPC 2.0 request")
 	}
 
-	switch req.Method {
-	case "notifications/initialized":
+	switch {
+	case strings.HasPrefix(req.Method, "notifications/"):
 		return http.StatusNoContent, nil
 
-	case "initialize":
+	case req.Method == "ping":
+		return http.StatusOK, JSONRPCResponse{
+			JSONRPC: "2.0",
+			ID:      reqID,
+			Result:  map[string]any{},
+		}
+
+	case req.Method == "initialize":
 		return http.StatusOK, JSONRPCResponse{
 			JSONRPC: "2.0",
 			ID:      reqID,
@@ -192,7 +199,7 @@ func (s *Service) HandleJSONRPC(ctx context.Context, rawBody []byte) (int, any) 
 			},
 		}
 
-	case "tools/list":
+	case req.Method == "tools/list":
 		return http.StatusOK, JSONRPCResponse{
 			JSONRPC: "2.0",
 			ID:      reqID,
@@ -201,7 +208,7 @@ func (s *Service) HandleJSONRPC(ctx context.Context, rawBody []byte) (int, any) 
 			},
 		}
 
-	case "tools/call":
+	case req.Method == "tools/call":
 		return s.handleToolsCall(ctx, reqID, req.Params)
 
 	default:
@@ -1066,14 +1073,50 @@ func extractJSONRPCBody(contentType string, raw []byte) []byte {
 	if !strings.Contains(strings.ToLower(contentType), "text/event-stream") {
 		return raw
 	}
-	for _, line := range strings.Split(string(raw), "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "data:") {
-			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-			if data != "" {
-				return []byte(data)
-			}
+	normalized := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	var (
+		dataLines []string
+		lastRPC   []byte
+		lastAny   []byte
+	)
+	flush := func() {
+		if len(dataLines) == 0 {
+			return
 		}
+		payload := strings.TrimSpace(strings.Join(dataLines, "\n"))
+		dataLines = dataLines[:0]
+		if payload == "" || payload == "[DONE]" {
+			return
+		}
+		b := []byte(payload)
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(b, &obj); err == nil {
+			lastAny = b
+			if _, hasResult := obj["result"]; hasResult {
+				lastRPC = b
+			} else if _, hasErr := obj["error"]; hasErr {
+				lastRPC = b
+			}
+		} else if len(lastAny) == 0 {
+			lastAny = b
+		}
+	}
+	for _, line := range strings.Split(normalized, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			flush()
+			continue
+		}
+		if strings.HasPrefix(trimmed, "data:") {
+			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(trimmed, "data:")))
+		}
+	}
+	flush()
+	if len(lastRPC) > 0 {
+		return lastRPC
+	}
+	if len(lastAny) > 0 {
+		return lastAny
 	}
 	return raw
 }

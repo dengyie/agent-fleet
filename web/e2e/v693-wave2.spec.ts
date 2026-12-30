@@ -454,10 +454,10 @@ test("diff line click pre-fills review comment and git selective commit sends su
   await page.goto(`/workspace?session=${baseSession.id}`);
   await page.getByRole("button", { name: /Diff/i }).first().click();
 
-  // Click an added diff line (row 3 in DiffViewer since parseUnifiedDiff keeps the @@ line as context row 1).
+  // Click an added diff line (real file line 2; @@ header is now a hunk separator).
   await page.getByText("const a = 2;").click();
   await expect(page.getByLabel("批注文件路径")).toHaveValue("src/alpha.ts");
-  await expect(page.getByLabel("批注行号")).toHaveValue("3");
+  await expect(page.getByLabel("批注行号")).toHaveValue("2");
 
   // Switch to Git tab and select only src/alpha.ts.
   await page.getByRole("tab", { name: "Git 工作台" }).click();
