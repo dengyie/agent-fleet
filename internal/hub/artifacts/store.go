@@ -110,14 +110,14 @@ func (s *Store) Put(ctx context.Context, name, mimeType, jobID, sessionID string
 	dstDir := filepath.Join(s.artifactsDir, sum[:2])
 	dstPath := filepath.Join(dstDir, sum)
 
+	// Hold read lock across prefix dir creation, blob placement, and DB row creation
+	// so RunGC cannot remove an empty prefix dir or unreferenced blob before CreateArtifact commits.
+	s.gcMu.RLock()
+	defer s.gcMu.RUnlock()
+
 	if err := os.MkdirAll(dstDir, 0o750); err != nil {
 		return store.ArtifactRecord{}, fmt.Errorf("create blob prefix dir: %w", err)
 	}
-
-	// Hold read lock across blob placement + DB row creation so RunGC cannot
-	// delete an unreferenced blob before CreateArtifact commits.
-	s.gcMu.RLock()
-	defer s.gcMu.RUnlock()
 
 	if _, statErr := os.Stat(dstPath); statErr == nil {
 		// Content-addressed blob already exists; remove redundant temp file.
