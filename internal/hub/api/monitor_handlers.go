@@ -122,14 +122,14 @@ func (s *Server) handleCreateService(w http.ResponseWriter, r *http.Request) {
 	}
 	allowPrivate := s.monitorAllowPrivate()
 	if kind == "http" || kind == "https" {
-		if _, err := monitor.ValidateProbeURL(target, allowPrivate); err != nil {
+		if _, err := monitor.ValidateConfiguredURL(target, allowPrivate); err != nil {
 			writeSSRFOrInvalidURL(w, err)
 			return
 		}
 	}
 	var parsedMeta monitor.ServiceMeta
 	if err := json.Unmarshal(meta, &parsedMeta); err == nil && strings.TrimSpace(parsedMeta.ExternalURL) != "" {
-		if _, err := monitor.ValidateProbeURL(strings.TrimSpace(parsedMeta.ExternalURL), allowPrivate); err != nil {
+		if _, err := monitor.ValidateConfiguredURL(strings.TrimSpace(parsedMeta.ExternalURL), allowPrivate); err != nil {
 			writeSSRFOrInvalidURL(w, err)
 			return
 		}
@@ -234,14 +234,14 @@ func (s *Server) handleUpdateService(w http.ResponseWriter, r *http.Request) {
 	existing.UpdatedAt = time.Now().UTC()
 	allowPrivate := s.monitorAllowPrivate()
 	if existing.Kind == "http" || existing.Kind == "https" {
-		if _, err := monitor.ValidateProbeURL(existing.Target, allowPrivate); err != nil {
+		if _, err := monitor.ValidateConfiguredURL(existing.Target, allowPrivate); err != nil {
 			writeSSRFOrInvalidURL(w, err)
 			return
 		}
 	}
 	var parsedMeta monitor.ServiceMeta
 	if err := json.Unmarshal(existing.MetaJSON, &parsedMeta); err == nil && strings.TrimSpace(parsedMeta.ExternalURL) != "" {
-		if _, err := monitor.ValidateProbeURL(strings.TrimSpace(parsedMeta.ExternalURL), allowPrivate); err != nil {
+		if _, err := monitor.ValidateConfiguredURL(strings.TrimSpace(parsedMeta.ExternalURL), allowPrivate); err != nil {
 			writeSSRFOrInvalidURL(w, err)
 			return
 		}
@@ -546,7 +546,7 @@ func (s *Server) handlePutNotificationSettings(w http.ResponseWriter, r *http.Re
 		cfg.WebhookURL = existing.WebhookURL
 	}
 	if strings.TrimSpace(cfg.WebhookURL) != "" && cfg.WebhookURL != existing.WebhookURL {
-		if _, err := monitor.ValidateProbeURL(strings.TrimSpace(cfg.WebhookURL), s.notifierAllowPrivate()); err != nil {
+		if _, err := monitor.ValidateConfiguredURL(strings.TrimSpace(cfg.WebhookURL), s.notifierAllowPrivate()); err != nil {
 			writeSSRFOrInvalidURL(w, err)
 			return
 		}
@@ -653,7 +653,7 @@ func (s *Server) handlePutKomariSettings(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if req.BaseURL != "" {
-		if _, err := monitor.ValidateProbeURL(req.BaseURL, s.monitorAllowPrivate()); err != nil {
+		if _, err := monitor.ValidateConfiguredURL(req.BaseURL, s.monitorAllowPrivate()); err != nil {
 			writeSSRFOrInvalidURL(w, err)
 			return
 		}

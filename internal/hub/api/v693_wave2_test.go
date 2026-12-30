@@ -249,12 +249,41 @@ func TestSaveTimeSSRFValidation(t *testing.T) {
 		t.Fatalf("expected 400 ssrf_blocked for loopback service target, got %d: %s", resp.StatusCode, data)
 	}
 
+	resp, data = doJSONReq(t, env.client, http.MethodPost, env.srv.URL+"/api/v1/services", map[string]any{
+		"node_id": nodeID,
+		"name":    "localhost-svc",
+		"kind":    "http",
+		"target":  "http://localhost:8080/health",
+	}, nil)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(data), "ssrf_blocked") {
+		t.Fatalf("expected 400 ssrf_blocked for localhost service target, got %d: %s", resp.StatusCode, data)
+	}
+
+	resp, data = doJSONReq(t, env.client, http.MethodPost, env.srv.URL+"/api/v1/services", map[string]any{
+		"node_id": nodeID,
+		"name":    "metadata-internal-svc",
+		"kind":    "http",
+		"target":  "http://metadata.google.internal/computeMetadata/v1/",
+	}, nil)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(data), "ssrf_blocked") {
+		t.Fatalf("expected 400 ssrf_blocked for internal hostname service target, got %d: %s", resp.StatusCode, data)
+	}
+
 	resp, data = doJSONReq(t, env.client, http.MethodPut, env.srv.URL+"/api/v1/settings/notifications", map[string]any{
 		"enabled":     true,
 		"webhook_url": "http://169.254.169.254/latest/meta-data",
 	}, nil)
 	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(data), "ssrf_blocked") {
 		t.Fatalf("expected 400 ssrf_blocked for metadata webhook_url, got %d: %s", resp.StatusCode, data)
+	}
+
+	// Non-private public hostname must pass save-time validation without external DNS lookup.
+	resp, data = doJSONReq(t, env.client, http.MethodPut, env.srv.URL+"/api/v1/settings/notifications", map[string]any{
+		"enabled":     true,
+		"webhook_url": "https://hooks.example.com/abc",
+	}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 saving public hostname webhook_url, got %d: %s", resp.StatusCode, data)
 	}
 }
 

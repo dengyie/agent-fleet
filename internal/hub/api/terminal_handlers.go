@@ -37,6 +37,7 @@ type activeTerminalMeta struct {
 	Shell      string    `json:"shell,omitempty"`
 	PTYMode    string    `json:"pty_mode,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
+	Pending    bool      `json:"-"`
 }
 
 func (s *Server) getActiveTerminal(terminalID string) (activeTerminalMeta, bool) {
@@ -111,7 +112,7 @@ func (s *Server) reconcileNodeTerminals(ctx context.Context, nodeID string, acti
 	}
 	var removed []activeTerminalMeta
 	for tid, meta := range s.activeTerminals {
-		if meta.NodeID != nodeID {
+		if meta.NodeID != nodeID || meta.Pending {
 			continue
 		}
 		if _, ok := seen[tid]; !ok {
@@ -206,6 +207,7 @@ func (s *Server) handleOpenSessionTerminal(w http.ResponseWriter, r *http.Reques
 		SessionID:  sess.ID,
 		OperatorID: p.User.ID,
 		CreatedAt:  time.Now().UTC(),
+		Pending:    true,
 	}
 	s.terminalsMu.Lock()
 	if s.activeTerminals == nil {
