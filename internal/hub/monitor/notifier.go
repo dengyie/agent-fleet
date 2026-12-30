@@ -116,6 +116,7 @@ func LoadNotificationSettings(ctx context.Context, st *store.Store, keyRing *hub
 // MaskedNotificationSettings returns a copy of cfg with sensitive credentials masked.
 func MaskedNotificationSettings(cfg NotificationSettings) NotificationSettings {
 	cfg.TelegramBotToken = maskSecret(cfg.TelegramBotToken)
+	cfg.WebhookURL = maskSecret(cfg.WebhookURL)
 	return cfg
 }
 
@@ -235,7 +236,7 @@ func shouldDeliverEvent(cfg NotificationSettings, kind string) bool {
 		return cfg.NotifyOnResolve
 	case "node.offline":
 		return cfg.NotifyOnNodeOffline
-	case "approval.requested":
+	case "approval.requested", "question.requested":
 		return cfg.NotifyOnApproval
 	case "workflow.succeeded", "workflow.failed", "workflow.cancelled", "workflow.terminal":
 		return cfg.NotifyOnWorkflow

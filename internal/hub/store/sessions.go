@@ -120,49 +120,116 @@ func (s *Store) ListSessionDirectoryPage(ctx context.Context, generation string,
 		return page, ErrNotFound
 	}
 	page.SnapshotSeq = snapshotSeq
-	query := `SELECT seq,session_id FROM session_directory WHERE seq<=?`
+	const prefixedSessionColumns = `s.id, s.node_id, s.source, s.engine, s.project, s.native_id, s.work_dir, s.account_slot, s.account_slot_explicit,
+		s.rotation_group, s.model, s.effort, s.mode, s.title,
+		s.status, s.capabilities_json, s.use_worktree, s.last_seq, s.archived, s.archived_at, s.created_at, s.updated_at, s.client_version, s.native_started_at, s.native_ended_at, s.evidence_json, s.capture_quality`
+	query := `SELECT d.seq, ` + prefixedSessionColumns + `
+		FROM session_directory d
+		JOIN sessions s ON s.id = d.session_id
+		WHERE d.seq <= ?`
 	args := []any{snapshotSeq}
 	if lastSeq > 0 {
-		query += ` AND seq<?`
+		query += ` AND d.seq < ?`
 		args = append(args, lastSeq)
 	}
-	query += ` ORDER BY seq DESC LIMIT ?`
+	query += ` ORDER BY d.seq DESC LIMIT ?`
 	args = append(args, limit+1)
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return page, err
 	}
-	type directoryRow struct {
-		seq int64
-		id  string
+	type dirSessionRow struct {
+		seq  int64
+		sess SessionRecord
 	}
-	var selected []directoryRow
+	var joined []dirSessionRow
 	for rows.Next() {
-		var item directoryRow
-		if err := rows.Scan(&item.seq, &item.id); err != nil {
+		var (
+			seq             int64
+			sess            SessionRecord
+			nodeID          sql.NullString
+			source          string
+			engine          string
+			status          string
+			capsJSON        string
+			evidenceJSON    string
+			createdAt       string
+			updatedAt       string
+			archived        int
+			archivedAt      sql.NullString
+			useWorktree     int
+			accountSlotExp  int
+			clientVersion   sql.NullString
+			nativeStartedAt sql.NullString
+			nativeEndedAt   sql.NullString
+		)
+		if err := rows.Scan(
+			&seq,
+			&sess.ID, &nodeID, &source, &engine, &sess.Project, &sess.NativeID, &sess.WorkDir,
+			&sess.AccountSlot, &accountSlotExp, &sess.RotationGroup, &sess.Model, &sess.Effort, &sess.Mode, &sess.Title,
+			&status, &capsJSON, &useWorktree, &sess.LastSeq, &archived, &archivedAt, &createdAt, &updatedAt,
+			&clientVersion, &nativeStartedAt, &nativeEndedAt, &evidenceJSON, &sess.CaptureQuality,
+		); err != nil {
 			_ = rows.Close()
 			return page, err
 		}
-		selected = append(selected, item)
+		sess.NodeID = nodeID.String
+		sess.Source = protocol.SessionSource(source)
+		sess.Engine = protocol.Engine(engine)
+		sess.Status = protocol.SessionStatus(status)
+		sess.ClientVersion = clientVersion.String
+		sess.UseWorktree = useWorktree != 0
+		sess.AccountSlotExplicit = accountSlotExp != 0
+		sess.Archived = archived != 0
+		if capsJSON != "" {
+			if err := json.Unmarshal([]byte(capsJSON), &sess.Capabilities); err != nil {
+				_ = rows.Close()
+				return page, fmt.Errorf("unmarshal session capabilities: %w", err)
+			}
+		}
+		if evidenceJSON != "" {
+			if err := json.Unmarshal([]byte(evidenceJSON), &sess.Evidence); err != nil {
+				_ = rows.Close()
+				return page, fmt.Errorf("invalid session evidence")
+			}
+		}
+		sess.Evidence = protocol.NormalizeSessionMetadataEvidence(sess.Evidence)
+		if sess.ArchivedAt, err = parseNullTime(archivedAt); err != nil {
+			_ = rows.Close()
+			return page, err
+		}
+		if sess.StartedAt, err = parseNullTime(nativeStartedAt); err != nil {
+			_ = rows.Close()
+			return page, err
+		}
+		if sess.EndedAt, err = parseNullTime(nativeEndedAt); err != nil {
+			_ = rows.Close()
+			return page, err
+		}
+		sess.CreatedAt, err = parseTime(createdAt)
+		if err != nil {
+			_ = rows.Close()
+			return page, err
+		}
+		sess.UpdatedAt, err = parseTime(updatedAt)
+		if err != nil {
+			_ = rows.Close()
+			return page, err
+		}
+		joined = append(joined, dirSessionRow{seq: seq, sess: sess})
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
 		return page, err
 	}
 	_ = rows.Close()
-	if len(selected) > limit {
+	if len(joined) > limit {
 		page.HasMore = true
-		selected = selected[:limit]
+		joined = joined[:limit]
 	}
-	for _, item := range selected {
-		sess, err := scanSession(tx.QueryRowContext(ctx, `SELECT `+sessionSelectColumns+` FROM sessions WHERE id=?`, item.id))
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return page, err
-		}
-		page.Sessions = append(page.Sessions, sess)
+	page.Sessions = make([]SessionRecord, 0, len(joined))
+	for _, item := range joined {
+		page.Sessions = append(page.Sessions, item.sess)
 		page.LastSeq = item.seq
 	}
 	if err := tx.Commit(); err != nil {
@@ -955,9 +1022,17 @@ func (s *Store) MarkSessionRunningForCommand(ctx context.Context, id, nodeID, co
 // ReconcileStaleCommands transitions stale non-terminal commands older than cutoff
 // to failed/stale_timeout and updates linked session_message_operations receipts.
 func (s *Store) ReconcileStaleCommands(ctx context.Context, cutoff time.Time) (int64, error) {
+	ids, err := s.ReconcileStaleCommandsReturningIDs(ctx, cutoff)
+	return int64(len(ids)), err
+}
+
+// ReconcileStaleCommandsReturningIDs performs the same reconciliation as
+// ReconcileStaleCommands and returns the reconciled command IDs so callers can
+// cascade terminal transitions to workflows.
+func (s *Store) ReconcileStaleCommandsReturningIDs(ctx context.Context, cutoff time.Time) ([]string, error) {
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, fmt.Errorf("begin reconcile stale commands: %w", err)
+		return nil, fmt.Errorf("begin reconcile stale commands: %w", err)
 	}
 	defer func() {
 		_ = tx.Rollback()
@@ -966,37 +1041,37 @@ func (s *Store) ReconcileStaleCommands(ctx context.Context, cutoff time.Time) (i
 	cutoffStr := formatTime(cutoff.UTC())
 	rows, err := tx.QueryContext(ctx,
 		`SELECT id FROM commands
-		 WHERE status IN ('pending', 'dispatched', 'running')
+		 WHERE status IN ('pending', 'dispatched', 'dispatch_unknown', 'running')
 		   AND updated_at < ?
 		   AND finished_at IS NULL`,
 		cutoffStr,
 	)
 	if err != nil {
-		return 0, fmt.Errorf("select stale commands: %w", err)
+		return nil, fmt.Errorf("select stale commands: %w", err)
 	}
 	var staleIDs []string
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
 			_ = rows.Close()
-			return 0, fmt.Errorf("scan stale command id: %w", err)
+			return nil, fmt.Errorf("scan stale command id: %w", err)
 		}
 		staleIDs = append(staleIDs, id)
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return 0, fmt.Errorf("iterate stale command ids: %w", err)
+		return nil, fmt.Errorf("iterate stale command ids: %w", err)
 	}
 	if err := rows.Close(); err != nil {
-		return 0, fmt.Errorf("close stale command rows: %w", err)
+		return nil, fmt.Errorf("close stale command rows: %w", err)
 	}
 	if len(staleIDs) == 0 {
-		return 0, nil
+		return nil, nil
 	}
 
 	nowStr := formatTime(time.Now().UTC())
 	const staleMessage = "command timed out without terminal result from node"
-	var totalAffected int64
+	reconciled := make([]string, 0, len(staleIDs))
 	const chunkSize = 500
 	for start := 0; start < len(staleIDs); start += chunkSize {
 		end := start + chunkSize
@@ -1019,19 +1094,17 @@ func (s *Store) ReconcileStaleCommands(ctx context.Context, cutoff time.Time) (i
 			     updated_at = ?,
 			     finished_at = ?
 			 WHERE id IN (%s)
-			   AND status IN ('pending', 'dispatched', 'running')
+			   AND status IN ('pending', 'dispatched', 'dispatch_unknown', 'running')
 			   AND finished_at IS NULL`,
 			placeholders,
 		)
 		res, err := tx.ExecContext(ctx, cmdQuery, cmdArgs...)
 		if err != nil {
-			return 0, fmt.Errorf("update stale commands: %w", err)
+			return nil, fmt.Errorf("update stale commands: %w", err)
 		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return 0, fmt.Errorf("stale commands rows affected: %w", err)
+		if n, err := res.RowsAffected(); err == nil && n > 0 {
+			reconciled = append(reconciled, chunk...)
 		}
-		totalAffected += n
 
 		opArgs := make([]any, 0, 1+len(chunk))
 		opArgs = append(opArgs, nowStr)
@@ -1046,14 +1119,14 @@ func (s *Store) ReconcileStaleCommands(ctx context.Context, cutoff time.Time) (i
 			placeholders,
 		)
 		if _, err := tx.ExecContext(ctx, opQuery, opArgs...); err != nil {
-			return 0, fmt.Errorf("update stale command session message operations: %w", err)
+			return nil, fmt.Errorf("update stale command session message operations: %w", err)
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		return 0, fmt.Errorf("commit reconcile stale commands: %w", err)
+		return nil, fmt.Errorf("commit reconcile stale commands: %w", err)
 	}
-	return totalAffected, nil
+	return reconciled, nil
 }
 
 // ReconcileStaleRunningSessions transitions stale running sessions (and stale AGY

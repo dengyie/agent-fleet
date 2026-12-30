@@ -65,6 +65,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         e.preventDefault();
         setActiveIndex((i) => Math.max(0, i - 1));
       } else if (e.key === "Enter") {
+        if (e.isComposing) return;
         e.preventDefault();
         const item = filtered[activeIndex];
         if (item) {

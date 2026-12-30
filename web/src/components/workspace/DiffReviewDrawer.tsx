@@ -242,6 +242,8 @@ export const DiffReviewDrawer: React.FC<DiffReviewDrawerProps> = ({
       setActionNotice("已将未解决的评审意见送入 Prompt Queue");
       void queryClient.invalidateQueries({ queryKey: ["session-comments", sessionId] });
       void queryClient.invalidateQueries({ queryKey: ["session-queue", sessionId] });
+      void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
+      void queryClient.invalidateQueries({ queryKey: ["session-events", sessionId] });
     },
     onError: (err) => {
       setActionError(err instanceof Error ? err.message : "送入队列失败");
@@ -268,8 +270,11 @@ export const DiffReviewDrawer: React.FC<DiffReviewDrawerProps> = ({
   });
 
   const openCommentIds = useMemo(
-    () => comments.filter((c) => c.status === "open").map((c) => c.id),
-    [comments]
+    () =>
+      comments
+        .filter((c) => c.status === "open" && (!activeTurn || !c.turn_id || c.turn_id === activeTurn.id))
+        .map((c) => c.id),
+    [comments, activeTurn]
   );
 
   const commentById = useMemo(() => {

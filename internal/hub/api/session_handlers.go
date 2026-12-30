@@ -996,6 +996,11 @@ func (s *Server) drainPromptQueueOnce(ctx context.Context, sessionID string) (st
 		return "", false
 	}
 	if !dispatched {
+		if currentCmd, getErr := s.store.GetCommand(ctx, cmdRec.ID); getErr == nil && currentCmd.Status != "pending" {
+			// Another caller (e.g. reconnect replay) already claimed or progressed this command.
+			// Do not clobber the active session back to idle.
+			return item.ID, true
+		}
 		if err := s.store.UpdateSessionStatus(ctx, sess.ID, protocol.StatusIdle, sess.LastSeq); err != nil {
 			s.logger.Warn("failed to restore idle session after confirmed pre-send failure", "session_id", sess.ID, "err", err)
 		}

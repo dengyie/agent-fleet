@@ -158,6 +158,9 @@ func TestEncryptedSettingsAndMasking(t *testing.T) {
 	if maskedNotif.TelegramBotToken != "***9876" {
 		t.Fatalf("expected masked bot token ***9876, got %q", maskedNotif.TelegramBotToken)
 	}
+	if !strings.HasPrefix(maskedNotif.WebhookURL, "***") || strings.Contains(maskedNotif.WebhookURL, "hooks.example.com") {
+		t.Fatalf("expected masked webhook url, got %q", maskedNotif.WebhookURL)
+	}
 
 	komariCfg := KomariConfig{
 		Enabled:  true,
@@ -655,5 +658,14 @@ func TestV64ApprovalWorkflowNotificationsAndRedaction(t *testing.T) {
 	wfText := telegramBodies[2]["text"]
 	if !strings.Contains(wfText, "Job: job-999") || !strings.Contains(wfText, "Link: https://fleet.example.com/workflows/job-999") {
 		t.Fatalf("expected Job and Link in workflow text: %s", wfText)
+	}
+}
+
+func TestQuestionRequestedRoutesToNotifyOnApproval(t *testing.T) {
+	if shouldDeliverEvent(NotificationSettings{NotifyOnApproval: false}, "question.requested") {
+		t.Fatal("expected question.requested suppressed when NotifyOnApproval=false")
+	}
+	if !shouldDeliverEvent(NotificationSettings{NotifyOnApproval: true}, "question.requested") {
+		t.Fatal("expected question.requested delivered when NotifyOnApproval=true")
 	}
 }

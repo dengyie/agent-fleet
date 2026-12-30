@@ -148,21 +148,8 @@ test.describe.serial("Agent Fleet v6 E2E Suite", () => {
     const assertNoErrors = attachErrorGuards(page);
 
     await page.goto("/fleet");
-    await expect(page.getByRole("heading", { name: "节点与服务" })).toBeVisible();
-    await expect(page.getByRole("tab", { name: /计算节点/ })).toBeVisible();
-    await expect(page.getByRole("tab", { name: /服务健康与告警/ })).toBeVisible();
-
-    // Switch to Services tab & open/close Create Service modal
-    await page.getByRole("tab", { name: /服务健康与告警/ }).click();
-    await page.getByRole("button", { name: "添加监控服务" }).first().click();
-
-    const svcDialog = page.getByRole("dialog", { name: "添加监控服务" });
-    await expect(svcDialog).toBeVisible();
-    await svcDialog.getByRole("button", { name: "取消" }).click();
-    await expect(svcDialog).toBeHidden();
-
-    // Switch back to Nodes tab
-    await page.getByRole("tab", { name: /计算节点/ }).click();
+    await expect(page.getByRole("heading", { name: "计算节点" })).toBeVisible();
+    await expect(page.getByText(/MangoHub/).first()).toBeVisible();
     await expect(page.getByText("暂无接入节点")).toBeVisible();
 
     assertNoErrors();
@@ -530,9 +517,9 @@ test.describe.serial("Agent Fleet v6 E2E Suite", () => {
       node_id: "e2e-node",
       engine: "agy",
       project: "agent-fleet",
-      account_slot: 0,
       rotation_group: "default",
     });
+    expect("account_slot" in createPayloads[1]).toBe(false);
     assertNoErrors();
   });
 

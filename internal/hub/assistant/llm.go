@@ -676,13 +676,26 @@ func (s *Service) buildSystemPrompt(ctx context.Context, sessionID string) (stri
 	}
 
 	if len(combined) > 0 {
+		const (
+			maxInjectedMemories    = 40
+			maxInjectedMemoryBytes = 16 * 1024
+		)
 		sb.WriteString("\n\nPersistent Memories:")
-		for _, m := range combined {
+		memBytes := 0
+		for i, m := range combined {
+			if i >= maxInjectedMemories || memBytes >= maxInjectedMemoryBytes {
+				break
+			}
 			scopeLabel := m.Scope
 			if m.ScopeID != "" {
 				scopeLabel += ":" + m.ScopeID
 			}
-			sb.WriteString(fmt.Sprintf("\n- [%s] %s: %s", scopeLabel, m.Key, m.Content))
+			entry := fmt.Sprintf("\n- [%s] %s: %s", scopeLabel, m.Key, m.Content)
+			if remaining := maxInjectedMemoryBytes - memBytes; len(entry) > remaining {
+				entry = entry[:remaining]
+			}
+			sb.WriteString(entry)
+			memBytes += len(entry)
 		}
 	}
 
@@ -1255,6 +1268,7 @@ func (s *Service) doSSEPost(ctx context.Context, endpoint string, headers map[st
 }
 
 func consumeSSE(r io.Reader, handle func(eventName, data string) (done bool, err error)) error {
+	const maxSSELineBytes = 2 << 20
 	br := bufio.NewReaderSize(r, 64*1024)
 	var (
 		eventName string
@@ -1273,8 +1287,27 @@ func consumeSSE(r io.Reader, handle func(eventName, data string) (done bool, err
 		return handle(ev, data)
 	}
 
+	readBoundedLine := func() (string, error) {
+		var buf strings.Builder
+		for {
+			fragment, err := br.ReadSlice('\n')
+			if errors.Is(err, bufio.ErrBufferFull) {
+				if buf.Len()+len(fragment) > maxSSELineBytes {
+					return "", fmt.Errorf("sse line exceeds %d bytes", maxSSELineBytes)
+				}
+				buf.Write(fragment)
+				continue
+			}
+			if buf.Len()+len(fragment) > maxSSELineBytes {
+				return "", fmt.Errorf("sse line exceeds %d bytes", maxSSELineBytes)
+			}
+			buf.Write(fragment)
+			return buf.String(), err
+		}
+	}
+
 	for {
-		line, err := br.ReadString('\n')
+		line, err := readBoundedLine()
 		if err != nil && !errors.Is(err, io.EOF) {
 			return fmt.Errorf("read sse stream: %w", err)
 		}

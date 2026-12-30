@@ -96,8 +96,9 @@ type Daemon struct {
 	cfgMu      sync.Mutex
 	configPath string
 
-	wsPingInterval time.Duration
-	wsPingTimeout  time.Duration
+	wsPingInterval     time.Duration
+	wsPingTimeout      time.Duration
+	healthyResetWindow time.Duration
 }
 
 // New constructs a Daemon from a validated NodeConfig.
@@ -138,20 +139,21 @@ func New(cfg *config.NodeConfig, agentVersion string) (*Daemon, error) {
 
 	agentMgr := agents.NewManager(cfgCopy)
 	d := &Daemon{
-		cfg:              cfgCopy,
-		agentVersion:     agentVersion,
-		startedAt:        time.Now().UTC(),
-		privKey:          privKey,
-		hubPubKey:        hubPubKey,
-		transport:        NewTransport(cfgCopy.ProxyMode),
-		nonceCache:       protocol.NewNonceCache(protocol.DefaultNonceTTL, protocol.DefaultMaxNonces),
-		agentMgr:         agentMgr,
-		agyLogin:         agents.NewAGYLoginManager(),
-		logger:           slog.Default(),
-		workflowCancels:  make(map[string]context.CancelFunc),
-		selfRestartDelay: 1500 * time.Millisecond,
-		wsPingInterval:   wsPingInterval,
-		wsPingTimeout:    wsPingTimeout,
+		cfg:                cfgCopy,
+		agentVersion:       agentVersion,
+		startedAt:          time.Now().UTC(),
+		privKey:            privKey,
+		hubPubKey:          hubPubKey,
+		transport:          NewTransport(cfgCopy.ProxyMode),
+		nonceCache:         protocol.NewNonceCache(protocol.DefaultNonceTTL, protocol.DefaultMaxNonces),
+		agentMgr:           agentMgr,
+		agyLogin:           agents.NewAGYLoginManager(),
+		logger:             slog.Default(),
+		workflowCancels:    make(map[string]context.CancelFunc),
+		selfRestartDelay:   1500 * time.Millisecond,
+		wsPingInterval:     wsPingInterval,
+		wsPingTimeout:      wsPingTimeout,
+		healthyResetWindow: 60 * time.Second,
 	}
 	d.termMgr = terminal.NewManager(cfgCopy, agents.ValidateContainedWorkDir, d.emitTerminalOutput, d.emitTerminalExit)
 	d.agyLogin.SetSlotEvictor(agentMgr.EvictAGYSlot)
@@ -227,7 +229,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}
 
 		// Reset backoff if the session stayed healthy for a meaningful window.
-		if time.Since(connectedAt) >= 15*time.Second {
+		resetWindow := d.healthyResetWindow
+		if resetWindow <= 0 {
+			resetWindow = 60 * time.Second
+		}
+		if time.Since(connectedAt) >= resetWindow {
 			backoff = initialBackoff
 		}
 		if d.transport != nil && d.transport.Mode() == config.ProxyModeAuto && d.transport.EffectiveMode() == config.ProxyModeSystem && err != nil && time.Since(connectedAt) < 10*time.Minute {
@@ -649,7 +655,16 @@ func (d *Daemon) sendActiveOrQueueWithHook(frameType protocol.FrameType, frameID
 				payload:   payload,
 				onSent:    onSent,
 			})
+			shouldTrigger := !d.flushing && len(d.pendingFrames) > 0
 			d.pendingMu.Unlock()
+			if shouldTrigger {
+				d.syncMu.Lock()
+				curCtx, curConn := d.activeCtx, d.activeConn
+				d.syncMu.Unlock()
+				if curConn != nil && curCtx != nil && curCtx.Err() == nil {
+					d.triggerPendingFlush(curCtx, curConn)
+				}
+			}
 			return false, nil
 		}
 		d.pendingMu.Unlock()
@@ -660,6 +675,7 @@ func (d *Daemon) sendActiveOrQueueWithHook(frameType protocol.FrameType, frameID
 	sc := d.activeConn
 	d.syncMu.Unlock()
 
+	failedConn := sc
 	var sendErr error
 	if sc != nil && ctx != nil && ctx.Err() == nil {
 		sendErr = sc.sendFrame(ctx, frameType, frameID, payload)
@@ -682,8 +698,33 @@ func (d *Daemon) sendActiveOrQueueWithHook(frameType protocol.FrameType, frameID
 		payload:   payload,
 		onSent:    onSent,
 	})
+	shouldTrigger := !d.flushing
 	d.pendingMu.Unlock()
+
+	if shouldTrigger {
+		d.syncMu.Lock()
+		curCtx, curConn := d.activeCtx, d.activeConn
+		d.syncMu.Unlock()
+		if curConn != nil && curConn != failedConn && curCtx != nil && curCtx.Err() == nil {
+			d.triggerPendingFlush(curCtx, curConn)
+		}
+	}
 	return false, nil
+}
+
+func (d *Daemon) triggerPendingFlush(sessCtx context.Context, sc *sessionConn) {
+	if sc == nil || sessCtx == nil || sessCtx.Err() != nil {
+		return
+	}
+	d.pendingMu.Lock()
+	if d.flushing || len(d.pendingFrames) == 0 {
+		d.pendingMu.Unlock()
+		return
+	}
+	d.pendingMu.Unlock()
+	go func() {
+		_ = d.flushPendingFrames(sessCtx, sc)
+	}()
 }
 
 func (d *Daemon) enqueuePendingFrameLocked(frame pendingOutboundFrame) {

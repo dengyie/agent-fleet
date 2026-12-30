@@ -44,6 +44,14 @@ func (s *Server) resolveReleaseBinary(target string) (binPath string, filename s
 		return "", "", 0, "", nil, http.StatusNotFound, "release_not_found", "release binary not staged"
 	}
 
+	modNano := st.ModTime().UnixNano()
+	s.releaseHashMu.RLock()
+	if cached, ok := s.releaseHashes[binPath]; ok && cached.size == st.Size() && cached.modTimeUnixNano == modNano {
+		s.releaseHashMu.RUnlock()
+		return binPath, filename, st.Size(), cached.sha256, st, http.StatusOK, "", ""
+	}
+	s.releaseHashMu.RUnlock()
+
 	f, err := os.Open(binPath)
 	if err != nil {
 		return "", "", 0, "", nil, http.StatusInternalServerError, "internal_error", "failed to read release binary"
@@ -54,7 +62,18 @@ func (s *Server) resolveReleaseBinary(target string) (binPath string, filename s
 	if _, err := io.Copy(h, f); err != nil {
 		return "", "", 0, "", nil, http.StatusInternalServerError, "internal_error", "failed to hash release binary"
 	}
-	return binPath, filename, st.Size(), hex.EncodeToString(h.Sum(nil)), st, http.StatusOK, "", ""
+	sumHex := hex.EncodeToString(h.Sum(nil))
+	s.releaseHashMu.Lock()
+	if s.releaseHashes == nil {
+		s.releaseHashes = make(map[string]cachedReleaseHash)
+	}
+	s.releaseHashes[binPath] = cachedReleaseHash{
+		size:            st.Size(),
+		modTimeUnixNano: modNano,
+		sha256:          sumHex,
+	}
+	s.releaseHashMu.Unlock()
+	return binPath, filename, st.Size(), sumHex, st, http.StatusOK, "", ""
 }
 
 func (s *Server) handleReleaseManifest(w http.ResponseWriter, r *http.Request) {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -88,23 +89,41 @@ func ListDir(cfg *config.NodeConfig, req protocol.FSListDirRequest) (protocol.FS
 	for _, de := range dirEntries {
 		name := de.Name()
 		lower := strings.ToLower(name)
+		entryPath := filepath.Join(targetPath, name)
+		isDir := de.IsDir()
+		var einfo os.FileInfo
+		var ierr error
+		if de.Type()&os.ModeSymlink != 0 {
+			if targetInfo, serr := os.Stat(entryPath); serr == nil {
+				einfo = targetInfo
+				isDir = targetInfo.IsDir()
+				if resolved, rerr := filepath.EvalSymlinks(entryPath); rerr == nil && IsSensitivePath(resolved) {
+					continue
+				}
+			}
+		}
 		if !req.IncludeFiles {
-			if !de.IsDir() {
+			if !isDir {
 				continue
 			}
 			if lower == ".git" || lower == "node_modules" {
 				continue
 			}
 		}
-		if lower == ".ssh" || lower == ".gnupg" || lower == ".aws" {
+		if lower == ".ssh" || lower == ".gnupg" || lower == ".aws" || lower == ".gemini" || lower == ".kube" || lower == ".docker" {
+			continue
+		}
+		if IsSensitivePath(entryPath) {
 			continue
 		}
 
-		entryPath := filepath.Join(targetPath, name)
 		var size int64
 		var modAt time.Time
-		if einfo, ierr := de.Info(); ierr == nil {
-			if !de.IsDir() {
+		if einfo == nil {
+			einfo, ierr = de.Info()
+		}
+		if ierr == nil && einfo != nil {
+			if !isDir {
 				size = einfo.Size()
 			}
 			modAt = einfo.ModTime().UTC()
@@ -112,7 +131,7 @@ func ListDir(cfg *config.NodeConfig, req protocol.FSListDirRequest) (protocol.FS
 		entries = append(entries, protocol.FSEntry{
 			Name:       name,
 			Path:       entryPath,
-			IsDir:      de.IsDir(),
+			IsDir:      isDir,
 			Size:       size,
 			ModifiedAt: modAt,
 		})
@@ -351,18 +370,25 @@ func isWorkDirAllowedForSearch(cfg *config.NodeConfig, projects []config.Project
 
 // IsSensitivePath reports whether p targets a sensitive credential or system directory.
 func IsSensitivePath(p string) bool {
-	clean := filepath.ToSlash(strings.ToLower(filepath.Clean(p)))
+	clean := path.Clean(strings.ReplaceAll(strings.ToLower(p), "\\", "/"))
 	for _, seg := range strings.Split(clean, "/") {
 		switch seg {
-		case ".ssh", ".gnupg", ".aws":
+		case ".ssh", ".gnupg", ".aws", ".gemini", ".kube", ".docker":
 			return true
 		}
 	}
-	if strings.Contains(clean, "/system32/config") || strings.HasSuffix(clean, "system32/config") {
-		return true
-	}
-	if strings.Contains(clean, "/etc/shadow") || clean == "/etc/shadow" {
-		return true
+	for _, sub := range []string{
+		"/system32/config",
+		"/etc/shadow",
+		"/etc/passwd",
+		"/.config/agent-fleet",
+		"/.config/gcloud",
+		"/appdata/roaming/agent-fleet",
+		"/appdata/local/agent-fleet",
+	} {
+		if strings.Contains(clean, sub) || strings.HasSuffix(clean, strings.TrimPrefix(sub, "/")) {
+			return true
+		}
 	}
 	return false
 }

@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -160,26 +161,87 @@ func newDaemonCmd(cfgPath, proxyMode *string, version string) *cobra.Command {
 	return cmd
 }
 
-func openDaemonLogFile(rawPath string) (*os.File, error) {
+type rotatingLogWriter struct {
+	mu       sync.Mutex
+	path     string
+	maxBytes int64
+	size     int64
+	file     *os.File
+}
+
+func newRotatingLogWriter(rawPath string, maxBytes int64) (*rotatingLogWriter, error) {
 	logPath := filepath.Clean(strings.TrimSpace(rawPath))
 	if logPath == "" || logPath == "." {
 		return nil, fmt.Errorf("log file path must not be empty")
 	}
+	if maxBytes <= 0 {
+		maxBytes = daemonLogMaxBytes
+	}
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
 		return nil, fmt.Errorf("create daemon log directory %s: %w", filepath.Dir(logPath), err)
 	}
-	if info, err := os.Stat(logPath); err == nil && info.Size() > daemonLogMaxBytes {
-		backupPath := logPath + ".1"
-		_ = os.Remove(backupPath)
-		if err := os.Rename(logPath, backupPath); err != nil {
-			return nil, fmt.Errorf("rotate daemon log %s: %w", logPath, err)
+	w := &rotatingLogWriter{
+		path:     logPath,
+		maxBytes: maxBytes,
+	}
+	if info, err := os.Stat(logPath); err == nil {
+		if info.Size() > maxBytes {
+			backupPath := logPath + ".1"
+			_ = os.Remove(backupPath)
+			if err := os.Rename(logPath, backupPath); err != nil {
+				return nil, fmt.Errorf("rotate daemon log %s: %w", logPath, err)
+			}
+		} else {
+			w.size = info.Size()
 		}
 	}
 	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("open daemon log file %s: %w", logPath, err)
 	}
-	return f, nil
+	w.file = f
+	return w, nil
+}
+
+func (w *rotatingLogWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.file == nil {
+		return 0, os.ErrClosed
+	}
+	if w.size > 0 && w.size+int64(len(p)) > w.maxBytes {
+		_ = w.file.Close()
+		w.file = nil
+		backupPath := w.path + ".1"
+		_ = os.Remove(backupPath)
+		if err := os.Rename(w.path, backupPath); err != nil {
+			return 0, fmt.Errorf("rotate daemon log %s: %w", w.path, err)
+		}
+		f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			return 0, fmt.Errorf("reopen daemon log file %s: %w", w.path, err)
+		}
+		w.file = f
+		w.size = 0
+	}
+	n, err := w.file.Write(p)
+	w.size += int64(n)
+	return n, err
+}
+
+func (w *rotatingLogWriter) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.file == nil {
+		return nil
+	}
+	err := w.file.Close()
+	w.file = nil
+	return err
+}
+
+func openDaemonLogFile(rawPath string) (io.WriteCloser, error) {
+	return newRotatingLogWriter(rawPath, daemonLogMaxBytes)
 }
 
 func newHeartbeatCmd(cfgPath, proxyMode *string, version string) *cobra.Command {

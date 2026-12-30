@@ -134,6 +134,19 @@ func (s *Server) handleSendAssistantMessage(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, "invalid_request", "session id is required")
 		return
 	}
+	sess, err := s.store.GetSession(r.Context(), sessionID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "assistant session not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load assistant session")
+		return
+	}
+	if sess.Source != protocol.SourceAssistant {
+		writeError(w, http.StatusBadRequest, "invalid_session_source", "target session is not an assistant session")
+		return
+	}
 
 	var req struct {
 		Text    string `json:"text"`
@@ -342,31 +355,23 @@ func (s *Server) handleUpdateMemory(w http.ResponseWriter, r *http.Request) {
 		newTags = *req.Tags
 	}
 
-	keyChanged := newScope != existing.Scope || newScopeID != existing.ScopeID || newKey != existing.Key
-	if keyChanged {
-		for _, other := range all {
-			if other.ID != existing.ID && other.Scope == newScope && other.ScopeID == newScopeID && other.Key == newKey {
-				writeError(w, http.StatusConflict, "conflict", "memory with same scope, scope_id, and key already exists")
-				return
-			}
-		}
-		if err := s.store.DeleteMemory(r.Context(), existing.ID); err != nil {
-			writeError(w, http.StatusInternalServerError, "internal_error", "failed to update memory key")
-			return
-		}
-	}
-
-	updated, err := s.store.UpsertMemory(r.Context(), store.MemoryRecord{
-		ID:        existing.ID,
+	updated, err := s.store.UpdateMemory(r.Context(), existing.ID, store.MemoryRecord{
 		Scope:     newScope,
 		ScopeID:   newScopeID,
 		Key:       newKey,
 		Content:   content,
 		Tags:      newTags,
-		CreatedAt: existing.CreatedAt,
 		UpdatedAt: time.Now().UTC(),
 	})
 	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "memory not found")
+			return
+		}
+		if errors.Is(err, store.ErrConflict) {
+			writeError(w, http.StatusConflict, "conflict", "memory with same scope, scope_id, and key already exists")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to update memory")
 		return
 	}
@@ -446,6 +451,10 @@ func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_action", "action must be assistant_prompt, workflow, or node_command")
 		return
 	}
+	if action == "node_command" && p.User.Role != "admin" {
+		writeError(w, http.StatusForbidden, "forbidden", "admin role required for node_command schedules")
+		return
+	}
 
 	cronExpr, err := assistant.ParseCron(cronStr)
 	if err != nil {
@@ -498,7 +507,8 @@ func (s *Server) handleUpdateSchedule(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := strings.TrimSpace(r.PathValue("id"))
-	if _, err := s.store.GetSchedule(r.Context(), id); err != nil {
+	existingSch, err := s.store.GetSchedule(r.Context(), id)
+	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "schedule not found")
 			return
@@ -528,6 +538,10 @@ func (s *Server) handleUpdateSchedule(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		patch.Action = &act
+	}
+	if p.User.Role != "admin" && (existingSch.Action == "node_command" || (patch.Action != nil && *patch.Action == "node_command")) {
+		writeError(w, http.StatusForbidden, "forbidden", "admin role required to modify node_command schedules")
+		return
 	}
 	if patch.CronExpr != nil {
 		cronStr := strings.TrimSpace(*patch.CronExpr)

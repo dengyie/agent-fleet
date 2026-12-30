@@ -38,7 +38,18 @@ export function formatRelativeTime(iso?: string): string {
   if (!iso) return "未知";
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return iso;
-  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  const rawDiffSec = Math.floor((Date.now() - ts) / 1000);
+  if (rawDiffSec < -10) {
+    const absSec = Math.abs(rawDiffSec);
+    if (absSec < 60) return `${absSec}秒后`;
+    const diffMin = Math.floor(absSec / 60);
+    if (diffMin < 60) return `${diffMin}分钟后`;
+    const diffHr = Math.floor(diffMin / 60);
+    if (diffHr < 24) return `${diffHr}小时后`;
+    const diffDay = Math.floor(diffHr / 24);
+    return `${diffDay}天后`;
+  }
+  const diffSec = Math.max(0, rawDiffSec);
   if (diffSec < 10) return "刚刚";
   if (diffSec < 60) return `${diffSec}秒前`;
   const diffMin = Math.floor(diffSec / 60);

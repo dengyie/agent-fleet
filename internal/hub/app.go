@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/dengyie/agent-fleet/internal/hub/api"
@@ -233,29 +234,52 @@ func (a *App) Run(ctx context.Context) error {
 
 	maintCtx, cancelMaint := context.WithCancel(ctx)
 	defer cancelMaint()
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	a.httpServer.BaseContext = func(net.Listener) context.Context {
+		return runCtx
+	}
+
 	if recovered, recoverErr := a.server.RepairPendingTurnEvents(maintCtx); recoverErr != nil {
 		a.logger.Warn("turn event recovery on startup was incomplete", "recovered", recovered, "err", recoverErr)
 	} else if recovered > 0 {
 		a.logger.Info("recovered pending turn events on startup", "count", recovered)
 	}
-	go a.turnEventRecoveryLoop(maintCtx)
-	go a.maintenanceLoop(maintCtx)
+	var bgWG sync.WaitGroup
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		a.turnEventRecoveryLoop(maintCtx)
+	}()
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		a.maintenanceLoop(maintCtx)
+	}()
 	if a.scheduler != nil {
+		bgWG.Add(1)
 		go func() {
+			defer bgWG.Done()
 			if schedErr := a.scheduler.Run(maintCtx); schedErr != nil && !errors.Is(schedErr, context.Canceled) {
 				a.logger.Warn("assistant scheduler stopped", "err", schedErr)
 			}
 		}()
 	}
 	if a.monitor != nil {
+		bgWG.Add(1)
 		go func() {
+			defer bgWG.Done()
 			if monErr := a.monitor.Run(maintCtx); monErr != nil && !errors.Is(monErr, context.Canceled) {
 				a.logger.Warn("monitor manager stopped", "err", monErr)
 			}
 		}()
 	}
 	if a.muse != nil {
-		go a.muse.RunAutoApprovalWorker(maintCtx, 5*time.Second)
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			a.muse.RunAutoApprovalWorker(maintCtx, 5*time.Second)
+		}()
 	}
 
 	errCh := make(chan error, 1)
@@ -271,7 +295,10 @@ func (a *App) Run(ctx context.Context) error {
 	case <-ctx.Done():
 		a.logger.Info("fleet-hub shutting down")
 		cancelMaint()
+		cancelRun()
 		a.server.BeginShutdown()
+		a.httpServer.SetKeepAlivesEnabled(false)
+		a.broker.CloseAll()
 		a.nodeHub.CloseAll()
 		shutCtx, cancelShut := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancelShut()
@@ -281,16 +308,37 @@ func (a *App) Run(ctx context.Context) error {
 		if err := a.server.WaitNodeWS(shutCtx); err != nil {
 			a.logger.Warn("timed out waiting for node websockets", "err", err)
 		}
+		if err := waitGroupWithContext(&bgWG, shutCtx); err != nil {
+			a.logger.Warn("timed out waiting for background loops", "err", err)
+		}
 		return a.store.Close()
 	case serveErr := <-errCh:
 		cancelMaint()
+		cancelRun()
 		a.server.BeginShutdown()
+		a.httpServer.SetKeepAlivesEnabled(false)
+		a.broker.CloseAll()
 		a.nodeHub.CloseAll()
 		waitCtx, waitCancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer waitCancel()
 		_ = a.server.WaitNodeWS(waitCtx)
+		_ = waitGroupWithContext(&bgWG, waitCtx)
 		_ = a.store.Close()
 		return serveErr
+	}
+}
+
+func waitGroupWithContext(wg *sync.WaitGroup, ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -474,13 +522,20 @@ func (a *App) reconcileStaleCommands(ctx context.Context, now time.Time) {
 	if a.store == nil {
 		return
 	}
-	affected, err := a.store.ReconcileStaleCommands(ctx, now.Add(-staleCommandCutoff))
+	staleIDs, err := a.store.ReconcileStaleCommandsReturningIDs(ctx, now.Add(-staleCommandCutoff))
 	if err != nil {
 		a.logger.Warn("stale command reconciliation failed", "err", err)
 		return
 	}
-	if affected > 0 {
-		a.logger.Info("reconciled stale commands", "count", affected)
+	if len(staleIDs) > 0 {
+		a.logger.Info("reconciled stale commands", "count", len(staleIDs))
+		if a.workflow != nil {
+			for _, cmdID := range staleIDs {
+				if _, wfErr := a.workflow.OnCommandResult(ctx, cmdID, "failed", nil, "command timed out without terminal result from node"); wfErr != nil {
+					a.logger.Warn("stale command workflow reconciliation failed", "command_id", cmdID, "err", wfErr)
+				}
+			}
+		}
 	}
 }
 

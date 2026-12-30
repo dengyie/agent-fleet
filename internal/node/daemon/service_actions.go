@@ -24,7 +24,7 @@ const (
 )
 
 var (
-	serviceNamePattern   = regexp.MustCompile(`^[a-zA-Z0-9_@.-]{1,64}$`)
+	serviceNamePattern   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_@.-]{0,63}$`)
 	ghLoggedInLineRe     = regexp.MustCompile(`(?i)\blogged in to\s+(\S+)\s+(?:account|as)\s+([^\s(]+)`)
 	ghLoggedInHostOnlyRe = regexp.MustCompile(`(?i)\blogged in to\s+(\S+)`)
 	systemdActiveRe      = regexp.MustCompile(`(?im)^\s*Active:\s*([a-zA-Z0-9_-]+)`)

@@ -310,7 +310,7 @@ func (s *Server) dispatchQueuedSessionAnswers(nodeID string, expected *realtime.
 	}
 }
 
-func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtime.NodeConn, frame protocol.Frame, sessionSyncCh chan<- protocol.SessionSyncPayload) {
+func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtime.NodeConn, frame protocol.Frame, sessionSyncCh chan protocol.SessionSyncPayload) {
 	switch frame.Type {
 	case protocol.FrameHello:
 		hello, err := protocol.DecodePayload[protocol.HelloPayload](frame)
@@ -345,6 +345,9 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 		hb, err := protocol.DecodePayload[heartbeatPayload](frame)
 		if err != nil {
 			s.logger.Warn("invalid heartbeat frame", "node_id", nodeID, "err", err)
+			return
+		}
+		if !s.nodeHub.IsCurrent(nodeID, nc) {
 			return
 		}
 		if err := s.store.UpdateNodeHeartbeat(ctx, nodeID, "online", hb.Telemetry, time.Now().UTC()); err != nil {
@@ -443,7 +446,8 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			if sess := commandSession; sess.ID != "" {
 				nextStatus := sess.Status
 				shouldDrain := false
-				if res.Status == "succeeded" {
+				switch res.Status {
+				case "succeeded":
 					switch cmd.Action {
 					case "session.start", "session.send":
 						nextStatus = protocol.StatusIdle
@@ -451,8 +455,21 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 					case "session.stop":
 						nextStatus = protocol.StatusIdle
 					}
-				} else if res.Status == "failed" {
+				case "failed", "timed_out":
 					nextStatus = protocol.StatusError
+				case "cancelled":
+					switch cmd.Action {
+					case "session.start", "session.send", "session.stop":
+						nextStatus = protocol.StatusIdle
+					}
+				case "rejected":
+					switch cmd.Action {
+					case "session.start", "session.send":
+						nextStatus = protocol.StatusIdle
+						shouldDrain = true
+					case "session.stop":
+						nextStatus = protocol.StatusIdle
+					}
 				}
 				if nextStatus != sess.Status {
 					_ = s.store.UpdateSessionStatusForNode(ctx, sessionID, nodeID, nextStatus, sess.LastSeq)
@@ -531,7 +548,16 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 		}
 		select {
 		case sessionSyncCh <- syncPayload:
-		case <-ctx.Done():
+		default:
+			select {
+			case <-sessionSyncCh:
+			default:
+			}
+			select {
+			case sessionSyncCh <- syncPayload:
+			default:
+			}
+			s.logger.Warn("dropped oldest queued session_sync payload under backpressure", "node_id", nodeID)
 		}
 
 	case protocol.FrameTurnResult:
@@ -675,11 +701,13 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			return
 		}
 		req.NodeID = nodeID
-		if req.SessionID != "" {
-			if _, ownerErr := s.store.GetSessionForNode(ctx, req.SessionID, nodeID); ownerErr != nil {
-				s.recordNodeBoundaryViolation(nodeID, "approval_session_not_owned")
-				return
-			}
+		if strings.TrimSpace(req.SessionID) == "" {
+			s.recordNodeBoundaryViolation(nodeID, "approval_missing_session")
+			return
+		}
+		if _, ownerErr := s.store.GetSessionForNode(ctx, req.SessionID, nodeID); ownerErr != nil {
+			s.recordNodeBoundaryViolation(nodeID, "approval_session_not_owned")
+			return
 		}
 		if req.CreatedAt.IsZero() {
 			req.CreatedAt = time.Now().UTC()
@@ -837,6 +865,41 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			s.logger.Warn("invalid workflow.step_log frame", "node_id", nodeID, "err", err)
 			return
 		}
+		jobID := strings.TrimSpace(ev.JobID)
+		if jobID == "" {
+			s.recordNodeBoundaryViolation(nodeID, "workflow_log_missing_job")
+			return
+		}
+		job, steps, getErr := s.store.GetJob(ctx, jobID)
+		if getErr != nil {
+			s.recordNodeBoundaryViolation(nodeID, "workflow_log_not_owned")
+			return
+		}
+		owned := job.NodeID == nodeID
+		if ev.StepID != "" {
+			owned = false
+			for _, st := range steps {
+				if st.ID == ev.StepID {
+					effNode := strings.TrimSpace(st.NodeID)
+					if effNode == "" {
+						effNode = strings.TrimSpace(job.NodeID)
+					}
+					owned = effNode == nodeID
+					break
+				}
+			}
+		} else if !owned {
+			for _, st := range steps {
+				if strings.TrimSpace(st.NodeID) == nodeID {
+					owned = true
+					break
+				}
+			}
+		}
+		if !owned {
+			s.recordNodeBoundaryViolation(nodeID, "workflow_log_not_owned")
+			return
+		}
 		if ev.EmittedAt.IsZero() {
 			ev.EmittedAt = time.Now().UTC()
 		}
@@ -852,9 +915,11 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 			s.logger.Warn("invalid agy.login.event frame", "node_id", nodeID, "err", err)
 			return
 		}
-		if ev.NodeID == "" {
-			ev.NodeID = nodeID
+		if ev.NodeID != "" && ev.NodeID != nodeID {
+			s.recordNodeBoundaryViolation(nodeID, "agy_login_node_mismatch")
+			return
 		}
+		ev.NodeID = nodeID
 		if ev.AGYSlots != nil {
 			s.updateNodeAGYSlots(ctx, nodeID, ev.AGYSlots)
 		}

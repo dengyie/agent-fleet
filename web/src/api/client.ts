@@ -775,6 +775,24 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
+  updateMemory: (
+    id: string,
+    body: {
+      scope?: string;
+      scope_id?: string;
+      key?: string;
+      content: string;
+      tags?: string[];
+    }
+  ) =>
+    apiFetch<{ memory: MemoryRecord }>(
+      `/api/v1/memories/${encodeURIComponent(id)}`,
+      {
+        method: "PUT",
+        body: JSON.stringify(body),
+      }
+    ),
+
   deleteMemory: (id: string) =>
     apiFetch<{ ok: boolean }>(`/api/v1/memories/${encodeURIComponent(id)}`, {
       method: "DELETE",

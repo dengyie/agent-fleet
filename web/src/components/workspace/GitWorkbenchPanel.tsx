@@ -52,6 +52,8 @@ export const GitWorkbenchPanel: React.FC<GitWorkbenchPanelProps> = ({
     setError(null);
     setCommitMessage("");
     setNewBranchName("");
+    setSelectedBranch("");
+    setSelectedRemote("");
   }, [sessionId]);
 
   useEffect(() => {

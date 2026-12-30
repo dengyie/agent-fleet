@@ -77,7 +77,7 @@ export const ChatPromptInput: React.FC<ChatPromptInputProps> = ({
     if (e.key === "Enter" && !e.shiftKey) {
       if (e.nativeEvent.isComposing) return; // Ignore IME composition (Chinese/Japanese)
       e.preventDefault();
-      if (!isGenerating && value.trim() && !disabled) {
+      if ((value.trim().length > 0 || attachments.length > 0) && !disabled) {
         onSubmit();
       }
     }
@@ -137,12 +137,12 @@ export const ChatPromptInput: React.FC<ChatPromptInputProps> = ({
               multiple
               className="hidden"
               onChange={handleFileChange}
-              disabled={disabled || isGenerating}
+              disabled={disabled}
             />
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              disabled={disabled || isGenerating}
+              disabled={disabled}
               className="p-2 text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 rounded-xl transition-colors disabled:opacity-40"
               title="Add attachment"
             >
@@ -172,7 +172,7 @@ export const ChatPromptInput: React.FC<ChatPromptInputProps> = ({
         />
 
         {/* Action Button: Send or Stop */}
-        {isGenerating ? (
+        {isGenerating && onStop ? (
           <button
             type="button"
             onClick={onStop}
@@ -185,7 +185,7 @@ export const ChatPromptInput: React.FC<ChatPromptInputProps> = ({
           <button
             type="button"
             onClick={onSubmit}
-            disabled={!value.trim() || disabled}
+            disabled={(value.trim().length === 0 && attachments.length === 0) || disabled}
             className="p-2 bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 rounded-xl hover:opacity-90 active:scale-95 transition-all disabled:opacity-30 disabled:pointer-events-none shadow-sm flex-shrink-0"
             title="Send message"
           >

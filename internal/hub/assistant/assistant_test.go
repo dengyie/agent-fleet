@@ -720,3 +720,40 @@ func TestAssistantExternalMCPToolAndPromptContext(t *testing.T) {
 		t.Fatalf("expected localhost Ollama URL allowed, got %v", err)
 	}
 }
+
+func TestListSessionsOmitsWorkDir(t *testing.T) {
+	_, st, _ := openAssistantTestEnv(t)
+	ctx := context.Background()
+
+	if _, err := st.UpsertNode(ctx, store.NodeRecord{
+		ID:        "node-sec-1",
+		Name:      "sec-node",
+		PublicKey: "pk-sec",
+		Status:    "online",
+	}); err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+	if _, err := st.UpsertSession(ctx, store.SessionRecord{
+		ID:      "sess-sec-1",
+		NodeID:  "node-sec-1",
+		Source:  protocol.SourceNativeAgent,
+		Engine:  protocol.EngineCodex,
+		WorkDir: "/secret/host/workspace",
+		Title:   "Security Check",
+		Status:  protocol.StatusIdle,
+	}); err != nil {
+		t.Fatalf("UpsertSession: %v", err)
+	}
+
+	broker := NewToolBroker(st, nil, nil)
+	out, err := broker.Execute(ctx, "list_sessions", `{"node_id":"node-sec-1"}`)
+	if err != nil {
+		t.Fatalf("Execute list_sessions: %v", err)
+	}
+	if strings.Contains(out, "work_dir") || strings.Contains(out, "/secret/host/workspace") {
+		t.Fatalf("list_sessions leaked work_dir: %s", out)
+	}
+	if !strings.Contains(out, "sess-sec-1") {
+		t.Fatalf("expected sess-sec-1 in output: %s", out)
+	}
+}

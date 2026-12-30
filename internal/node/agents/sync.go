@@ -413,7 +413,7 @@ func (s *Syncer) refreshPeriodicAGYQuotas(ctx context.Context) {
 	if !policy.AutoQuotaProbe {
 		return
 	}
-	if s != nil && s.manager != nil && s.manager.cfg != nil && s.manager.cfg.AGYPolicy.AutoQuotaProbe != nil {
+	if s != nil && s.manager != nil && s.manager.cfg != nil && s.manager.cfg.HasExplicitAGYPolicy() {
 		SetAGYQuotaProbeJitterSeconds(policy.QuotaProbeJitterSeconds)
 		SetAGYMaxConcurrentActiveSlots(policy.MaxConcurrentActiveSlots)
 	}

@@ -89,7 +89,10 @@ export function useFleetSSE(enabled: boolean): StatusType {
     }
 
     setStatus("connecting");
-    const source = new EventSource("/api/v1/stream", { withCredentials: true });
+    let source: EventSource | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let reconnectAttempt = 0;
+    let hasOpenedOnce = false;
     const eventTimers = new Map<string, ReturnType<typeof setTimeout>>();
     const refreshingSessions = new Set<string>();
     const dirtySessions = new Set<string>();
@@ -125,25 +128,42 @@ export function useFleetSSE(enabled: boolean): StatusType {
 
     const onOpen = () => {
       setStatus("online");
+      reconnectAttempt = 0;
+      if (!hasOpenedOnce) {
+        hasOpenedOnce = true;
+        return;
+      }
       void queryClient.invalidateQueries({ queryKey: ["session-events"] });
       void queryClient.invalidateQueries({ queryKey: ["session-detail"] });
       void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
-      // Turn completion events live in the Hub's process-local SSE broker.
-      // Reload the durable REST snapshot after every reconnect to recover turns
-      // that completed before a Hub restart or while this client was offline.
       void queryClient.invalidateQueries({ queryKey: ["session-turns"] });
-      // Pending interactions and queue changes can also fall outside the replay
-      // ring. Recover both newly pending work and decisions made elsewhere.
       void queryClient.invalidateQueries({ queryKey: ["session-questions"] });
       void queryClient.invalidateQueries({ queryKey: ["session-approvals"] });
       void queryClient.invalidateQueries({ queryKey: ["session-queue"] });
+      void queryClient.invalidateQueries({ queryKey: ["nodes"] });
+      void queryClient.invalidateQueries({ queryKey: ["workflows"] });
+      void queryClient.invalidateQueries({ queryKey: ["workflow"] });
+      void queryClient.invalidateQueries({ queryKey: ["muse-sessions"] });
     };
 
     const onError = () => {
-      if (source.readyState === EventSource.CONNECTING) {
+      if (closed) return;
+      hasOpenedOnce = true;
+      if (source && source.readyState === EventSource.CONNECTING) {
         setStatus("connecting");
-      } else {
-        setStatus("offline");
+        return;
+      }
+      setStatus("offline");
+      if (source && source.readyState === EventSource.CLOSED) {
+        void queryClient.invalidateQueries({ queryKey: ["auth-me"] });
+        if (reconnectTimer === null) {
+          const delay = Math.min(30_000, 1000 * 2 ** reconnectAttempt);
+          reconnectAttempt = Math.min(reconnectAttempt + 1, 5);
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            if (!closed) connect();
+          }, delay);
+        }
       }
     };
 
@@ -155,7 +175,7 @@ export function useFleetSSE(enabled: boolean): StatusType {
         queryKey: ["session-events"],
         predicate: query => {
           const history = query.state.data as SessionEventsResponse | undefined;
-          return history?.cold_source === "unavailable" && history.events.length === 0;
+          return Boolean(history?.cold_source === "unavailable" && !history.events.some(e => e.kind !== "user_message"));
         },
       });
     };
@@ -539,10 +559,6 @@ export function useFleetSSE(enabled: boolean): StatusType {
       void queryClient.invalidateQueries({ queryKey: ["services"] });
     };
 
-    const onAGYPolicyUpdated = () => {
-      void queryClient.invalidateQueries({ queryKey: ["nodes"] });
-    };
-
     const onTerminalOutput = (ev: MessageEvent<string>) => {
       let parsed: Partial<TerminalOutputEvent> | null = null;
       try {
@@ -587,62 +603,83 @@ export function useFleetSSE(enabled: boolean): StatusType {
       }
     };
 
-    source.addEventListener("open", onOpen);
-    source.addEventListener("error", onError);
-    source.addEventListener("node.updated", onNodeUpdated as EventListener);
-    source.addEventListener("session.updated", onSessionUpdated as EventListener);
-    source.addEventListener("queue.updated", onQueueUpdated as EventListener);
-    source.addEventListener("turn.updated", onTurnUpdated as EventListener);
-    source.addEventListener("turn.completed", onTurnUpdated as EventListener);
-    source.addEventListener("comment.updated", onCommentUpdated as EventListener);
-    source.addEventListener("approval.requested", onApprovalEvent as EventListener);
-    source.addEventListener("approval.decided", onApprovalEvent as EventListener);
-    source.addEventListener("question.requested", onQuestionRequested as EventListener);
-    source.addEventListener("question.answered", onQuestionAnswered as EventListener);
-    source.addEventListener("session.event", onSessionEvent as EventListener);
-    source.addEventListener("command.updated", onCommandUpdated as EventListener);
-    source.addEventListener("assistant.event", onAssistantEvent as EventListener);
-    source.addEventListener("agy.login.event", onAGYLoginEvent as EventListener);
-    source.addEventListener("workflow.updated", onWorkflowUpdated as EventListener);
-    source.addEventListener("workflow.step_log", onWorkflowStepLog as EventListener);
-    source.addEventListener("muse.updated", onMuseUpdated as EventListener);
-    source.addEventListener("service.updated", onServiceUpdated as EventListener);
-    source.addEventListener("incident.updated", onIncidentUpdated as EventListener);
-    source.addEventListener("agy.policy.updated", onAGYPolicyUpdated as EventListener);
-    source.addEventListener("terminal.output", onTerminalOutput as EventListener);
-    source.addEventListener("terminal.exit", onTerminalExit as EventListener);
+    const attachListeners = (es: EventSource) => {
+      es.addEventListener("open", onOpen);
+      es.addEventListener("error", onError);
+      es.addEventListener("node.updated", onNodeUpdated as EventListener);
+      es.addEventListener("session.updated", onSessionUpdated as EventListener);
+      es.addEventListener("queue.updated", onQueueUpdated as EventListener);
+      es.addEventListener("turn.completed", onTurnUpdated as EventListener);
+      es.addEventListener("comment.updated", onCommentUpdated as EventListener);
+      es.addEventListener("approval.requested", onApprovalEvent as EventListener);
+      es.addEventListener("approval.decided", onApprovalEvent as EventListener);
+      es.addEventListener("question.requested", onQuestionRequested as EventListener);
+      es.addEventListener("question.answered", onQuestionAnswered as EventListener);
+      es.addEventListener("session.event", onSessionEvent as EventListener);
+      es.addEventListener("command.updated", onCommandUpdated as EventListener);
+      es.addEventListener("assistant.event", onAssistantEvent as EventListener);
+      es.addEventListener("agy.login.event", onAGYLoginEvent as EventListener);
+      es.addEventListener("workflow.updated", onWorkflowUpdated as EventListener);
+      es.addEventListener("workflow.step_log", onWorkflowStepLog as EventListener);
+      es.addEventListener("muse.updated", onMuseUpdated as EventListener);
+      es.addEventListener("service.updated", onServiceUpdated as EventListener);
+      es.addEventListener("incident.updated", onIncidentUpdated as EventListener);
+      es.addEventListener("terminal.output", onTerminalOutput as EventListener);
+      es.addEventListener("terminal.exit", onTerminalExit as EventListener);
+    };
+
+    const detachListeners = (es: EventSource) => {
+      es.removeEventListener("open", onOpen);
+      es.removeEventListener("error", onError);
+      es.removeEventListener("node.updated", onNodeUpdated as EventListener);
+      es.removeEventListener("session.updated", onSessionUpdated as EventListener);
+      es.removeEventListener("queue.updated", onQueueUpdated as EventListener);
+      es.removeEventListener("turn.completed", onTurnUpdated as EventListener);
+      es.removeEventListener("comment.updated", onCommentUpdated as EventListener);
+      es.removeEventListener("approval.requested", onApprovalEvent as EventListener);
+      es.removeEventListener("approval.decided", onApprovalEvent as EventListener);
+      es.removeEventListener("question.requested", onQuestionRequested as EventListener);
+      es.removeEventListener("question.answered", onQuestionAnswered as EventListener);
+      es.removeEventListener("session.event", onSessionEvent as EventListener);
+      es.removeEventListener("command.updated", onCommandUpdated as EventListener);
+      es.removeEventListener("assistant.event", onAssistantEvent as EventListener);
+      es.removeEventListener("agy.login.event", onAGYLoginEvent as EventListener);
+      es.removeEventListener("workflow.updated", onWorkflowUpdated as EventListener);
+      es.removeEventListener("workflow.step_log", onWorkflowStepLog as EventListener);
+      es.removeEventListener("muse.updated", onMuseUpdated as EventListener);
+      es.removeEventListener("service.updated", onServiceUpdated as EventListener);
+      es.removeEventListener("incident.updated", onIncidentUpdated as EventListener);
+      es.removeEventListener("terminal.output", onTerminalOutput as EventListener);
+      es.removeEventListener("terminal.exit", onTerminalExit as EventListener);
+    };
+
+    const connect = () => {
+      if (source) {
+        detachListeners(source);
+        source.close();
+      }
+      source = new EventSource("/api/v1/stream", { withCredentials: true });
+      attachListeners(source);
+      if (!hasOpenedOnce && source.readyState === EventSource.OPEN) {
+        // Mock/controlled EventSources that start already OPEN emit "open" only on reconnect.
+        hasOpenedOnce = true;
+        setStatus("online");
+      }
+    };
+
+    connect();
 
     return () => {
       closed = true;
+      if (reconnectTimer !== null) clearTimeout(reconnectTimer);
       for (const timer of eventTimers.values()) clearTimeout(timer);
       if (sessionsInvalidateTimer !== null) {
         clearTimeout(sessionsInvalidateTimer);
       }
-      source.removeEventListener("open", onOpen);
-      source.removeEventListener("error", onError);
-      source.removeEventListener("node.updated", onNodeUpdated as EventListener);
-      source.removeEventListener("session.updated", onSessionUpdated as EventListener);
-      source.removeEventListener("queue.updated", onQueueUpdated as EventListener);
-      source.removeEventListener("turn.updated", onTurnUpdated as EventListener);
-      source.removeEventListener("turn.completed", onTurnUpdated as EventListener);
-      source.removeEventListener("comment.updated", onCommentUpdated as EventListener);
-      source.removeEventListener("approval.requested", onApprovalEvent as EventListener);
-      source.removeEventListener("approval.decided", onApprovalEvent as EventListener);
-      source.removeEventListener("question.requested", onQuestionRequested as EventListener);
-      source.removeEventListener("question.answered", onQuestionAnswered as EventListener);
-      source.removeEventListener("session.event", onSessionEvent as EventListener);
-      source.removeEventListener("command.updated", onCommandUpdated as EventListener);
-      source.removeEventListener("assistant.event", onAssistantEvent as EventListener);
-      source.removeEventListener("agy.login.event", onAGYLoginEvent as EventListener);
-      source.removeEventListener("workflow.updated", onWorkflowUpdated as EventListener);
-      source.removeEventListener("workflow.step_log", onWorkflowStepLog as EventListener);
-      source.removeEventListener("muse.updated", onMuseUpdated as EventListener);
-      source.removeEventListener("service.updated", onServiceUpdated as EventListener);
-      source.removeEventListener("incident.updated", onIncidentUpdated as EventListener);
-      source.removeEventListener("agy.policy.updated", onAGYPolicyUpdated as EventListener);
-      source.removeEventListener("terminal.output", onTerminalOutput as EventListener);
-      source.removeEventListener("terminal.exit", onTerminalExit as EventListener);
-      source.close();
+      if (source) {
+        detachListeners(source);
+        source.close();
+      }
     };
   }, [enabled, queryClient]);
 

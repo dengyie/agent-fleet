@@ -306,6 +306,8 @@ func GitPush(ctx context.Context, cfg *config.NodeConfig, req protocol.GitPushRe
 	targetBranch := strings.TrimSpace(req.Branch)
 	if targetBranch == "" {
 		targetBranch = currentBranch
+	} else if targetBranch != expectedBranch {
+		return protocol.GitPushResponse{}, fmt.Errorf("branch %q must match expected_branch %q", targetBranch, expectedBranch)
 	}
 	targetBranch, err = validateGitBranchName(targetBranch)
 	if err != nil {

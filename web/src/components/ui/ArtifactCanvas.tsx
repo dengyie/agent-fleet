@@ -1,18 +1,7 @@
 import React, { useMemo, useState } from "react";
 import DOMPurify from "dompurify";
-import Prism from "prismjs";
-import "prismjs/themes/prism-tomorrow.css";
-import "prismjs/components/prism-clike";
-import "prismjs/components/prism-javascript";
-import "prismjs/components/prism-typescript";
-import "prismjs/components/prism-jsx";
-import "prismjs/components/prism-tsx";
-import "prismjs/components/prism-go";
-import "prismjs/components/prism-python";
-import "prismjs/components/prism-json";
-import "prismjs/components/prism-yaml";
-import "prismjs/components/prism-bash";
-import "prismjs/components/prism-sql";
+import Prism from "../../utils/prismLanguages";
+import { copyToClipboard } from "../../utils/clipboard";
 import { StreamMarkdown } from "./StreamMarkdown";
 import { X, Code2, Eye, Copy, Check } from "./UiIcon";
 
@@ -80,7 +69,8 @@ export const ArtifactCanvas: React.FC<ArtifactCanvasProps> = ({
   if (!isOpen) return null;
 
   const handleCopy = async () => {
-    await navigator.clipboard.writeText(code);
+    const ok = await copyToClipboard(code);
+    if (!ok) return;
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };

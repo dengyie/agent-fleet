@@ -3,37 +3,61 @@ import { ArrowDown } from "./UiIcon";
 
 export interface AutoScrollAnchorProps {
   isStreaming?: boolean;
+  contentKey?: number | string;
   className?: string;
+}
+
+function findScrollContainer(el: HTMLElement | null): HTMLElement | null {
+  let node = el?.parentElement ?? null;
+  while (node) {
+    const style = window.getComputedStyle(node);
+    const overflowY = style.overflowY;
+    if ((overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay") && node.scrollHeight >= node.clientHeight) {
+      return node;
+    }
+    node = node.parentElement;
+  }
+  return null;
 }
 
 export const AutoScrollAnchor: React.FC<AutoScrollAnchorProps> = ({
   isStreaming = false,
+  contentKey,
   className = "",
 }) => {
   const bottomRef = useRef<HTMLDivElement>(null);
+  const scrollContainerRef = useRef<HTMLElement | null>(null);
   const [isAtBottom, setIsAtBottom] = useState(true);
 
   useEffect(() => {
-    const handleScroll = () => {
-      const windowHeight = window.innerHeight;
-      const documentHeight = document.documentElement.scrollHeight;
-      const scrollTop = window.scrollY || document.documentElement.scrollTop;
-      const distanceFromBottom = documentHeight - (scrollTop + windowHeight);
+    const container = findScrollContainer(bottomRef.current);
+    scrollContainerRef.current = container;
 
-      // Within 80px is considered at bottom
-      setIsAtBottom(distanceFromBottom < 80);
+    const handleScroll = () => {
+      if (container) {
+        const distanceFromBottom = container.scrollHeight - (container.scrollTop + container.clientHeight);
+        setIsAtBottom(distanceFromBottom < 80);
+      } else {
+        const windowHeight = window.innerHeight;
+        const documentHeight = document.documentElement.scrollHeight;
+        const scrollTop = window.scrollY || document.documentElement.scrollTop;
+        const distanceFromBottom = documentHeight - (scrollTop + windowHeight);
+        setIsAtBottom(distanceFromBottom < 80);
+      }
     };
 
-    window.addEventListener("scroll", handleScroll, { passive: true });
-    return () => window.removeEventListener("scroll", handleScroll);
+    const target: HTMLElement | Window = container ?? window;
+    target.addEventListener("scroll", handleScroll, { passive: true });
+    handleScroll();
+    return () => target.removeEventListener("scroll", handleScroll);
   }, []);
 
-  // Auto follow scroll during streaming only if user is already at bottom
+  // Auto follow scroll during streaming or content updates only if user is already at bottom
   useEffect(() => {
-    if (isStreaming && isAtBottom) {
-      bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    if (isAtBottom && (isStreaming || contentKey !== undefined)) {
+      bottomRef.current?.scrollIntoView({ behavior: "auto" });
     }
-  }, [isStreaming, isAtBottom]);
+  }, [isStreaming, contentKey, isAtBottom]);
 
   const scrollToBottom = () => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });

@@ -33,6 +33,16 @@ function stripDiffPrefix(pathStr: string): string {
   return trimmed;
 }
 
+function parseDiffGitFilename(rest: string): string {
+  // Handle quoted or unquoted paths containing spaces by locating the ` b/` delimiter.
+  const bMarker = rest.indexOf(" b/");
+  if (bMarker >= 0) {
+    return rest.slice(bMarker + 3).replace(/^"|"$/g, "").trim();
+  }
+  const parts = rest.split(" ");
+  return stripDiffPrefix(parts[parts.length - 1] || parts[0] || "patch");
+}
+
 /**
  * Parses a standard unified git diff patch string into DiffFile[] for DiffViewer.
  */
@@ -49,14 +59,17 @@ export function parseUnifiedDiff(patch?: string): DiffFile[] {
     }
   };
 
-  const rawLines = patch.replace(/\r\n/g, "\n").split("\n");
+  const normalized = patch.replace(/\r\n/g, "\n");
+  const rawLines = normalized.split("\n");
+  // Drop the single trailing empty element produced by a final newline so no phantom blank line is rendered.
+  if (rawLines.length > 0 && rawLines[rawLines.length - 1] === "") {
+    rawLines.pop();
+  }
   for (const raw of rawLines) {
     if (raw.startsWith("diff --git ")) {
       pushCurrent();
       inHunk = false;
-      const parts = raw.slice("diff --git ".length).split(" ");
-      const candidate = parts[1] || parts[0] || "patch";
-      const filename = stripDiffPrefix(candidate);
+      const filename = parseDiffGitFilename(raw.slice("diff --git ".length));
       current = { filename, language: detectLanguage(filename), lines: [] };
       continue;
     }
@@ -89,6 +102,7 @@ export function parseUnifiedDiff(patch?: string): DiffFile[] {
       if (!current) {
         current = { filename: "patch", lines: [] };
       }
+      current.lines.push({ type: "context", content: raw });
       continue;
     }
 

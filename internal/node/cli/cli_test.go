@@ -562,7 +562,7 @@ func TestOpenDaemonLogFileCreateAppendAndRotate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openDaemonLogFile first open: %v", err)
 	}
-	if _, err := f1.WriteString("line-1\n"); err != nil {
+	if _, err := f1.Write([]byte("line-1\n")); err != nil {
 		t.Fatal(err)
 	}
 	_ = f1.Close()
@@ -572,7 +572,7 @@ func TestOpenDaemonLogFileCreateAppendAndRotate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openDaemonLogFile second open: %v", err)
 	}
-	if _, err := f2.WriteString("line-2\n"); err != nil {
+	if _, err := f2.Write([]byte("line-2\n")); err != nil {
 		t.Fatal(err)
 	}
 	_ = f2.Close()
@@ -598,7 +598,7 @@ func TestOpenDaemonLogFileCreateAppendAndRotate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openDaemonLogFile after overshoot: %v", err)
 	}
-	if _, err := f3.WriteString("fresh-after-rotate\n"); err != nil {
+	if _, err := f3.Write([]byte("fresh-after-rotate\n")); err != nil {
 		t.Fatal(err)
 	}
 	_ = f3.Close()

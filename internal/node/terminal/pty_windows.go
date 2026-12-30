@@ -88,7 +88,10 @@ type conptyProcess struct {
 	inClosed bool
 
 	outRead windows.Handle
-	procH   windows.Handle
+
+	procMu sync.Mutex
+	procH  windows.Handle
+	jobH   windows.Handle
 
 	waitDone    chan struct{}
 	exitCode    int
@@ -215,19 +218,22 @@ func startConPTY(workDir, shellName, shellPath string, cols, rows uint16) (ptyPr
 	}
 	_ = windows.CloseHandle(pi.Thread)
 
+	jobH := createKillOnCloseJob(pi.Process)
+
 	p := &conptyProcess{
 		shell:    shellName,
 		hPC:      hPC,
 		inWrite:  inWrite,
 		outRead:  outRead,
 		procH:    pi.Process,
+		jobH:     jobH,
 		waitDone: make(chan struct{}),
 	}
 
 	go func() {
-		_, waitErr := windows.WaitForSingleObject(p.procH, windows.INFINITE)
+		_, waitErr := windows.WaitForSingleObject(pi.Process, windows.INFINITE)
 		var code uint32
-		if gerr := windows.GetExitCodeProcess(p.procH, &code); gerr != nil {
+		if gerr := windows.GetExitCodeProcess(pi.Process, &code); gerr != nil {
 			p.exitCode = -1
 			p.waitErr = gerr
 		} else {
@@ -239,6 +245,30 @@ func startConPTY(workDir, shellName, shellPath string, cols, rows uint16) (ptyPr
 	}()
 
 	return p, nil
+}
+
+func createKillOnCloseJob(proc windows.Handle) windows.Handle {
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return 0
+	}
+	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	_, err = windows.SetInformationJobObject(
+		job,
+		windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&info)),
+		uint32(unsafe.Sizeof(info)),
+	)
+	if err != nil {
+		_ = windows.CloseHandle(job)
+		return 0
+	}
+	if err := windows.AssignProcessToJobObject(job, proc); err != nil {
+		_ = windows.CloseHandle(job)
+		return 0
+	}
+	return job
 }
 
 func buildWindowsEnvBlock(env []string) []uint16 {
@@ -344,14 +374,20 @@ func (p *conptyProcess) Wait() (int, error) {
 	<-p.waitDone
 	p.cleanupOnce.Do(func() {
 		p.closeInputOnce()
+		p.procMu.Lock()
 		if p.outRead != 0 {
 			_ = windows.CloseHandle(p.outRead)
 			p.outRead = 0
+		}
+		if p.jobH != 0 {
+			_ = windows.CloseHandle(p.jobH)
+			p.jobH = 0
 		}
 		if p.procH != 0 {
 			_ = windows.CloseHandle(p.procH)
 			p.procH = 0
 		}
+		p.procMu.Unlock()
 	})
 	return p.exitCode, p.waitErr
 }
@@ -359,9 +395,16 @@ func (p *conptyProcess) Wait() (int, error) {
 func (p *conptyProcess) Close() error {
 	p.closeOnce.Do(func() {
 		p.closeInputOnce()
+		p.procMu.Lock()
+		if p.jobH != 0 {
+			_ = windows.TerminateJobObject(p.jobH, 1)
+			_ = windows.CloseHandle(p.jobH)
+			p.jobH = 0
+		}
 		if p.procH != 0 {
 			_ = windows.TerminateProcess(p.procH, 1)
 		}
+		p.procMu.Unlock()
 		p.closePseudoConsoleOnce()
 		<-p.waitDone
 	})
@@ -462,7 +505,12 @@ func (p *pipeProcess) Resize(cols, rows uint16) error {
 
 func (p *pipeProcess) Wait() (int, error) {
 	<-p.waitDone
-	_ = p.stdout.Close()
+	if p.stdin != nil {
+		_ = p.stdin.Close()
+	}
+	if p.stdout != nil {
+		_ = p.stdout.Close()
+	}
 	p.procMu.Lock()
 	code, err := p.exitCode, p.waitErr
 	p.procMu.Unlock()

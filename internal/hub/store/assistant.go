@@ -316,6 +316,80 @@ func (s *Store) ListMemories(ctx context.Context, scope, scopeID, query string) 
 	return out, nil
 }
 
+// UpdateMemory atomically updates an existing memory row by ID, preserving the
+// original row if the target (scope, scope_id, key) conflicts with another entry.
+func (s *Store) UpdateMemory(ctx context.Context, id string, mem MemoryRecord) (MemoryRecord, error) {
+	if strings.TrimSpace(id) == "" {
+		return MemoryRecord{}, ErrNotFound
+	}
+	if strings.TrimSpace(mem.Key) == "" {
+		return MemoryRecord{}, errors.New("memory key must not be empty")
+	}
+	if mem.Scope == "" {
+		mem.Scope = "global"
+	}
+	now := time.Now().UTC()
+	if mem.UpdatedAt.IsZero() {
+		mem.UpdatedAt = now
+	} else {
+		mem.UpdatedAt = mem.UpdatedAt.UTC()
+	}
+
+	tagsJSON, err := marshalStringSlice(mem.Tags)
+	if err != nil {
+		return MemoryRecord{}, fmt.Errorf("marshal memory tags: %w", err)
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return MemoryRecord{}, fmt.Errorf("begin update memory: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	var createdAtStr string
+	if err := tx.QueryRowContext(ctx, `SELECT created_at FROM memories WHERE id = ?`, id).Scan(&createdAtStr); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return MemoryRecord{}, ErrNotFound
+		}
+		return MemoryRecord{}, fmt.Errorf("lookup memory: %w", err)
+	}
+
+	var conflictID string
+	dupErr := tx.QueryRowContext(ctx,
+		`SELECT id FROM memories WHERE scope = ? AND scope_id = ? AND key = ? AND id <> ?`,
+		mem.Scope, mem.ScopeID, mem.Key, id,
+	).Scan(&conflictID)
+	if dupErr == nil {
+		return MemoryRecord{}, fmt.Errorf("%w: memory with same scope, scope_id, and key already exists", ErrConflict)
+	} else if !errors.Is(dupErr, sql.ErrNoRows) {
+		return MemoryRecord{}, fmt.Errorf("check memory uniqueness: %w", dupErr)
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE memories
+		 SET scope = ?, scope_id = ?, key = ?, content = ?, tags_json = ?, updated_at = ?
+		 WHERE id = ?`,
+		mem.Scope, mem.ScopeID, mem.Key, mem.Content, tagsJSON, formatTime(mem.UpdatedAt), id,
+	); err != nil {
+		if isUniqueConstraintErr(err) {
+			return MemoryRecord{}, fmt.Errorf("%w: memory with same scope, scope_id, and key already exists", ErrConflict)
+		}
+		return MemoryRecord{}, fmt.Errorf("update memory: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return MemoryRecord{}, fmt.Errorf("commit update memory: %w", err)
+	}
+
+	mem.ID = id
+	if parsed, parseErr := parseTime(createdAtStr); parseErr == nil {
+		mem.CreatedAt = parsed
+	}
+	return mem, nil
+}
+
 // DeleteMemory deletes a memory entry by ID.
 func (s *Store) DeleteMemory(ctx context.Context, id string) error {
 	res, err := s.writer.ExecContext(ctx, `DELETE FROM memories WHERE id = ?`, id)

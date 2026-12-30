@@ -492,6 +492,7 @@ func (m *AGYLoginManager) monitorAttempt(
 
 	scanPipe := func(r io.Reader) {
 		buf := make([]byte, 4096)
+		var streamBuf bytes.Buffer
 		for {
 			n, rerr := r.Read(buf)
 			if n > 0 {
@@ -499,8 +500,11 @@ func (m *AGYLoginManager) monitorAttempt(
 				if combinedBuf.Len() < maxStderrBytes {
 					combinedBuf.Write(buf[:n])
 				}
+				if streamBuf.Len() < maxStderrBytes {
+					streamBuf.Write(buf[:n])
+				}
 				if !urlSent {
-					if foundURL := extractGoogleOAuthURL(combinedBuf.String()); foundURL != "" {
+					if foundURL := extractCompleteGoogleOAuthURL(streamBuf.String(), rerr != nil); foundURL != "" {
 						urlSent = true
 						mode := "loopback"
 						if parsed, pErr := ParseAntigravityAuthorizationURL(foundURL, ""); pErr == nil {
@@ -510,6 +514,40 @@ func (m *AGYLoginManager) monitorAttempt(
 							attempt.mu.Unlock()
 						} else {
 							// Preserve compatibility with relaxed test mock URLs that omit redirect_uri.
+							fallback := AGYAuthorizationURL{
+								AuthorizationURL: foundURL,
+								RedirectURI:      AntigravityCodeRedirectURI,
+								Kind:             "code",
+							}
+							attempt.mu.Lock()
+							attempt.pending = &fallback
+							attempt.mu.Unlock()
+						}
+						if emit != nil {
+							emit(protocol.AGYLoginEventPayload{
+								Slot:         attempt.slot,
+								SessionToken: attempt.sessionToken,
+								Event:        "url",
+								Mode:         mode,
+								URL:          foundURL,
+								ExpiresIn:    agyLoginURLTTL,
+							})
+						}
+					}
+				}
+				outMu.Unlock()
+			} else if rerr != nil && !urlSent {
+				outMu.Lock()
+				if !urlSent {
+					if foundURL := extractCompleteGoogleOAuthURL(streamBuf.String(), true); foundURL != "" {
+						urlSent = true
+						mode := "loopback"
+						if parsed, pErr := ParseAntigravityAuthorizationURL(foundURL, ""); pErr == nil {
+							mode = parsed.Kind
+							attempt.mu.Lock()
+							attempt.pending = &parsed
+							attempt.mu.Unlock()
+						} else {
 							fallback := AGYAuthorizationURL{
 								AuthorizationURL: foundURL,
 								RedirectURI:      AntigravityCodeRedirectURI,
@@ -688,11 +726,19 @@ func stripANSI(s string) string {
 	return ansiEscapeRE.ReplaceAllString(s, "")
 }
 
-func extractGoogleOAuthURL(raw string) string {
+func extractCompleteGoogleOAuthURL(raw string, atEOF bool) string {
 	clean := stripANSI(raw)
-	match := googleOAuthRE.FindString(clean)
-	if match == "" {
+	loc := googleOAuthRE.FindStringIndex(clean)
+	if loc == nil {
 		return ""
 	}
-	return strings.TrimRight(match, `"'<>.,);`)
+	if !atEOF && loc[1] == len(clean) {
+		// Wait for delimiter (whitespace/newline/quote) or EOF so chunked URLs are not truncated.
+		return ""
+	}
+	return strings.TrimRight(clean[loc[0]:loc[1]], `"'<>.,);`)
+}
+
+func extractGoogleOAuthURL(raw string) string {
+	return extractCompleteGoogleOAuthURL(raw, true)
 }

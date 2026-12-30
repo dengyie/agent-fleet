@@ -10,6 +10,7 @@ import type {
   AGYSlotSummary,
   NodeRecord,
 } from "../../api/types";
+import { copyToClipboard } from "../../utils/clipboard";
 import { formatRelativeTime } from "../../utils/format";
 import { StatusIndicator } from "../ui/StatusIndicator";
 import { Tag } from "../ui/Tag";
@@ -240,6 +241,8 @@ const AUTH_METHOD_OPTIONS = [
 interface NodePolicyDraft {
   auto_quota_probe: boolean;
   max_concurrent_active_slots: number;
+  quota_probe_interval_minutes?: number;
+  quota_probe_jitter_seconds?: number;
 }
 
 function getEffectivePolicy(policy?: AGYPolicySummary): AGYPolicySummary {
@@ -390,6 +393,7 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
   useEffect(() => {
     if (!loginModal) return;
     return subscribeAGYLoginEvents((ev) => {
+      let completedMsg: string | null = null;
       setLoginModal((prev) => {
         if (!prev) return prev;
         if (ev.slot !== prev.slot) return prev;
@@ -409,10 +413,7 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
           };
         }
         if (ev.event === "completed") {
-          setNotice(
-            `Slot #${prev.slot} 网页授权登录成功${ev.email ? ` (${ev.email})` : ""}`
-          );
-          void queryClient.invalidateQueries({ queryKey: ["nodes"] });
+          completedMsg = `Slot #${prev.slot} 网页授权登录成功${ev.email ? ` (${ev.email})` : ""}`;
           return {
             ...prev,
             status: "completed",
@@ -435,16 +436,20 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
         }
         return prev;
       });
+      if (completedMsg) {
+        setNotice(completedMsg);
+        void queryClient.invalidateQueries({ queryKey: ["nodes"] });
+      }
     });
   }, [Boolean(loginModal), queryClient]);
 
   useEffect(() => {
-    if (!loginModal || loginModal.status !== "url_ready" || loginModal.remainingSec <= 0) {
+    if (!loginModal || loginModal.status !== "url_ready") {
       return;
     }
     const timer = setInterval(() => {
       setLoginModal((prev) => {
-        if (!prev || prev.status !== "url_ready") return prev;
+        if (!prev || prev.status !== "url_ready" || prev.remainingSec <= 0) return prev;
         return {
           ...prev,
           remainingSec: Math.max(0, prev.remainingSec - 1),
@@ -452,7 +457,7 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
       });
     }, 1000);
     return () => clearInterval(timer);
-  }, [loginModal?.status, loginModal?.remainingSec]);
+  }, [loginModal?.status]);
 
   const startWebLogin = async (node: NodeRecord, slotNum: number) => {
     setError(null);
@@ -574,7 +579,7 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
   };
 
   const handleCopy = (key: string, command: string) => {
-    void navigator.clipboard.writeText(command);
+    void copyToClipboard(command);
     setCopiedKey(key);
     setTimeout(() => {
       setCopiedKey((prev) => (prev === key ? null : prev));
@@ -638,7 +643,7 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
         const nodeGroupNames = groupStats.map((g) => g.group);
         const isRefreshingAll = refreshingKey === `${node.id}:all`;
         const effectivePolicy = getEffectivePolicy(node.telemetry?.agy_policy);
-        const policyDraft = policyDrafts[node.id] ?? {
+        const policyDraft: NodePolicyDraft = policyDrafts[node.id] ?? {
           auto_quota_probe: effectivePolicy.auto_quota_probe,
           max_concurrent_active_slots: effectivePolicy.max_concurrent_active_slots,
         };
@@ -744,34 +749,82 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
                     className="w-14 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-1 text-center font-mono text-[11px] text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none disabled:opacity-50"
                   />
                 </label>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <Tag
-                    size="sm"
-                    tone="neutral"
-                    icon="clock"
-                    label={`探测间隔 ${effectivePolicy.quota_probe_interval_minutes} min`}
-                  />
-                  <Tag
-                    size="sm"
-                    tone="neutral"
-                    label={`槽位随机抖动 ${effectivePolicy.quota_probe_jitter_seconds} sec`}
-                  />
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-600 dark:text-zinc-300">
+                    <span>探测间隔 (min)</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={1440}
+                      value={policyDraft.quota_probe_interval_minutes ?? effectivePolicy.quota_probe_interval_minutes}
+                      disabled={!isOnline || isSavingPolicy}
+                      aria-label="探测间隔 (min)"
+                      onChange={(e) => {
+                        const raw = Number.parseInt(e.target.value, 10);
+                        const clamped = Number.isNaN(raw)
+                          ? effectivePolicy.quota_probe_interval_minutes
+                          : Math.min(1440, Math.max(1, raw));
+                        setPolicyDrafts((prev) => ({
+                          ...prev,
+                          [node.id]: {
+                            ...policyDraft,
+                            quota_probe_interval_minutes: clamped,
+                          },
+                        }));
+                      }}
+                      className="w-16 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-1 text-center font-mono text-[11px] text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none disabled:opacity-50"
+                    />
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-600 dark:text-zinc-300">
+                    <span>随机抖动 (sec)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={120}
+                      value={policyDraft.quota_probe_jitter_seconds ?? effectivePolicy.quota_probe_jitter_seconds}
+                      disabled={!isOnline || isSavingPolicy}
+                      aria-label="槽位随机抖动 (sec)"
+                      onChange={(e) => {
+                        const raw = Number.parseInt(e.target.value, 10);
+                        const clamped = Number.isNaN(raw)
+                          ? effectivePolicy.quota_probe_jitter_seconds
+                          : Math.min(120, Math.max(0, raw));
+                        setPolicyDrafts((prev) => ({
+                          ...prev,
+                          [node.id]: {
+                            ...policyDraft,
+                            quota_probe_jitter_seconds: clamped,
+                          },
+                        }));
+                      }}
+                      className="w-16 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-1 text-center font-mono text-[11px] text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none disabled:opacity-50"
+                    />
+                  </label>
                 </div>
               </div>
 
               <button
                 type="button"
                 disabled={!isOnline || isSavingPolicy}
-                onClick={() =>
+                onClick={() => {
+                  const policy: AGYSetPolicyRequest = {
+                    auto_quota_probe: policyDraft.auto_quota_probe,
+                    max_concurrent_active_slots:
+                      policyDraft.max_concurrent_active_slots,
+                  };
+                  if (policyDraft.quota_probe_interval_minutes !== undefined) {
+                    policy.quota_probe_interval_minutes =
+                      policyDraft.quota_probe_interval_minutes;
+                  }
+                  if (policyDraft.quota_probe_jitter_seconds !== undefined) {
+                    policy.quota_probe_jitter_seconds =
+                      policyDraft.quota_probe_jitter_seconds;
+                  }
                   setPolicyMutation.mutate({
                     nodeId: node.id,
-                    policy: {
-                      auto_quota_probe: policyDraft.auto_quota_probe,
-                      max_concurrent_active_slots:
-                        policyDraft.max_concurrent_active_slots,
-                    },
-                  })
-                }
+                    policy,
+                  });
+                }}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1 text-[11px] font-semibold text-zinc-700 dark:text-zinc-200 hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-300 disabled:opacity-45"
               >
                 {isSavingPolicy ? (

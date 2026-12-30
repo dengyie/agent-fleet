@@ -21,7 +21,7 @@ const formatDuration = (ms?: number) => {
   return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`;
 };
 
-export const ThinkingBlock: React.FC<ThinkingBlockProps> = ({
+export const ThinkingBlock: React.FC<ThinkingBlockProps> = React.memo(({
   content,
   isThinking = false,
   durationSeconds,
@@ -139,6 +139,8 @@ export const ThinkingBlock: React.FC<ThinkingBlockProps> = ({
       )}
     </div>
   );
-};
+});
+
+ThinkingBlock.displayName = "ThinkingBlock";
 
 export default ThinkingBlock;

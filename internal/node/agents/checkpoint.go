@@ -155,12 +155,60 @@ func RevertToCheckpoint(
 		targetSet[p] = struct{}{}
 	}
 
-	// Capture currently tracked and untracked files before reset for clean accounting.
-	_, _ = gitOutputWithEnv(ctx, absDir, nil, "ls-files", "-z")
-	_, _ = gitOutputWithEnv(ctx, absDir, nil, "ls-files", "--others", "--exclude-standard", "-z")
+	// Restore working tree using an isolated temporary GIT_INDEX_FILE so the user's
+	// real staging area (.git/index) is never overwritten with checkpoint diffs.
+	tmpFile, err := os.CreateTemp("", "agf-revert-idx-*")
+	if err != nil {
+		return protocol.GitRevertResponse{}, errors.New("failed to create temp index for revert")
+	}
+	tmpIdx := tmpFile.Name()
+	_ = tmpFile.Close()
+	defer func() {
+		_ = os.Remove(tmpIdx)
+	}()
 
-	if _, err := gitOutputWithEnv(ctx, absDir, nil, "read-tree", "--reset", "-u", targetTree); err != nil {
+	seededIdx := false
+	if idxPathRaw, idxErr := gitOutputWithEnv(ctx, absDir, nil, "rev-parse", "--git-path", "index"); idxErr == nil {
+		idxPath := strings.TrimSpace(idxPathRaw)
+		if idxPath != "" {
+			if !filepath.IsAbs(idxPath) {
+				idxPath = filepath.Join(absDir, idxPath)
+			}
+			if rawIdx, rerr := os.ReadFile(idxPath); rerr == nil {
+				if werr := os.WriteFile(tmpIdx, rawIdx, 0o600); werr == nil {
+					seededIdx = true
+				}
+			}
+		}
+	}
+	idxEnv := []string{"GIT_INDEX_FILE=" + tmpIdx}
+	if !seededIdx {
+		_ = os.Remove(tmpIdx)
+		if headOut, headErr := gitOutputWithEnv(ctx, absDir, nil, "rev-parse", "--verify", "HEAD"); headErr == nil && strings.TrimSpace(headOut) != "" {
+			if _, err := gitOutputWithEnv(ctx, absDir, idxEnv, "read-tree", strings.TrimSpace(headOut)); err != nil {
+				return protocol.GitRevertResponse{}, errors.New("failed to seed revert index")
+			}
+		}
+	}
+
+	if _, err := gitOutputWithEnv(ctx, absDir, idxEnv, "read-tree", "--reset", "-u", targetTree); err != nil {
 		return protocol.GitRevertResponse{}, errors.New("failed to restore working tree from checkpoint")
+	}
+	// Reset tmpIdx from targetTree without carrying over .git/index stat cache,
+	// then force-checkout every file so same-second same-size edits are always restored.
+	_ = os.Remove(tmpIdx)
+	if _, err := gitOutputWithEnv(ctx, absDir, idxEnv, "read-tree", targetTree); err != nil {
+		return protocol.GitRevertResponse{}, errors.New("failed to prepare working tree checkout from checkpoint")
+	}
+	if _, err := gitOutputWithEnv(ctx, absDir, idxEnv, "checkout-index", "--all", "--force"); err != nil {
+		return protocol.GitRevertResponse{}, errors.New("failed to checkout working tree from checkpoint")
+	}
+
+	preserveLargeUntracked := strings.HasPrefix(targetRef, "refs/agf/checkpoints/")
+	if !preserveLargeUntracked {
+		if msgOut, msgErr := gitOutputWithEnv(ctx, absDir, nil, "log", "-1", "--format=%B", targetRef); msgErr == nil && strings.Contains(strings.ToLower(msgOut), "partial") {
+			preserveLargeUntracked = true
+		}
 	}
 
 	leftoverRaw, err := gitOutputWithEnv(ctx, absDir, nil, "ls-files", "--others", "--exclude-standard", "-z")
@@ -169,6 +217,12 @@ func RevertToCheckpoint(
 		for _, relSlash := range parseNulSeparatedPaths(leftoverRaw) {
 			if _, keep := targetSet[relSlash]; keep {
 				continue
+			}
+			if preserveLargeUntracked {
+				fullPath := filepath.Join(absDir, filepath.FromSlash(relSlash))
+				if info, statErr := os.Stat(fullPath); statErr == nil && !info.IsDir() && info.Size() > maxCheckpointUntrackedBytes {
+					continue
+				}
 			}
 			if removeContainedRelativeFile(absDir, relSlash) {
 				removedCount++

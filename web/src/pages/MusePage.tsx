@@ -120,6 +120,7 @@ export const MusePage: React.FC = () => {
   const [messageText, setMessageText] = useState("");
   const [optimisticMsgs, setOptimisticMsgs] = useState<OptimisticMuseMessage[]>([]);
   const [olderMessages, setOlderMessages] = useState<MuseHistoryMessage[]>([]);
+  const [olderBeforeSeq, setOlderBeforeSeq] = useState<number | null>(null);
   const [olderHasMore, setOlderHasMore] = useState<boolean | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [screenshotTs, setScreenshotTs] = useState<number>(() => Date.now());
@@ -174,6 +175,7 @@ export const MusePage: React.FC = () => {
   useEffect(() => {
     setOlderMessages([]);
     setOlderHasMore(null);
+    setOlderBeforeSeq(null);
   }, [selectedAccountId, selectedSessionId]);
 
   const mergedHistoryMessages = useMemo(
@@ -205,9 +207,11 @@ export const MusePage: React.FC = () => {
       return;
     }
     const beforeSeq =
-      historyQuery.data?.before_seq && historyQuery.data.before_seq > 0 && olderMessages.length === 0
-        ? historyQuery.data.before_seq
-        : mergedHistoryMessages[0].seq;
+      olderBeforeSeq !== null && olderBeforeSeq > 0
+        ? olderBeforeSeq
+        : historyQuery.data?.before_seq && historyQuery.data.before_seq > 0 && olderMessages.length === 0
+          ? historyQuery.data.before_seq
+          : mergedHistoryMessages[0].seq;
     setLoadingOlder(true);
     setActionError(null);
     try {
@@ -216,6 +220,7 @@ export const MusePage: React.FC = () => {
         limit: 30,
       });
       setOlderMessages((prev) => mergeMuseMessages(page.messages ?? [], prev));
+      setOlderBeforeSeq(typeof page.before_seq === "number" && page.before_seq > 0 ? page.before_seq : null);
       setOlderHasMore(page.has_more);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "加载更早消息失败");
@@ -1047,7 +1052,7 @@ export const MusePage: React.FC = () => {
                   )}
 
                   <div className="overflow-hidden rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-100 dark:bg-zinc-950 flex items-center justify-center min-h-[200px]">
-                    {screenshotError ? (
+                    {screenshotError || !browserInfo?.active ? (
                       <div className="p-6 text-center space-y-1.5">
                         <UiIcon
                           name="image"
@@ -1153,36 +1158,6 @@ export const MusePage: React.FC = () => {
                                   : undefined
                               }
                             />
-                            {decision === "pending" && (
-                              <div className="flex items-center justify-end gap-2 px-1">
-                                <button
-                                  type="button"
-                                  disabled={decideApprovalMutation.isPending}
-                                  onClick={() =>
-                                    decideApprovalMutation.mutate({
-                                      approvalId: ap.approval_id,
-                                      approved: false,
-                                    })
-                                  }
-                                  className="rounded-lg border border-rose-200 dark:border-rose-900/60 px-2.5 py-1 text-[11px] font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40"
-                                >
-                                  Deny (拒绝)
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={decideApprovalMutation.isPending}
-                                  onClick={() =>
-                                    decideApprovalMutation.mutate({
-                                      approvalId: ap.approval_id,
-                                      approved: true,
-                                    })
-                                  }
-                                  className="rounded-lg bg-emerald-600 hover:bg-emerald-500 px-2.5 py-1 text-[11px] font-semibold text-white"
-                                >
-                                  Approve (同意)
-                                </button>
-                              </div>
-                            )}
                           </div>
                         );
                       })}

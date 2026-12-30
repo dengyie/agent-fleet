@@ -349,18 +349,25 @@ func (s *Scheduler) Tick(ctx context.Context, now time.Time) error {
 
 func (s *Scheduler) runSchedule(ctx context.Context, sch store.ScheduleRecord, now time.Time) error {
 	cronExpr, parseErr := ParseCron(sch.CronExpr)
+	var (
+		nextRun time.Time
+		nextErr error
+	)
+	if parseErr == nil {
+		nextRun, nextErr = cronExpr.NextRun(now)
+	}
 	execErr := s.executeAction(ctx, sch)
 
 	if parseErr != nil {
 		return errors.Join(execErr, fmt.Errorf("schedule %s cron %q: %w", sch.ID, sch.CronExpr, parseErr))
 	}
-
-	nextRun, nextErr := cronExpr.NextRun(now)
 	if nextErr != nil {
 		return errors.Join(execErr, fmt.Errorf("schedule %s next run: %w", sch.ID, nextErr))
 	}
 
-	if markErr := s.store.MarkScheduleRun(ctx, sch.ID, now, &nextRun); markErr != nil {
+	markCtx, cancelMark := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancelMark()
+	if markErr := s.store.MarkScheduleRun(markCtx, sch.ID, now, &nextRun); markErr != nil {
 		return errors.Join(execErr, fmt.Errorf("schedule %s mark run: %w", sch.ID, markErr))
 	}
 	return execErr

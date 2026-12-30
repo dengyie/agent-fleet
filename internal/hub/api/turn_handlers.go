@@ -952,20 +952,60 @@ func (s *Server) handleUpsertProviderAccount(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	credsMap := req.Credentials
-	if credsMap == nil {
-		credsMap = map[string]any{}
-	}
-	credPlain, err := json.Marshal(credsMap)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid credentials payload")
-		return
-	}
+	var credEnc []byte
 	aad := fmt.Sprintf("provider_account:%s:%d", req.Provider, req.Slot)
-	credEnc, err := s.keyRing.Encrypt(credPlain, aad)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to encrypt credentials")
-		return
+	if len(req.Credentials) == 0 {
+		var existing *store.ProviderAccountRecord
+		if req.ID != "" {
+			if rec, getErr := s.store.GetProviderAccount(r.Context(), req.ID); getErr == nil {
+				existing = &rec
+			} else if !errors.Is(getErr, store.ErrNotFound) {
+				writeError(w, http.StatusInternalServerError, "internal_error", "failed to load existing provider account")
+				return
+			}
+		} else if list, listErr := s.store.ListProviderAccounts(r.Context(), req.Provider); listErr == nil {
+			for i := range list {
+				if list[i].Slot == req.Slot {
+					existing = &list[i]
+					break
+				}
+			}
+		}
+		if existing != nil && len(existing.CredentialsEnc) > 0 {
+			if existing.Provider == req.Provider && existing.Slot == req.Slot {
+				credEnc = existing.CredentialsEnc
+			} else {
+				oldAAD := fmt.Sprintf("provider_account:%s:%d", existing.Provider, existing.Slot)
+				plain, decErr := s.keyRing.Decrypt(existing.CredentialsEnc, oldAAD)
+				if decErr != nil {
+					writeError(w, http.StatusInternalServerError, "internal_error", "failed to re-encrypt existing credentials")
+					return
+				}
+				reEnc, encErr := s.keyRing.Encrypt(plain, aad)
+				if encErr != nil {
+					writeError(w, http.StatusInternalServerError, "internal_error", "failed to encrypt credentials")
+					return
+				}
+				credEnc = reEnc
+			}
+		}
+	}
+	if credEnc == nil {
+		credsMap := req.Credentials
+		if credsMap == nil {
+			credsMap = map[string]any{}
+		}
+		credPlain, err := json.Marshal(credsMap)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", "invalid credentials payload")
+			return
+		}
+		var errEnc error
+		credEnc, errEnc = s.keyRing.Encrypt(credPlain, aad)
+		if errEnc != nil {
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to encrypt credentials")
+			return
+		}
 	}
 
 	saved, err := s.store.UpsertProviderAccount(r.Context(), store.ProviderAccountRecord{

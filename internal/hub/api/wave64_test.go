@@ -520,7 +520,7 @@ func TestWave64NotificationSettingsAndLiveDispatch(t *testing.T) {
 	if err := json.Unmarshal(data, &getNotif); err != nil {
 		t.Fatalf("unmarshal notifications: %v", err)
 	}
-	if !getNotif.Notifications.NotifyOnApproval || !getNotif.Notifications.NotifyOnWorkflow || getNotif.Notifications.WebhookURL != webhookSrv.URL {
+	if !getNotif.Notifications.NotifyOnApproval || !getNotif.Notifications.NotifyOnWorkflow || !strings.HasPrefix(getNotif.Notifications.WebhookURL, "***") || getNotif.Notifications.WebhookURL == webhookSrv.URL {
 		t.Fatalf("unexpected notification settings: %+v", getNotif.Notifications)
 	}
 

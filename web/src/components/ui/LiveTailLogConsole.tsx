@@ -33,20 +33,44 @@ export default function LiveTailLogConsole({
   sources = [],
   liveTail = true,
   searchPlaceholder = "Search logs…",
-  timezone = "GMT+7",
+  timezone,
   maxLines = 200,
   onSearch,
   onLiveTailChange,
 }: LiveTailLogConsoleProps) {
   const [query, setQuery] = React.useState("");
+  const [sourceFilter, setSourceFilter] = React.useState("all");
   const [follow, setFollow] = React.useState(liveTail);
+  const scrollRef = React.useRef<HTMLDivElement>(null);
+  const resolvedTz = React.useMemo(() => {
+    if (timezone) return timezone;
+    try {
+      return Intl.DateTimeFormat().resolvedOptions().timeZone || "Local";
+    } catch {
+      return "Local";
+    }
+  }, [timezone]);
 
   const filtered = React.useMemo(() => {
-    const base = query
-      ? lines.filter((line) => line.message.toLowerCase().includes(query.toLowerCase()) || (line.source || "").toLowerCase().includes(query.toLowerCase()))
-      : lines;
+    const q = query.trim().toLowerCase();
+    const base = lines.filter((line) => {
+      if (sourceFilter !== "all" && (line.source || "") !== sourceFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        line.message.toLowerCase().includes(q) ||
+        (line.source || "").toLowerCase().includes(q)
+      );
+    });
     return maxLines > 0 ? base.slice(-maxLines) : base;
-  }, [lines, query, maxLines]);
+  }, [lines, query, sourceFilter, maxLines]);
+
+  React.useEffect(() => {
+    if (!follow) return;
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [filtered.length, follow]);
 
   return (
     <div data-live-tail-console className="w-full overflow-hidden rounded-lg bg-neutral-950 border border-neutral-800">
@@ -54,8 +78,9 @@ export default function LiveTailLogConsole({
         {sources.length ? (
           <select
             data-tail-source
+            value={sourceFilter}
             className="rounded-md border border-neutral-700 bg-neutral-900 px-2 py-1 text-xs text-neutral-200 focus-visible:outline-none"
-            onChange={(event) => setQuery(event.target.value === "all" ? "" : event.target.value)}
+            onChange={(event) => setSourceFilter(event.target.value)}
           >
             <option value="all">All sources</option>
             {sources.map((source) => (
@@ -87,9 +112,9 @@ export default function LiveTailLogConsole({
           <svg viewBox="0 0 24 24" fill="currentColor" className="h-3 w-3"><path d="M13 2 3 14h7l-1 8 10-12h-7l1-8z" /></svg>
           Live tail
         </button>
-        {timezone ? <span className="shrink-0 rounded-md border border-neutral-700 px-1.5 py-0.5 font-mono text-[10px] text-neutral-400">{timezone}</span> : null}
+        {resolvedTz ? <span className="shrink-0 rounded-md border border-neutral-700 px-1.5 py-0.5 font-mono text-[10px] text-neutral-400">{resolvedTz}</span> : null}
       </div>
-      <div data-tail-lines className="max-h-72 overflow-y-auto px-3 py-2 font-mono text-xs leading-5 text-neutral-300">
+      <div ref={scrollRef} data-tail-lines className="max-h-72 overflow-y-auto px-3 py-2 font-mono text-xs leading-5 text-neutral-300">
         {filtered.length === 0 ? (
           <p className="py-4 text-center text-neutral-500">No log lines match.</p>
         ) : (

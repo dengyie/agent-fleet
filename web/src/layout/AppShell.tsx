@@ -20,7 +20,7 @@ interface NavItem {
 const NAV_ITEMS: NavItem[] = [
   { to: "/workspace", label: "工作台", icon: "terminal" },
   { to: "/workflows", label: "协作流", icon: "git-branch" },
-  { to: "/fleet", label: "节点与服务", icon: "monitor" },
+  { to: "/fleet", label: "计算节点", icon: "monitor" },
   { to: "/muse", label: "Muse", icon: "sparkles" },
 ];
 

@@ -286,7 +286,18 @@ func TestAGYPolicyAndTerminalBrokerConfig(t *testing.T) {
 		t.Fatalf("clone mutation leaked into original TerminalBrokerEnabled")
 	}
 
-	// Save & Load round-trip preserves explicit false and custom policy values.
+	// Save & Load round-trip preserves explicit false, zero jitter, and custom policy values.
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save zero jitter failed: %v", err)
+	}
+	loadedZero, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load zero jitter failed: %v", err)
+	}
+	if loadedZero.GetAGYPolicy().QuotaProbeJitterSeconds != 0 {
+		t.Fatalf("expected round-tripped QuotaProbeJitterSeconds=0, got %d", loadedZero.GetAGYPolicy().QuotaProbeJitterSeconds)
+	}
+
 	fifteenVal := 15
 	if err := cfg.SetAGYPolicy(protocol.AGYSetPolicyArgs{QuotaProbeJitterSeconds: &fifteenVal}); err != nil {
 		t.Fatalf("SetAGYPolicy jitter=15 failed: %v", err)
@@ -321,7 +332,7 @@ func TestAGYPolicyAndTerminalBrokerConfig(t *testing.T) {
 	}
 
 	for _, badCfg := range []*NodeConfig{
-		{HubURL: "https://hub.example.com", ProxyMode: ProxyModeAuto, AGYPolicy: AGYPolicyConfig{QuotaProbeJitterSeconds: 121}},
+		{HubURL: "https://hub.example.com", ProxyMode: ProxyModeAuto, AGYPolicy: AGYPolicyConfig{QuotaProbeJitterSeconds: intPtr(121)}},
 		{HubURL: "https://hub.example.com", ProxyMode: ProxyModeAuto, AGYPolicy: AGYPolicyConfig{MaxConcurrentActiveSlots: 11}},
 		{HubURL: "https://hub.example.com", ProxyMode: ProxyModeAuto, AGYPolicy: AGYPolicyConfig{QuotaProbeIntervalMinutes: 1441}},
 	} {

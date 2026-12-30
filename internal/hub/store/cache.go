@@ -36,12 +36,27 @@ type CachedEventPage struct {
 }
 
 func (s *Store) CursorGenerations(ctx context.Context) (cacheGeneration, directoryGeneration string, err error) {
-	if err = s.cacheDB.QueryRowContext(ctx, `SELECT cursor_generation FROM cache_metadata WHERE id=1`).Scan(&cacheGeneration); err != nil {
-		return "", "", err
+	s.cursorGenMu.RLock()
+	cacheGeneration = s.cachedCacheGen
+	directoryGeneration = s.cachedDirGen
+	s.cursorGenMu.RUnlock()
+	if cacheGeneration != "" && directoryGeneration != "" {
+		return cacheGeneration, directoryGeneration, nil
 	}
-	if err = s.reader.QueryRowContext(ctx, `SELECT cursor_generation FROM directory_metadata WHERE id=1`).Scan(&directoryGeneration); err != nil {
-		return "", "", err
+	if cacheGeneration == "" {
+		if err = s.cacheDB.QueryRowContext(ctx, `SELECT cursor_generation FROM cache_metadata WHERE id=1`).Scan(&cacheGeneration); err != nil {
+			return "", "", err
+		}
 	}
+	if directoryGeneration == "" {
+		if err = s.reader.QueryRowContext(ctx, `SELECT cursor_generation FROM directory_metadata WHERE id=1`).Scan(&directoryGeneration); err != nil {
+			return "", "", err
+		}
+	}
+	s.cursorGenMu.Lock()
+	s.cachedCacheGen = cacheGeneration
+	s.cachedDirGen = directoryGeneration
+	s.cursorGenMu.Unlock()
 	return cacheGeneration, directoryGeneration, nil
 }
 
@@ -191,6 +206,7 @@ func (s *Store) ReplaceSessionEvents(ctx context.Context, sessionID string, even
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit replace session events: %w", err)
 	}
+	s.invalidateCursorGenerations(false, true)
 	return nil
 }
 
@@ -237,6 +253,17 @@ func insertCachedEventsOptionsTx(ctx context.Context, tx *sql.Tx, events []proto
 		if key == "" {
 			if cursor, err := result.LastInsertId(); err == nil {
 				events[index].HubCursor = cursor
+			}
+		} else {
+			if rowsAffected, raErr := result.RowsAffected(); raErr == nil && rowsAffected > 0 {
+				if cursor, err := result.LastInsertId(); err == nil {
+					events[index].HubCursor = cursor
+				}
+			} else {
+				var existingCursor int64
+				if qerr := tx.QueryRowContext(ctx, `SELECT hub_cursor FROM cached_events WHERE session_id = ? AND ingestion_key = ?`, ev.SessionID, key).Scan(&existingCursor); qerr == nil {
+					events[index].HubCursor = existingCursor
+				}
 			}
 		}
 	}

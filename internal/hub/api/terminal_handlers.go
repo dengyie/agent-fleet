@@ -15,6 +15,7 @@ import (
 	"github.com/dengyie/agent-fleet/internal/hub/realtime"
 	"github.com/dengyie/agent-fleet/internal/hub/store"
 	"github.com/dengyie/agent-fleet/internal/protocol"
+	"github.com/google/uuid"
 )
 
 const (
@@ -135,19 +136,41 @@ func (s *Server) handleOpenSessionTerminal(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	preTID := "term-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+	provisional := activeTerminalMeta{
+		TerminalID: preTID,
+		NodeID:     sess.NodeID,
+		SessionID:  sess.ID,
+		OperatorID: p.User.ID,
+		CreatedAt:  time.Now().UTC(),
+	}
+	s.terminalsMu.Lock()
+	if s.activeTerminals == nil {
+		s.activeTerminals = make(map[string]activeTerminalMeta)
+	}
+	s.activeTerminals[preTID] = provisional
+	s.terminalsMu.Unlock()
+
 	resp, err := s.nodeHub.CallNode(r.Context(), sess.NodeID, "terminal.open", protocol.TerminalOpenRequest{
-		SessionID: sess.ID,
-		WorkDir:   sess.WorkDir,
-		Cols:      req.Cols,
-		Rows:      req.Rows,
+		TerminalID: preTID,
+		SessionID:  sess.ID,
+		WorkDir:    sess.WorkDir,
+		Cols:       req.Cols,
+		Rows:       req.Rows,
 	}, 10*time.Second)
 	if err != nil || !resp.OK {
+		s.terminalsMu.Lock()
+		delete(s.activeTerminals, preTID)
+		s.terminalsMu.Unlock()
 		writeTerminalRPCError(w, err, resp, sess.WorkDir)
 		return
 	}
 
 	var openResp protocol.TerminalOpenResponse
 	if err := json.Unmarshal(resp.Result, &openResp); err != nil || strings.TrimSpace(openResp.TerminalID) == "" {
+		s.terminalsMu.Lock()
+		delete(s.activeTerminals, preTID)
+		s.terminalsMu.Unlock()
 		writeError(w, http.StatusBadGateway, "rpc_error", "invalid terminal.open response from node")
 		return
 	}
@@ -166,14 +189,22 @@ func (s *Server) handleOpenSessionTerminal(w http.ResponseWriter, r *http.Reques
 		Rows:       openResp.Rows,
 		Shell:      shellName,
 		PTYMode:    sanitizePublicText(openResp.PTYMode, sess.WorkDir),
-		CreatedAt:  time.Now().UTC(),
+		CreatedAt:  provisional.CreatedAt,
 	}
 
 	s.terminalsMu.Lock()
 	if s.activeTerminals == nil {
 		s.activeTerminals = make(map[string]activeTerminalMeta)
 	}
-	s.activeTerminals[meta.TerminalID] = meta
+	if meta.TerminalID == preTID {
+		// Preserve deletion if an early FrameTerminalExit already arrived and evicted preTID.
+		if _, stillActive := s.activeTerminals[preTID]; stillActive {
+			s.activeTerminals[preTID] = meta
+		}
+	} else {
+		delete(s.activeTerminals, preTID)
+		s.activeTerminals[meta.TerminalID] = meta
+	}
 	s.terminalsMu.Unlock()
 
 	s.recordAudit(r.Context(), r, &p.User, "terminal.open", "session", sess.ID, map[string]any{
