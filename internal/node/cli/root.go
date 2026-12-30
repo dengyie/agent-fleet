@@ -143,6 +143,9 @@ func newDaemonCmd(cfgPath, proxyMode *string, version string) *cobra.Command {
 				return err
 			}
 			defer releaseLock()
+			if exe, exeErr := os.Executable(); exeErr == nil {
+				updater.CleanupStaleHelpers(exe)
+			}
 			cfg, err := loadConfigWithProxy(*cfgPath, *proxyMode)
 			if err != nil {
 				return err

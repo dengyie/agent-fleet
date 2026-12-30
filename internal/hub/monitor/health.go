@@ -119,6 +119,7 @@ type Manager struct {
 	broker       *realtime.Broker
 	notifier     *Notifier
 	inspector    ServiceInspector
+	configMu     sync.RWMutex
 	httpClient   *http.Client
 	interval     time.Duration
 	probeTimeout time.Duration
@@ -160,6 +161,38 @@ func NewManager(cfg ManagerConfig) *Manager {
 		nowFn:        nowFn,
 		states:       make(map[string]*serviceStreak),
 	}
+}
+
+// AllowPrivate reports whether this Manager permits private/loopback probe destinations.
+func (m *Manager) AllowPrivate() bool {
+	if m == nil {
+		return false
+	}
+	m.configMu.RLock()
+	defer m.configMu.RUnlock()
+	return m.allowPrivate
+}
+
+// SetAllowPrivateForTest toggles private/loopback probe targets in tests in a
+// race-safe way, updating the Manager's HTTP client and attached Notifier.
+func (m *Manager) SetAllowPrivateForTest(allow bool) {
+	if m == nil {
+		return
+	}
+	m.configMu.Lock()
+	m.allowPrivate = allow
+	m.httpClient = SafeHTTPClient(m.probeTimeout, allow)
+	notifier := m.notifier
+	m.configMu.Unlock()
+	if notifier != nil {
+		notifier.SetAllowPrivateForTest(allow)
+	}
+}
+
+func (m *Manager) probeConfigSnapshot() (*http.Client, bool) {
+	m.configMu.RLock()
+	defer m.configMu.RUnlock()
+	return m.httpClient, m.allowPrivate
 }
 
 // OnServiceDeleted removes cached health-check streak state for a deleted service.
@@ -204,7 +237,8 @@ func (m *Manager) FetchKomariSummary(ctx context.Context) (KomariSummary, error)
 	if err != nil {
 		return KomariSummary{}, fmt.Errorf("load komari config: %w", err)
 	}
-	return FetchKomariSummary(ctx, cfg, m.httpClient, m.allowPrivate)
+	client, allowPrivate := m.probeConfigSnapshot()
+	return FetchKomariSummary(ctx, cfg, client, allowPrivate)
 }
 
 // FetchKomariSummary queries a Komari instance's read-only /api/nodes or /api/public endpoint.
@@ -761,7 +795,8 @@ func (m *Manager) evaluateApplicationDimension(ctx context.Context, svc store.Se
 }
 
 func (m *Manager) probeHTTP(ctx context.Context, targetURL string) (status string, code int, latencyMs int64, errMsg string) {
-	if _, err := ValidateProbeURL(targetURL, m.allowPrivate); err != nil {
+	client, allowPrivate := m.probeConfigSnapshot()
+	if _, err := ValidateProbeURL(targetURL, allowPrivate); err != nil {
 		return StatusUnhealthy, 0, 0, err.Error()
 	}
 
@@ -775,7 +810,7 @@ func (m *Manager) probeHTTP(ctx context.Context, targetURL string) (status strin
 	req.Header.Set("User-Agent", "AgentFleet-Monitor/1.0")
 
 	start := time.Now()
-	resp, err := m.httpClient.Do(req)
+	resp, err := client.Do(req)
 	latencyMs = time.Since(start).Milliseconds()
 	if err != nil {
 		return StatusUnhealthy, 0, latencyMs, err.Error()
@@ -791,12 +826,13 @@ func (m *Manager) probeHTTP(ctx context.Context, targetURL string) (status strin
 }
 
 func (m *Manager) probeTCP(ctx context.Context, target string) (status string, code int, latencyMs int64, errMsg string) {
-	hostPort, err := ValidateProbeHostPort(target, m.allowPrivate)
+	_, allowPrivate := m.probeConfigSnapshot()
+	hostPort, err := ValidateProbeHostPort(target, allowPrivate)
 	if err != nil {
 		return StatusUnhealthy, 0, 0, err.Error()
 	}
 
-	dialer := newSafeDialer(m.probeTimeout, m.allowPrivate)
+	dialer := newSafeDialer(m.probeTimeout, allowPrivate)
 	start := time.Now()
 	conn, err := dialer.DialContext(ctx, "tcp", hostPort)
 	latencyMs = time.Since(start).Milliseconds()

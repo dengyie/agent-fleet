@@ -309,8 +309,19 @@ func TestPhase3MonitorServicesIncidentsAndSettings(t *testing.T) {
 	}))
 	defer komariSrv.Close()
 
-	// 1. Notifications settings masking & secret preservation.
+	// Default SSRF policy blocks saving localhost webhook URLs.
 	resp, data := doJSONReq(t, env.client, http.MethodPut, env.srv.URL+"/api/v1/settings/notifications", map[string]any{
+		"webhook_url": webhookSrv.URL,
+	}, nil)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(data), "ssrf_blocked") {
+		t.Fatalf("expected 400 ssrf_blocked saving localhost webhook, status=%d body=%s", resp.StatusCode, data)
+	}
+
+	// Enable private targets for localhost httptest fixtures covering masking, preservation & CRUD.
+	env.app.Monitor().SetAllowPrivateForTest(true)
+
+	// 1. Notifications settings masking & secret preservation.
+	resp, data = doJSONReq(t, env.client, http.MethodPut, env.srv.URL+"/api/v1/settings/notifications", map[string]any{
 		"telegram_bot_token":     "123456:telegram-secret-9876",
 		"telegram_chat_id":       "-100999",
 		"webhook_url":            webhookSrv.URL,
@@ -507,7 +518,8 @@ func TestPhase3MonitorServicesIncidentsAndSettings(t *testing.T) {
 		t.Fatalf("expected defaulted service_name=nginx-edge, got %q", cmdArgs.ServiceName)
 	}
 
-	// 5. CheckService 3 times (unhealthy because localhost is SSRF-blocked by default) -> opens incident.
+	// 5. CheckService 3 times (unhealthy via HTTP 503) -> opens incident.
+	serviceHealthy.Store(false)
 	for i := 0; i < 3; i++ {
 		resp, data = doJSONReq(t, env.client, http.MethodPost, env.srv.URL+"/api/v1/services/"+svcID+"/check", nil, nil)
 		if resp.StatusCode != http.StatusOK {
@@ -568,6 +580,7 @@ func TestPhase3MonitorServicesIncidentsAndSettings(t *testing.T) {
 	}
 
 	// 8. Test notification endpoint validation (SSRF blocked for 127.0.0.1 webhook when AllowPrivate=false).
+	env.app.Monitor().SetAllowPrivateForTest(false)
 	resp, _ = doJSONReq(t, env.client, http.MethodPost, env.srv.URL+"/api/v1/settings/notifications/test", nil, nil)
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 ssrf_blocked for 127.0.0.1 notification test, got %d", resp.StatusCode)

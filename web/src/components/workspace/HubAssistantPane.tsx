@@ -11,6 +11,7 @@ import type {
 } from "../../api/types";
 import { AutoScrollAnchor } from "../ui/AutoScrollAnchor";
 import { ChatPromptInput, type Attachment } from "../ui/ChatPromptInput";
+import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { EmptyState } from "../ui/EmptyState";
 import MemoryPanel, { type MemoryItem } from "../ui/MemoryPanel";
 import { ModelSelector, type ModelOption } from "../ui/ModelSelector";
@@ -76,6 +77,7 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
   const [uploadingAttachment, setUploadingAttachment] = useState(false);
   const [selectedModelId, setSelectedModelId] = useState("");
   const [memoryDrawerOpen, setMemoryDrawerOpen] = useState(false);
+  const [clearMemoriesConfirmOpen, setClearMemoriesConfirmOpen] = useState(false);
   const [memoryKeyDraft, setMemoryKeyDraft] = useState("");
   const [composerError, setComposerError] = useState<string | null>(null);
   const [liveStream, setLiveStream] = useState<LiveStreamState | null>(null);
@@ -635,10 +637,16 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
 
       {/* Quick Global Memory Drawer */}
       {memoryDrawerOpen && (
-        <aside
-          aria-label="全局记忆抽屉"
-          className="flex h-full w-80 sm:w-96 shrink-0 flex-col border-l border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/50"
-        >
+        <>
+          <div
+            className="fixed inset-0 z-30 bg-black/40 xl:hidden"
+            onClick={() => setMemoryDrawerOpen(false)}
+            aria-hidden="true"
+          />
+          <aside
+            aria-label="全局记忆抽屉"
+            className="fixed inset-y-0 right-0 z-40 flex h-full w-80 max-w-[90vw] sm:w-96 shrink-0 flex-col border-l border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 shadow-2xl xl:static xl:z-auto xl:bg-zinc-50/70 xl:dark:bg-zinc-950/50 xl:shadow-none"
+          >
           <div className="flex items-center justify-between border-b border-zinc-200 dark:border-zinc-800 px-4 py-3 shrink-0">
             <div className="flex items-center gap-2">
               <UiIcon name="layers" size={15} className="text-indigo-500" />
@@ -694,14 +702,32 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
               }}
               onDelete={(id) => deleteMemoryMutation.mutate(id)}
               onClearAll={() => {
-                for (const m of globalMemories) {
-                  deleteMemoryMutation.mutate(m.id);
+                if (globalMemories.length > 0) {
+                  setClearMemoriesConfirmOpen(true);
                 }
               }}
             />
           </div>
         </aside>
+        </>
       )}
+
+      <ConfirmDialog
+        isOpen={clearMemoriesConfirmOpen}
+        tone="danger"
+        title="清空全部全局记忆"
+        description={`确定要删除全部 ${globalMemories.length} 条全局记忆吗？此操作不可撤销。`}
+        confirmText="清空全部"
+        cancelText="取消"
+        loading={deleteMemoryMutation.isPending}
+        onCancel={() => setClearMemoriesConfirmOpen(false)}
+        onConfirm={() => {
+          for (const m of globalMemories) {
+            deleteMemoryMutation.mutate(m.id);
+          }
+          setClearMemoriesConfirmOpen(false);
+        }}
+      />
     </div>
   );
 };

@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/dengyie/agent-fleet/internal/hub/auth"
 	"github.com/dengyie/agent-fleet/internal/hub/store"
@@ -331,9 +332,37 @@ func formatReviewPrompt(comments []store.ReviewCommentRecord) string {
 	return b.String()
 }
 
+func (s *Server) restorePendingApprovals(ctx context.Context) error {
+	rows, err := s.store.ListPendingApprovals(ctx)
+	if err != nil {
+		return err
+	}
+	s.approvalsMu.Lock()
+	defer s.approvalsMu.Unlock()
+	for _, req := range rows {
+		if req.SessionID == "" || req.RequestID == "" {
+			continue
+		}
+		byReq, ok := s.pendingApprovals[req.SessionID]
+		if !ok {
+			byReq = make(map[string]protocol.ApprovalRequestPayload)
+			s.pendingApprovals[req.SessionID] = byReq
+		}
+		byReq[req.RequestID] = req
+	}
+	return nil
+}
+
 func (s *Server) addPendingApproval(req protocol.ApprovalRequestPayload) {
 	if req.SessionID == "" || req.RequestID == "" {
 		return
+	}
+	if s.store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := s.store.SavePendingApproval(ctx, req); err != nil {
+			s.logger.Warn("failed to persist pending approval", "session_id", req.SessionID, "request_id", req.RequestID, "err", err)
+		}
+		cancel()
 	}
 	s.approvalsMu.Lock()
 	defer s.approvalsMu.Unlock()
@@ -352,6 +381,13 @@ func (s *Server) removePendingApproval(sessionID, requestID string) int {
 	if sessionID == "" || requestID == "" {
 		return 0
 	}
+	if s.store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := s.store.DeletePendingApproval(ctx, sessionID, requestID); err != nil {
+			s.logger.Warn("failed to delete pending approval", "session_id", sessionID, "request_id", requestID, "err", err)
+		}
+		cancel()
+	}
 	s.approvalsMu.Lock()
 	defer s.approvalsMu.Unlock()
 	byReq := s.pendingApprovals[sessionID]
@@ -369,6 +405,13 @@ func (s *Server) removePendingApproval(sessionID, requestID string) int {
 func (s *Server) clearPendingApprovals(sessionID string) {
 	if sessionID == "" {
 		return
+	}
+	if s.store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := s.store.ClearPendingApprovals(ctx, sessionID); err != nil {
+			s.logger.Warn("failed to clear pending approvals", "session_id", sessionID, "err", err)
+		}
+		cancel()
 	}
 	s.approvalsMu.Lock()
 	delete(s.pendingApprovals, sessionID)

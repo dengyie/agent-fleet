@@ -34,6 +34,24 @@ function encodeBytesToBase64(bytes: Uint8Array): string {
 }
 
 const maxTerminalChunkBytes = 12 * 1024;
+const terminalHeightStorageKey = "agf.terminalHeight";
+const minTerminalHeight = 160;
+const maxTerminalHeight = 600;
+const defaultTerminalHeight = 224;
+
+function loadStoredTerminalHeight(): number {
+  if (typeof window === "undefined") return defaultTerminalHeight;
+  try {
+    const raw = window.localStorage.getItem(terminalHeightStorageKey);
+    const parsed = raw ? Number.parseInt(raw, 10) : NaN;
+    if (Number.isFinite(parsed)) {
+      return Math.min(maxTerminalHeight, Math.max(minTerminalHeight, parsed));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return defaultTerminalHeight;
+}
 
 export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
   sessionId,
@@ -57,6 +75,41 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
   const [fallbackLog, setFallbackLog] = useState("");
   const [fallbackInput, setFallbackInput] = useState("");
   const [closing, setClosing] = useState(false);
+  const [heightPx, setHeightPx] = useState<number>(loadStoredTerminalHeight);
+  const [maximized, setMaximized] = useState(false);
+  const dragStartRef = useRef<{ y: number; h: number } | null>(null);
+
+  const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setMaximized(false);
+    dragStartRef.current = { y: e.clientY, h: heightPx };
+    const onMove = (ev: PointerEvent) => {
+      if (!dragStartRef.current) return;
+      const next = Math.min(
+        maxTerminalHeight,
+        Math.max(minTerminalHeight, dragStartRef.current.h + (ev.clientY - dragStartRef.current.y))
+      );
+      setHeightPx(next);
+    };
+    const onUp = (ev: PointerEvent) => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      if (!dragStartRef.current) return;
+      const finalH = Math.min(
+        maxTerminalHeight,
+        Math.max(minTerminalHeight, dragStartRef.current.h + (ev.clientY - dragStartRef.current.y))
+      );
+      dragStartRef.current = null;
+      setHeightPx(finalH);
+      try {
+        window.localStorage.setItem(terminalHeightStorageKey, String(finalH));
+      } catch {
+        // Ignore storage errors
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
 
   const appendBytes = useCallback((bytes: Uint8Array) => {
     if (bytes.length === 0) return;
@@ -354,6 +407,15 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
           )}
           <button
             type="button"
+            onClick={() => setMaximized((v) => !v)}
+            title={maximized ? "还原终端高度" : "展开终端高度"}
+            className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 px-2 py-1 text-[10.5px] text-zinc-300 hover:bg-zinc-700"
+          >
+            <UiIcon name={maximized ? "chevron-up" : "chevron-down"} size={11} />
+            <span>{maximized ? "还原" : "展开"}</span>
+          </button>
+          <button
+            type="button"
             onClick={onClose}
             title="收起终端（保留后台会话）"
             className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 px-2 py-1 text-[10.5px] text-zinc-300 hover:bg-zinc-700"
@@ -395,7 +457,10 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
 
       {/* Terminal Viewport */}
       {xtermFallback ? (
-        <div className="flex flex-col h-56 bg-zinc-950">
+        <div
+          className={`flex flex-col bg-zinc-950 ${maximized ? "h-[55vh]" : ""}`}
+          style={maximized ? undefined : { height: `${heightPx}px` }}
+        >
           <pre
             data-testid="terminal-fallback-log"
             className="flex-1 overflow-auto p-3 font-mono text-xs text-zinc-200 whitespace-pre-wrap"
@@ -432,9 +497,19 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
           data-testid="session-terminal-container"
           aria-label="交互终端画布"
           onClick={() => terminalRef.current?.focus()}
-          className="h-56 w-full overflow-hidden bg-zinc-950 px-2 py-1"
+          className={`w-full overflow-hidden bg-zinc-950 px-2 py-1 ${maximized ? "h-[55vh]" : ""}`}
+          style={maximized ? undefined : { height: `${heightPx}px` }}
         />
       )}
+      <div
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="调整终端高度"
+        onPointerDown={handleResizePointerDown}
+        className="h-1.5 w-full cursor-row-resize bg-zinc-900 hover:bg-indigo-500/40 transition-colors flex items-center justify-center"
+      >
+        <span className="h-0.5 w-10 rounded-full bg-zinc-700" />
+      </div>
     </section>
   );
 };

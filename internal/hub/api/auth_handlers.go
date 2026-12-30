@@ -118,7 +118,7 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, err := s.store.CreateUser(r.Context(), store.User{
+	user, err := s.store.CreateFirstAdminUser(r.Context(), store.User{
 		Username:     username,
 		DisplayName:  strings.TrimSpace(req.DisplayName),
 		PasswordHash: hash,
@@ -228,7 +228,7 @@ func (s *Server) issueWebSession(w http.ResponseWriter, r *http.Request, user st
 		UserID:     user.ID,
 		TokenHash:  auth.HashToken(rawToken),
 		UserAgent:  r.UserAgent(),
-		RemoteAddr: clientIP(r),
+		RemoteAddr: s.requestClientIP(r),
 		ExpiresAt:  expiresAt,
 		CreatedAt:  now,
 		LastSeenAt: now,

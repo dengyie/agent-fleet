@@ -78,7 +78,7 @@ func TestSchema11PreservesSchema10OperationDigestAndReplay(t *testing.T) {
 				}
 				defer st.Close()
 				version, err := schemaVersion(ctx, st.reader)
-				if err != nil || version != 12 {
+				if err != nil || version != 13 {
 					t.Fatalf("upgraded schema=%d err=%v", version, err)
 				}
 				request := AcceptSessionMessageInput{OperatorID: "operator", SessionID: "session", ClientToken: token, Text: prompt}

@@ -51,6 +51,40 @@ function makeDefaultStep(
   };
 }
 
+function hasDagCycle(specs: WorkflowStepSpec[]): boolean {
+  const keys = new Set(specs.map((s) => s.step_key));
+  const inDegree = new Map<string, number>();
+  const children = new Map<string, string[]>();
+  for (const s of specs) {
+    inDegree.set(s.step_key, 0);
+    children.set(s.step_key, []);
+  }
+  for (const s of specs) {
+    const seen = new Set<string>();
+    for (const dep of s.depends_on ?? []) {
+      if (!keys.has(dep) || dep === s.step_key || seen.has(dep)) continue;
+      seen.add(dep);
+      inDegree.set(s.step_key, (inDegree.get(s.step_key) ?? 0) + 1);
+      children.get(dep)?.push(s.step_key);
+    }
+  }
+  const queue: string[] = [];
+  for (const [k, deg] of inDegree.entries()) {
+    if (deg === 0) queue.push(k);
+  }
+  let visited = 0;
+  while (queue.length > 0) {
+    const curr = queue.shift()!;
+    visited += 1;
+    for (const next of children.get(curr) ?? []) {
+      const deg = (inDegree.get(next) ?? 1) - 1;
+      inDegree.set(next, deg);
+      if (deg === 0) queue.push(next);
+    }
+  }
+  return visited < specs.length;
+}
+
 export const CreateWorkflowModal: React.FC<CreateWorkflowModalProps> = ({
   isOpen,
   nodes,
@@ -76,6 +110,18 @@ export const CreateWorkflowModal: React.FC<CreateWorkflowModalProps> = ({
   }, [nodes]);
 
   useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [isOpen, onClose]);
+
+  useEffect(() => {
     if (!isOpen || nodes.length === 0) return;
     const current = nodeById.get(nodeId);
     const chosen = current || nodes.find((n) => n.status === "online") || nodes[0];
@@ -88,7 +134,7 @@ export const CreateWorkflowModal: React.FC<CreateWorkflowModalProps> = ({
       setProject(projects[0]);
     }
     const engines = chosen.telemetry?.engines ?? {};
-    if (!engines[engine]) {
+    if (Object.keys(engines).length > 0 && !engines[engine]) {
       const detected = SELECTABLE_ENGINES.find((e) => engines[e]);
       if (detected) setEngine(detected);
     }
@@ -162,6 +208,10 @@ export const CreateWorkflowModal: React.FC<CreateWorkflowModalProps> = ({
         };
       });
 
+      if (hasDagCycle(specs)) {
+        throw new Error("DAG 步骤依赖存在环路，请检查 depends_on 配置");
+      }
+
       return api.createWorkflow({
         title: cleanTitle,
         kind: "dag",
@@ -195,6 +245,43 @@ export const CreateWorkflowModal: React.FC<CreateWorkflowModalProps> = ({
     setDagSteps((prev) =>
       prev.map((step) => (step.uid === uid ? { ...step, ...patch } : step))
     );
+  };
+
+  const renameDagStepKey = (uid: string, nextKey: string) => {
+    setDagSteps((prev) => {
+      const target = prev.find((s) => s.uid === uid);
+      if (!target) return prev;
+      const oldKey = target.step_key;
+      const oldTrimmed = oldKey.trim();
+      const nextTrimmed = nextKey.trim();
+      const shouldCascade =
+        Boolean(oldTrimmed) &&
+        oldTrimmed !== nextTrimmed &&
+        !prev.some((s) => s.uid !== uid && s.step_key.trim() === oldTrimmed);
+
+      return prev.map((step) => {
+        if (step.uid === uid) {
+          return { ...step, step_key: nextKey };
+        }
+        if (!shouldCascade) return step;
+        const hasMatch = step.depends_on.some(
+          (d) => d === oldKey || d.trim() === oldTrimmed
+        );
+        if (!hasMatch) return step;
+        const nextDeps = nextTrimmed
+          ? Array.from(
+              new Set(
+                step.depends_on.map((d) =>
+                  d === oldKey || d.trim() === oldTrimmed ? nextTrimmed : d
+                )
+              )
+            )
+          : step.depends_on.filter(
+              (d) => d !== oldKey && d.trim() !== oldTrimmed
+            );
+        return { ...step, depends_on: nextDeps };
+      });
+    });
   };
 
   const toggleDependency = (uid: string, depKey: string) => {
@@ -490,7 +577,7 @@ export const CreateWorkflowModal: React.FC<CreateWorkflowModalProps> = ({
                             type="text"
                             value={step.step_key}
                             onChange={(e) =>
-                              updateDagStep(step.uid, { step_key: e.target.value })
+                              renameDagStepKey(step.uid, e.target.value)
                             }
                             placeholder="如 build / review / test"
                             className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
@@ -519,9 +606,28 @@ export const CreateWorkflowModal: React.FC<CreateWorkflowModalProps> = ({
                           </label>
                           <select
                             value={step.node_id}
-                            onChange={(e) =>
-                              updateDagStep(step.uid, { node_id: e.target.value })
-                            }
+                            onChange={(e) => {
+                              const nextNodeId = e.target.value;
+                              const nextNode = nodeById.get(nextNodeId);
+                              const nextEngines = nextNode?.telemetry?.engines ?? {};
+                              const nextProjects = nextNode?.telemetry?.projects ?? [];
+                              const nextEngine =
+                                Object.keys(nextEngines).length > 0 &&
+                                !nextEngines[step.engine]
+                                  ? SELECTABLE_ENGINES.find((eng) => nextEngines[eng]) ??
+                                    step.engine
+                                  : step.engine;
+                              const nextProject =
+                                nextProjects.length > 0 &&
+                                !nextProjects.includes(step.project)
+                                  ? nextProjects[0]
+                                  : step.project;
+                              updateDagStep(step.uid, {
+                                node_id: nextNodeId,
+                                engine: nextEngine,
+                                project: nextProject,
+                              });
+                            }}
                             className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-1.5 text-[11px] text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
                           >
                             {nodes.map((n) => (

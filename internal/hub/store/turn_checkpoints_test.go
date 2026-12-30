@@ -47,9 +47,9 @@ func TestSchema12TurnCheckpointsMigrationAndPersistence(t *testing.T) {
 		t.Fatalf("open upgraded store: %v", err)
 	}
 	ver, err := schemaVersion(ctx, st.reader)
-	if err != nil || ver != 12 {
+	if err != nil || ver != 13 {
 		_ = st.Close()
-		t.Fatalf("expected user_version=12, got %d err=%v", ver, err)
+		t.Fatalf("expected user_version=13, got %d err=%v", ver, err)
 	}
 	if err := requireSQLiteColumns(ctx, st.reader, "turn_results", []string{"checkpoint_ref", "checkpoint_tree", "checkpoint_state"}); err != nil {
 		_ = st.Close()

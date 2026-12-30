@@ -470,6 +470,18 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 				s.broker.Publish("session.updated", toSessionDTO(sess))
 				resp["session"] = toSessionDTO(sess)
 			}
+		} else if !dispatched && dispatchErr == nil {
+			now := time.Now().UTC()
+			if err := s.store.UpdateCommandStatus(r.Context(), cmdRec.ID, "failed", "node_offline", "target node is offline", nil, &now); err != nil {
+				s.logger.Warn("failed to mark offline session.start command failed", "command_id", cmdRec.ID, "err", err)
+			}
+			if err := s.store.UpdateSessionStatus(r.Context(), sess.ID, protocol.StatusIdle, sess.LastSeq); err != nil {
+				s.logger.Warn("failed to restore idle session when target node is offline", "session_id", sess.ID, "err", err)
+			} else {
+				sess.Status = protocol.StatusIdle
+				s.broker.Publish("session.updated", toSessionDTO(sess))
+				resp["session"] = toSessionDTO(sess)
+			}
 		}
 		_ = dispatched
 		resp["command_id"] = cmdRec.ID
@@ -768,12 +780,21 @@ func (s *Server) tryDispatchCommand(r *http.Request, cmdRec store.CommandRecord)
 	return s.tryDispatchCommandCtx(r.Context(), cmdRec)
 }
 
+func (s *Server) tryDispatchCommandWithArgs(r *http.Request, cmdRec store.CommandRecord, wireArgs json.RawMessage) bool {
+	dispatched, _ := s.tryDispatchCommandDetailedWithArgs(r.Context(), cmdRec, wireArgs)
+	return dispatched
+}
+
 func (s *Server) tryDispatchCommandCtx(ctx context.Context, cmdRec store.CommandRecord) bool {
 	dispatched, _ := s.tryDispatchCommandDetailed(ctx, cmdRec)
 	return dispatched
 }
 
 func (s *Server) tryDispatchCommandDetailed(ctx context.Context, cmdRec store.CommandRecord) (bool, error) {
+	return s.tryDispatchCommandDetailedWithArgs(ctx, cmdRec, nil)
+}
+
+func (s *Server) tryDispatchCommandDetailedWithArgs(ctx context.Context, cmdRec store.CommandRecord, wireArgs json.RawMessage) (bool, error) {
 	if cmdRec.NodeID == "" || !s.nodeHub.IsOnline(cmdRec.NodeID) {
 		s.broker.Publish("command.updated", map[string]any{
 			"command_id": cmdRec.ID,
@@ -792,12 +813,16 @@ func (s *Server) tryDispatchCommandDetailed(ctx context.Context, cmdRec store.Co
 		return false, err
 	}
 	now := time.Now().UTC()
+	payloadArgs := cmdRec.Args
+	if len(wireArgs) > 0 {
+		payloadArgs = wireArgs
+	}
 	payload := protocol.CommandPayload{
 		CommandID: cmdRec.ID,
 		NodeID:    cmdRec.NodeID,
 		SessionID: cmdRec.SessionID,
 		Action:    cmdRec.Action,
-		Args:      cmdRec.Args,
+		Args:      payloadArgs,
 		Nonce:     nonce,
 		IssuedAt:  now,
 		ExpiresAt: now.Add(5 * time.Minute),

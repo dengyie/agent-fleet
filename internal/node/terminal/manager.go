@@ -316,6 +316,40 @@ func (m *Manager) Snapshot(terminalID string) (protocol.TerminalSnapshotResponse
 	}, nil
 }
 
+// ListRunning returns metadata for all currently running terminal sessions.
+func (m *Manager) ListRunning() []protocol.TerminalOpenResponse {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	sessions := make([]*termSession, 0, len(m.terminals))
+	for _, sess := range m.terminals {
+		sessions = append(sessions, sess)
+	}
+	m.mu.Unlock()
+
+	var out []protocol.TerminalOpenResponse
+	for _, sess := range sessions {
+		sess.mu.Lock()
+		running := sess.running
+		cols := sess.cols
+		rows := sess.rows
+		sess.mu.Unlock()
+		if !running {
+			continue
+		}
+		out = append(out, protocol.TerminalOpenResponse{
+			TerminalID: sess.id,
+			SessionID:  sess.sessionID,
+			Cols:       cols,
+			Rows:       rows,
+			Shell:      sess.pty.Shell(),
+			PTYMode:    sess.pty.Mode(),
+		})
+	}
+	return out
+}
+
 // Close terminates a terminal session and waits for output flushing and exit cleanup.
 func (m *Manager) Close(terminalID string) error {
 	return m.closeTerminal(terminalID, "closed")

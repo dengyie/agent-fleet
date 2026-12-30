@@ -75,6 +75,69 @@ func (s *Server) cleanupNodeTerminals(nodeID, reason string) {
 	}
 }
 
+func (s *Server) reconcileNodeTerminals(ctx context.Context, nodeID string, active []protocol.TerminalOpenResponse) {
+	if nodeID == "" {
+		return
+	}
+	seen := make(map[string]struct{}, len(active))
+	now := time.Now().UTC()
+	var toRestore []activeTerminalMeta
+	for _, item := range active {
+		tid := strings.TrimSpace(item.TerminalID)
+		sid := strings.TrimSpace(item.SessionID)
+		if tid == "" || sid == "" {
+			continue
+		}
+		if _, err := s.store.GetSessionForNode(ctx, sid, nodeID); err != nil {
+			continue
+		}
+		seen[tid] = struct{}{}
+		toRestore = append(toRestore, activeTerminalMeta{
+			TerminalID: tid,
+			NodeID:     nodeID,
+			SessionID:  sid,
+			CwdLabel:   item.CwdLabel,
+			Cols:       item.Cols,
+			Rows:       item.Rows,
+			Shell:      item.Shell,
+			PTYMode:    item.PTYMode,
+			CreatedAt:  now,
+		})
+	}
+
+	s.terminalsMu.Lock()
+	if s.activeTerminals == nil {
+		s.activeTerminals = make(map[string]activeTerminalMeta)
+	}
+	var removed []activeTerminalMeta
+	for tid, meta := range s.activeTerminals {
+		if meta.NodeID != nodeID {
+			continue
+		}
+		if _, ok := seen[tid]; !ok {
+			removed = append(removed, meta)
+			delete(s.activeTerminals, tid)
+		}
+	}
+	for _, meta := range toRestore {
+		if existing, ok := s.activeTerminals[meta.TerminalID]; ok && existing.NodeID == nodeID {
+			continue
+		}
+		s.activeTerminals[meta.TerminalID] = meta
+	}
+	s.terminalsMu.Unlock()
+
+	for _, meta := range removed {
+		s.broker.Publish("terminal.exit", map[string]any{
+			"terminal_id": meta.TerminalID,
+			"session_id":  meta.SessionID,
+			"node_id":     nodeID,
+			"exit_code":   -1,
+			"reason":      "node_reconnected",
+		})
+	}
+}
+
 func writeTerminalRPCError(w http.ResponseWriter, err error, rpcResp protocol.RPCResponse, workDir string) {
 	if err != nil {
 		switch {

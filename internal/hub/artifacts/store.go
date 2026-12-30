@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dengyie/agent-fleet/internal/hub/store"
@@ -31,6 +32,7 @@ type Store struct {
 	artifactsDir string
 	db           *store.Store
 	maxBytes     int64
+	gcMu         sync.RWMutex
 }
 
 // NewStore creates a content-addressed artifact Store.
@@ -111,6 +113,11 @@ func (s *Store) Put(ctx context.Context, name, mimeType, jobID, sessionID string
 	if err := os.MkdirAll(dstDir, 0o750); err != nil {
 		return store.ArtifactRecord{}, fmt.Errorf("create blob prefix dir: %w", err)
 	}
+
+	// Hold read lock across blob placement + DB row creation so RunGC cannot
+	// delete an unreferenced blob before CreateArtifact commits.
+	s.gcMu.RLock()
+	defer s.gcMu.RUnlock()
 
 	if _, statErr := os.Stat(dstPath); statErr == nil {
 		// Content-addressed blob already exists; remove redundant temp file.
@@ -203,6 +210,9 @@ func (s *Store) RunGC(ctx context.Context, now time.Time) (int, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+
+	s.gcMu.Lock()
+	defer s.gcMu.Unlock()
 
 	hashes, err := s.db.DeleteExpiredArtifacts(ctx, now)
 	if err != nil {

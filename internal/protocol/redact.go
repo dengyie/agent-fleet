@@ -30,7 +30,7 @@ var secretPatterns = []*regexp.Regexp{
 	// AgentFleet session cookie value
 	regexp.MustCompile(`(?i)(af_session=)[^;\s"']+`),
 	// URL embedded user:pass@ credentials
-	regexp.MustCompile(`(?i)((?:https?|wss?|postgres|mysql|redis|amqp)://[^/\s:@]+:)[^/\s@]+(@)`),
+	regexp.MustCompile(`(?i)((?:https?|wss?|socks5h?|postgres|mysql|redis|amqp)://[^/\s:@]+:)[^/\s@]+(@)`),
 	// Env-style API_KEY / TOKEN / SECRET assignments
 	regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|INGEST_TOKEN|PASSWORD|PRIVATE_KEY|SECRET)\s*[=:]\s*)([^\s"',;}{]{6,})`),
 }

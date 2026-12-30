@@ -120,6 +120,20 @@ func (s *Server) handleCreateService(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "meta must be valid JSON")
 		return
 	}
+	allowPrivate := s.monitorAllowPrivate()
+	if kind == "http" || kind == "https" {
+		if _, err := monitor.ValidateProbeURL(target, allowPrivate); err != nil {
+			writeSSRFOrInvalidURL(w, err)
+			return
+		}
+	}
+	var parsedMeta monitor.ServiceMeta
+	if err := json.Unmarshal(meta, &parsedMeta); err == nil && strings.TrimSpace(parsedMeta.ExternalURL) != "" {
+		if _, err := monitor.ValidateProbeURL(strings.TrimSpace(parsedMeta.ExternalURL), allowPrivate); err != nil {
+			writeSSRFOrInvalidURL(w, err)
+			return
+		}
+	}
 
 	svc, err := s.store.UpsertService(r.Context(), store.ServiceRecord{
 		ID:       strings.TrimSpace(req.ID),
@@ -218,6 +232,20 @@ func (s *Server) handleUpdateService(w http.ResponseWriter, r *http.Request) {
 		existing.MetaJSON = rawMeta
 	}
 	existing.UpdatedAt = time.Now().UTC()
+	allowPrivate := s.monitorAllowPrivate()
+	if existing.Kind == "http" || existing.Kind == "https" {
+		if _, err := monitor.ValidateProbeURL(existing.Target, allowPrivate); err != nil {
+			writeSSRFOrInvalidURL(w, err)
+			return
+		}
+	}
+	var parsedMeta monitor.ServiceMeta
+	if err := json.Unmarshal(existing.MetaJSON, &parsedMeta); err == nil && strings.TrimSpace(parsedMeta.ExternalURL) != "" {
+		if _, err := monitor.ValidateProbeURL(strings.TrimSpace(parsedMeta.ExternalURL), allowPrivate); err != nil {
+			writeSSRFOrInvalidURL(w, err)
+			return
+		}
+	}
 
 	updated, err := s.store.UpsertService(r.Context(), existing)
 	if err != nil {
@@ -517,6 +545,12 @@ func (s *Server) handlePutNotificationSettings(w http.ResponseWriter, r *http.Re
 	} else if isEmptyOrMaskedSecret(cfg.WebhookURL) {
 		cfg.WebhookURL = existing.WebhookURL
 	}
+	if strings.TrimSpace(cfg.WebhookURL) != "" && cfg.WebhookURL != existing.WebhookURL {
+		if _, err := monitor.ValidateProbeURL(strings.TrimSpace(cfg.WebhookURL), s.notifierAllowPrivate()); err != nil {
+			writeSSRFOrInvalidURL(w, err)
+			return
+		}
+	}
 
 	if err := monitor.SaveNotificationSettings(r.Context(), s.store, s.keyRing, cfg); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to save notification settings")
@@ -618,6 +652,12 @@ func (s *Server) handlePutKomariSettings(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "invalid_request", "base_url is required when komari is enabled")
 		return
 	}
+	if req.BaseURL != "" {
+		if _, err := monitor.ValidateProbeURL(req.BaseURL, s.monitorAllowPrivate()); err != nil {
+			writeSSRFOrInvalidURL(w, err)
+			return
+		}
+	}
 
 	if err := monitor.SaveKomariConfig(r.Context(), s.store, s.keyRing, req); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to save komari settings")
@@ -659,4 +699,23 @@ func (s *Server) handleGetKomariSummary(w http.ResponseWriter, r *http.Request) 
 func isEmptyOrMaskedSecret(val string) bool {
 	trimmed := strings.TrimSpace(val)
 	return trimmed == "" || strings.HasPrefix(trimmed, "***")
+}
+
+func (s *Server) monitorAllowPrivate() bool {
+	return s.monitor != nil && s.monitor.AllowPrivate()
+}
+
+func (s *Server) notifierAllowPrivate() bool {
+	if notifier := s.currentNotifier(); notifier != nil && notifier.AllowPrivate() {
+		return true
+	}
+	return s.monitorAllowPrivate()
+}
+
+func writeSSRFOrInvalidURL(w http.ResponseWriter, err error) {
+	if errors.Is(err, monitor.ErrSSRFBlocked) {
+		writeError(w, http.StatusBadRequest, "ssrf_blocked", err.Error())
+		return
+	}
+	writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 }

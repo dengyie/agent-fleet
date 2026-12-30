@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/dengyie/agent-fleet/internal/node/procutil"
 	"golang.org/x/sys/windows"
@@ -246,5 +247,35 @@ func cleanupUpgradeHelper(path string) {
 	from, err := windows.UTF16PtrFromString(path)
 	if err == nil {
 		_ = windows.MoveFileEx(from, nil, windows.MOVEFILE_DELAY_UNTIL_REBOOT)
+	}
+}
+
+// CleanupStaleHelpers removes leftover .agf-updater-*.exe helper images older
+// than one minute from the executable directory on Windows. Non-admin runs
+// cannot always schedule MOVEFILE_DELAY_UNTIL_REBOOT, so startup sweeps clean
+// up prior upgrade leftovers best-effort.
+func CleanupStaleHelpers(exePath string) {
+	if strings.TrimSpace(exePath) == "" {
+		return
+	}
+	dir := filepath.Dir(exePath)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-1 * time.Minute)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, ".agf-updater-") || !strings.HasSuffix(strings.ToLower(name), ".exe") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || info.ModTime().After(cutoff) {
+			continue
+		}
+		_ = os.Remove(filepath.Join(dir, name))
 	}
 }

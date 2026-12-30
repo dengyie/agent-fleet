@@ -336,8 +336,8 @@ type RunOptions struct {
 func (o RunOptions) shouldEnableStreamStdin() bool {
 	// Codex exec --json consumes piped stdin as additional prompt text and does
 	// not expose the stream-json input protocol used by the other adapters.
-	// Hermes chat -Q --oneshot does not consume stream-json stdin either.
-	if o.Engine == protocol.EngineCodex || o.Engine == protocol.EngineHermes {
+	// Hermes chat -Q --oneshot and ZCode CLI do not consume stream-json stdin either.
+	if o.Engine == protocol.EngineCodex || o.Engine == protocol.EngineHermes || o.Engine == protocol.EngineZCode {
 		return false
 	}
 	if o.EnableBidirectionalControl {
@@ -2128,6 +2128,7 @@ func streamCLIWithLiveStdinInput(
 	onLine func(line []byte, stdin io.Writer),
 ) (string, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
+	procutil.PrepareProcessGroup(cmd)
 	procutil.HideConsoleWindow(cmd)
 	if workDir != "" {
 		cmd.Dir = workDir
@@ -2164,6 +2165,8 @@ func streamCLIWithLiveStdinInput(
 		}
 		return "", fmt.Errorf("start %s: %w", bin, err)
 	}
+	cleanupTree := procutil.AttachProcessTree(cmd)
+	defer cleanupTree()
 
 	if stdinWriter != nil && len(initialInput) > 0 {
 		if _, err := stdinWriter.Write(initialInput); err != nil {

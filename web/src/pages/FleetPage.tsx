@@ -1,4 +1,5 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
 import type {
@@ -7,6 +8,7 @@ import type {
   NodeRecord,
   UserInfo,
 } from "../api/types";
+import { ConfirmDialog } from "../components/ui/ConfirmDialog";
 import { EmptyState } from "../components/ui/EmptyState";
 import ServiceStatusList, { type DevService } from "../components/ui/ServiceStatusList";
 import { StatusIndicator } from "../components/ui/StatusIndicator";
@@ -71,6 +73,8 @@ const ResourceBar: React.FC<{
 
 export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
   const queryClient = useQueryClient();
+  const [searchParams] = useSearchParams();
+  const highlightedNodeId = searchParams.get("node");
   const isAdmin = user.role === "admin";
 
   // --- Nodes state ---
@@ -79,6 +83,7 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
   const [enrollResult, setEnrollResult] = useState<EnrollTokenResponse | null>(null);
   const [copied, setCopied] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmUpgradeNode, setConfirmUpgradeNode] = useState<NodeRecord | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [refreshingAgyNodeId, setRefreshingAgyNodeId] = useState<string | null>(null);
@@ -123,6 +128,9 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
     onError: (err) => {
       setActionError(err instanceof Error ? err.message : "派发远程升级失败");
     },
+    onSettled: () => {
+      setConfirmUpgradeNode(null);
+    },
   });
 
   const refreshAGYQuotaMutation = useMutation({
@@ -146,6 +154,16 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
 
   const nodes = useMemo(() => nodesQuery.data?.nodes ?? [], [nodesQuery.data?.nodes]);
   const onlineCount = nodes.filter((n) => n.status === "online").length;
+
+  useEffect(() => {
+    if (!highlightedNodeId || nodes.length === 0) return;
+    const match = Array.from(document.querySelectorAll("[data-node-id]")).find(
+      (el) => el.getAttribute("data-node-id") === highlightedNodeId
+    );
+    if (match instanceof HTMLElement) {
+      match.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [highlightedNodeId, nodes]);
 
   const nodeNameById = useMemo(() => {
     const map = new Map<string, string>();
@@ -383,7 +401,12 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
                     return (
                       <div
                         key={node.id}
-                        className="flex flex-col justify-between rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 shadow-sm"
+                        data-node-id={node.id}
+                        className={`flex flex-col justify-between rounded-2xl border bg-white dark:bg-zinc-900 p-5 shadow-sm transition-shadow ${
+                          highlightedNodeId === node.id
+                            ? "border-indigo-500 ring-2 ring-indigo-500/60"
+                            : "border-zinc-200 dark:border-zinc-800"
+                        }`}
                       >
                         <div className="space-y-4">
                           <div className="flex items-start justify-between gap-3">
@@ -460,7 +483,7 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
                                     node.status !== "online" ||
                                     upgradeMutation.isPending
                                   }
-                                  onClick={() => upgradeMutation.mutate(node.id)}
+                                  onClick={() => setConfirmUpgradeNode(node)}
                                   title={
                                     node.status === "online"
                                       ? "通过签名 Release Manifest 远程升级 agf"
@@ -898,6 +921,29 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
         node={projectsModalNode}
         isOpen={Boolean(projectsModalNode)}
         onClose={() => setProjectsModalNode(null)}
+      />
+
+      <ConfirmDialog
+        isOpen={Boolean(confirmUpgradeNode)}
+        tone="warning"
+        title={
+          confirmUpgradeNode
+            ? `确认升级节点 ${confirmUpgradeNode.name}`
+            : "确认远程升级节点"
+        }
+        description={
+          confirmUpgradeNode
+            ? `即将向节点「${confirmUpgradeNode.name}」派发远程 agf 升级指令（基于签名 Release Manifest）。升级过程中节点守护进程会短暂重启。`
+            : ""
+        }
+        confirmText="确认升级"
+        cancelText="取消"
+        loading={upgradeMutation.isPending}
+        onCancel={() => setConfirmUpgradeNode(null)}
+        onConfirm={() => {
+          if (!confirmUpgradeNode) return;
+          upgradeMutation.mutate(confirmUpgradeNode.id);
+        }}
       />
     </div>
   );
