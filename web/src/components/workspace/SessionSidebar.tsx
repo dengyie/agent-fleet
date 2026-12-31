@@ -275,6 +275,9 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
                 icon="globe"
               />
             )}
+            {s.use_worktree && (
+              <Tag label="worktree" tone="neutral" size="sm" icon="git-branch" />
+            )}
             {isArchived && <Tag label="已归档" tone="neutral" size="sm" />}
           </>
         ),
