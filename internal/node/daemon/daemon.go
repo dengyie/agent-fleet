@@ -1894,6 +1894,10 @@ func (d *Daemon) handleRPC(ctx context.Context, sc *sessionConn, frameID string,
 		resp = handleJSONRPC(req.Params, func(args protocol.GitRevertRequest) (protocol.GitRevertResponse, error) {
 			return agents.RevertToCheckpoint(ctx, d.cfg, args.WorkDir, args.SessionID, args.TargetRef, args.ConfirmRevert)
 		})
+	case "session.cleanup_worktree":
+		resp = handleJSONRPC(req.Params, func(args protocol.WorktreeCleanupRequest) (protocol.WorktreeCleanupResponse, error) {
+			return agents.RemoveWorktree(ctx, d.cfg, args)
+		})
 	case "terminal.open":
 		resp = handleJSONRPC(req.Params, func(args protocol.TerminalOpenRequest) (protocol.TerminalOpenResponse, error) {
 			return d.termMgr.Open(ctx, args)

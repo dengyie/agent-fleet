@@ -183,12 +183,32 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
   };
 
   return (
-    <SettingsPanel
-      sections={sections}
-      activeId={activeSection}
-      onSectionChange={setActiveSection}
-      onItemAction={handleItemAction}
-    />
+    <div className="space-y-4">
+      {systemQuery.isError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300"
+        >
+          <span>
+            加载系统状态失败：
+            {systemQuery.error instanceof Error ? systemQuery.error.message : "未知错误"}
+          </span>
+          <button
+            type="button"
+            onClick={() => void systemQuery.refetch()}
+            className="rounded-lg border border-rose-300 dark:border-rose-800 px-2.5 py-1 text-[11px] font-medium hover:bg-rose-100 dark:hover:bg-rose-900/40"
+          >
+            重试
+          </button>
+        </div>
+      )}
+      <SettingsPanel
+        sections={sections}
+        activeId={activeSection}
+        onSectionChange={setActiveSection}
+        onItemAction={handleItemAction}
+      />
+    </div>
   );
 };
 

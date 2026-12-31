@@ -126,6 +126,25 @@ export const UsageSettingsTab: React.FC = () => {
         </div>
       </div>
 
+      {usageQuery.isError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300"
+        >
+          <span>
+            加载用量统计失败：
+            {usageQuery.error instanceof Error ? usageQuery.error.message : "未知错误"}
+          </span>
+          <button
+            type="button"
+            onClick={() => void usageQuery.refetch()}
+            className="rounded-lg border border-rose-300 dark:border-rose-800 px-2.5 py-1 text-[11px] font-medium hover:bg-rose-100 dark:hover:bg-rose-900/40"
+          >
+            重试
+          </button>
+        </div>
+      )}
+
       {/* StatCards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <StatCard

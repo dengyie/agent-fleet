@@ -184,7 +184,9 @@ func (s *Server) handleArchiveSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Archived bool `json:"archived"`
+		Archived        bool `json:"archived"`
+		CleanupWorktree bool `json:"cleanup_worktree"`
+		ForceCleanup    bool `json:"force_cleanup"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
@@ -201,13 +203,173 @@ func (s *Server) handleArchiveSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var cleanupResult *protocol.WorktreeCleanupResponse
+	if req.Archived && req.CleanupWorktree && updated.UseWorktree && updated.Status != protocol.StatusRunning && strings.TrimSpace(updated.NodeID) != "" {
+		res := s.invokeWorktreeCleanup(r.Context(), updated, req.ForceCleanup, 15*time.Second)
+		cleanupResult = &res
+	}
+
 	dto := toSessionDTO(updated)
 	s.broker.Publish("session.updated", dto)
-	s.recordAudit(r.Context(), r, &p.User, "session.archive", "session", id, map[string]any{
+	auditDetail := map[string]any{
 		"archived": req.Archived,
+	}
+	if cleanupResult != nil {
+		auditDetail["worktree_cleanup"] = cleanupResult
+	}
+	s.recordAudit(r.Context(), r, &p.User, "session.archive", "session", id, auditDetail)
+	resp := map[string]any{
+		"session": dto,
+	}
+	if cleanupResult != nil {
+		resp["worktree_cleanup"] = cleanupResult
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) invokeWorktreeCleanup(ctx context.Context, sess store.SessionRecord, force bool, timeout time.Duration) protocol.WorktreeCleanupResponse {
+	if !s.nodeHub.IsOnline(sess.NodeID) {
+		return protocol.WorktreeCleanupResponse{
+			Removed: false,
+			Message: "target node is offline",
+		}
+	}
+	rpcResp, err := s.nodeHub.CallNode(ctx, sess.NodeID, "session.cleanup_worktree", protocol.WorktreeCleanupRequest{
+		SessionID: sess.ID,
+		Project:   sess.Project,
+		WorkDir:   sess.WorkDir,
+		Force:     force,
+	}, timeout)
+	if err != nil {
+		return protocol.WorktreeCleanupResponse{
+			Removed: false,
+			Message: sanitizePublicText(err.Error(), sess.WorkDir),
+		}
+	}
+	if !rpcResp.OK {
+		msg := sanitizePublicText(strings.TrimSpace(rpcResp.Error), sess.WorkDir)
+		if msg == "" {
+			msg = "worktree cleanup failed"
+		}
+		return protocol.WorktreeCleanupResponse{
+			Removed: false,
+			Message: msg,
+		}
+	}
+	var out protocol.WorktreeCleanupResponse
+	if len(rpcResp.Result) > 0 {
+		if err := json.Unmarshal(rpcResp.Result, &out); err != nil {
+			return protocol.WorktreeCleanupResponse{
+				Removed: false,
+				Message: "invalid worktree cleanup response from node",
+			}
+		}
+	}
+	out.Message = sanitizePublicText(out.Message, sess.WorkDir)
+	return out
+}
+
+func (s *Server) handleCleanupSessionWorktree(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "session id is required")
+		return
+	}
+	sess, err := s.store.GetSession(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "session not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load session")
+		return
+	}
+	if !sess.UseWorktree {
+		writeError(w, http.StatusBadRequest, "not_worktree", "session does not use a managed git worktree")
+		return
+	}
+	if sess.Status == protocol.StatusRunning {
+		writeError(w, http.StatusConflict, "session_running", "cannot clean up worktree while session is running")
+		return
+	}
+	if strings.TrimSpace(sess.NodeID) == "" {
+		writeError(w, http.StatusBadRequest, "missing_node", "session has no target node")
+		return
+	}
+	if !s.nodeHub.IsOnline(sess.NodeID) {
+		writeError(w, http.StatusConflict, "node_offline", "target node is offline")
+		return
+	}
+
+	var req struct {
+		Force bool `json:"force"`
+	}
+	if r.Body != nil {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 4096))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_json", "failed to read request body")
+			return
+		}
+		if len(strings.TrimSpace(string(raw))) > 0 {
+			if err := json.Unmarshal(raw, &req); err != nil {
+				writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
+				return
+			}
+		}
+	}
+
+	rpcResp, err := s.nodeHub.CallNode(r.Context(), sess.NodeID, "session.cleanup_worktree", protocol.WorktreeCleanupRequest{
+		SessionID: sess.ID,
+		Project:   sess.Project,
+		WorkDir:   sess.WorkDir,
+		Force:     req.Force,
+	}, 20*time.Second)
+	if err != nil {
+		switch {
+		case errors.Is(err, realtime.ErrNodeOffline), errors.Is(err, realtime.ErrNodeClosed):
+			writeError(w, http.StatusConflict, "node_offline", "target node is offline")
+		case errors.Is(err, realtime.ErrRPCTimeout), errors.Is(err, context.DeadlineExceeded):
+			writeError(w, http.StatusGatewayTimeout, "rpc_timeout", "node rpc timed out")
+		default:
+			writeError(w, http.StatusBadGateway, "rpc_error", sanitizePublicText(err.Error(), sess.WorkDir))
+		}
+		return
+	}
+	if !rpcResp.OK {
+		msg := sanitizePublicText(strings.TrimSpace(rpcResp.Error), sess.WorkDir)
+		if msg == "" {
+			msg = "worktree cleanup failed"
+		}
+		writeError(w, http.StatusBadRequest, "worktree_cleanup_failed", msg)
+		return
+	}
+	var out protocol.WorktreeCleanupResponse
+	if len(rpcResp.Result) > 0 {
+		if err := json.Unmarshal(rpcResp.Result, &out); err != nil {
+			writeError(w, http.StatusBadGateway, "rpc_error", "invalid worktree cleanup response from node")
+			return
+		}
+	}
+	out.Message = sanitizePublicText(out.Message, sess.WorkDir)
+	if out.Dirty && !out.Removed {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":            "worktree_dirty",
+			"message":          out.Message,
+			"worktree_cleanup": out,
+		})
+		return
+	}
+	s.recordAudit(r.Context(), r, &p.User, "session.worktree_cleanup", "session", sess.ID, map[string]any{
+		"force":            req.Force,
+		"worktree_cleanup": out,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
-		"session": dto,
+		"worktree_cleanup": out,
 	})
 }
 

@@ -296,14 +296,41 @@ export const api = {
   getSession: (id: string, signal?: AbortSignal) =>
     apiFetch<{ session: SessionSummary }>(`/api/v1/sessions/${encodeURIComponent(id)}`, { signal }),
 
-  archiveSession: (sessionId: string, archived: boolean) =>
-    apiFetch<{ session: SessionSummary }>(
-      `/api/v1/sessions/${encodeURIComponent(sessionId)}/archive`,
-      {
-        method: "POST",
-        body: JSON.stringify({ archived }),
-      }
-    ),
+  archiveSession: (
+    sessionId: string,
+    archived: boolean,
+    opts?: { cleanup_worktree?: boolean; force_cleanup?: boolean }
+  ) =>
+    apiFetch<{
+      session: SessionSummary;
+      worktree_cleanup?: {
+        removed: boolean;
+        already_gone?: boolean;
+        dirty?: boolean;
+        branch_deleted?: boolean;
+        message?: string;
+      };
+    }>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/archive`, {
+      method: "POST",
+      body: JSON.stringify({ archived, ...opts }),
+    }),
+
+  cleanupSessionWorktree: (
+    sessionId: string,
+    body?: { force?: boolean }
+  ) =>
+    apiFetch<{
+      worktree_cleanup: {
+        removed: boolean;
+        already_gone?: boolean;
+        dirty?: boolean;
+        branch_deleted?: boolean;
+        message?: string;
+      };
+    }>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/worktree/cleanup`, {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }),
 
   batchArchiveSessions: (req: {
     session_ids?: string[];
@@ -742,13 +769,15 @@ export const api = {
 
   sendAssistantMessage: (
     id: string,
-    body: { prompt: string; model_id?: string }
+    body: { prompt: string; model_id?: string },
+    signal?: AbortSignal
   ) =>
     apiFetch<AssistantChatResult>(
       `/api/v1/assistant/sessions/${encodeURIComponent(id)}/messages`,
       {
         method: "POST",
         body: JSON.stringify(body),
+        signal,
       }
     ),
 

@@ -755,6 +755,21 @@ type GitRevertResponse struct {
 	RestoredCount   int    `json:"restored_count,omitempty"`
 }
 
+type WorktreeCleanupRequest struct {
+	SessionID string `json:"session_id"`
+	Project   string `json:"project,omitempty"`
+	WorkDir   string `json:"work_dir,omitempty"`
+	Force     bool   `json:"force,omitempty"`
+}
+
+type WorktreeCleanupResponse struct {
+	Removed       bool   `json:"removed"`
+	AlreadyGone   bool   `json:"already_gone,omitempty"`
+	Dirty         bool   `json:"dirty,omitempty"`
+	BranchDeleted bool   `json:"branch_deleted,omitempty"`
+	Message       string `json:"message,omitempty"`
+}
+
 type TerminalOpenRequest struct {
 	TerminalID string `json:"terminal_id,omitempty"`
 	SessionID  string `json:"session_id,omitempty"`
