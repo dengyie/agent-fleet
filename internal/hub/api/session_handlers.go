@@ -722,6 +722,72 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleRenameSession(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusNotFound, "not_found", "session not found")
+		return
+	}
+
+	var req struct {
+		Title string `json:"title"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
+		return
+	}
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "title is required")
+		return
+	}
+	if len([]rune(title)) > 200 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "title must be at most 200 characters")
+		return
+	}
+	for _, ch := range title {
+		if ch < 0x20 || ch == 0x7f {
+			writeError(w, http.StatusBadRequest, "invalid_request", "title cannot contain control characters")
+			return
+		}
+	}
+
+	existing, err := s.store.GetSession(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "session not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load session")
+		return
+	}
+
+	updated, err := s.store.UpdateSessionTitle(r.Context(), id, title)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "session not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to rename session")
+		return
+	}
+
+	dto := toSessionDTO(updated)
+	s.broker.Publish("session.updated", dto)
+	s.recordAudit(r.Context(), r, &p.User, "session.rename", "session", updated.ID, map[string]any{
+		"previous_title": existing.Title,
+		"title":          updated.Title,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session": dto,
+	})
+}
+
 func (s *Server) handleGetSessionEvents(w http.ResponseWriter, r *http.Request) {
 	principal, ok := auth.PrincipalFromContext(r.Context())
 	if !ok {

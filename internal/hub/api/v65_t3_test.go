@@ -766,6 +766,7 @@ func TestV65SteerSessionAndFallback(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for session.send")
 	}
+	waitForSSE(t, sseEvents, "session.updated", `"running"`)
 
 	// 2. Running + online -> dispatches signed session.steer, idempotent on client_token.
 	resp, data = doJSONReq(t, env.client, http.MethodPost, env.srv.URL+"/api/v1/sessions/"+sessID+"/steer", map[string]any{

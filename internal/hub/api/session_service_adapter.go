@@ -16,21 +16,34 @@ const (
 	turnEventRecoveryMaxBatches = 5
 )
 
+func (s *Server) markSessionRunningForCommand(ctx context.Context, command store.CommandRecord) {
+	if command.SessionID == "" {
+		return
+	}
+	if changed, markErr := s.store.MarkSessionRunningForCommand(ctx, command.SessionID, command.NodeID, command.ID); markErr == nil && changed {
+		if updated, getErr := s.store.GetSessionForNode(ctx, command.SessionID, command.NodeID); getErr == nil {
+			s.broker.Publish("session.updated", toSessionDTO(updated))
+		}
+	}
+}
+
 // DispatchSessionCommand adapts the application use case to the existing signed
 // Hub-to-Node command path.
 func (s *Server) DispatchSessionCommand(ctx context.Context, command store.CommandRecord) (bool, error) {
 	dispatched, err := s.tryDispatchCommandDetailed(ctx, command)
-	if err != nil || !dispatched {
+	if err != nil {
 		return dispatched, err
 	}
+	if dispatched {
+		s.markSessionRunningForCommand(ctx, command)
+		return true, nil
+	}
 	if command.SessionID != "" {
-		if changed, markErr := s.store.MarkSessionRunningForCommand(ctx, command.SessionID, command.NodeID, command.ID); markErr == nil && changed {
-			if updated, getErr := s.store.GetSessionForNode(ctx, command.SessionID, command.NodeID); getErr == nil {
-				s.broker.Publish("session.updated", toSessionDTO(updated))
-			}
+		if current, getErr := s.store.GetCommand(ctx, command.ID); getErr == nil && (current.Status == "dispatched" || current.Status == "running") {
+			s.markSessionRunningForCommand(ctx, command)
 		}
 	}
-	return true, nil
+	return false, nil
 }
 
 // ReadSessionHistory adapts one bounded history query to the exact owning node.

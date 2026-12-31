@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type { NodeRecord, SessionSummary } from "../../api/types";
 import { formatEngine } from "../../utils/format";
 import { StatusIndicator, type StatusType } from "../ui/StatusIndicator";
@@ -12,8 +12,6 @@ export interface SessionHeaderBarProps {
   paneLabel?: string;
   sessionStatusInfo: { indicator: StatusType; label: string };
   isNativeTerminal: boolean;
-  copiedNativeId: boolean;
-  onCopyNativeId: () => void;
   modelOverride: string;
   effortOverride: string;
   modeOverride: string;
@@ -34,6 +32,10 @@ export interface SessionHeaderBarProps {
   onStop: () => void;
   worktreeCleanupPending?: boolean;
   onOpenWorktreeCleanup?: () => void;
+  renamePending?: boolean;
+  renameError?: string | null;
+  onRenameSession?: (title: string) => Promise<void> | void;
+  onClearRenameError?: () => void;
 }
 
 export const SessionHeaderBar: React.FC<SessionHeaderBarProps> = ({
@@ -43,8 +45,6 @@ export const SessionHeaderBar: React.FC<SessionHeaderBarProps> = ({
   paneLabel,
   sessionStatusInfo,
   isNativeTerminal,
-  copiedNativeId,
-  onCopyNativeId,
   modelOverride,
   effortOverride,
   modeOverride,
@@ -65,7 +65,123 @@ export const SessionHeaderBar: React.FC<SessionHeaderBarProps> = ({
   onStop,
   worktreeCleanupPending,
   onOpenWorktreeCleanup,
+  renamePending = false,
+  renameError = null,
+  onRenameSession,
+  onClearRenameError,
 }) => {
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [draftTitle, setDraftTitle] = useState(session.title || "");
+  const [localRenameError, setLocalRenameError] = useState<string | null>(null);
+  const [copiedNativeId, setCopiedNativeId] = useState(false);
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    setCopiedNativeId(false);
+  }, [session.id, session.native_id]);
+
+  const handleCopyNativeId = async () => {
+    const nativeId = session.native_id?.trim();
+    if (!nativeId) return;
+    let copied = false;
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(nativeId);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (!copied && typeof document !== "undefined") {
+      try {
+        const textarea = document.createElement("textarea");
+        textarea.value = nativeId;
+        textarea.setAttribute("readonly", "");
+        textarea.style.position = "fixed";
+        textarea.style.opacity = "0";
+        textarea.style.pointerEvents = "none";
+        document.body.appendChild(textarea);
+        textarea.select();
+        copied = document.execCommand("copy");
+        document.body.removeChild(textarea);
+      } catch {
+        copied = false;
+      }
+    }
+    if (!copied) return;
+    setCopiedNativeId(true);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopiedNativeId(false);
+      copyTimerRef.current = null;
+    }, 1500);
+  };
+
+  useEffect(() => {
+    setEditingTitle(false);
+    setLocalRenameError(null);
+    setDraftTitle(session.title || "");
+  }, [session.id]);
+
+  useEffect(() => {
+    if (!editingTitle) return;
+    titleInputRef.current?.focus();
+    titleInputRef.current?.select();
+  }, [editingTitle]);
+
+  const startEdit = () => {
+    onClearRenameError?.();
+    setLocalRenameError(null);
+    setDraftTitle(session.title || "");
+    setEditingTitle(true);
+  };
+
+  const cancelEdit = () => {
+    onClearRenameError?.();
+    setLocalRenameError(null);
+    setDraftTitle(session.title || "");
+    setEditingTitle(false);
+  };
+
+  const submitRename = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onRenameSession || renamePending) return;
+    const trimmed = draftTitle.trim();
+    if (!trimmed) {
+      setLocalRenameError("会话标题不能为空");
+      return;
+    }
+    if (trimmed === (session.title || "").trim()) {
+      cancelEdit();
+      return;
+    }
+    setLocalRenameError(null);
+    onClearRenameError?.();
+    try {
+      await onRenameSession(trimmed);
+      setEditingTitle(false);
+    } catch {
+      // Parent sets renameError; keep inline form open for retry.
+    }
+  };
+
+  const activeRenameError = localRenameError || renameError;
+
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 px-4 py-2.5 shrink-0 bg-white/95 dark:bg-zinc-900/95">
       <div className="flex items-center gap-2.5 min-w-0">
@@ -86,9 +202,77 @@ export const SessionHeaderBar: React.FC<SessionHeaderBarProps> = ({
                 {paneLabel}
               </span>
             )}
-            <h1 className="text-sm font-bold text-zinc-900 dark:text-zinc-100 truncate max-w-md">
-              {session.title || formatEngine(session.engine)}
-            </h1>
+            {editingTitle && onRenameSession ? (
+              <form
+                onSubmit={(e) => void submitRename(e)}
+                onClick={(e) => e.stopPropagation()}
+                className="inline-flex items-center gap-1"
+              >
+                <input
+                  ref={titleInputRef}
+                  type="text"
+                  aria-label="会话标题"
+                  maxLength={200}
+                  value={draftTitle}
+                  disabled={renamePending}
+                  onChange={(e) => {
+                    setDraftTitle(e.target.value);
+                    if (localRenameError) setLocalRenameError(null);
+                    if (renameError) onClearRenameError?.();
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      cancelEdit();
+                    }
+                  }}
+                  className="w-52 sm:w-64 rounded-md border border-indigo-400 bg-white dark:bg-zinc-950 px-2 py-0.5 text-sm font-bold text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 disabled:opacity-60"
+                />
+                <button
+                  type="submit"
+                  disabled={renamePending}
+                  aria-label="保存会话标题"
+                  title="保存 (Enter)"
+                  className="inline-flex items-center justify-center rounded border border-indigo-300 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/50 p-1 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 disabled:opacity-50"
+                >
+                  <UiIcon
+                    name={renamePending ? "loader" : "check"}
+                    size={12}
+                    className={renamePending ? "animate-spin" : undefined}
+                  />
+                </button>
+                <button
+                  type="button"
+                  disabled={renamePending}
+                  onClick={cancelEdit}
+                  aria-label="取消重命名"
+                  title="取消 (Esc)"
+                  className="inline-flex items-center justify-center rounded border border-zinc-200 dark:border-zinc-700 p-1 text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 disabled:opacity-50"
+                >
+                  <UiIcon name="x" size={12} />
+                </button>
+              </form>
+            ) : (
+              <>
+                <h1 className="text-sm font-bold text-zinc-900 dark:text-zinc-100 truncate max-w-md">
+                  {session.title || formatEngine(session.engine)}
+                </h1>
+                {onRenameSession && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      startEdit();
+                    }}
+                    aria-label="重命名会话"
+                    title="重命名会话"
+                    className="inline-flex items-center justify-center rounded p-0.5 text-zinc-400 hover:text-indigo-600 dark:hover:text-indigo-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
+                  >
+                    <UiIcon name="edit" size={12} />
+                  </button>
+                )}
+              </>
+            )}
             <StatusIndicator
               status={sessionStatusInfo.indicator}
               label={sessionStatusInfo.label}
@@ -101,7 +285,7 @@ export const SessionHeaderBar: React.FC<SessionHeaderBarProps> = ({
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  onCopyNativeId();
+                  void handleCopyNativeId();
                 }}
                 aria-label={copiedNativeId ? "已复制原生会话 ID" : "复制原生会话 ID"}
                 title={
@@ -120,6 +304,14 @@ export const SessionHeaderBar: React.FC<SessionHeaderBarProps> = ({
               </button>
             )}
           </div>
+          {editingTitle && activeRenameError && (
+            <p
+              role="alert"
+              className="mt-0.5 text-[11px] text-rose-600 dark:text-rose-400"
+            >
+              {activeRenameError}
+            </p>
+          )}
           <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
             <span className="rounded bg-zinc-100 dark:bg-zinc-800 px-1.5 py-0.5 font-mono text-zinc-700 dark:text-zinc-300">
               {formatEngine(session.engine)}
