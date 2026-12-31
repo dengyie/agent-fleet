@@ -30,6 +30,8 @@ import {
   quotaBarColorClass,
   quotaTextColorClass,
 } from "./agyUtils";
+import { AGYLoginModal, type LoginModalState } from "./AGYLoginModal";
+import { AGYSlotConfigModal, type SlotConfigModalState } from "./AGYSlotConfigModal";
 
 export interface AGYControlMatrixProps {
   nodes: NodeRecord[];
@@ -201,44 +203,6 @@ const RotationGroupEditor: React.FC<RotationGroupEditorProps> = ({
   );
 };
 
-interface LoginModalState {
-  nodeId: string;
-  nodeName: string;
-  slot: number;
-  sessionToken: string | null;
-  status: "starting" | "url_ready" | "verifying" | "completed" | "error" | "cancelled";
-  mode?: "code" | "loopback" | string;
-  url?: string;
-  email?: string;
-  message?: string;
-  codeInput: string;
-  submitError?: string | null;
-  remainingSec: number;
-}
-
-interface SlotConfigModalState {
-  nodeId: string;
-  nodeName: string;
-  slot: number;
-  authMethod: string;
-  apiKey: string;
-  clearApiKey: boolean;
-  hasExistingApiKey: boolean;
-  gcpProject: string;
-  gcpLocation: string;
-  proxyUrl: string;
-  clearProxy: boolean;
-  existingProxyRedacted: string;
-  submitError: string | null;
-}
-
-const AUTH_METHOD_OPTIONS = [
-  { value: "oauth-personal", label: "oauth-personal (Google 个人 OAuth)" },
-  { value: "oauth-business", label: "oauth-business (Google 企业 OAuth)" },
-  { value: "gemini-api-key", label: "gemini-api-key (Gemini API Key)" },
-  { value: "agent-platform", label: "agent-platform (Vertex / GCP)" },
-] as const;
-
 interface NodePolicyDraft {
   auto_quota_probe: boolean;
   max_concurrent_active_slots: number;
@@ -256,11 +220,6 @@ function getEffectivePolicy(policy?: AGYPolicySummary): AGYPolicySummary {
         ? policy.max_concurrent_active_slots
         : 2,
   };
-}
-
-function isSafeHttpUrl(raw?: string): boolean {
-  if (!raw) return false;
-  return /^https?:\/\//i.test(raw.trim());
 }
 
 export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => {
@@ -1231,423 +1190,31 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
 
       {/* Interactive AGY Web OAuth Modal */}
       {loginModal && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-xs p-4"
-          onClick={() => void handleCancelOrCloseLoginModal()}
-          role="dialog"
-          aria-modal="true"
-          aria-label="AGY 网页授权登录"
-        >
-          <div
-            className="w-full max-w-md rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 shadow-2xl space-y-4"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2.5">
-                <div className="rounded-xl bg-indigo-50 dark:bg-indigo-950/50 p-2 text-indigo-600 dark:text-indigo-400">
-                  <UiIcon name="globe" size={18} />
-                </div>
-                <div>
-                  <h2 className="text-sm font-bold text-zinc-900 dark:text-zinc-100">
-                    AGY Slot #{loginModal.slot} 网页授权登录
-                  </h2>
-                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                    节点：{loginModal.nodeName}
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => void handleCancelOrCloseLoginModal()}
-                aria-label="关闭弹窗"
-                className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700"
-              >
-                <UiIcon name="x" size={16} />
-              </button>
-            </div>
-
-            {loginModal.status === "starting" && (
-              <div className="flex items-center gap-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950/50 p-4 text-xs text-zinc-600 dark:text-zinc-300">
-                <UiIcon name="loader" size={16} className="animate-spin text-indigo-500 shrink-0" />
-                <span>正在向节点请求 Google OAuth 授权链接，请稍候...</span>
-              </div>
-            )}
-
-            {loginModal.status === "url_ready" && (
-              <div className="space-y-3 rounded-xl border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/60 dark:bg-indigo-950/20 p-4">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-semibold text-indigo-800 dark:text-indigo-300">
-                    请点击下方链接完成 Google 账号授权
-                  </span>
-                  <span className="font-mono text-[11px] font-semibold text-amber-600 dark:text-amber-400">
-                    {loginModal.remainingSec}s
-                  </span>
-                </div>
-
-                {isSafeHttpUrl(loginModal.url) ? (
-                  <a
-                    href={loginModal.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="flex items-center justify-center gap-2 w-full rounded-xl bg-indigo-600 hover:bg-indigo-500 px-4 py-2.5 text-xs font-semibold text-white transition-colors"
-                  >
-                    <UiIcon name="external-link" size={14} />
-                    <span>打开 Google OAuth 授权页面</span>
-                  </a>
-                ) : (
-                  <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
-                    收到无效的授权链接格式
-                  </div>
-                )}
-
-                {loginModal.url && (
-                  <div className="break-all rounded-lg bg-white/80 dark:bg-zinc-950/80 border border-zinc-200 dark:border-zinc-800 px-2.5 py-2 font-mono text-[10.5px] text-zinc-500 dark:text-zinc-400">
-                    {loginModal.url}
-                  </div>
-                )}
-
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void submitLoginResponse();
-                  }}
-                  className="space-y-2 pt-1"
-                >
-                  <label className="block text-[11px] font-medium text-zinc-700 dark:text-zinc-300">
-                    {loginModal.mode === "loopback"
-                      ? "若是远程设备，请粘贴跳转后的完整回调 URL："
-                      : "登录完成后，请粘贴 Antigravity 页面显示的授权码或完整 URL："}
-                  </label>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      value={loginModal.codeInput}
-                      onChange={(e) =>
-                        setLoginModal((prev) =>
-                          prev ? { ...prev, codeInput: e.target.value, submitError: null } : prev
-                        )
-                      }
-                      placeholder={
-                        loginModal.mode === "loopback"
-                          ? "http://127.0.0.1:.../..."
-                          : "粘贴授权码或 https://antigravity.google/oauth-callback?..."
-                      }
-                      className="flex-1 min-w-0 rounded-xl border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
-                    />
-                    <button
-                      type="submit"
-                      disabled={!loginModal.sessionToken || !loginModal.codeInput.trim()}
-                      className="shrink-0 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-white disabled:opacity-45 transition-colors"
-                    >
-                      提交
-                    </button>
-                  </div>
-                  {loginModal.submitError && (
-                    <p className="text-[11px] text-rose-600 dark:text-rose-400">
-                      {loginModal.submitError}
-                    </p>
-                  )}
-                </form>
-
-                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                  {loginModal.mode === "loopback"
-                    ? "同机浏览器授权后将自动回传；远程设备可粘贴回调 URL 完成登录。"
-                    : "提交授权码后节点将完成凭证落盘并通过 SSE 自动刷新槽位状态。"}
-                </p>
-              </div>
-            )}
-
-            {loginModal.status === "verifying" && (
-              <div className="flex items-center gap-3 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/50 dark:bg-indigo-950/30 p-4 text-xs text-indigo-700 dark:text-indigo-300">
-                <UiIcon name="loader" size={16} className="animate-spin text-indigo-500 shrink-0" />
-                <span>已提交授权码，正在验证 Google 账号并刷新槽位额度...</span>
-              </div>
-            )}
-
-            {loginModal.status === "completed" && (
-              <div className="space-y-2 rounded-xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/30 p-4 text-xs text-emerald-700 dark:text-emerald-300">
-                <div className="flex items-center gap-2 font-semibold">
-                  <UiIcon name="check-circle" size={16} />
-                  <span>授权登录已完成</span>
-                </div>
-                {loginModal.email && (
-                  <p className="font-mono text-[11px]">
-                    绑定账号：{loginModal.email}
-                  </p>
-                )}
-              </div>
-            )}
-
-            {(loginModal.status === "error" || loginModal.status === "cancelled") && (
-              <div className="space-y-2 rounded-xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 p-4 text-xs text-rose-700 dark:text-rose-300">
-                <div className="flex items-center gap-2 font-semibold">
-                  <UiIcon name="alert-triangle" size={16} />
-                  <span>
-                    {loginModal.status === "cancelled" ? "授权已取消" : "授权失败"}
-                  </span>
-                </div>
-                {loginModal.message && (
-                  <p className="font-mono text-[11px] break-words">
-                    {loginModal.message}
-                  </p>
-                )}
-              </div>
-            )}
-
-            <div className="flex items-center justify-between gap-2 pt-2 border-t border-zinc-100 dark:border-zinc-800">
-              <button
-                type="button"
-                onClick={() => handleCopy(`modal-login-${loginModal.slot}`, `agf agy login -${loginModal.slot}`)}
-                className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 px-2.5 py-1.5 font-mono text-[11px] text-zinc-600 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800"
-              >
-                <UiIcon
-                  name={copiedKey === `modal-login-${loginModal.slot}` ? "check" : "terminal"}
-                  size={12}
-                />
-                <span>
-                  {copiedKey === `modal-login-${loginModal.slot}`
-                    ? "已复制 CLI 命令"
-                    : `CLI 兜底: agf agy login -${loginModal.slot}`}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => void handleCancelOrCloseLoginModal()}
-                className="rounded-xl border border-zinc-200 dark:border-zinc-700 px-3.5 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-              >
-                {loginModal.status === "completed" ||
-                loginModal.status === "error" ||
-                loginModal.status === "cancelled"
-                  ? "完成"
-                  : "取消授权"}
-              </button>
-            </div>
-          </div>
-        </div>
+        <AGYLoginModal
+          modal={loginModal}
+          copiedKey={copiedKey}
+          onCodeInputChange={(val) =>
+            setLoginModal((prev) =>
+              prev ? { ...prev, codeInput: val, submitError: null } : prev
+            )
+          }
+          onSubmitCode={() => void submitLoginResponse()}
+          onCopyCommand={handleCopy}
+          onClose={() => void handleCancelOrCloseLoginModal()}
+        />
       )}
 
       {/* AGY Slot Auth & Proxy Config Modal */}
       {slotConfigModal && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-xs p-4"
-          onClick={() => setSlotConfigModal(null)}
-          role="dialog"
-          aria-modal="true"
-          aria-label="AGY 槽位认证与代理配置"
-        >
-          <div
-            className="w-full max-w-md rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 shadow-2xl space-y-4"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2.5">
-                <div className="rounded-xl bg-indigo-50 dark:bg-indigo-950/50 p-2 text-indigo-600 dark:text-indigo-400">
-                  <UiIcon name="sliders" size={18} />
-                </div>
-                <div>
-                  <h2 className="text-sm font-bold text-zinc-900 dark:text-zinc-100">
-                    Slot #{slotConfigModal.slot} 认证与代理配置
-                  </h2>
-                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                    节点：{slotConfigModal.nodeName}
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSlotConfigModal(null)}
-                aria-label="关闭认证与代理弹窗"
-                className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700"
-              >
-                <UiIcon name="x" size={16} />
-              </button>
-            </div>
-
-            {slotConfigModal.submitError && (
-              <div className="rounded-xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
-                {slotConfigModal.submitError}
-              </div>
-            )}
-
-            <div className="space-y-3">
-              <div>
-                <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
-                  认证方式 (auth_method)
-                </label>
-                <select
-                  aria-label="认证方式"
-                  value={slotConfigModal.authMethod}
-                  onChange={(e) =>
-                    setSlotConfigModal((prev) =>
-                      prev ? { ...prev, authMethod: e.target.value } : prev
-                    )
-                  }
-                  className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 text-xs text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
-                >
-                  {AUTH_METHOD_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <div className="flex items-center justify-between gap-2 mb-1">
-                  <label className="text-[11px] font-medium text-zinc-600 dark:text-zinc-400">
-                    API Key（只写不回显）
-                  </label>
-                  {slotConfigModal.hasExistingApiKey && (
-                    <Tag size="sm" tone="emerald" label="已配置" />
-                  )}
-                </div>
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  value={slotConfigModal.apiKey}
-                  disabled={slotConfigModal.clearApiKey}
-                  onChange={(e) =>
-                    setSlotConfigModal((prev) =>
-                      prev ? { ...prev, apiKey: e.target.value } : prev
-                    )
-                  }
-                  placeholder={
-                    slotConfigModal.hasExistingApiKey
-                      ? "已配置密钥，留空保持不变或输入新密钥"
-                      : "输入 Gemini / Platform API Key"
-                  }
-                  className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none disabled:opacity-50"
-                />
-                {slotConfigModal.hasExistingApiKey && (
-                  <label className="mt-1.5 inline-flex items-center gap-2 text-[11px] text-rose-600 dark:text-rose-400 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={slotConfigModal.clearApiKey}
-                      onChange={(e) =>
-                        setSlotConfigModal((prev) =>
-                          prev
-                            ? {
-                                ...prev,
-                                clearApiKey: e.target.checked,
-                                apiKey: e.target.checked ? "" : prev.apiKey,
-                              }
-                            : prev
-                        )
-                      }
-                      className="h-3.5 w-3.5 rounded border-zinc-300 text-rose-600"
-                    />
-                    <span>清除 API Key</span>
-                  </label>
-                )}
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
-                    GCP Project
-                  </label>
-                  <input
-                    type="text"
-                    value={slotConfigModal.gcpProject}
-                    onChange={(e) =>
-                      setSlotConfigModal((prev) =>
-                        prev ? { ...prev, gcpProject: e.target.value } : prev
-                      )
-                    }
-                    placeholder="my-gcp-project"
-                    className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
-                    GCP Location
-                  </label>
-                  <input
-                    type="text"
-                    value={slotConfigModal.gcpLocation}
-                    onChange={(e) =>
-                      setSlotConfigModal((prev) =>
-                        prev ? { ...prev, gcpLocation: e.target.value } : prev
-                      )
-                    }
-                    placeholder="us-central1"
-                    className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <div className="flex items-center justify-between gap-2 mb-1">
-                  <label className="text-[11px] font-medium text-zinc-600 dark:text-zinc-400">
-                    出口代理 Proxy URL (可选)
-                  </label>
-                  {slotConfigModal.existingProxyRedacted && (
-                    <Tag
-                      size="sm"
-                      tone="indigo"
-                      label={slotConfigModal.existingProxyRedacted}
-                    />
-                  )}
-                </div>
-                <input
-                  type="text"
-                  value={slotConfigModal.proxyUrl}
-                  disabled={slotConfigModal.clearProxy}
-                  onChange={(e) =>
-                    setSlotConfigModal((prev) =>
-                      prev ? { ...prev, proxyUrl: e.target.value } : prev
-                    )
-                  }
-                  placeholder="http://127.0.0.1:7890"
-                  className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none disabled:opacity-50"
-                />
-                {slotConfigModal.existingProxyRedacted && (
-                  <label className="mt-1.5 inline-flex items-center gap-2 text-[11px] text-rose-600 dark:text-rose-400 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={slotConfigModal.clearProxy}
-                      onChange={(e) =>
-                        setSlotConfigModal((prev) =>
-                          prev
-                            ? {
-                                ...prev,
-                                clearProxy: e.target.checked,
-                                proxyUrl: e.target.checked ? "" : prev.proxyUrl,
-                              }
-                            : prev
-                        )
-                      }
-                      className="h-3.5 w-3.5 rounded border-zinc-300 text-rose-600"
-                    />
-                    <span>清除代理</span>
-                  </label>
-                )}
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-zinc-100 dark:border-zinc-800">
-              <button
-                type="button"
-                onClick={() => setSlotConfigModal(null)}
-                className="rounded-xl border border-zinc-200 dark:border-zinc-700 px-3.5 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                disabled={setSlotConfigMutation.isPending}
-                onClick={handleSaveSlotConfig}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-4 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
-              >
-                {setSlotConfigMutation.isPending && (
-                  <UiIcon name="loader" size={12} className="animate-spin" />
-                )}
-                <span>保存配置</span>
-              </button>
-            </div>
-          </div>
-        </div>
+        <AGYSlotConfigModal
+          modal={slotConfigModal}
+          isSaving={setSlotConfigMutation.isPending}
+          onUpdate={(updater) =>
+            setSlotConfigModal((prev) => (prev ? updater(prev) : prev))
+          }
+          onSave={handleSaveSlotConfig}
+          onClose={() => setSlotConfigModal(null)}
+        />
       )}
 
       <ConfirmDialog

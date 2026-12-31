@@ -21,6 +21,7 @@ import { Tag, type TagTone } from "../components/ui/Tag";
 import { UiIcon } from "../components/ui/UiIcon";
 import { CreateWorkflowModal } from "../components/workflows/CreateWorkflowModal";
 import { WorkflowDagGraph } from "../components/workflows/WorkflowDagGraph";
+import { WorkflowStepInspector } from "../components/workflows/WorkflowStepInspector";
 import { formatBytes, formatEngine, formatRelativeTime } from "../utils/format";
 
 type JobFilterTab = "all" | "running" | "pending_accept" | "failed";
@@ -987,85 +988,17 @@ export const WorkflowsPage: React.FC = () => {
               )}
 
               {selectedStep && (
-                <div
-                  role="region"
-                  aria-label="步骤详情"
-                  className="rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/35 dark:bg-indigo-950/20 p-4 space-y-3"
-                >
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2 min-w-0">
-                      <span className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
-                        {selectedStep.step_key && selectedStep.name && selectedStep.name !== selectedStep.step_key
-                          ? `${selectedStep.step_key} · ${selectedStep.name}`
-                          : selectedStep.name || selectedStep.step_key || `Step #${selectedStep.step_index + 1}`}
-                      </span>
-                      <Tag size="sm" tone={stateTone(selectedStep.status)} label={selectedStep.status} />
-                      {selectedStep.engine && (
-                        <Tag size="sm" tone="sky" label={formatEngine(selectedStep.engine)} />
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setSelectedStepId(null)}
-                      aria-label="关闭步骤详情"
-                      className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200"
-                    >
-                      <UiIcon name="x" size={14} />
-                    </button>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-zinc-600 dark:text-zinc-300 font-mono">
-                    <span>
-                      节点:{" "}
-                      {selectedStep.node_id
-                        ? nodeById.get(selectedStep.node_id)?.name || selectedStep.node_id
-                        : "默认"}
-                    </span>
-                    {selectedStep.command_id && (
-                      <span>command_id: {selectedStep.command_id}</span>
-                    )}
-                    {formatDuration(selectedStep.started_at, selectedStep.finished_at) && (
-                      <span>
-                        耗时: {formatDuration(selectedStep.started_at, selectedStep.finished_at)}
-                      </span>
-                    )}
-                  </div>
-
-                  {selectedStep.prompt && (
-                    <div className="space-y-1">
-                      <div className="text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
-                        Prompt
-                      </div>
-                      <pre className="max-h-36 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-2.5 font-mono text-[11px] text-zinc-800 dark:text-zinc-200">
-                        {selectedStep.prompt}
-                      </pre>
-                    </div>
-                  )}
-
-                  {selectedStep.output !== undefined && selectedStep.output !== null && (
-                    <div className="space-y-1">
-                      <div className="text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
-                        Output
-                      </div>
-                      <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-2.5 font-mono text-[11px] text-zinc-800 dark:text-zinc-200">
-                        {typeof selectedStep.output === "string"
-                          ? selectedStep.output
-                          : JSON.stringify(selectedStep.output, null, 2)}
-                      </pre>
-                    </div>
-                  )}
-
-                  {selectedStep.error && (
-                    <div className="space-y-1">
-                      <div className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
-                        Error
-                      </div>
-                      <pre className="max-h-36 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-rose-200 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/40 p-2.5 font-mono text-[11px] text-rose-700 dark:text-rose-300">
-                        {selectedStep.error}
-                      </pre>
-                    </div>
-                  )}
-                </div>
+                <WorkflowStepInspector
+                  step={selectedStep}
+                  statusTone={stateTone(selectedStep.status)}
+                  nodeName={
+                    selectedStep.node_id
+                      ? nodeById.get(selectedStep.node_id)?.name || selectedStep.node_id
+                      : "默认"
+                  }
+                  duration={formatDuration(selectedStep.started_at, selectedStep.finished_at)}
+                  onClose={() => setSelectedStepId(null)}
+                />
               )}
             </div>
 
