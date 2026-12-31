@@ -10,7 +10,13 @@ import (
 	"path/filepath"
 	"strings"
 	"unicode"
+
+	"github.com/dengyie/agent-fleet/internal/node/config"
+	"github.com/dengyie/agent-fleet/internal/protocol"
 )
+
+// ErrWorktreeDirty indicates a managed session worktree has uncommitted changes.
+var ErrWorktreeDirty = errors.New("worktree has uncommitted changes")
 
 // WorktreesRoot returns the managed root directory for isolated session git worktrees.
 func WorktreesRoot() string {
@@ -114,4 +120,183 @@ func shortSessionID(sessionID string) string {
 
 func gitOutput(ctx context.Context, dir string, args ...string) (string, error) {
 	return gitOutputWithEnv(ctx, dir, nil, args...)
+}
+
+// RemoveWorktree safely removes an isolated session git worktree located under WorktreesRoot.
+// When Force is false and uncommitted changes exist, it returns Dirty=true without deleting files.
+func RemoveWorktree(ctx context.Context, cfg *config.NodeConfig, req protocol.WorktreeCleanupRequest) (protocol.WorktreeCleanupResponse, error) {
+	sessionID := strings.TrimSpace(req.SessionID)
+	if sessionID == "" {
+		return protocol.WorktreeCleanupResponse{}, errors.New("session_id is required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	shortID := shortSessionID(sessionID)
+	absRoot, err := filepath.Abs(filepath.Clean(WorktreesRoot()))
+	if err != nil {
+		return protocol.WorktreeCleanupResponse{}, fmt.Errorf("resolve worktrees root: %w", err)
+	}
+
+	var wtDir, repoTop string
+	findProjectDir := func(project string) string {
+		cleanProj := strings.TrimSpace(project)
+		if cfg == nil || cleanProj == "" {
+			return ""
+		}
+		for _, p := range cfg.GetProjects() {
+			name := strings.TrimSpace(p.Name)
+			path := strings.TrimSpace(p.Path)
+			if path == "" {
+				continue
+			}
+			if name == cleanProj || filepath.Base(path) == cleanProj {
+				return path
+			}
+		}
+		return ""
+	}
+
+	rawWorkDir := strings.TrimSpace(req.WorkDir)
+	if rawWorkDir != "" {
+		absWorkDir, absErr := filepath.Abs(filepath.Clean(rawWorkDir))
+		if absErr == nil && isSubpathOrEqual(absRoot, absWorkDir) && filepath.Clean(absWorkDir) != absRoot {
+			if !strings.HasSuffix(filepath.Base(absWorkDir), "-"+shortID) {
+				return protocol.WorktreeCleanupResponse{}, errors.New("worktree path does not belong to session")
+			}
+			wtDir = absWorkDir
+			if info, statErr := os.Stat(wtDir); statErr == nil && info.IsDir() {
+				if commonOut, cErr := gitOutput(ctx, wtDir, "rev-parse", "--git-common-dir"); cErr == nil {
+					common := strings.TrimSpace(commonOut)
+					if common != "" {
+						if !filepath.IsAbs(common) {
+							common = filepath.Join(wtDir, common)
+						}
+						if absCommon, aErr := filepath.Abs(filepath.Clean(common)); aErr == nil && strings.EqualFold(filepath.Base(absCommon), ".git") {
+							repoTop = filepath.Dir(absCommon)
+						}
+					}
+				}
+			}
+			if repoTop == "" {
+				if projPath := findProjectDir(req.Project); projPath != "" {
+					if topOut, topErr := gitOutput(ctx, projPath, "rev-parse", "--show-toplevel"); topErr == nil {
+						repoTop = filepath.Clean(strings.TrimSpace(topOut))
+					}
+				}
+			}
+		} else {
+			repoDir, _, valErr := ValidateContainedWorkDir(cfg, rawWorkDir)
+			if valErr != nil {
+				return protocol.WorktreeCleanupResponse{}, valErr
+			}
+			topOut, topErr := gitOutput(ctx, repoDir, "rev-parse", "--show-toplevel")
+			if topErr != nil {
+				return protocol.WorktreeCleanupResponse{}, fmt.Errorf("resolve repository root: %w", topErr)
+			}
+			repoTop = filepath.Clean(strings.TrimSpace(topOut))
+			project := sanitizeSlug(filepath.Base(repoTop))
+			if project == "" {
+				project = "project"
+			}
+			wtDir = filepath.Join(absRoot, project+"-"+shortID)
+		}
+	} else {
+		projPath := findProjectDir(req.Project)
+		if projPath == "" {
+			return protocol.WorktreeCleanupResponse{}, errors.New("cannot resolve repository for session worktree")
+		}
+		topOut, topErr := gitOutput(ctx, projPath, "rev-parse", "--show-toplevel")
+		if topErr != nil {
+			return protocol.WorktreeCleanupResponse{}, fmt.Errorf("resolve repository root: %w", topErr)
+		}
+		repoTop = filepath.Clean(strings.TrimSpace(topOut))
+		project := sanitizeSlug(filepath.Base(repoTop))
+		if project == "" {
+			project = "project"
+		}
+		wtDir = filepath.Join(absRoot, project+"-"+shortID)
+	}
+
+	absWt, err := filepath.Abs(filepath.Clean(wtDir))
+	if err != nil {
+		return protocol.WorktreeCleanupResponse{}, fmt.Errorf("resolve worktree path: %w", err)
+	}
+	if !isSubpathOrEqual(absRoot, absWt) || absWt == absRoot {
+		return protocol.WorktreeCleanupResponse{}, errors.New("refusing to remove path outside worktrees root")
+	}
+	if !strings.HasSuffix(filepath.Base(absWt), "-"+shortID) {
+		return protocol.WorktreeCleanupResponse{}, errors.New("worktree path does not match session id")
+	}
+	if repoTop != "" && strings.EqualFold(absWt, filepath.Clean(repoTop)) {
+		return protocol.WorktreeCleanupResponse{}, errors.New("refusing to remove repository root")
+	}
+
+	if _, statErr := os.Stat(absWt); os.IsNotExist(statErr) {
+		if repoTop != "" {
+			_, _ = gitOutput(ctx, repoTop, "worktree", "prune")
+		}
+		return protocol.WorktreeCleanupResponse{
+			Removed:     false,
+			AlreadyGone: true,
+			Message:     "worktree already removed",
+		}, nil
+	} else if statErr != nil {
+		return protocol.WorktreeCleanupResponse{}, fmt.Errorf("stat worktree: %w", statErr)
+	}
+
+	if !req.Force {
+		statusOut, statusErr := gitOutput(ctx, absWt, "status", "--porcelain")
+		if statusErr == nil && strings.TrimSpace(statusOut) != "" {
+			return protocol.WorktreeCleanupResponse{
+				Removed: false,
+				Dirty:   true,
+				Message: "worktree has uncommitted changes; pass force=true to discard",
+			}, nil
+		}
+	}
+
+	var rmErr error
+	if repoTop != "" {
+		rmArgs := []string{"worktree", "remove"}
+		if req.Force {
+			rmArgs = append(rmArgs, "--force")
+		}
+		rmArgs = append(rmArgs, absWt)
+		_, rmErr = gitOutput(ctx, repoTop, rmArgs...)
+	}
+
+	if _, stillErr := os.Stat(absWt); stillErr == nil {
+		if req.Force || repoTop == "" {
+			if isSubpathOrEqual(absRoot, absWt) && absWt != absRoot && strings.HasSuffix(filepath.Base(absWt), "-"+shortID) {
+				if osErr := os.RemoveAll(absWt); osErr != nil {
+					return protocol.WorktreeCleanupResponse{}, fmt.Errorf("remove worktree dir: %w", osErr)
+				}
+			}
+		} else if rmErr != nil {
+			return protocol.WorktreeCleanupResponse{}, fmt.Errorf("remove worktree: %w", rmErr)
+		}
+	}
+
+	branchDeleted := false
+	if repoTop != "" {
+		branch := "agf/" + shortID
+		if _, refErr := gitOutput(ctx, repoTop, "show-ref", "--verify", "--quiet", "refs/heads/"+branch); refErr == nil {
+			flag := "-d"
+			if req.Force {
+				flag = "-D"
+			}
+			if _, bErr := gitOutput(ctx, repoTop, "branch", flag, branch); bErr == nil {
+				branchDeleted = true
+			}
+		}
+		_, _ = gitOutput(ctx, repoTop, "worktree", "prune")
+	}
+
+	return protocol.WorktreeCleanupResponse{
+		Removed:       true,
+		BranchDeleted: branchDeleted,
+		Message:       "worktree removed",
+	}, nil
 }

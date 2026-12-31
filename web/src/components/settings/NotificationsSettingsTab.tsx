@@ -111,6 +111,26 @@ export const NotificationsSettingsTab: React.FC<NotificationsSettingsTabProps> =
           </p>
         </div>
 
+        {notificationsQuery.isError && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
+          >
+            <span>
+              加载告警通知配置失败：
+              {notificationsQuery.error instanceof Error
+                ? notificationsQuery.error.message
+                : "未知错误"}
+            </span>
+            <button
+              type="button"
+              onClick={() => void notificationsQuery.refetch()}
+              className="rounded-lg border border-rose-300 dark:border-rose-800 px-2.5 py-0.5 text-[11px] font-medium hover:bg-rose-100 dark:hover:bg-rose-900/40"
+            >
+              重试
+            </button>
+          </div>
+        )}
         {notifError && (
           <div className="rounded-xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
             {notifError}

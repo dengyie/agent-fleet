@@ -209,6 +209,18 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     },
   });
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (showDirBrowser || createSessionMutation.isPending) return;
+      e.preventDefault();
+      onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isOpen, showDirBrowser, createSessionMutation.isPending, onClose]);
+
   if (!isOpen) return null;
 
   return (

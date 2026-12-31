@@ -80,13 +80,21 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
   const [clearMemoriesConfirmOpen, setClearMemoriesConfirmOpen] = useState(false);
   const [memoryKeyDraft, setMemoryKeyDraft] = useState("");
   const [composerError, setComposerError] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [liveStream, setLiveStream] = useState<LiveStreamState | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
   const [pendingPrompt, setPendingPrompt] = useState<{
     sessionId: string | null;
     text: string;
     delivery: "sending" | "sent" | "failed";
     confirmedMessageId?: string;
   } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
 
   const modelsQuery = useQuery({
     queryKey: ["settings-models"],
@@ -137,6 +145,7 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
     }
     setLiveStream(null);
     setComposerError(null);
+    setStatusNotice(null);
     setAttachments([]);
     setPendingPrompt((pending) => pending && pending.sessionId && pending.sessionId !== sessionId ? null : pending);
   }, [sessionId]);
@@ -275,16 +284,29 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
         onSessionCreated(targetSession);
         void queryClient.invalidateQueries({ queryKey: ["assistant-sessions"] });
       }
-      return {
-        targetId: targetSession.id,
-        result: await api.sendAssistantMessage(targetSession.id, {
-          prompt,
-          model_id: selectedModelId || undefined,
-        }),
-      };
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+      try {
+        return {
+          targetId: targetSession.id,
+          result: await api.sendAssistantMessage(
+            targetSession.id,
+            {
+              prompt,
+              model_id: selectedModelId || undefined,
+            },
+            controller.signal
+          ),
+        };
+      } finally {
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+        }
+      }
     },
     onMutate: (prompt) => {
       setComposerError(null);
+      setStatusNotice(null);
       setPendingPrompt({ sessionId, text: prompt, delivery: "sending" });
     },
     onSuccess: async ({ targetId, result }) => {
@@ -313,6 +335,20 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
     },
     onError: (err) => {
       setLiveStream(null);
+      const isAbort =
+        (err instanceof DOMException && err.name === "AbortError") ||
+        (err instanceof Error && err.name === "AbortError");
+      if (isAbort) {
+        setPendingPrompt(null);
+        setComposerError(null);
+        setStatusNotice("已取消当前主助手请求");
+        const activeId = creatingSessionRef.current ?? sessionId;
+        if (activeId) {
+          void queryClient.invalidateQueries({ queryKey: ["assistant-messages", activeId] });
+        }
+        void queryClient.invalidateQueries({ queryKey: ["assistant-sessions"] });
+        return;
+      }
       setPendingPrompt((pending) => pending ? { ...pending, delivery: "failed" } : pending);
       setComposerError(err instanceof Error ? err.message : "主助手请求失败");
     },
@@ -592,6 +628,16 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
 
         {/* Composer */}
         <div className="border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-4 py-3 shrink-0">
+          {statusNotice && (
+            <div
+              role="status"
+              className="mx-auto mb-2 max-w-4xl flex items-center gap-1.5 text-xs text-amber-600 dark:text-amber-400"
+            >
+              <UiIcon name="info" size={13} />
+              <span>{statusNotice}</span>
+            </div>
+          )}
+
           {composerError && (
             <div className="mx-auto mb-2 max-w-4xl flex items-center gap-1.5 text-xs text-rose-600 dark:text-rose-400">
               <UiIcon name="alert-triangle" size={13} />
@@ -619,6 +665,9 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
                       .join("\n")}`
                   : "";
               sendMutation.mutate(`${trimmed}${attachmentSuffix}`.trim());
+            }}
+            onStop={() => {
+              abortControllerRef.current?.abort();
             }}
             isGenerating={sendMutation.isPending}
             allowAttachments={true}

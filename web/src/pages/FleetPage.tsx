@@ -234,6 +234,17 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
     setEnrollOpen(true);
   };
 
+  useEffect(() => {
+    if (!enrollOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      setEnrollOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [enrollOpen]);
+
   return (
     <div className="h-full overflow-y-auto p-4 sm:p-6">
       <div className="mx-auto max-w-6xl space-y-5">
