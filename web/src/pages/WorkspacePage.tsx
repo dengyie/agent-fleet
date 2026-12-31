@@ -5,6 +5,7 @@ import { api } from "../api/client";
 import type { NodeRecord, SessionSummary, UserInfo } from "../api/types";
 import { useSessionDirectory } from "../hooks/useSessionDirectory";
 import { UiIcon } from "../components/ui/UiIcon";
+import { ArchiveSessionModal } from "../components/workspace/ArchiveSessionModal";
 import { DiffReviewDrawer } from "../components/workspace/DiffReviewDrawer";
 import { HubAssistantPane } from "../components/workspace/HubAssistantPane";
 import { NewSessionModal } from "../components/workspace/NewSessionModal";
@@ -35,6 +36,13 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
   const [diffDrawerOpen, setDiffDrawerOpen] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
   const [justCreatedSession, setJustCreatedSession] = useState<SessionSummary | null>(null);
+  const [archiveTarget, setArchiveTarget] = useState<SessionSummary | null>(null);
+  const [archiveCleanupWorktree, setArchiveCleanupWorktree] = useState(true);
+  const [archiveDirtyPrompt, setArchiveDirtyPrompt] = useState<string | null>(null);
+  const [archiveFeedback, setArchiveFeedback] = useState<{
+    text: string;
+    isError?: boolean;
+  } | null>(null);
 
   const directory = useSessionDirectory();
 
@@ -42,12 +50,74 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
     mutationFn: ({
       sessionId,
       archived,
+      cleanupWorktree,
     }: {
       sessionId: string;
       archived: boolean;
-    }) => api.archiveSession(sessionId, archived),
-    onSuccess: () => {
+      cleanupWorktree?: boolean;
+    }) =>
+      api.archiveSession(
+        sessionId,
+        archived,
+        cleanupWorktree ? { cleanup_worktree: true } : undefined
+      ),
+    onSuccess: (res, vars) => {
       void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
+      void queryClient.invalidateQueries({ queryKey: ["session-detail", vars.sessionId] });
+      if (vars.archived && vars.cleanupWorktree) {
+        const out = res?.worktree_cleanup;
+        if (out?.dirty && !out.removed) {
+          setArchiveDirtyPrompt(
+            out.message || "托管 Worktree 中存在未提交修改或未跟踪文件。"
+          );
+          return;
+        }
+        setArchiveTarget(null);
+        setArchiveDirtyPrompt(null);
+        if (out?.removed) {
+          setArchiveFeedback({ text: "已归档会话并清理托管 Worktree" });
+        } else if (out?.already_gone) {
+          setArchiveFeedback({ text: "已归档会话（托管 Worktree 目录已不存在）" });
+        } else if (out?.message?.trim()) {
+          setArchiveFeedback({
+            text: `已归档会话（Worktree 清理提示：${out.message.trim()}）`,
+          });
+        } else {
+          setArchiveFeedback({ text: "已归档会话" });
+        }
+      } else if (archiveTarget?.id === vars.sessionId) {
+        setArchiveTarget(null);
+        setArchiveDirtyPrompt(null);
+        setArchiveFeedback({ text: "已归档会话" });
+      }
+    },
+    onError: (err) => {
+      setArchiveTarget(null);
+      setArchiveDirtyPrompt(null);
+      setArchiveFeedback({
+        text: err instanceof Error ? err.message : "归档会话失败",
+        isError: true,
+      });
+    },
+  });
+
+  const forceWorktreeCleanupMutation = useMutation({
+    mutationFn: (sessionId: string) =>
+      api.cleanupSessionWorktree(sessionId, { force: true }),
+    onSuccess: (_res, sessionId) => {
+      void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
+      void queryClient.invalidateQueries({ queryKey: ["session-detail", sessionId] });
+      setArchiveTarget(null);
+      setArchiveDirtyPrompt(null);
+      setArchiveFeedback({ text: "已归档会话并强制清理托管 Worktree" });
+    },
+    onError: (err) => {
+      setArchiveTarget(null);
+      setArchiveDirtyPrompt(null);
+      setArchiveFeedback({
+        text: err instanceof Error ? err.message : "强制清理托管 Worktree 失败",
+        isError: true,
+      });
     },
   });
 
@@ -249,9 +319,19 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
       showArchived={showArchived}
       archivedCount={archivedCount}
       onToggleShowArchived={() => setShowArchived((prev) => !prev)}
-      onArchiveSession={(sessionId, archived) =>
-        archiveMutation.mutate({ sessionId, archived })
-      }
+      onArchiveSession={(sessionId, archived) => {
+        const target =
+          directory.sessions.find((s) => s.id === sessionId) ??
+          (justCreatedSession?.id === sessionId ? justCreatedSession : undefined);
+        if (archived && target?.use_worktree && target.status !== "running") {
+          setArchiveFeedback(null);
+          setArchiveDirtyPrompt(null);
+          setArchiveCleanupWorktree(true);
+          setArchiveTarget(target);
+          return;
+        }
+        archiveMutation.mutate({ sessionId, archived });
+      }}
       archivingSessionId={
         archiveMutation.isPending ? archiveMutation.variables?.sessionId ?? null : null
       }
@@ -361,6 +441,34 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
           </div>
         </div>
 
+        {archiveFeedback && (
+          <div
+            role={archiveFeedback.isError ? "alert" : "status"}
+            className={`flex items-center justify-between gap-2 border-b px-3 py-1.5 text-xs shrink-0 ${
+              archiveFeedback.isError
+                ? "border-rose-200/80 dark:border-rose-800/60 bg-rose-50/80 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300"
+                : "border-emerald-200/80 dark:border-emerald-800/60 bg-emerald-50/80 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300"
+            }`}
+          >
+            <div className="flex items-center gap-1.5 min-w-0">
+              <UiIcon
+                name={archiveFeedback.isError ? "alert-triangle" : "check-circle"}
+                size={13}
+                className="shrink-0"
+              />
+              <span className="truncate">{archiveFeedback.text}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setArchiveFeedback(null)}
+              aria-label="关闭归档提示"
+              className="rounded p-0.5 hover:bg-black/5 dark:hover:bg-white/10"
+            >
+              <UiIcon name="x" size={12} />
+            </button>
+          </div>
+        )}
+
         {/* Panes + Collapsible Right Diff Drawer */}
         <div className="flex flex-1 min-h-0 overflow-hidden">
           <div
@@ -443,6 +551,33 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
           handleSelectSession(created.id);
         }}
       />
+
+      {archiveTarget && (
+        <ArchiveSessionModal
+          session={archiveTarget}
+          cleanupWorktree={archiveCleanupWorktree}
+          dirtyPrompt={archiveDirtyPrompt}
+          isPending={archiveMutation.isPending || forceWorktreeCleanupMutation.isPending}
+          onCleanupWorktreeChange={setArchiveCleanupWorktree}
+          onConfirmArchive={() =>
+            archiveMutation.mutate({
+              sessionId: archiveTarget.id,
+              archived: true,
+              cleanupWorktree: archiveCleanupWorktree,
+            })
+          }
+          onForceCleanup={() => forceWorktreeCleanupMutation.mutate(archiveTarget.id)}
+          onKeepWorktree={() => {
+            setArchiveTarget(null);
+            setArchiveDirtyPrompt(null);
+            setArchiveFeedback({ text: "已归档会话（已保留托管 Worktree）" });
+          }}
+          onClose={() => {
+            setArchiveTarget(null);
+            setArchiveDirtyPrompt(null);
+          }}
+        />
+      )}
     </div>
   );
 };

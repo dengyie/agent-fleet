@@ -1,14 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSessionHistory } from "../../hooks/useSessionHistory";
-import {
-  pendingMessageKey,
-  readPendingMessage,
-  advanceReceipt,
-  receiptLabel,
-  terminalReceiptStates,
-  type PendingSessionMessage,
-} from "./sessionMessage";
+import { advanceReceipt, receiptLabel, type PendingSessionMessage } from "./sessionMessage";
 import { api, ApiError } from "../../api/client";
 import { subscribeCommandUpdates } from "../../api/sse";
 import type {
@@ -19,22 +12,22 @@ import type {
 import { createClientToken } from "../../utils/format";
 import { AutoScrollAnchor } from "../ui/AutoScrollAnchor";
 import type { Attachment } from "../ui/ChatPromptInput";
-import { ClarifyQuestionCard } from "../ui/ClarifyQuestionCard";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { EmptyState } from "../ui/EmptyState";
-import { ToolApprovalCard, type ToolApprovalStatus } from "../ui/ToolApprovalCard";
+import type { ToolApprovalStatus } from "../ui/ToolApprovalCard";
 import { UiIcon } from "../ui/UiIcon";
 import { PromptQueueBar } from "./PromptQueueBar";
 import { SessionComposer } from "./SessionComposer";
 import { SessionHeaderBar } from "./SessionHeaderBar";
+import { SessionInteractionBar, type SteerFeedbackState } from "./SessionInteractionBar";
 import { SessionRuntimePanel } from "./SessionRuntimePanel";
 import { SessionTranscriptList } from "./SessionTranscriptList";
 import {
   asRecord,
   buildDisplayBlocks,
-  formatApprovalArgs,
   mapSessionStatus,
 } from "./sessionBlocks";
+import { usePendingSessionMessage } from "./usePendingSessionMessage";
 
 const SessionTerminalPane = React.lazy(() => import("./SessionTerminalPane"));
 
@@ -104,114 +97,12 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     };
   }, []);
 
-  const storageKey = pendingMessageKey(operatorId, sessionId ?? "");
-  // The recovery slot belongs to the operator/session, not to a visual pane.
-  // Reuse the shared query cache so split panes observe one synchronous source.
-  const pendingKey = ["pending-session-message", storageKey] as const;
-  const { data: pendingUser = null } = useQuery({
-    queryKey: pendingKey,
-    queryFn: () => readPendingMessage(storageKey),
-    initialData: () => readPendingMessage(storageKey),
-    enabled: false,
-  });
-  const currentPending = useCallback(
-    () =>
-      queryClient.getQueryData<PendingSessionMessage | null>([
-        "pending-session-message",
-        storageKey,
-      ]) ?? null,
-    [queryClient, storageKey]
-  );
-  const savePending = useCallback(
-    (
-      value: PendingSessionMessage | null,
-      requireStorage = false,
-      expectedToken?: string
-    ) => {
-      const current = queryClient.getQueryData<PendingSessionMessage | null>([
-        "pending-session-message",
-        storageKey,
-      ]);
-      // Late responses and effects must never replace a newer recovery record.
-      if (expectedToken && current?.token !== expectedToken) return false;
-      if (
-        value &&
-        current &&
-        current.token !== value.token &&
-        (!current.confirmed || current.delivery === "sending")
-      ) {
-        return false;
-      }
-      try {
-        if (value) sessionStorage.setItem(storageKey, JSON.stringify(value));
-        else sessionStorage.removeItem(storageKey);
-      } catch {
-        setComposerError(
-          "浏览器无法保存请求恢复信息；请保留当前页面并开启站点存储。"
-        );
-        if (requireStorage) return false;
-      }
-      queryClient.setQueryData(["pending-session-message", storageKey], value);
-      return true;
-    },
-    [queryClient, storageKey]
-  );
-
-  const receiptCommandId = pendingUser?.receipt?.command_id;
-  const receiptTerminal = Boolean(
-    pendingUser?.receipt &&
-      terminalReceiptStates.has(
-        pendingUser.receipt.receipt_state || pendingUser.receipt.status
-      )
-  );
-  const commandQuery = useQuery({
-    queryKey: ["session-message-command", sessionId, receiptCommandId],
-    queryFn: () => api.getCommand(receiptCommandId!),
-    enabled: Boolean(receiptCommandId && !receiptTerminal),
-    refetchInterval: receiptTerminal ? false : 5000,
-    retry: false,
-  });
-  const applyCommandStatus = useCallback(
-    (commandId: string, status: string) => {
-      const current = currentPending();
-      if (!current?.receipt || current.receipt.command_id !== commandId) return;
-      if (
-        ![
-          "queued",
-          "dispatched",
-          "running",
-          "dispatch_unknown",
-          ...terminalReceiptStates,
-        ].includes(status)
-      ) {
-        return;
-      }
-      const receipt = advanceReceipt(current.receipt, {
-        ...current.receipt,
-        receipt_state: status,
-      });
-      if (
-        receipt.receipt_state ===
-        (current.receipt.receipt_state || current.receipt.status)
-      ) {
-        return;
-      }
-      savePending({ ...current, receipt }, false, current.token);
-    },
-    [currentPending, savePending]
-  );
-  useEffect(() => {
-    if (commandQuery.data) {
-      applyCommandStatus(commandQuery.data.id, commandQuery.data.status);
-    }
-  }, [commandQuery.data, applyCommandStatus]);
-  useEffect(
-    () =>
-      subscribeCommandUpdates((event) =>
-        applyCommandStatus(event.command_id, event.status)
-      ),
-    [applyCommandStatus]
-  );
+  const { pendingUser, currentPending, savePending, commandQuery } =
+    usePendingSessionMessage({
+      operatorId,
+      sessionId,
+      onStorageError: setComposerError,
+    });
 
   const [approvalError, setApprovalError] = useState<string | null>(null);
   const [pendingApprovalReqId, setPendingApprovalReqId] = useState<string | null>(null);
@@ -220,10 +111,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   >({});
   const [questionIndex, setQuestionIndex] = useState(0);
   const [questionError, setQuestionError] = useState<string | null>(null);
-  const [steerFeedback, setSteerFeedback] = useState<{
-    text: string;
-    tone: "emerald" | "amber" | "indigo" | "rose";
-  } | null>(null);
+  const [steerFeedback, setSteerFeedback] = useState<SteerFeedbackState | null>(null);
   const [pendingSteerCmdId, setPendingSteerCmdId] = useState<string | null>(null);
   const [queueFocusSignal, setQueueFocusSignal] = useState(0);
 
@@ -1062,164 +950,58 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
 
       {/* Composer & Prompt Queue Bar */}
       <div className="border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-4 py-3 shrink-0">
-        {(activeQuestion || questionError) && (
-          <div className="mx-auto mb-2.5 max-w-4xl space-y-2">
-            {questionError && (
-              <div className="flex items-center justify-between gap-2 rounded-xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <UiIcon name="alert-triangle" size={13} className="shrink-0" />
-                  <span className="truncate">{questionError}</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setQuestionError(null)}
-                  className="rounded p-0.5 hover:bg-rose-100 dark:hover:bg-rose-900/40"
-                >
-                  <UiIcon name="x" size={12} />
-                </button>
-              </div>
-            )}
-
-            {activeQuestion && (
-              <ClarifyQuestionCard
-                header={activeQuestion.header || "Agent 请求澄清 / 确认"}
-                question={activeQuestion.prompt}
-                options={activeQuestion.options}
-                multiSelect={activeQuestion.multi_select}
-                allowFreeform={activeQuestion.allow_freeform !== false}
-                index={safeQuestionIndex + 1}
-                total={pendingQuestions.length}
-                busy={answerQuestionMutation.isPending}
-                stepLabel="回答后将立即注入当前 Agent 会话"
-                onPrev={() =>
-                  setQuestionIndex((idx) =>
-                    idx > 0 ? idx - 1 : Math.max(0, pendingQuestions.length - 1)
-                  )
-                }
-                onNext={() =>
-                  setQuestionIndex((idx) =>
-                    pendingQuestions.length > 0 ? (idx + 1) % pendingQuestions.length : 0
-                  )
-                }
-                onAnswer={(answerText, selectedOptionIds) => {
-                  setQuestionError(null);
-                  answerQuestionMutation.mutate({
-                    id: session.id,
-                    requestId: activeQuestion.request_id,
-                    answer: answerText || undefined,
-                    selectedOptionIds,
-                  });
-                }}
-                onDismiss={() => {
-                  setQuestionError(null);
-                  answerQuestionMutation.mutate({
-                    id: session.id,
-                    requestId: activeQuestion.request_id,
-                    dismissed: true,
-                  });
-                }}
-              />
-            )}
-          </div>
-        )}
-
-        {(pendingApprovals.length > 0 || approvalError) && (
-          <div className="mx-auto mb-2.5 max-w-4xl space-y-2">
-            {approvalError && (
-              <div className="flex items-center justify-between gap-2 rounded-xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <UiIcon name="alert-triangle" size={13} className="shrink-0" />
-                  <span className="truncate">{approvalError}</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setApprovalError(null)}
-                  className="rounded p-0.5 hover:bg-rose-100 dark:hover:bg-rose-900/40"
-                >
-                  <UiIcon name="x" size={12} />
-                </button>
-              </div>
-            )}
-
-            {pendingApprovals.length > 0 && (
-              <div className="max-h-72 overflow-y-auto space-y-2">
-                {pendingApprovals.map((ap) => {
-                  const descParts = [
-                    ap.risk_level === "medium" ? "[中等风险]" : "",
-                    ap.command ? `命令: ${ap.command}` : "",
-                    ap.summary || "",
-                  ].filter(Boolean);
-                  const isBusy =
-                    approveMutation.isPending && pendingApprovalReqId === ap.request_id;
-                  return (
-                    <ToolApprovalCard
-                      key={ap.request_id}
-                      toolName={ap.tool_name || ap.tool || "tool"}
-                      description={descParts.join(" · ") || "等待人工审批"}
-                      args={formatApprovalArgs(ap)}
-                      risk={ap.risk_level === "high" ? "high" : "low"}
-                      status="pending"
-                      approveLabel="批准"
-                      rejectLabel="拒绝"
-                      disabled={isBusy}
-                      onApprove={() => {
-                        setApprovalError(null);
-                        approveMutation.mutate({
-                          id: session.id,
-                          requestId: ap.request_id,
-                          approved: true,
-                        });
-                      }}
-                      onReject={() => {
-                        setApprovalError(null);
-                        approveMutation.mutate({
-                          id: session.id,
-                          requestId: ap.request_id,
-                          approved: false,
-                        });
-                      }}
-                    />
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        )}
-
-        {steerFeedback && (
-          <div
-            role="status"
-            className={`mx-auto mb-2 max-w-4xl flex items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-xs ${
-              steerFeedback.tone === "emerald"
-                ? "border-emerald-200 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300"
-                : steerFeedback.tone === "amber"
-                  ? "border-amber-200 dark:border-amber-800/60 bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300"
-                  : steerFeedback.tone === "rose"
-                    ? "border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300"
-                    : "border-indigo-200 dark:border-indigo-800/60 bg-indigo-50 dark:bg-indigo-950/30 text-indigo-700 dark:text-indigo-300"
-            }`}
-          >
-            <div className="flex items-center gap-1.5 min-w-0">
-              <UiIcon name="zap" size={13} className="shrink-0" />
-              <span className="truncate">{steerFeedback.text}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setSteerFeedback(null)}
-              aria-label="关闭 Steer 提示"
-              className="rounded p-0.5 hover:bg-black/5 dark:hover:bg-white/10"
-            >
-              <UiIcon name="x" size={12} />
-            </button>
-          </div>
-        )}
-
-        {composerError && (
-          <div className="mx-auto mb-2 max-w-4xl flex items-center gap-1.5 text-xs text-rose-600 dark:text-rose-400">
-            <UiIcon name="alert-triangle" size={13} />
-            <span>{composerError}</span>
-          </div>
-        )}
+        <SessionInteractionBar
+          sessionId={session.id}
+          activeQuestion={activeQuestion}
+          safeQuestionIndex={safeQuestionIndex}
+          totalQuestions={pendingQuestions.length}
+          questionError={questionError}
+          answerQuestionPending={answerQuestionMutation.isPending}
+          onClearQuestionError={() => setQuestionError(null)}
+          onPrevQuestion={() =>
+            setQuestionIndex((idx) =>
+              idx > 0 ? idx - 1 : Math.max(0, pendingQuestions.length - 1)
+            )
+          }
+          onNextQuestion={() =>
+            setQuestionIndex((idx) =>
+              pendingQuestions.length > 0 ? (idx + 1) % pendingQuestions.length : 0
+            )
+          }
+          onAnswerQuestion={(requestId, answerText, selectedOptionIds) => {
+            setQuestionError(null);
+            answerQuestionMutation.mutate({
+              id: session.id,
+              requestId,
+              answer: answerText || undefined,
+              selectedOptionIds,
+            });
+          }}
+          onDismissQuestion={(requestId) => {
+            setQuestionError(null);
+            answerQuestionMutation.mutate({
+              id: session.id,
+              requestId,
+              dismissed: true,
+            });
+          }}
+          pendingApprovals={pendingApprovals}
+          approvalError={approvalError}
+          approvePending={approveMutation.isPending}
+          pendingApprovalReqId={pendingApprovalReqId}
+          onClearApprovalError={() => setApprovalError(null)}
+          onApprove={(requestId, approved) => {
+            setApprovalError(null);
+            approveMutation.mutate({
+              id: session.id,
+              requestId,
+              approved,
+            });
+          }}
+          steerFeedback={steerFeedback}
+          onClearSteerFeedback={() => setSteerFeedback(null)}
+          composerError={composerError}
+        />
 
         <PromptQueueBar
           sessionId={session.id}
