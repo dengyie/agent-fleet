@@ -411,6 +411,10 @@ func BuildEngineCapabilityEntryWithBroker(engine protocol.Engine, installed bool
 		setEvidence("capture_quality", protocol.CapPartial, "adapter_contract", "Live JSONL turns capture streamed items; session discovery uses bounded summaries")
 
 	case protocol.EngineZCode, protocol.EngineHermes:
+		modelControlReason := "Supports --model flag"
+		if engine == protocol.EngineZCode {
+			modelControlReason = "Supports mode flags; --model is omitted for zcode CLI compatibility"
+		}
 		setEvidence("native_terminal", protocol.CapSupported, "adapter_contract", "Interactive CLI available for native terminal execution")
 		setEvidence("slot_isolation", protocol.CapUnsupported, "adapter_contract", "Isolated multi-slot HOME/ACL accounts are only implemented for AGY")
 		setEvidence("exact_resume", protocol.CapSupported, "adapter_contract", "Supports --resume with native session ID")
@@ -420,7 +424,7 @@ func BuildEngineCapabilityEntryWithBroker(engine protocol.Engine, installed bool
 		setEvidence("generic_question", protocol.CapPartial, "adapter_contract", "Supports CLI stream question hooks when emitted")
 		setEvidence("active_steer", protocol.CapPartial, "adapter_contract", activeSteerReason)
 		setEvidence("cancel_interrupt", protocol.CapSupported, "adapter_contract", "Supports context cancellation and session.stop interruption")
-		setEvidence("model_mode_control", protocol.CapPartial, "adapter_contract", "Supports --model flag")
+		setEvidence("model_mode_control", protocol.CapPartial, "adapter_contract", modelControlReason)
 		setEvidence("usage_cost", protocol.CapSupported, "adapter_contract", "Extracts input/output tokens and cost_usd from CLI JSON events")
 		setEvidence("plan_checkpoint", protocol.CapPartial, "adapter_contract", "Normalizes plan/todo/checkpoint JSON events when emitted")
 		setEvidence("subagent_background", protocol.CapPartial, "adapter_contract", "Normalizes subagent/background_task JSON events when emitted")

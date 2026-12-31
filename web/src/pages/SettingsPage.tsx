@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
+import { useLocation, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
 import { copyToClipboard } from "../utils/clipboard";
@@ -9,11 +9,9 @@ import type {
   MemoryRecord,
   ModelProfile,
   ModelProvider,
-  NotificationSettings,
   ProviderAccountRecord,
   ScheduleAction,
   ScheduleRecord,
-  UsageBucket,
   UserInfo,
 } from "../api/types";
 import AgentScheduleEditor, {
@@ -24,24 +22,15 @@ import { DataTable, type DataTableColumn } from "../components/ui/DataTable";
 import McpConnectPanel, {
   type McpClientTab,
 } from "../components/ui/McpConnectPanel";
-import {
-  SettingsPanel,
-  type SettingsItem,
-  type SettingsSection,
-} from "../components/ui/SettingsPanel";
-import StatCard from "../components/ui/StatCard";
 import { StatusIndicator } from "../components/ui/StatusIndicator";
 import { Tabs } from "../components/ui/Tabs";
 import { Tag } from "../components/ui/Tag";
-import TokenCostBreakdown, {
-  type TokenCostSegment,
-  type TokenUsageRow,
-} from "../components/ui/TokenCostBreakdown";
 import { UiIcon } from "../components/ui/UiIcon";
 import { AGYControlMatrix } from "../components/agy/AGYControlMatrix";
-import { NodeEngineQuotaBoard } from "../components/usage/NodeEngineQuotaBoard";
+import { NotificationsSettingsTab } from "../components/settings/NotificationsSettingsTab";
+import { SystemSettingsTab } from "../components/settings/SystemSettingsTab";
+import { UsageSettingsTab } from "../components/settings/UsageSettingsTab";
 import {
-  formatBytes,
   formatEngine,
   formatRelativeTime,
   SELECTABLE_ENGINES,
@@ -75,14 +64,6 @@ const SCHEDULE_FREQUENCIES: ScheduleFrequency[] = [
   { id: "daily", label: "每天", expression: "0 9 * * *" },
   { id: "weekdays", label: "工作日", expression: "0 9 * * 1-5" },
   { id: "weekly", label: "每周一", expression: "0 9 * * 1" },
-];
-
-const USAGE_COLUMNS: DataTableColumn[] = [
-  { key: "key", label: "维度标识", align: "left" },
-  { key: "requests", label: "请求次数", align: "right" },
-  { key: "tokens_in", label: "输入 Tokens", align: "right" },
-  { key: "tokens_out", label: "输出 Tokens", align: "right" },
-  { key: "cost_usd", label: "费用 (USD)", align: "right" },
 ];
 
 const GH_TABLE_COLUMNS: DataTableColumn[] = [
@@ -121,12 +102,6 @@ function maskKeyPreview(key: string): string {
   return `***${key.slice(-4)}`;
 }
 
-function formatUsd(val: number): string {
-  if (val >= 100) return `$${val.toFixed(0)}`;
-  if (val >= 1) return `$${val.toFixed(2)}`;
-  return `$${val.toFixed(4)}`;
-}
-
 function parseHeadersText(raw: string): Record<string, string> | undefined {
   const lines = raw
     .split("\n")
@@ -145,7 +120,6 @@ function parseHeadersText(raw: string): Record<string, string> | undefined {
 }
 
 export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
-  const navigate = useNavigate();
   const location = useLocation();
   const queryClient = useQueryClient();
   const isAdmin = user.role === "admin";
@@ -158,7 +132,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
   })();
 
   const [activeTab, setActiveTab] = useState<SettingsTabId>(initialTab);
-  const [activeSection, setActiveSection] = useState("account");
+  const [systemFetching, setSystemFetching] = useState(false);
 
   useEffect(() => {
     const raw = searchParams.get("tab") as SettingsTabId | null;
@@ -919,298 +893,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
     [nodes]
   );
 
-  // --- Tab 5: Notifications state ---
-  const notificationsQuery = useQuery({
-    queryKey: ["settings-notifications"],
-    queryFn: api.getNotifications,
-    enabled: isAdmin && activeTab === "notifications",
-  });
-
-  const [notifForm, setNotifForm] = useState<NotificationSettings>({
-    telegram_bot_token: "",
-    telegram_chat_id: "",
-    webhook_url: "",
-    notify_on_incident: true,
-    notify_on_resolve: true,
-    notify_on_node_offline: true,
-    notify_on_approval: false,
-    notify_on_workflow: false,
-  });
-  const [clearTgToken, setClearTgToken] = useState(false);
-  const [clearWebhookSecret, setClearWebhookSecret] = useState(false);
-  const [showTgToken, setShowTgToken] = useState(false);
-  const [notifNotice, setNotifNotice] = useState<string | null>(null);
-  const [notifError, setNotifError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!notificationsQuery.data) return;
-    setNotifForm({
-      telegram_bot_token: notificationsQuery.data.telegram_bot_token ?? "",
-      telegram_chat_id: notificationsQuery.data.telegram_chat_id ?? "",
-      webhook_url: notificationsQuery.data.webhook_url ?? "",
-      notify_on_incident: notificationsQuery.data.notify_on_incident ?? true,
-      notify_on_resolve: notificationsQuery.data.notify_on_resolve ?? true,
-      notify_on_node_offline:
-        notificationsQuery.data.notify_on_node_offline ?? true,
-      notify_on_approval: notificationsQuery.data.notify_on_approval ?? false,
-      notify_on_workflow: notificationsQuery.data.notify_on_workflow ?? false,
-    });
-    setClearTgToken(false);
-    setClearWebhookSecret(false);
-  }, [notificationsQuery.data]);
-
-  const saveNotifMutation = useMutation({
-    mutationFn: () =>
-      api.saveNotifications({
-        ...notifForm,
-        ...(clearTgToken ? { clear_telegram_bot_token: true } : {}),
-        ...(clearWebhookSecret ? { clear_webhook_secret: true } : {}),
-      }),
-    onSuccess: () => {
-      setNotifError(null);
-      setClearTgToken(false);
-      setClearWebhookSecret(false);
-      setNotifNotice("告警通知配置已加密保存");
-      void queryClient.invalidateQueries({ queryKey: ["settings-notifications"] });
-    },
-    onError: (err) => {
-      setNotifError(err instanceof Error ? err.message : "保存告警通知失败");
-    },
-  });
-
-  const testNotifMutation = useMutation({
-    mutationFn: api.testNotifications,
-    onSuccess: (res) => {
-      setNotifError(null);
-      setNotifNotice(res.message || "测试通知已发送，请检查 Telegram / Webhook 接收端");
-    },
-    onError: (err) => {
-      setNotifError(err instanceof Error ? err.message : "发送测试通知失败");
-    },
-  });
-
-  // --- Tab 6: Usage Analytics state ---
-  const [usageDays, setUsageDays] = useState<number>(30);
-  const [usageDim, setUsageDim] = useState<
-    "by_model" | "by_provider" | "by_node" | "by_date"
-  >("by_model");
-
-  const usageQuery = useQuery({
-    queryKey: ["usage-summary", usageDays],
-    queryFn: () => api.getUsageSummary(usageDays),
-    enabled: activeTab === "usage",
-  });
-
-  const usageReport = usageQuery.data?.summary;
-  const nodeEngineQuotas = useMemo(
-    () => usageQuery.data?.node_engine_quotas ?? [],
-    [usageQuery.data?.node_engine_quotas]
-  );
-
-  const costSegments = useMemo<TokenCostSegment[]>(() => {
-    if (!usageReport) return [];
-    const byProvider = usageReport.by_provider ?? [];
-    const byModel = usageReport.by_model ?? [];
-    const source = byProvider.length > 0 ? byProvider : byModel;
-    return source.map((b) => ({
-      id: b.key || "unknown",
-      label: b.key || "(unknown)",
-      amountUsd: b.cost_usd ?? 0,
-    }));
-  }, [usageReport]);
-
-  const tokenUsageRows = useMemo<TokenUsageRow[]>(() => {
-    if (!usageReport) return [];
-    const totalTokens =
-      (usageReport.total_tokens_in ?? 0) + (usageReport.total_tokens_out ?? 0);
-    return (usageReport.by_model ?? []).slice(0, 8).map((b) => {
-      const tokens = (b.tokens_in ?? 0) + (b.tokens_out ?? 0);
-      const percent =
-        totalTokens > 0 ? Math.round((tokens / totalTokens) * 100) : 0;
-      return {
-        id: b.key || "unknown",
-        label: b.key || "(unknown)",
-        tokens,
-        percent,
-      };
-    });
-  }, [usageReport]);
-
-  const activeUsageBuckets = useMemo<UsageBucket[]>(() => {
-    if (!usageReport) return [];
-    return usageReport[usageDim] ?? [];
-  }, [usageReport, usageDim]);
-
-  const usageTableRows = useMemo(
-    () =>
-      activeUsageBuckets.map((b) => ({
-        key: b.key || "(hub / local)",
-        requests: b.requests.toLocaleString("en-US"),
-        tokens_in: b.tokens_in.toLocaleString("en-US"),
-        tokens_out: b.tokens_out.toLocaleString("en-US"),
-        cost_usd: formatUsd(b.cost_usd),
-      })),
-    [activeUsageBuckets]
-  );
-
-  const dailyCostTrend = useMemo(
-    () => (usageReport?.by_date ?? []).map((b) => b.cost_usd),
-    [usageReport]
-  );
-  const dailyReqTrend = useMemo(
-    () => (usageReport?.by_date ?? []).map((b) => b.requests),
-    [usageReport]
-  );
-
-  // --- Tab 7: System & Cache state (preserved) ---
-  const systemQuery = useQuery({
-    queryKey: ["system-info"],
-    queryFn: api.getSystemInfo,
-    enabled: activeTab === "system",
-  });
-
-  const logoutMutation = useMutation({
-    mutationFn: api.authLogout,
-    onSuccess: () => {
-      queryClient.clear();
-      void queryClient.invalidateQueries({ queryKey: ["auth-me"] });
-    },
-  });
-
-  const sections = useMemo<SettingsSection[]>(() => {
-    const sys = systemQuery.data;
-    const onlineNodes = nodes.filter((n) => n.status === "online");
-    const totalCores = nodes.reduce(
-      (acc, n) => acc + (n.telemetry?.cpu_cores ?? 0),
-      0
-    );
-    const engineSet = new Set<string>();
-    for (const node of nodes) {
-      for (const [eng, ok] of Object.entries(node.telemetry?.engines ?? {})) {
-        if (ok) engineSet.add(formatEngine(eng));
-      }
-    }
-
-    return [
-      {
-        id: "account",
-        title: "账户信息",
-        icon: "user",
-        description: "当前控制平面登录凭证与权限角色",
-        items: [
-          {
-            id: "display-name",
-            label: "显示名称",
-            description: "用于会话列表与团队协作标识",
-            value: user.display_name || user.username,
-          },
-          {
-            id: "username",
-            label: "用户名",
-            value: `@${user.username}`,
-          },
-          {
-            id: "role",
-            label: "角色权限",
-            description:
-              user.role === "admin"
-                ? "具备节点令牌签发与管理权限"
-                : "标准工作台操作权限",
-            value: user.role,
-          },
-          {
-            id: "logout",
-            label: "当前会话",
-            description: "清除本地 Cookie 会话并退出控制台",
-            actionText: logoutMutation.isPending ? "退出中..." : "退出登录",
-          },
-        ],
-      },
-      {
-        id: "cache",
-        title: "缓存策略与统计",
-        icon: "layers",
-        description: "Hub 本地热缓存状态与事件保留上限（/api/v1/system/info）",
-        items: [
-          {
-            id: "hub-version",
-            label: "Hub 版本",
-            description: sys ? `Commit ${sys.commit || "dev"}` : "正在获取版本信息...",
-            value: sys?.version ? `${sys.version}` : "-",
-            actionText: "刷新",
-          },
-          {
-            id: "session-count",
-            label: "已缓存会话数",
-            value: sys?.cache_stats ? `${sys.cache_stats.session_count}` : "-",
-          },
-          {
-            id: "event-count",
-            label: "已缓存事件条数",
-            value: sys?.cache_stats ? `${sys.cache_stats.event_count.toLocaleString()}` : "-",
-          },
-          {
-            id: "db-bytes",
-            label: "热缓存数据库占用",
-            description: sys?.cache_policy
-              ? `配额上限 ${formatBytes(sys.cache_policy.max_bytes)}`
-              : undefined,
-            value: sys?.cache_stats ? formatBytes(sys.cache_stats.db_bytes) : "-",
-          },
-          {
-            id: "retention-days",
-            label: "热缓存保留周期",
-            description: "超过保留天数的历史事件将按需从节点冷源拉取",
-            value: sys?.cache_policy ? `${sys.cache_policy.retention_days} 天` : "-",
-          },
-          {
-            id: "max-events",
-            label: "单会话热事件上限",
-            value: sys?.cache_policy ? `${sys.cache_policy.max_events_per_session} 条` : "-",
-          },
-        ],
-      },
-      {
-        id: "nodes",
-        title: "节点概览",
-        icon: "monitor",
-        description: "已接入控制平面的计算节点汇总",
-        items: [
-          {
-            id: "node-online",
-            label: "在线 / 总节点数",
-            value: `${onlineNodes.length} / ${nodes.length}`,
-            actionText: "管理节点",
-          },
-          {
-            id: "total-cores",
-            label: "集群总 CPU 核心",
-            value: `${totalCores} Cores`,
-          },
-          {
-            id: "engines",
-            label: "可用 Agent 引擎",
-            value: engineSet.size > 0 ? Array.from(engineSet).join(", ") : "暂无",
-          },
-        ],
-      },
-    ];
-  }, [systemQuery.data, nodes, user, logoutMutation.isPending]);
-
-  const handleItemAction = (sectionId: string, item: SettingsItem) => {
-    if (sectionId === "account" && item.id === "logout") {
-      logoutMutation.mutate();
-      return;
-    }
-    if (sectionId === "cache" && item.id === "hub-version") {
-      void systemQuery.refetch();
-      return;
-    }
-    if (sectionId === "nodes" && item.id === "node-online") {
-      navigate("/fleet");
-    }
-  };
-
   return (
     <div className="h-full overflow-y-auto p-4 sm:p-6">
       <div className="mx-auto max-w-6xl space-y-5">
@@ -1223,7 +905,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
               统一管理主助手模型源、AGY 账号槽位、记忆定时、MCP/GitHub、告警通知、用量账单与系统缓存
             </p>
           </div>
-          {systemQuery.isFetching && (
+          {systemFetching && (
             <span className="mr-12 inline-flex items-center gap-1.5 text-xs text-zinc-400">
               <UiIcon name="loader" size={14} className="animate-spin" />
               同步中
@@ -2672,363 +2354,19 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
         )}
 
         {/* Tab 5: Notifications */}
-        {activeTab === "notifications" &&
-          (!isAdmin ? (
-            <div className="rounded-2xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/80 dark:bg-amber-950/30 p-6 flex items-center gap-3 text-xs text-amber-800 dark:text-amber-300">
-              <UiIcon name="lock" size={18} className="shrink-0" />
-              <div>
-                <div className="font-bold">仅管理员可访问告警通知设置</div>
-                <p className="mt-1 text-[11px] opacity-85">
-                  当前登录角色为 {user.role}，涉及加密存储的 Telegram Bot Token 与 Webhook 仅限 admin 角色查看和修改。
-                </p>
-              </div>
-            </div>
-          ) : (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-            {/* Telegram & Webhook Notification Settings */}
-            <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-4">
-              <div>
-                <h2 className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
-                  告警通知渠道 (Telegram & Webhook)
-                </h2>
-                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                  凭据采用 Hub AEAD 密钥加密落盘，支持故障触发、恢复与节点离线推送
-                </p>
-              </div>
-
-              {notifError && (
-                <div className="rounded-xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
-                  {notifError}
-                </div>
-              )}
-              {notifNotice && (
-                <div className="rounded-xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/30 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
-                  {notifNotice}
-                </div>
-              )}
-
-              <div className="space-y-3">
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="text-[11px] font-medium text-zinc-600 dark:text-zinc-400">
-                      Telegram Bot Token
-                    </label>
-                    <div className="flex items-center gap-2.5">
-                      <button
-                        type="button"
-                        onClick={() => setShowTgToken((v) => !v)}
-                        className="text-[10.5px] text-indigo-500 hover:underline"
-                      >
-                        {showTgToken ? "隐藏" : "显示"}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setClearTgToken(true);
-                          setNotifForm((p) => ({ ...p, telegram_bot_token: "" }));
-                        }}
-                        className="text-[10.5px] text-rose-500 hover:underline"
-                      >
-                        清除密钥
-                      </button>
-                    </div>
-                  </div>
-                  <input
-                    type={showTgToken ? "text" : "password"}
-                    value={notifForm.telegram_bot_token}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      if (val.trim()) setClearTgToken(false);
-                      setNotifForm((p) => ({
-                        ...p,
-                        telegram_bot_token: val,
-                      }));
-                    }}
-                    placeholder={
-                      clearTgToken ? "已标记清除（点击保存后生效）" : "123456:ABC-DEF..."
-                    }
-                    className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-900 dark:text-zinc-100"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
-                    Telegram Chat ID
-                  </label>
-                  <input
-                    type="text"
-                    value={notifForm.telegram_chat_id}
-                    onChange={(e) =>
-                      setNotifForm((p) => ({
-                        ...p,
-                        telegram_chat_id: e.target.value,
-                      }))
-                    }
-                    placeholder="-1001234567890"
-                    className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-900 dark:text-zinc-100"
-                  />
-                </div>
-
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="text-[11px] font-medium text-zinc-600 dark:text-zinc-400">
-                      Webhook URL (可选，接收 AlertEvent JSON POST)
-                    </label>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setClearWebhookSecret(true);
-                        setNotifForm((p) => ({ ...p, webhook_url: "" }));
-                      }}
-                      className="text-[10.5px] text-rose-500 hover:underline"
-                    >
-                      清除密钥
-                    </button>
-                  </div>
-                  <input
-                    type="text"
-                    value={notifForm.webhook_url}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      if (val.trim()) setClearWebhookSecret(false);
-                      setNotifForm((p) => ({ ...p, webhook_url: val }));
-                    }}
-                    placeholder={
-                      clearWebhookSecret
-                        ? "已标记清除（点击保存后生效）"
-                        : "https://hooks.example.com/alerts"
-                    }
-                    className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-900 dark:text-zinc-100"
-                  />
-                </div>
-
-                <div className="space-y-2 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/40 p-3">
-                  <label className="flex items-center gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={notifForm.notify_on_node_offline}
-                      onChange={(e) =>
-                        setNotifForm((p) => ({
-                          ...p,
-                          notify_on_node_offline: e.target.checked,
-                        }))
-                      }
-                      className="h-3.5 w-3.5 rounded border-zinc-300 text-indigo-600"
-                    />
-                    <span>计算节点离线时通知 (notify_on_node_offline)</span>
-                  </label>
-                  <label className="flex items-start gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(notifForm.notify_on_approval)}
-                      onChange={(e) =>
-                        setNotifForm((p) => ({
-                          ...p,
-                          notify_on_approval: e.target.checked,
-                        }))
-                      }
-                      className="mt-0.5 h-3.5 w-3.5 rounded border-zinc-300 text-indigo-600"
-                    />
-                    <span>
-                      工具审批提醒 (notify_on_approval) — 节点触发高危操作/confirm 审批时推送 Telegram / Webhook（附工作台链接）
-                    </span>
-                  </label>
-                  <label className="flex items-start gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(notifForm.notify_on_workflow)}
-                      onChange={(e) =>
-                        setNotifForm((p) => ({
-                          ...p,
-                          notify_on_workflow: e.target.checked,
-                        }))
-                      }
-                      className="mt-0.5 h-3.5 w-3.5 rounded border-zinc-300 text-indigo-600"
-                    />
-                    <span>
-                      工作流终态通知 (notify_on_workflow) — DAG 工作流执行成功、失败或取消时推送通知
-                    </span>
-                  </label>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2 pt-1">
-                  <button
-                    type="button"
-                    disabled={saveNotifMutation.isPending}
-                    onClick={() => saveNotifMutation.mutate()}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
-                  >
-                    {saveNotifMutation.isPending && (
-                      <UiIcon name="loader" size={13} className="animate-spin" />
-                    )}
-                    <span>保存通知配置</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={testNotifMutation.isPending}
-                    onClick={() => testNotifMutation.mutate()}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3.5 py-2 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:opacity-50"
-                  >
-                    <UiIcon name="send" size={13} />
-                    <span>发送测试通知</span>
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {/* Monitoring Boundary Notice */}
-            <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-3">
-              <div className="flex items-center gap-2">
-                <UiIcon name="globe" size={15} className="text-sky-500" />
-                <h2 className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
-                  主机与服务 4D 监控已归口 MangoHub
-                </h2>
-              </div>
-              <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
-                Komari 外部探针同步、主机指标与 4 维服务告警规则已统一在 MangoHub 管理，AgentFleet 仅保留计算节点离线、工具审批提问与工作流终态通知。
-              </p>
-              <a
-                href="https://vps.mangoqwq.com"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3.5 py-2 text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40"
-              >
-                <span>前往 MangoHub (vps.mangoqwq.com)</span>
-                <UiIcon name="external-link" size={12} />
-              </a>
-            </div>
-          </div>
-          ))}
+        {activeTab === "notifications" && (
+          <NotificationsSettingsTab isAdmin={isAdmin} userRole={user.role} />
+        )}
 
         {/* Tab 6: Usage Analytics */}
-        {activeTab === "usage" && (
-          <div className="space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h2 className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
-                  Token 与费用统计报表
-                </h2>
-                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                  聚合统计 Hub 主助手、工作流及节点 Turn 的模型消耗
-                </p>
-              </div>
-
-              <div className="flex items-center gap-1.5">
-                {[7, 30, 90].map((d) => (
-                  <button
-                    key={d}
-                    type="button"
-                    onClick={() => setUsageDays(d)}
-                    className={`rounded-lg px-2.5 py-1 text-xs font-medium ${
-                      usageDays === d
-                        ? "bg-indigo-600 text-white"
-                        : "border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800"
-                    }`}
-                  >
-                    近 {d} 天
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* StatCards */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-              <StatCard
-                label={`总请求数 (${usageDays}d)`}
-                value={
-                  usageReport
-                    ? (usageReport.total_requests ?? 0).toLocaleString("en-US")
-                    : "-"
-                }
-                icon="zap"
-                trend={dailyReqTrend.length > 1 ? dailyReqTrend : undefined}
-              />
-              <StatCard
-                label={`输入 Tokens (${usageDays}d)`}
-                value={
-                  usageReport
-                    ? (usageReport.total_tokens_in ?? 0).toLocaleString("en-US")
-                    : "-"
-                }
-                icon="arrow-up"
-              />
-              <StatCard
-                label={`输出 Tokens (${usageDays}d)`}
-                value={
-                  usageReport
-                    ? (usageReport.total_tokens_out ?? 0).toLocaleString("en-US")
-                    : "-"
-                }
-                icon="arrow-down"
-              />
-              <StatCard
-                label={`总估算费用 (${usageDays}d)`}
-                value={
-                  usageReport ? formatUsd(usageReport.total_cost_usd ?? 0) : "-"
-                }
-                icon="credit-card"
-                trend={dailyCostTrend.length > 1 ? dailyCostTrend : undefined}
-              />
-            </div>
-
-            {/* Multi-Engine Local Quotas & Usage */}
-            <NodeEngineQuotaBoard nodeQuotas={nodeEngineQuotas} />
-
-            {/* TokenCostBreakdown */}
-            <TokenCostBreakdown
-              title={`费用与模型 Token 分布（近 ${usageDays} 天）`}
-              segments={costSegments}
-              usageRows={tokenUsageRows}
-              spendUsed={usageReport?.total_cost_usd ?? 0}
-            />
-
-            {/* Dimensional DataTable */}
-            <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
-                  明细统计表
-                </h3>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {(
-                    [
-                      ["by_model", "按模型"],
-                      ["by_provider", "按服务商"],
-                      ["by_node", "按节点"],
-                      ["by_date", "按日期"],
-                    ] as const
-                  ).map(([dim, label]) => (
-                    <button
-                      key={dim}
-                      type="button"
-                      onClick={() => setUsageDim(dim)}
-                      className={`rounded-lg px-2.5 py-1 text-[11px] font-medium ${
-                        usageDim === dim
-                          ? "bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300"
-                          : "text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <DataTable
-                columns={USAGE_COLUMNS}
-                rows={usageTableRows}
-                emptyText="当前时间窗口内暂无用量记录"
-              />
-            </div>
-          </div>
-        )}
+        {activeTab === "usage" && <UsageSettingsTab />}
 
         {/* Tab 7: System & Cache (preserved) */}
         {activeTab === "system" && (
-          <SettingsPanel
-            sections={sections}
-            activeId={activeSection}
-            onSectionChange={setActiveSection}
-            onItemAction={handleItemAction}
+          <SystemSettingsTab
+            user={user}
+            nodes={nodes}
+            onFetchingChange={setSystemFetching}
           />
         )}
       </div>

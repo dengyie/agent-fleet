@@ -591,15 +591,35 @@ func (a *ZCodeAdapter) sendViaDesktopBridge(ctx context.Context, bridge zcodeBri
 }
 
 func (a *ZCodeAdapter) pollReceipt(ctx context.Context, bridge zcodeBridgeDescriptor, requestID string) (map[string]any, error) {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Minute)
+		defer cancel()
+	}
 	path := "/receipts/" + url.PathEscape(requestID)
 	ticker := time.NewTicker(zcodeReceiptPollPeriod)
 	defer ticker.Stop()
 
+	const maxConsecutivePollErrors = 3
+	consecutiveErrors := 0
 	for {
 		receipt, err := a.bridgeRequest(ctx, bridge, http.MethodGet, path, nil)
 		if err != nil {
-			return nil, err
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			consecutiveErrors++
+			if consecutiveErrors >= maxConsecutivePollErrors {
+				return nil, err
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-ticker.C:
+			}
+			continue
 		}
+		consecutiveErrors = 0
 		status := strings.ToLower(extractString(receipt, "status", "state"))
 		if status == "" {
 			if op, ok := receipt["operation"].(map[string]any); ok {

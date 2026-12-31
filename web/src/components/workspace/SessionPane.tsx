@@ -18,11 +18,12 @@ import { ChatPromptInput, type Attachment } from "../ui/ChatPromptInput";
 import { ClarifyQuestionCard } from "../ui/ClarifyQuestionCard";
 import { type DiffFile, type DiffLine } from "../ui/DiffViewer";
 import { EmptyState } from "../ui/EmptyState";
-import { StatusIndicator, type StatusType } from "../ui/StatusIndicator";
+import { type StatusType } from "../ui/StatusIndicator";
 import { Tag } from "../ui/Tag";
 import { ToolApprovalCard, type ToolApprovalStatus } from "../ui/ToolApprovalCard";
 import { UiIcon } from "../ui/UiIcon";
 import { PromptQueueBar } from "./PromptQueueBar";
+import { SessionHeaderBar } from "./SessionHeaderBar";
 import { SessionTranscriptList, type DisplayBlock } from "./SessionTranscriptList";
 
 const SessionTerminalPane = React.lazy(() => import("./SessionTerminalPane"));
@@ -635,7 +636,12 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   const [composerError, setComposerError] = useState<string | null>(null);
   const runtimeFeedbackTimerRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const questionTokensRef = useRef<Map<string, string>>(new Map());
+  const steerTokenRef = useRef<{ key: string; token: string } | null>(null);
   const prevDraftKeyRef = useRef<string | null>(draftKey);
+  useEffect(() => {
+    steerTokenRef.current = null;
+  }, [sessionId, promptText]);
   const updateDraftText = useCallback(
     (nextText: string) => {
       setPromptText(nextText);
@@ -977,15 +983,23 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
       answer?: string;
       selectedOptionIds?: string[];
       dismissed?: boolean;
-    }) =>
-      api.answerSessionQuestion(id, {
+    }) => {
+      const tokenKey = `${id}:${requestId}`;
+      let clientToken = questionTokensRef.current.get(tokenKey);
+      if (!clientToken) {
+        clientToken = createClientToken();
+        questionTokensRef.current.set(tokenKey, clientToken);
+      }
+      return api.answerSessionQuestion(id, {
         request_id: requestId,
-        client_token: createClientToken(),
+        client_token: clientToken,
         answer,
         selected_option_ids: selectedOptionIds,
         dismissed,
-      }),
-    onSuccess: () => {
+      });
+    },
+    onSuccess: (_res, vars) => {
+      questionTokensRef.current.delete(`${vars.id}:${vars.requestId}`);
       setQuestionError(null);
       if (sessionId) {
         void queryClient.invalidateQueries({ queryKey: ["session-questions", sessionId] });
@@ -1000,13 +1014,25 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   });
 
   const steerMutation = useMutation({
-    mutationFn: ({ id, text }: { id: string; text: string }) =>
-      api.steerSession(id, {
+    mutationFn: ({ id, text }: { id: string; text: string }) => {
+      const key = `${id}:${text}`;
+      let clientToken: string;
+      if (steerTokenRef.current?.key === key) {
+        clientToken = steerTokenRef.current.token;
+      } else {
+        clientToken = createClientToken();
+        steerTokenRef.current = { key, token: clientToken };
+      }
+      return api.steerSession(id, {
         text,
-        client_token: createClientToken(),
+        client_token: clientToken,
         mode: "auto",
-      }),
+      });
+    },
     onSuccess: (res, vars) => {
+      if (steerTokenRef.current?.key === `${vars.id}:${vars.text}`) {
+        steerTokenRef.current = null;
+      }
       removeSessionDraft(draftStorageKey(operatorId, vars.id));
       if (vars.id === sessionId) {
         setPromptText("");
@@ -1483,9 +1509,9 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   const trimmedEffortOverride = effortOverride.trim();
   const trimmedModeOverride = modeOverride.trim();
   const hasRuntimeOverrideChanges =
-    modelOverride !== (session.model ?? "") ||
-    effortOverride !== (session.effort ?? "") ||
-    modeOverride !== (session.mode ?? "");
+    trimmedModelOverride !== (session.model ?? "").trim() ||
+    trimmedEffortOverride !== (session.effort ?? "").trim() ||
+    trimmedModeOverride !== (session.mode ?? "").trim();
   const effortOptions: string[] = [...BASE_EFFORT_OPTIONS];
   if (trimmedEffortOverride && !effortOptions.includes(trimmedEffortOverride)) {
     effortOptions.push(trimmedEffortOverride);
@@ -1506,218 +1532,34 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
       }`}
     >
       {/* Active Session Header */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 px-4 py-2.5 shrink-0 bg-white/95 dark:bg-zinc-900/95">
-        <div className="flex items-center gap-2.5 min-w-0">
-          {onOpenMobileList && (
-            <button
-              type="button"
-              onClick={onOpenMobileList}
-              className="lg:hidden rounded-lg border border-zinc-200 dark:border-zinc-700 p-1.5 text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
-              title="会话列表"
-            >
-              <UiIcon name="layers" size={15} />
-            </button>
-          )}
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
-              {paneLabel && (
-                <span className="rounded bg-zinc-100 dark:bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-zinc-500">
-                  {paneLabel}
-                </span>
-              )}
-              <h1 className="text-sm font-bold text-zinc-900 dark:text-zinc-100 truncate max-w-md">
-                {session.title || formatEngine(session.engine)}
-              </h1>
-              <StatusIndicator
-                status={sessionStatusInfo.indicator}
-                label={sessionStatusInfo.label}
-              />
-              {isNativeTerminal && (
-                <Tag label="本地终端 · 可接管" tone="amber" size="sm" icon="terminal" />
-              )}
-              {session.native_id && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void handleCopyNativeId();
-                  }}
-                  aria-label={copiedNativeId ? "已复制原生会话 ID" : "复制原生会话 ID"}
-                  title={
-                    copiedNativeId
-                      ? `已复制: ${session.native_id}`
-                      : `复制原生会话 ID (${session.native_id})`
-                  }
-                  className={`inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-mono transition-colors ${
-                    copiedNativeId
-                      ? "border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300"
-                      : "border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800/70 text-zinc-500 dark:text-zinc-400 hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-300"
-                  }`}
-                >
-                  <UiIcon name={copiedNativeId ? "check" : "copy"} size={10} />
-                  <span>{copiedNativeId ? "已复制" : "ID"}</span>
-                </button>
-              )}
-            </div>
-            <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
-              <span className="rounded bg-zinc-100 dark:bg-zinc-800 px-1.5 py-0.5 font-mono text-zinc-700 dark:text-zinc-300">
-                {formatEngine(session.engine)}
-              </span>
-              {session.engine === "agy" && session.account_slot ? (
-                <span className="rounded bg-indigo-50 dark:bg-indigo-950/50 px-1.5 py-0.5 font-mono text-[10px] text-indigo-600 dark:text-indigo-300">
-                  Slot #{session.account_slot}
-                </span>
-              ) : null}
-              {session.rotation_group && (
-                <span className="rounded bg-indigo-50 dark:bg-indigo-950/50 px-1.5 py-0.5 font-mono text-[10px] text-indigo-600 dark:text-indigo-300">
-                  Group: {session.rotation_group}
-                </span>
-              )}
-              {(modelOverride || session.model) && (
-                <Tag
-                  size="sm"
-                  tone="sky"
-                  label={`Model: ${modelOverride || session.model}`}
-                />
-              )}
-              {(effortOverride || session.effort) && (
-                <Tag
-                  size="sm"
-                  tone="amber"
-                  label={`Effort: ${effortOverride || session.effort}`}
-                />
-              )}
-              {(modeOverride || session.mode) && (
-                <Tag
-                  size="sm"
-                  tone="emerald"
-                  label={`Mode: ${modeOverride || session.mode}`}
-                />
-              )}
-              <button
-                type="button"
-                onClick={() => setRuntimePanelOpen((v) => !v)}
-                aria-expanded={runtimePanelOpen}
-                title={
-                  hasRuntimeOverrideChanges
-                    ? "已修改未保存的运行参数（点击展开配置）"
-                    : "调整下一条消息的 Model / Effort / Mode"
-                }
-                className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
-                  runtimePanelOpen || hasRuntimeOverrideChanges
-                    ? "border-indigo-400 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300"
-                    : "border-zinc-200 dark:border-zinc-700 text-zinc-500 dark:text-zinc-400 hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-300"
-                }`}
-              >
-                <UiIcon name="sliders" size={10} />
-                <span>运行参数</span>
-                {hasRuntimeOverrideChanges && (
-                  <span
-                    data-testid="runtime-override-dot"
-                    aria-label="存在未保存的运行参数覆盖"
-                    className="h-1.5 w-1.5 rounded-full bg-indigo-500"
-                  />
-                )}
-              </button>
-              {node && (
-                <span className="inline-flex items-center gap-1">
-                  <UiIcon name="cpu" size={11} />
-                  {node.name}
-                </span>
-              )}
-              {session.project && (
-                <span className="font-mono truncate max-w-[220px]" title={session.project}>
-                  {session.project}
-                </span>
-              )}
-              <span className="inline-flex items-center gap-1">
-                <UiIcon name="git-branch" size={11} />
-                {session.use_worktree ? "git worktree" : "原目录"}
-              </span>
-              {activeColdSource && (
-                <span className="rounded bg-amber-50 dark:bg-amber-950/40 px-1.5 py-0.5 text-amber-700 dark:text-amber-300">
-                  冷源: {activeColdSource}
-                </span>
-              )}
-            </div>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-1.5 shrink-0">
-          {allSessions && allSessions.length > 1 && onSelectPaneSession && (
-            <select
-              value={session.id}
-              onChange={(e) => onSelectPaneSession(e.target.value)}
-              aria-label="切换窗格会话"
-              className="hidden sm:block max-w-[160px] rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2 py-1 text-[11px] text-zinc-700 dark:text-zinc-200 focus:border-indigo-500 focus:outline-none"
-            >
-              {allSessions.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.title || formatEngine(s.engine)}
-                </option>
-              ))}
-            </select>
-          )}
-
-          <button
-            type="button"
-            disabled={terminalDisabled}
-            onClick={(e) => {
-              e.stopPropagation();
-              if (terminalDisabled) return;
-              setTerminalOpen((v) => !v);
-            }}
-            title={
-              !hasTerminalWorkspace
-                ? "未绑定节点工作区目录，无法打开终端"
-                : terminalBrokerDisabled
-                  ? "目标节点未启用交互终端 Broker"
-                  : terminalOpen
-                    ? "收起交互终端"
-                    : "打开交互终端"
-            }
-            aria-pressed={terminalOpen}
-            className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
-              terminalOpen
-                ? "border-indigo-500 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300"
-                : "border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-            }`}
-          >
-            <UiIcon name="terminal" size={13} />
-            <span>终端</span>
-          </button>
-
-          {onToggleDiffDrawer && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onToggleDiffDrawer();
-              }}
-              className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                diffDrawerOpen
-                  ? "border-indigo-500 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300"
-                  : "border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-              }`}
-            >
-              <UiIcon name="git-branch" size={13} />
-              <span>Diff & 评审</span>
-            </button>
-          )}
-
-          {session.status === "running" && session.capabilities?.stop && (
-            <button
-              type="button"
-              disabled={stopMutation.isPending}
-              onClick={() => stopMutation.mutate(session.id)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/40 px-3 py-1.5 text-xs font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-950/70 transition-colors disabled:opacity-50"
-            >
-              <UiIcon name="square" size={12} />
-              <span>停止任务</span>
-            </button>
-          )}
-        </div>
-      </div>
+      <SessionHeaderBar
+        session={session}
+        node={node}
+        allSessions={allSessions}
+        paneLabel={paneLabel}
+        sessionStatusInfo={sessionStatusInfo}
+        isNativeTerminal={isNativeTerminal}
+        copiedNativeId={copiedNativeId}
+        onCopyNativeId={() => void handleCopyNativeId()}
+        modelOverride={modelOverride}
+        effortOverride={effortOverride}
+        modeOverride={modeOverride}
+        runtimePanelOpen={runtimePanelOpen}
+        hasRuntimeOverrideChanges={hasRuntimeOverrideChanges}
+        onToggleRuntimePanel={() => setRuntimePanelOpen((v) => !v)}
+        activeColdSource={activeColdSource}
+        hasTerminalWorkspace={hasTerminalWorkspace}
+        terminalBrokerDisabled={terminalBrokerDisabled}
+        terminalDisabled={terminalDisabled}
+        terminalOpen={terminalOpen}
+        onToggleTerminal={() => setTerminalOpen((v) => !v)}
+        diffDrawerOpen={diffDrawerOpen}
+        onToggleDiffDrawer={onToggleDiffDrawer}
+        onOpenMobileList={onOpenMobileList}
+        onSelectPaneSession={onSelectPaneSession}
+        stopPending={stopMutation.isPending}
+        onStop={() => stopMutation.mutate(session.id)}
+      />
 
       {/* Native Local Terminal Takeover Banner */}
       {isNativeTerminal && (
@@ -2105,23 +1947,21 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={
-                    (!trimmedModelOverride &&
-                      !trimmedEffortOverride &&
-                      !trimmedModeOverride) ||
-                    runtimeMutation.isPending
-                  }
+                  disabled={!hasRuntimeOverrideChanges || runtimeMutation.isPending}
                   onClick={() => {
                     if (!sessionId) return;
                     setRuntimeFeedback(null);
-                    runtimeMutation.mutate({
-                      id: sessionId,
-                      body: {
-                        ...(trimmedModelOverride ? { model: trimmedModelOverride } : {}),
-                        ...(trimmedEffortOverride ? { effort: trimmedEffortOverride } : {}),
-                        ...(trimmedModeOverride ? { mode: trimmedModeOverride } : {}),
-                      },
-                    });
+                    const body: { model?: string; effort?: string; mode?: string } = {};
+                    if (trimmedModelOverride !== (session.model ?? "").trim()) {
+                      body.model = trimmedModelOverride;
+                    }
+                    if (trimmedEffortOverride !== (session.effort ?? "").trim()) {
+                      body.effort = trimmedEffortOverride;
+                    }
+                    if (trimmedModeOverride !== (session.mode ?? "").trim()) {
+                      body.mode = trimmedModeOverride;
+                    }
+                    runtimeMutation.mutate({ id: sessionId, body });
                   }}
                   className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 px-2.5 py-1 text-[11px] font-semibold text-white transition-colors disabled:opacity-45 disabled:pointer-events-none"
                 >

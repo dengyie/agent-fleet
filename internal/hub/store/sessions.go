@@ -1368,6 +1368,91 @@ func (s *Store) UpdateSessionRuntimeMetaWithPresence(ctx context.Context, sessio
 	return tx.Commit()
 }
 
+// SessionRuntimePatch applies partial updates to a session's runtime metadata.
+// Nil pointer fields are left unchanged, while non-nil string pointers (including
+// "") explicitly overwrite or clear the corresponding column.
+type SessionRuntimePatch struct {
+	AccountSlot         *int
+	AccountSlotExplicit bool
+	RotationGroup       *string
+	Model               *string
+	Effort              *string
+	Mode                *string
+}
+
+// PatchSessionRuntimeMeta updates runtime metadata fields specified in patch,
+// allowing explicit clearing of string fields back to default ("").
+func (s *Store) PatchSessionRuntimeMeta(ctx context.Context, sessionID string, patch SessionRuntimePatch) error {
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	sess, err := scanSession(tx.QueryRowContext(ctx, `SELECT `+sessionSelectColumns+` FROM sessions WHERE id=?`, sessionID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+
+	if patch.AccountSlot != nil || patch.RotationGroup != nil {
+		slot := sess.AccountSlot
+		slotExplicit := false
+		if patch.AccountSlot != nil {
+			slot = *patch.AccountSlot
+			slotExplicit = patch.AccountSlotExplicit || slot > 0
+		}
+		rotGroup := sess.RotationGroup
+		if patch.RotationGroup != nil {
+			rotGroup = strings.TrimSpace(*patch.RotationGroup)
+		}
+		if err := validateNativeAccountBinding(sess, slot, slotExplicit, rotGroup); err != nil {
+			return err
+		}
+	}
+
+	var sets []string
+	var args []any
+	if patch.AccountSlot != nil {
+		slot := *patch.AccountSlot
+		sets = append(sets, "account_slot = ?", "account_slot_explicit = ?")
+		args = append(args, slot, boolInt(patch.AccountSlotExplicit || slot > 0))
+	}
+	if patch.RotationGroup != nil {
+		sets = append(sets, "rotation_group = ?")
+		args = append(args, strings.TrimSpace(*patch.RotationGroup))
+	}
+	if patch.Model != nil {
+		sets = append(sets, "model = ?")
+		args = append(args, strings.TrimSpace(*patch.Model))
+	}
+	if patch.Effort != nil {
+		sets = append(sets, "effort = ?")
+		args = append(args, strings.TrimSpace(*patch.Effort))
+	}
+	if patch.Mode != nil {
+		sets = append(sets, "mode = ?")
+		args = append(args, strings.TrimSpace(*patch.Mode))
+	}
+	sets = append(sets, "updated_at = ?")
+	args = append(args, formatTime(time.Now().UTC()), sessionID)
+
+	query := "UPDATE sessions SET " + strings.Join(sets, ", ") + " WHERE id = ?"
+	res, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return fmt.Errorf("patch session runtime meta: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("patch session runtime meta rows: %w", err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return tx.Commit()
+}
+
 // UpdateSessionSlot updates the account_slot on an existing session.
 func (s *Store) UpdateSessionSlot(ctx context.Context, sessionID string, slot int) error {
 	res, err := s.writer.ExecContext(ctx,

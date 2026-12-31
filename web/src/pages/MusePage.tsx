@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
 import type {
@@ -123,6 +123,8 @@ export const MusePage: React.FC = () => {
   const [olderBeforeSeq, setOlderBeforeSeq] = useState<number | null>(null);
   const [olderHasMore, setOlderHasMore] = useState<boolean | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const historyGenRef = useRef(0);
+  const sendTokenRef = useRef<{ key: string; token: string } | null>(null);
   const [screenshotTs, setScreenshotTs] = useState<number>(() => Date.now());
   const [screenshotError, setScreenshotError] = useState(false);
 
@@ -173,6 +175,20 @@ export const MusePage: React.FC = () => {
   });
 
   useEffect(() => {
+    if (!modalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setModalOpen(false);
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [modalOpen]);
+
+  useEffect(() => {
+    historyGenRef.current += 1;
+    sendTokenRef.current = null;
     setOlderMessages([]);
     setOlderHasMore(null);
     setOlderBeforeSeq(null);
@@ -212,6 +228,7 @@ export const MusePage: React.FC = () => {
         : historyQuery.data?.before_seq && historyQuery.data.before_seq > 0 && olderMessages.length === 0
           ? historyQuery.data.before_seq
           : mergedHistoryMessages[0].seq;
+    const reqGen = historyGenRef.current;
     setLoadingOlder(true);
     setActionError(null);
     try {
@@ -219,13 +236,17 @@ export const MusePage: React.FC = () => {
         before_seq: beforeSeq,
         limit: 30,
       });
+      if (historyGenRef.current !== reqGen) return;
       setOlderMessages((prev) => mergeMuseMessages(page.messages ?? [], prev));
       setOlderBeforeSeq(typeof page.before_seq === "number" && page.before_seq > 0 ? page.before_seq : null);
       setOlderHasMore(page.has_more);
     } catch (err) {
+      if (historyGenRef.current !== reqGen) return;
       setActionError(err instanceof Error ? err.message : "加载更早消息失败");
     } finally {
-      setLoadingOlder(false);
+      if (historyGenRef.current === reqGen) {
+        setLoadingOlder(false);
+      }
     }
   };
 
@@ -358,11 +379,15 @@ export const MusePage: React.FC = () => {
       }
       const trimmed = messageText.trim();
       if (!trimmed) throw new Error("消息内容不能为空");
+      const tokenKey = `${selectedAccountId}:${selectedSessionId}:${trimmed}`;
+      if (!sendTokenRef.current || sendTokenRef.current.key !== tokenKey) {
+        sendTokenRef.current = { key: tokenKey, token: createClientToken() };
+      }
       return api.sendMuseMessage(
         selectedAccountId,
         selectedSessionId,
         trimmed,
-        createClientToken()
+        sendTokenRef.current.token
       );
     },
     onMutate: () => {
@@ -386,6 +411,7 @@ export const MusePage: React.FC = () => {
       return { optId };
     },
     onSuccess: (_res, _vars, ctx) => {
+      sendTokenRef.current = null;
       setActionError(null);
       setMessageText("");
       if (ctx?.optId) {

@@ -368,3 +368,24 @@ func (s *Service) EncodeEventCursor(ctx context.Context, sessionID string, posit
 	}
 	return s.cursors.EncodeEvent(sessionID, generation, position)
 }
+
+// EncodeEventCursors encodes cursors for a batch of events while querying
+// CursorGenerations only once.
+func (s *Service) EncodeEventCursors(ctx context.Context, events []protocol.TranscriptEvent) ([]string, error) {
+	if len(events) == 0 {
+		return nil, nil
+	}
+	generation, _, err := s.store.CursorGenerations(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, len(events))
+	for i, ev := range events {
+		cursor, encErr := s.cursors.EncodeEvent(ev.SessionID, generation, ev.HubCursor)
+		if encErr != nil {
+			continue
+		}
+		out[i] = cursor
+	}
+	return out, nil
+}
