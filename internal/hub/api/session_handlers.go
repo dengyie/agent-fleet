@@ -381,11 +381,12 @@ func (s *Server) handleArchiveSessionsBatch(w http.ResponseWriter, r *http.Reque
 	}
 
 	var req struct {
-		SessionIDs    []string `json:"session_ids"`
-		OlderThanDays int      `json:"older_than_days"`
-		Engine        string   `json:"engine"`
-		Status        string   `json:"status"`
-		Archived      *bool    `json:"archived"`
+		SessionIDs      []string `json:"session_ids"`
+		OlderThanDays   int      `json:"older_than_days"`
+		Engine          string   `json:"engine"`
+		Status          string   `json:"status"`
+		Archived        *bool    `json:"archived"`
+		CleanupWorktree bool     `json:"cleanup_worktree"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
@@ -415,26 +416,74 @@ func (s *Server) handleArchiveSessionsBatch(w http.ResponseWriter, r *http.Reque
 	engine := strings.TrimSpace(req.Engine)
 	status := strings.TrimSpace(req.Status)
 
-	affected, err := s.store.BatchArchiveSessions(r.Context(), cleanIDs, olderThan, engine, status, archived)
+	var (
+		affected              int64
+		worktreeCandidates    []store.SessionRecord
+		worktreesCleaned      int
+		worktreesAlreadyGone  int
+		worktreesSkippedDirty int
+		worktreesFailed       int
+		err                   error
+	)
+	if archived && req.CleanupWorktree {
+		affected, worktreeCandidates, err = s.store.BatchArchiveSessionsReturningWorktrees(r.Context(), cleanIDs, olderThan, engine, status, archived)
+	} else {
+		affected, err = s.store.BatchArchiveSessions(r.Context(), cleanIDs, olderThan, engine, status, archived)
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to batch archive sessions")
 		return
 	}
 
+	if archived && req.CleanupWorktree {
+		for _, sess := range worktreeCandidates {
+			if r.Context().Err() != nil {
+				break
+			}
+			// Batch archive strictly runs with force=false so uncommitted work is never discarded.
+			res := s.invokeWorktreeCleanup(r.Context(), sess, false, 10*time.Second)
+			switch {
+			case res.AlreadyGone:
+				worktreesAlreadyGone++
+			case res.Removed:
+				worktreesCleaned++
+			case res.Dirty:
+				worktreesSkippedDirty++
+			default:
+				worktreesFailed++
+			}
+		}
+	}
+
 	s.broker.Publish("session.updated", map[string]any{
 		"batch_archived": affected,
 	})
-	s.recordAudit(r.Context(), r, &p.User, "session.archive_batch", "session", "", map[string]any{
+	auditDetail := map[string]any{
 		"session_ids":     cleanIDs,
 		"older_than_days": req.OlderThanDays,
 		"engine":          engine,
 		"status":          status,
 		"archived":        archived,
 		"affected":        affected,
-	})
-	writeJSON(w, http.StatusOK, map[string]any{
+	}
+	if req.CleanupWorktree {
+		auditDetail["cleanup_worktree"] = true
+		auditDetail["worktrees_cleaned"] = worktreesCleaned
+		auditDetail["worktrees_already_gone"] = worktreesAlreadyGone
+		auditDetail["worktrees_skipped_dirty"] = worktreesSkippedDirty
+		auditDetail["worktrees_failed"] = worktreesFailed
+	}
+	s.recordAudit(r.Context(), r, &p.User, "session.archive_batch", "session", "", auditDetail)
+	resp := map[string]any{
 		"affected": affected,
-	})
+	}
+	if req.CleanupWorktree {
+		resp["worktrees_cleaned"] = worktreesCleaned
+		resp["worktrees_already_gone"] = worktreesAlreadyGone
+		resp["worktrees_skipped_dirty"] = worktreesSkippedDirty
+		resp["worktrees_failed"] = worktreesFailed
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {

@@ -128,6 +128,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
       engine?: string;
       status?: string;
       archived?: boolean;
+      cleanup_worktree?: boolean;
     }) => api.batchArchiveSessions(req),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["session-directory"] });

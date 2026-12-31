@@ -338,8 +338,15 @@ export const api = {
     engine?: string;
     status?: string;
     archived?: boolean;
+    cleanup_worktree?: boolean;
   }) =>
-    apiFetch<{ affected: number }>("/api/v1/sessions/archive-batch", {
+    apiFetch<{
+      affected: number;
+      worktrees_cleaned?: number;
+      worktrees_already_gone?: number;
+      worktrees_skipped_dirty?: number;
+      worktrees_failed?: number;
+    }>("/api/v1/sessions/archive-batch", {
       method: "POST",
       body: JSON.stringify(req),
     }),
