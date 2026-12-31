@@ -52,7 +52,14 @@ export interface SessionSidebarProps {
     engine?: string;
     status?: string;
     archived?: boolean;
-  }) => Promise<{ affected: number }>;
+    cleanup_worktree?: boolean;
+  }) => Promise<{
+    affected: number;
+    worktrees_cleaned?: number;
+    worktrees_already_gone?: number;
+    worktrees_skipped_dirty?: number;
+    worktrees_failed?: number;
+  }>;
   batchArchiving?: boolean;
 }
 
@@ -96,6 +103,7 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
   const [searchInput, setSearchInput] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [cleanupOpen, setCleanupOpen] = useState(false);
+  const [batchCleanupWorktree, setBatchCleanupWorktree] = useState(true);
   const [batchFeedback, setBatchFeedback] = useState<{
     text: string;
     error?: boolean;
@@ -127,12 +135,21 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
       const res = await onBatchArchive({
         older_than_days: days,
         archived: true,
+        cleanup_worktree: batchCleanupWorktree,
       });
       const count = res?.affected ?? 0;
+      const cleaned = res?.worktrees_cleaned ?? 0;
+      const skippedDirty = res?.worktrees_skipped_dirty ?? 0;
+      const failed = res?.worktrees_failed ?? 0;
+      const wtParts: string[] = [];
+      if (cleaned > 0) wtParts.push(`清理 ${cleaned} 个 Worktree`);
+      if (skippedDirty > 0) wtParts.push(`跳过 ${skippedDirty} 个未提交修改`);
+      if (failed > 0) wtParts.push(`${failed} 个清理失败`);
+      const wtSuffix = wtParts.length > 0 ? `（${wtParts.join("，")}）` : "";
       setBatchFeedback({
         text:
           count > 0
-            ? `已归档 ${count} 个 ${days} 天前空闲会话`
+            ? `已归档 ${count} 个 ${days} 天前空闲会话${wtSuffix}`
             : `暂无超过 ${days} 天的空闲会话可归档`,
       });
     } catch (err) {
@@ -554,6 +571,17 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
                       <UiIcon name="x" size={12} />
                     </button>
                   </div>
+
+                  <label className="flex items-start gap-2 rounded-lg border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 px-2 py-1.5 text-[10.5px] text-zinc-700 dark:text-zinc-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={batchCleanupWorktree}
+                      disabled={batchArchiving}
+                      onChange={(e) => setBatchCleanupWorktree(e.target.checked)}
+                      className="mt-0.5 h-3 w-3 rounded border-zinc-300 text-indigo-600"
+                    />
+                    <span>同时清理干净的托管 Worktree</span>
+                  </label>
 
                   <div className="space-y-1">
                     {[7, 14, 30].map((days) => (
