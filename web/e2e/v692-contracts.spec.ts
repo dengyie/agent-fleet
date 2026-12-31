@@ -339,8 +339,9 @@ test.describe("v6.9.2 contract & monitoring convergence regressions", () => {
     await page.getByRole("button", { name: "更新供应商凭据" }).click();
 
     await expect.poll(() => paPostPayload).not.toBeNull();
-    expect(paPostPayload?.label).toBe("Primary Claude Updated");
-    expect("credentials" in (paPostPayload ?? {})).toBe(false);
+    const paPayload = paPostPayload as Record<string, unknown> | null;
+    expect(paPayload?.label).toBe("Primary Claude Updated");
+    expect("credentials" in (paPayload ?? {})).toBe(false);
 
     // Memories & Schedules tab
     await page.getByRole("tab", { name: /记忆与定时/ }).click();
@@ -352,7 +353,8 @@ test.describe("v6.9.2 contract & monitoring convergence regressions", () => {
     await page.getByRole("button", { name: "更新记忆" }).click();
 
     await expect.poll(() => memoryPutPath).toBe("/api/v1/memories/mem-1");
-    expect(memoryPutPayload?.content).toBe("Updated policy content");
+    const memPayload = memoryPutPayload as Record<string, unknown> | null;
+    expect(memPayload?.content).toBe("Updated policy content");
 
     // Notifications tab shows MangoHub notice without Komari/incident controls
     await page.getByRole("tab", { name: "告警通知 (Notifications)" }).click();

@@ -32,6 +32,8 @@ export interface SessionHeaderBarProps {
   onSelectPaneSession?: (sessionId: string) => void;
   stopPending: boolean;
   onStop: () => void;
+  worktreeCleanupPending?: boolean;
+  onOpenWorktreeCleanup?: () => void;
 }
 
 export const SessionHeaderBar: React.FC<SessionHeaderBarProps> = ({
@@ -61,6 +63,8 @@ export const SessionHeaderBar: React.FC<SessionHeaderBarProps> = ({
   onSelectPaneSession,
   stopPending,
   onStop,
+  worktreeCleanupPending,
+  onOpenWorktreeCleanup,
 }) => {
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 px-4 py-2.5 shrink-0 bg-white/95 dark:bg-zinc-900/95">
@@ -191,6 +195,26 @@ export const SessionHeaderBar: React.FC<SessionHeaderBarProps> = ({
               <UiIcon name="git-branch" size={11} />
               {session.use_worktree ? "git worktree" : "原目录"}
             </span>
+            {session.use_worktree && session.status !== "running" && onOpenWorktreeCleanup && (
+              <button
+                type="button"
+                disabled={worktreeCleanupPending}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenWorktreeCleanup();
+                }}
+                aria-label="清理托管 Worktree"
+                title="清理该会话关联的托管 Git Worktree 目录与分支（后续继续对话会自动重建）"
+                className="inline-flex items-center gap-1 rounded border border-zinc-200 dark:border-zinc-700 px-1.5 py-0.5 text-[10px] font-medium text-zinc-500 dark:text-zinc-400 hover:border-amber-400 hover:text-amber-700 dark:hover:text-amber-300 transition-colors disabled:opacity-50"
+              >
+                <UiIcon
+                  name={worktreeCleanupPending ? "loader" : "trash"}
+                  size={10}
+                  className={worktreeCleanupPending ? "animate-spin" : undefined}
+                />
+                <span>清理 Worktree</span>
+              </button>
+            )}
             {activeColdSource && (
               <span className="rounded bg-amber-50 dark:bg-amber-950/40 px-1.5 py-0.5 text-amber-700 dark:text-amber-300">
                 冷源: {activeColdSource}
