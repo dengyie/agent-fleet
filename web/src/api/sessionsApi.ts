@@ -51,6 +51,15 @@ export const sessionsApi = {
       body: JSON.stringify({ archived, ...opts }),
     }),
 
+  pinSession: (sessionId: string, pinned: boolean) =>
+    apiFetch<{ session: SessionSummary }>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/pin`,
+      {
+        method: "POST",
+        body: JSON.stringify({ pinned }),
+      }
+    ),
+
   cleanupSessionWorktree: (
     sessionId: string,
     body?: { force?: boolean }

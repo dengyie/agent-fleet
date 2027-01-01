@@ -17,8 +17,8 @@ func TestV64MigrationAndSessionArchiveLifecycle(t *testing.T) {
 	if err := s.reader.QueryRowContext(ctx, "PRAGMA user_version").Scan(&userVersion); err != nil {
 		t.Fatalf("PRAGMA user_version: %v", err)
 	}
-	if userVersion != 13 {
-		t.Fatalf("expected user_version=13, got %d", userVersion)
+	if userVersion != 14 {
+		t.Fatalf("expected user_version=14, got %d", userVersion)
 	}
 
 	node, err := s.UpsertNode(ctx, NodeRecord{

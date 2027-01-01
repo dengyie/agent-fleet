@@ -88,6 +88,51 @@ func (s *Store) SetSessionArchived(ctx context.Context, sessionID string, archiv
 	return updated, nil
 }
 
+// SetSessionPinned marks a session as pinned or unpinned without altering updated_at.
+func (s *Store) SetSessionPinned(ctx context.Context, sessionID string, pinned bool) (SessionRecord, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return SessionRecord{}, ErrNotFound
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return SessionRecord{}, fmt.Errorf("begin set session pinned: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	pinnedInt := 0
+	if pinned {
+		pinnedInt = 1
+	}
+	res, err := tx.ExecContext(ctx,
+		`UPDATE sessions SET pinned = ? WHERE id = ?`,
+		pinnedInt, sessionID,
+	)
+	if err != nil {
+		return SessionRecord{}, fmt.Errorf("update session pinned: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return SessionRecord{}, fmt.Errorf("update session pinned rows: %w", err)
+	}
+	if n == 0 {
+		return SessionRecord{}, ErrNotFound
+	}
+
+	row := tx.QueryRowContext(ctx, `SELECT `+sessionSelectColumns+` FROM sessions WHERE id = ?`, sessionID)
+	updated, err := scanSession(row)
+	if err != nil {
+		return SessionRecord{}, fmt.Errorf("reload pinned session: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return SessionRecord{}, fmt.Errorf("commit set session pinned: %w", err)
+	}
+	return updated, nil
+}
+
 // BatchArchiveSessions archives or unarchives either an explicit list of session IDs
 // or sessions older than olderThan (never auto-archiving running or waiting_approval sessions).
 func (s *Store) BatchArchiveSessions(ctx context.Context, sessionIDs []string, olderThan *time.Time, engine string, status string, archived bool) (int64, error) {

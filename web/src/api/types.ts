@@ -253,6 +253,7 @@ export interface SessionSummary {
   use_worktree?: boolean;
   archived?: boolean;
   archived_at?: string | null;
+  pinned?: boolean;
   updated_at: string;
 }
 
