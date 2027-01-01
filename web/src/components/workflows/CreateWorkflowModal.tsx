@@ -10,10 +10,12 @@ import type {
 import { formatEngine, SELECTABLE_ENGINES } from "../../utils/format";
 import { Tabs } from "../ui/Tabs";
 import { UiIcon } from "../ui/UiIcon";
+import type { WorkflowCloneDraft } from "./workflowHelpers";
 
 export interface CreateWorkflowModalProps {
   isOpen: boolean;
   nodes: NodeRecord[];
+  initialDraft?: WorkflowCloneDraft | null;
   onClose: () => void;
   onCreated: (jobId: string) => void;
 }
@@ -88,6 +90,7 @@ function hasDagCycle(specs: WorkflowStepSpec[]): boolean {
 export const CreateWorkflowModal: React.FC<CreateWorkflowModalProps> = ({
   isOpen,
   nodes,
+  initialDraft = null,
   onClose,
   onCreated,
 }) => {
@@ -102,6 +105,7 @@ export const CreateWorkflowModal: React.FC<CreateWorkflowModalProps> = ({
   const [prompt, setPrompt] = useState("");
   const [dagSteps, setDagSteps] = useState<DagStepDraft[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [draftApplied, setDraftApplied] = useState(false);
 
   const nodeById = useMemo(() => {
     const map = new Map<string, NodeRecord>();
@@ -122,7 +126,58 @@ export const CreateWorkflowModal: React.FC<CreateWorkflowModalProps> = ({
   }, [isOpen, onClose]);
 
   useEffect(() => {
-    if (!isOpen || nodes.length === 0) return;
+    if (!isOpen) {
+      setDraftApplied(false);
+      return;
+    }
+    if (initialDraft) {
+      setKind(initialDraft.kind);
+      setTitle(initialDraft.title);
+      const targetNode =
+        nodeById.get(initialDraft.node_id) ||
+        nodes.find((n) => n.status === "online") ||
+        nodes[0];
+      const nextNodeId = initialDraft.node_id || targetNode?.id || "";
+      setNodeId(nextNodeId);
+      setEngine(initialDraft.engine || "claude_code");
+      const knownProjects = nodeById.get(nextNodeId)?.telemetry?.projects ?? [];
+      if (
+        initialDraft.project &&
+        (knownProjects.length === 0 || !knownProjects.includes(initialDraft.project))
+      ) {
+        setProject("__custom__");
+        setCustomProject(initialDraft.project);
+      } else {
+        setProject(initialDraft.project || knownProjects[0] || "");
+        setCustomProject("");
+      }
+      setPrompt(initialDraft.prompt || "");
+      setDagSteps(
+        initialDraft.dagSteps.map((s, idx) => ({
+          uid: `clone_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+          step_key: s.step_key,
+          name: s.name,
+          node_id: s.node_id || nextNodeId,
+          engine: s.engine,
+          project: s.project,
+          prompt: s.prompt,
+          depends_on: [...s.depends_on],
+        }))
+      );
+      setErrorMsg(null);
+      setDraftApplied(true);
+      return;
+    }
+    setKind("preset");
+    setTitle("");
+    setPrompt("");
+    setDagSteps([]);
+    setErrorMsg(null);
+    setDraftApplied(false);
+  }, [isOpen, initialDraft]);
+
+  useEffect(() => {
+    if (!isOpen || nodes.length === 0 || draftApplied) return;
     const current = nodeById.get(nodeId);
     const chosen = current || nodes.find((n) => n.status === "online") || nodes[0];
     if (!chosen) return;
@@ -138,7 +193,7 @@ export const CreateWorkflowModal: React.FC<CreateWorkflowModalProps> = ({
       const detected = SELECTABLE_ENGINES.find((e) => engines[e]);
       if (detected) setEngine(detected);
     }
-  }, [isOpen, nodes, nodeById, nodeId, project, engine]);
+  }, [isOpen, nodes, nodeById, nodeId, project, engine, draftApplied]);
 
   const resolvedProject = useMemo(() => {
     const projects = nodeById.get(nodeId)?.telemetry?.projects ?? [];
@@ -147,13 +202,13 @@ export const CreateWorkflowModal: React.FC<CreateWorkflowModalProps> = ({
   }, [nodeById, nodeId, project, customProject]);
 
   useEffect(() => {
-    if (isOpen && dagSteps.length === 0 && nodeId) {
+    if (isOpen && !initialDraft && dagSteps.length === 0 && nodeId) {
       setDagSteps([
         makeDefaultStep(0, nodeId, engine, resolvedProject),
         makeDefaultStep(1, nodeId, engine, resolvedProject, ["plan"]),
       ]);
     }
-  }, [isOpen, dagSteps.length, nodeId, engine, resolvedProject]);
+  }, [isOpen, initialDraft, dagSteps.length, nodeId, engine, resolvedProject]);
 
   const createMutation = useMutation({
     mutationFn: () => {

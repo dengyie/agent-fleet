@@ -111,6 +111,16 @@ type Broker struct {
 	subs       map[string]*brokerSubscriber
 }
 
+// SubscriberCount returns the number of currently connected SSE subscribers.
+func (b *Broker) SubscriberCount() int {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.subs)
+}
+
 // NewBroker creates an empty SSE event broker.
 func NewBroker() *Broker {
 	return &Broker{

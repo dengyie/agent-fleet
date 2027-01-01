@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { ArtifactRecord, WorkflowJob, WorkflowStep } from "../src/api/types.ts";
 import {
+  buildWorkflowCloneDraft,
   extractChangedFiles,
   extractStepLogLines,
   formatDuration,
@@ -193,5 +194,77 @@ describe("inferArtifactLanguage", () => {
     assert.equal(inferArtifactLanguage(makeArtifact("run.mjs")), "javascript");
     assert.equal(inferArtifactLanguage(makeArtifact("main.go")), "go");
     assert.equal(inferArtifactLanguage(makeArtifact("blob", "image/svg+xml")), "svg");
+  });
+});
+
+describe("buildWorkflowCloneDraft", () => {
+  it("sorts DAG steps by step_index, preserves dependencies, and avoids duplicating copy suffix", () => {
+    const draft = buildWorkflowCloneDraft(
+      makeJob({ id: "wf-dag", kind: "dag", title: "Release DAG (副本)" }),
+      [
+        makeStep({
+          id: "s2",
+          step_index: 1,
+          step_key: "implement",
+          name: "Implement",
+          node_id: "n-1",
+          engine: "codex",
+          project: "agent-fleet",
+          prompt: "Write code",
+          depends_on: ["plan"],
+        }),
+        makeStep({
+          id: "s1",
+          step_index: 0,
+          step_key: "plan",
+          name: "Plan",
+          node_id: "n-1",
+          engine: "claude_code",
+          project: "agent-fleet",
+          prompt: "Design plan",
+          depends_on: [],
+        }),
+      ]
+    );
+
+    assert.equal(draft.kind, "dag");
+    assert.equal(draft.title, "Release DAG (副本)");
+    assert.equal(draft.node_id, "n-1");
+    assert.equal(draft.engine, "claude_code");
+    assert.equal(draft.project, "agent-fleet");
+    assert.equal(draft.prompt, "Design plan");
+    assert.deepEqual(
+      draft.dagSteps.map((s) => ({
+        step_key: s.step_key,
+        engine: s.engine,
+        depends_on: s.depends_on,
+      })),
+      [
+        { step_key: "plan", engine: "claude_code", depends_on: [] },
+        { step_key: "implement", engine: "codex", depends_on: ["plan"] },
+      ]
+    );
+  });
+
+  it("maps task and preset jobs cleanly from first step", () => {
+    const draft = buildWorkflowCloneDraft(
+      makeJob({ id: "wf-task", kind: "task", title: "Quick Fix" }),
+      [
+        makeStep({
+          step_index: 0,
+          node_id: "n-2",
+          engine: "agy",
+          project: "web-app",
+          prompt: "Step 0 prompt",
+        }),
+      ]
+    );
+
+    assert.equal(draft.kind, "task");
+    assert.equal(draft.title, "Quick Fix (副本)");
+    assert.equal(draft.node_id, "n-2");
+    assert.equal(draft.engine, "agy");
+    assert.equal(draft.project, "web-app");
+    assert.equal(draft.prompt, "Step 0 prompt");
   });
 });

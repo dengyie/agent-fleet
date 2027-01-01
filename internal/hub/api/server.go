@@ -3,19 +3,13 @@ package api
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
-	"os"
-	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -34,10 +28,7 @@ import (
 	"github.com/dengyie/agent-fleet/internal/hub/store"
 	"github.com/dengyie/agent-fleet/internal/hub/workflow"
 	"github.com/dengyie/agent-fleet/internal/protocol"
-	"github.com/google/uuid"
 )
-
-const maxJSONBodyBytes = 1 << 20 // 1 MiB
 
 // BuildInfo carries Hub binary version metadata exposed by /healthz and /api/v1/system/info.
 type BuildInfo struct {
@@ -85,6 +76,7 @@ type Server struct {
 	mcp        *mcp.Service
 	nonceCache *protocol.NonceCache
 	buildInfo  BuildInfo
+	startedAt  time.Time
 	logger     *slog.Logger
 	mux        *http.ServeMux
 
@@ -249,6 +241,7 @@ func NewServer(deps ServerDependencies) (*Server, error) {
 		mcp:                 deps.MCP,
 		nonceCache:          protocol.NewNonceCache(protocol.DefaultNonceTTL, protocol.DefaultMaxNonces),
 		buildInfo:           deps.BuildInfo,
+		startedAt:           time.Now().UTC(),
 		logger:              deps.Logger,
 		mux:                 http.NewServeMux(),
 		drainLocks:          newKeyedLockMap(),
@@ -415,6 +408,15 @@ func (s *Server) WaitNodeWS(ctx context.Context) error {
 	}
 }
 
+func (s *Server) activeTerminalCount() int {
+	if s == nil {
+		return 0
+	}
+	s.terminalsMu.RLock()
+	defer s.terminalsMu.RUnlock()
+	return len(s.activeTerminals)
+}
+
 func (s *Server) currentNotifier() *monitor.Notifier {
 	if s == nil {
 		return nil
@@ -516,253 +518,7 @@ func (s *Server) SetMCP(m *mcp.Service) {
 }
 
 // DispatchStep implements workflow.Dispatcher by delegating to DispatchWorkflowStep.
-func (s *Server) DispatchStep(ctx context.Context, job store.JobRecord, step store.JobStepRecord, promptWithContext string) (string, error) {
-	return s.DispatchWorkflowStep(ctx, job, step, promptWithContext)
-}
 
-// CancelStep implements workflow.Dispatcher by dispatching a signed workflow.cancel_step command.
-func (s *Server) CancelStep(ctx context.Context, nodeID, commandID, jobID, stepID string) error {
-	nodeID = strings.TrimSpace(nodeID)
-	commandID = strings.TrimSpace(commandID)
-	if nodeID == "" || commandID == "" {
-		return nil
-	}
-	if _, err := s.store.GetNode(ctx, nodeID); err != nil {
-		return fmt.Errorf("target node %q: %w", nodeID, err)
-	}
-
-	argsBytes, err := json.Marshal(protocol.WorkflowCancelStepArgs{
-		CommandID: commandID,
-		JobID:     jobID,
-		StepID:    stepID,
-	})
-	if err != nil {
-		return fmt.Errorf("marshal workflow.cancel_step args: %w", err)
-	}
-
-	cmdRec, _, err := s.store.CreateOrGetCommand(ctx, store.CommandRecord{
-		ClientToken: "wf-cancel-" + stepID + "-" + uuid.NewString(),
-		NodeID:      nodeID,
-		Action:      "workflow.cancel_step",
-		Args:        argsBytes,
-		Status:      "pending",
-	})
-	if err != nil {
-		return err
-	}
-
-	s.tryDispatchCommandCtx(ctx, cmdRec)
-	return nil
-}
-
-// DispatchWorkflowStep persists and dispatches a signed workflow.run_step command to the target node.
-func (s *Server) DispatchWorkflowStep(ctx context.Context, job store.JobRecord, step store.JobStepRecord, promptWithContext string) (string, error) {
-	nodeID := strings.TrimSpace(step.NodeID)
-	if nodeID == "" {
-		nodeID = strings.TrimSpace(job.NodeID)
-	}
-	if nodeID == "" {
-		return "", errors.New("workflow step requires target node_id")
-	}
-	if _, err := s.store.GetNode(ctx, nodeID); err != nil {
-		return "", fmt.Errorf("target node %q: %w", nodeID, err)
-	}
-
-	stepArgs := map[string]any{
-		"job_id":   job.ID,
-		"step_id":  step.ID,
-		"step_key": step.StepKey,
-		"engine":   step.Engine,
-		"project":  step.Project,
-		"prompt":   promptWithContext,
-	}
-	if job.SessionID != "" {
-		stepArgs["session_id"] = job.SessionID
-	}
-	argsBytes, err := json.Marshal(stepArgs)
-	if err != nil {
-		return "", fmt.Errorf("marshal workflow.run_step args: %w", err)
-	}
-
-	cmdRec, _, err := s.store.CreateOrGetCommand(ctx, store.CommandRecord{
-		ID:          strings.TrimSpace(step.CommandID),
-		ClientToken: "wf-step-" + step.ID + "-" + uuid.NewString(),
-		NodeID:      nodeID,
-		SessionID:   job.SessionID,
-		Action:      "workflow.run_step",
-		Args:        argsBytes,
-		Status:      "pending",
-		CreatedBy:   job.CreatedBy,
-	})
-	if err != nil {
-		return "", err
-	}
-
-	if !s.tryDispatchCommandCtx(ctx, cmdRec) {
-		return cmdRec.ID, fmt.Errorf("failed to dispatch workflow step to node %q: %w", nodeID, realtime.ErrNodeOffline)
-	}
-	return cmdRec.ID, nil
-}
-
-// CreateQuickJob implements assistant.WorkflowCreator by creating and starting a single-task workflow job.
-func (s *Server) CreateQuickJob(ctx context.Context, title, nodeID, engine, project, prompt string) (string, error) {
-	if s.workflow == nil {
-		return "", errors.New("workflow engine is not configured")
-	}
-	job, _, err := s.workflow.CreateAndStartJob(ctx, workflow.CreateJobRequest{
-		Title:   title,
-		Kind:    workflow.KindTask,
-		NodeID:  nodeID,
-		Engine:  engine,
-		Project: project,
-		Prompt:  prompt,
-	})
-	if err != nil {
-		return "", err
-	}
-	return job.ID, nil
-}
-
-// DispatchSessionMessage implements assistant.CommandDispatcher by sending or queueing an instruction to an agent session.
-func (s *Server) DispatchSessionMessage(ctx context.Context, sessionID, text string) (string, error) {
-	sessionID = strings.TrimSpace(sessionID)
-	text = strings.TrimSpace(text)
-	if sessionID == "" {
-		return "", errors.New("session_id is required")
-	}
-	if text == "" {
-		return "", errors.New("text is required")
-	}
-
-	sess, err := s.store.GetSession(ctx, sessionID)
-	if err != nil {
-		return "", err
-	}
-	if sess.Status == protocol.StatusRunning {
-		item, err := s.store.EnqueuePrompt(ctx, store.PromptQueueItem{
-			SessionID: sess.ID,
-			Prompt:    text,
-			Status:    "queued",
-		})
-		if err != nil {
-			return "", err
-		}
-		s.broker.Publish("session.updated", toSessionDTO(sess))
-		s.broker.Publish("queue.updated", map[string]any{
-			"session_id": sess.ID,
-			"item":       item,
-		})
-		return "queued:" + item.ID, nil
-	}
-	if sess.NodeID == "" {
-		return "", errors.New("session has no target node")
-	}
-
-	lastSeq, err := s.appendUserMessageEvent(ctx, sess.ID, text)
-	if err != nil {
-		s.logger.Warn("failed to append user message event", "session_id", sess.ID, "err", err)
-		lastSeq = sess.LastSeq
-	}
-
-	argsBytes, err := json.Marshal(protocol.SessionSendArgs{
-		SessionID:                  sess.ID,
-		NativeID:                   sess.NativeID,
-		Engine:                     sess.Engine,
-		Project:                    sess.Project,
-		Text:                       text,
-		AccountSlot:                sess.AccountSlot,
-		AccountSlotExplicit:        sess.AccountSlotExplicit,
-		RotationGroup:              sess.RotationGroup,
-		Model:                      sess.Model,
-		Effort:                     sess.Effort,
-		Mode:                       sess.Mode,
-		WorkDir:                    sess.WorkDir,
-		StartSeq:                   lastSeq,
-		EnableBidirectionalControl: true,
-	})
-	if err != nil {
-		return "", err
-	}
-	cmdRec, _, err := s.store.CreateOrGetCommand(ctx, store.CommandRecord{
-		ClientToken: "asst-" + uuid.NewString(),
-		NodeID:      sess.NodeID,
-		SessionID:   sess.ID,
-		Action:      "session.send",
-		Args:        argsBytes,
-		Status:      "pending",
-	})
-	if err != nil {
-		return "", err
-	}
-
-	prevStatus := sess.Status
-	markedRunning := false
-	if s.nodeHub.IsOnline(sess.NodeID) && prevStatus != protocol.StatusRunning {
-		if err := s.store.UpdateSessionStatus(ctx, sess.ID, protocol.StatusRunning, lastSeq); err == nil {
-			markedRunning = true
-			if updated, err := s.store.GetSession(ctx, sess.ID); err == nil {
-				s.broker.Publish("session.updated", toSessionDTO(updated))
-			}
-		}
-	}
-
-	dispatched := s.tryDispatchCommandCtx(ctx, cmdRec)
-	if !dispatched && markedRunning {
-		_ = s.store.UpdateSessionStatus(ctx, sess.ID, prevStatus, lastSeq)
-		if updated, err := s.store.GetSession(ctx, sess.ID); err == nil {
-			s.broker.Publish("session.updated", toSessionDTO(updated))
-		}
-	}
-	return cmdRec.ID, nil
-}
-
-// DispatchNodeCommand implements assistant.NodeCommandDispatcher by signing and sending a command to nodeID.
-func (s *Server) DispatchNodeCommand(ctx context.Context, nodeID string, payload json.RawMessage) error {
-	nodeID = strings.TrimSpace(nodeID)
-	if nodeID == "" {
-		return errors.New("node_id is required")
-	}
-	if _, err := s.store.GetNode(ctx, nodeID); err != nil {
-		return fmt.Errorf("target node %q: %w", nodeID, err)
-	}
-
-	var probe struct {
-		Action    string          `json:"action"`
-		SessionID string          `json:"session_id"`
-		Args      json.RawMessage `json:"args"`
-	}
-	if len(payload) > 0 {
-		if err := json.Unmarshal(payload, &probe); err != nil {
-			return fmt.Errorf("invalid node command payload: %w", err)
-		}
-	}
-	action := strings.TrimSpace(probe.Action)
-	if action == "" {
-		return errors.New("node_command payload requires action")
-	}
-	args := probe.Args
-	if len(args) == 0 {
-		args = payload
-	}
-
-	cmdRec, _, err := s.store.CreateOrGetCommand(ctx, store.CommandRecord{
-		ClientToken: "sched-" + uuid.NewString(),
-		NodeID:      nodeID,
-		SessionID:   strings.TrimSpace(probe.SessionID),
-		Action:      action,
-		Args:        args,
-		Status:      "pending",
-	})
-	if err != nil {
-		return err
-	}
-	if !s.tryDispatchCommandCtx(ctx, cmdRec) {
-		return fmt.Errorf("node %q is offline", nodeID)
-	}
-	return nil
-}
-
-// ServeHTTP implements http.Handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	setSecurityHeaders(w)
 	if s.shouldEnforceCSRFOrigin(r) && !s.isAllowedOrigin(r) {
@@ -1026,275 +782,4 @@ func (s *Server) registerRoutes() {
 
 	// Static SPA fallback for non-API routes.
 	s.mux.HandleFunc("/", s.handleStaticSPA)
-}
-
-func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":      true,
-		"version": s.buildInfo.Version,
-	})
-}
-
-func (s *Server) handleAPINotFound(w http.ResponseWriter, _ *http.Request) {
-	writeError(w, http.StatusNotFound, "not_found", "endpoint not found")
-}
-
-func (s *Server) handleStaticSPA(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
-		return
-	}
-	if strings.HasPrefix(r.URL.Path, "/api/") {
-		s.handleAPINotFound(w, r)
-		return
-	}
-	if strings.Contains(r.URL.Path, `\`) || strings.Contains(r.URL.Path, "..") ||
-		strings.Contains(r.URL.RawPath, `\`) || strings.Contains(r.URL.RawPath, "..") {
-		http.NotFound(w, r)
-		return
-	}
-
-	webDir := strings.TrimSpace(s.cfg.WebDir)
-	if webDir == "" {
-		http.NotFound(w, r)
-		return
-	}
-	absWebDir, err := filepath.Abs(webDir)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	indexPath := filepath.Join(absWebDir, "index.html")
-	if info, err := os.Stat(indexPath); err != nil || info.IsDir() {
-		http.NotFound(w, r)
-		return
-	}
-
-	cleanURLPath := path.Clean("/" + r.URL.Path)
-	rel := strings.TrimPrefix(cleanURLPath, "/")
-
-	if strings.HasPrefix(cleanURLPath, "/assets/") {
-		assetPath, ok := resolveSafeWebFile(absWebDir, rel)
-		if !ok {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-		http.ServeFile(w, r, assetPath)
-		return
-	}
-
-	if rel != "" && rel != "." && rel != "index.html" {
-		if candidate, ok := resolveSafeWebFile(absWebDir, rel); ok {
-			http.ServeFile(w, r, candidate)
-			return
-		}
-	}
-
-	w.Header().Set("Cache-Control", "no-cache")
-	http.ServeFile(w, r, indexPath)
-}
-
-func resolveSafeWebFile(absWebDir, rel string) (string, bool) {
-	if rel == "" || strings.Contains(rel, `\`) || strings.Contains(rel, "..") {
-		return "", false
-	}
-	candidate := filepath.Join(absWebDir, filepath.FromSlash(rel))
-	absCandidate, err := filepath.Abs(candidate)
-	if err != nil {
-		return "", false
-	}
-	relCheck, err := filepath.Rel(absWebDir, absCandidate)
-	if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
-		return "", false
-	}
-	info, err := os.Stat(absCandidate)
-	if err != nil || info.IsDir() {
-		return "", false
-	}
-	return absCandidate, true
-}
-
-func (s *Server) baseURL(r *http.Request) string {
-	if s.cfg.PublicURL != "" {
-		return strings.TrimRight(s.cfg.PublicURL, "/")
-	}
-	trusted := s.isTrustedProxy(r)
-	scheme := "http"
-	if trusted {
-		if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); proto != "" {
-			scheme = strings.Split(proto, ",")[0]
-			scheme = strings.TrimSpace(scheme)
-		} else if r.TLS != nil {
-			scheme = "https"
-		}
-	} else if r.TLS != nil {
-		scheme = "https"
-	}
-	var host string
-	if trusted {
-		if fwd := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); fwd != "" {
-			host = strings.TrimSpace(strings.Split(fwd, ",")[0])
-		}
-	}
-	if host == "" {
-		host = r.Host
-	}
-	if host == "" {
-		host = "127.0.0.1:8790"
-	}
-	return scheme + "://" + host
-}
-
-func (s *Server) recordAudit(ctx context.Context, r *http.Request, actor *store.User, action, targetType, targetID string, detail any) {
-	var actorID, actorName string
-	if actor != nil {
-		actorID = actor.ID
-		actorName = actor.Username
-	}
-	var detailJSON json.RawMessage
-	if detail != nil {
-		if b, err := json.Marshal(detail); err == nil {
-			detailJSON = b
-		}
-	}
-	var addr string
-	if r != nil {
-		addr = s.requestClientIP(r)
-	}
-	_ = s.store.AppendAudit(ctx, store.AuditEntry{
-		ActorID:    actorID,
-		ActorName:  actorName,
-		Action:     action,
-		TargetType: targetType,
-		TargetID:   targetID,
-		Detail:     detailJSON,
-		RemoteAddr: addr,
-	})
-}
-
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-func writeError(w http.ResponseWriter, status int, code, message string) {
-	writeJSON(w, status, map[string]string{
-		"error":   code,
-		"message": message,
-	})
-}
-
-func decodeJSON(r *http.Request, dst any) error {
-	if r.Body == nil {
-		return errors.New("empty request body")
-	}
-	dec := json.NewDecoder(io.LimitReader(r.Body, maxJSONBodyBytes))
-	if err := dec.Decode(dst); err != nil {
-		return err
-	}
-	return nil
-}
-
-func decodeOptionalJSON(r *http.Request, dst any) error {
-	if r.Body == nil {
-		return nil
-	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxJSONBodyBytes))
-	if err != nil {
-		return err
-	}
-	if len(strings.TrimSpace(string(raw))) == 0 {
-		return nil
-	}
-	return json.Unmarshal(raw, dst)
-}
-
-func parseTrustedProxies(raw []string) []netip.Prefix {
-	defaults := []string{"127.0.0.1/8", "::1/128"}
-	out := make([]netip.Prefix, 0, len(defaults)+len(raw))
-	for _, entry := range append(defaults, raw...) {
-		trimmed := strings.TrimSpace(entry)
-		if trimmed == "" {
-			continue
-		}
-		if p, err := netip.ParsePrefix(trimmed); err == nil {
-			out = append(out, p)
-			continue
-		}
-		if addr, err := netip.ParseAddr(trimmed); err == nil {
-			out = append(out, netip.PrefixFrom(addr.Unmap(), addr.Unmap().BitLen()))
-		}
-	}
-	return out
-}
-
-func (s *Server) isTrustedProxy(r *http.Request) bool {
-	if r == nil {
-		return false
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
-	addr, err := netip.ParseAddr(strings.TrimSpace(host))
-	if err != nil {
-		return false
-	}
-	addr = addr.Unmap()
-	proxies := s.trustedProxies
-	if len(proxies) == 0 {
-		return addr.IsLoopback()
-	}
-	for _, p := range proxies {
-		if p.Contains(addr) {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *Server) requestClientIP(r *http.Request) string {
-	if s.isTrustedProxy(r) {
-		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			first := strings.TrimSpace(strings.Split(xff, ",")[0])
-			if first != "" {
-				return first
-			}
-		}
-		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-			return xri
-		}
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil && host != "" {
-		return host
-	}
-	return r.RemoteAddr
-}
-
-func clientIP(r *http.Request) string {
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		first := strings.TrimSpace(strings.Split(xff, ",")[0])
-		if first != "" {
-			return first
-		}
-	}
-	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-		return xri
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil && host != "" {
-		return host
-	}
-	return r.RemoteAddr
-}
-
-func randomHex(nBytes int) (string, error) {
-	buf := make([]byte, nBytes)
-	if _, err := rand.Read(buf); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(buf), nil
 }

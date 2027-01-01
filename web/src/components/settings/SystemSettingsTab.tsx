@@ -8,7 +8,7 @@ import {
   type SettingsItem,
   type SettingsSection,
 } from "../ui/SettingsPanel";
-import { formatBytes, formatEngine } from "../../utils/format";
+import { formatBytes, formatEngine, formatUptime } from "../../utils/format";
 
 export interface SystemSettingsTabProps {
   user: UserInfo;
@@ -165,6 +165,52 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
           },
         ],
       },
+      {
+        id: "runtime",
+        title: "运行时诊断",
+        icon: "cpu",
+        description: "Hub 进程运行状态与实时连接指标（/api/v1/system/info）",
+        items: [
+          {
+            id: "uptime",
+            label: "Hub 运行时长",
+            value: sys?.runtime ? formatUptime(sys.runtime.uptime_seconds) : "-",
+            actionText: "刷新",
+          },
+          {
+            id: "online-nodes",
+            label: "在线节点 WS 连接",
+            value: sys?.runtime ? String(sys.runtime.online_nodes) : "-",
+          },
+          {
+            id: "sse-subscribers",
+            label: "SSE 实时订阅数",
+            value: sys?.runtime ? String(sys.runtime.sse_subscribers) : "-",
+          },
+          {
+            id: "active-terminals",
+            label: "活跃交互终端",
+            value: sys?.runtime ? String(sys.runtime.active_terminals) : "-",
+          },
+          {
+            id: "go-runtime",
+            label: "Go 运行时",
+            value: sys?.runtime
+              ? `${sys.runtime.go_version} · ${sys.runtime.goroutines} goroutines`
+              : "-",
+          },
+          {
+            id: "heap-alloc",
+            label: "堆内存占用",
+            value: sys?.runtime ? formatBytes(sys.runtime.heap_alloc_bytes) : "-",
+          },
+          {
+            id: "build-date",
+            label: "构建日期",
+            value: sys?.build_date || "-",
+          },
+        ],
+      },
     ];
   }, [systemQuery.data, nodes, user, logoutMutation.isPending]);
 
@@ -174,6 +220,10 @@ export const SystemSettingsTab: React.FC<SystemSettingsTabProps> = ({
       return;
     }
     if (sectionId === "cache" && item.id === "hub-version") {
+      void systemQuery.refetch();
+      return;
+    }
+    if (sectionId === "runtime" && item.id === "uptime") {
       void systemQuery.refetch();
       return;
     }

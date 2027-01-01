@@ -23,6 +23,7 @@ import { WorkflowArtifactsSection } from "../components/workflows/WorkflowArtifa
 import { WorkflowDagGraph } from "../components/workflows/WorkflowDagGraph";
 import { WorkflowStepInspector } from "../components/workflows/WorkflowStepInspector";
 import {
+  buildWorkflowCloneDraft,
   extractChangedFiles,
   extractStepLogLines,
   formatDuration,
@@ -31,6 +32,7 @@ import {
   mapStepStatus,
   stateTone,
   type JobFilterTab,
+  type WorkflowCloneDraft,
 } from "../components/workflows/workflowHelpers";
 import { formatEngine, formatRelativeTime } from "../utils/format";
 
@@ -44,6 +46,7 @@ export const WorkflowsPage: React.FC = () => {
   const [liveStepLogs, setLiveStepLogs] = useState<WorkflowStepLog[]>([]);
   const [mobileListOpen, setMobileListOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
+  const [cloneDraft, setCloneDraft] = useState<WorkflowCloneDraft | null>(null);
   const [rejectOpen, setRejectOpen] = useState(false);
   const [rejectReason, setRejectReason] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
@@ -395,7 +398,10 @@ export const WorkflowsPage: React.FC = () => {
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
-            onClick={() => setCreateOpen(true)}
+            onClick={() => {
+              setCloneDraft(null);
+              setCreateOpen(true);
+            }}
             className="inline-flex items-center gap-1 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition-colors"
           >
             <UiIcon name="plus" size={14} />
@@ -657,6 +663,20 @@ export const WorkflowsPage: React.FC = () => {
                     <UiIcon name="refresh" size={13} />
                     <span>重试</span>
                   </button>
+
+                  <button
+                    type="button"
+                    aria-label="克隆工作流任务"
+                    title="基于此任务配置克隆并编辑后重新运行"
+                    onClick={() => {
+                      setCloneDraft(buildWorkflowCloneDraft(activeJob, activeSteps));
+                      setCreateOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
+                  >
+                    <UiIcon name="copy" size={13} />
+                    <span>克隆重建</span>
+                  </button>
                 </div>
               </div>
 
@@ -869,8 +889,13 @@ export const WorkflowsPage: React.FC = () => {
       <CreateWorkflowModal
         isOpen={createOpen}
         nodes={nodes}
-        onClose={() => setCreateOpen(false)}
+        initialDraft={cloneDraft}
+        onClose={() => {
+          setCreateOpen(false);
+          setCloneDraft(null);
+        }}
         onCreated={(id) => {
+          setCloneDraft(null);
           setSelectedJobId(id);
           refreshJob(id);
         }}

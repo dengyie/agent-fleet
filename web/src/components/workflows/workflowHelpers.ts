@@ -1,4 +1,10 @@
-import type { ArtifactRecord, WorkflowJob, WorkflowStep } from "../../api/types";
+import type {
+  ArtifactRecord,
+  Engine,
+  WorkflowJob,
+  WorkflowKind,
+  WorkflowStep,
+} from "../../api/types";
 import type { AgentStep } from "../ui/AgentStepTimeline";
 import type { ChangedFile } from "../ui/ChangedFilesList";
 import type { TailLogLine } from "../ui/LiveTailLogConsole";
@@ -210,4 +216,60 @@ export function inferArtifactLanguage(artifact: ArtifactRecord): string {
   if (name.endsWith(".ts")) return "ts";
   if (name.endsWith(".js") || name.endsWith(".mjs")) return "javascript";
   return name.split(".").pop() || "text";
+}
+
+export interface WorkflowCloneStepDraft {
+  step_key: string;
+  name: string;
+  node_id: string;
+  engine: Engine;
+  project: string;
+  prompt: string;
+  depends_on: string[];
+}
+
+export interface WorkflowCloneDraft {
+  kind: WorkflowKind;
+  title: string;
+  node_id: string;
+  engine: Engine;
+  project: string;
+  prompt: string;
+  dagSteps: WorkflowCloneStepDraft[];
+}
+
+export function buildWorkflowCloneDraft(
+  job: WorkflowJob,
+  steps: WorkflowStep[]
+): WorkflowCloneDraft {
+  const rawTitle = (job.title || "").trim();
+  const baseTitle = rawTitle.endsWith(" (副本)")
+    ? rawTitle.slice(0, -" (副本)".length).trim()
+    : rawTitle;
+  const title = baseTitle ? `${baseTitle} (副本)` : "克隆协作流 (副本)";
+
+  const sortedSteps = [...steps].sort((a, b) => a.step_index - b.step_index);
+  const kind: WorkflowKind =
+    job.kind === "dag" ? "dag" : job.kind === "preset" ? "preset" : "task";
+
+  const dagSteps: WorkflowCloneStepDraft[] = sortedSteps.map((step, idx) => ({
+    step_key: (step.step_key || `step_${idx + 1}`).trim(),
+    name: step.name || `步骤 ${idx + 1}`,
+    node_id: step.node_id || "",
+    engine: (step.engine || "claude_code") as Engine,
+    project: step.project || "",
+    prompt: step.prompt || "",
+    depends_on: [...(step.depends_on ?? [])],
+  }));
+
+  const first = dagSteps[0];
+  return {
+    kind,
+    title,
+    node_id: first?.node_id || "",
+    engine: first?.engine || "claude_code",
+    project: first?.project || "",
+    prompt: first?.prompt || "",
+    dagSteps,
+  };
 }
