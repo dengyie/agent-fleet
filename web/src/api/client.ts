@@ -467,6 +467,15 @@ export const api = {
       }
     ),
 
+  renameSession: (id: string, title: string) =>
+    apiFetch<{ session: SessionSummary }>(
+      `/api/v1/sessions/${encodeURIComponent(id)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ title }),
+      }
+    ),
+
   updateSessionRuntime: (
     sessionId: string,
     body: {

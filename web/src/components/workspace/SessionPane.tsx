@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSessionHistory } from "../../hooks/useSessionHistory";
 import { advanceReceipt, type PendingSessionMessage } from "./sessionMessage";
-import { api, ApiError } from "../../api/client";
+import { api } from "../../api/client";
 import { subscribeCommandUpdates } from "../../api/sse";
 import type {
   NodeRecord,
@@ -12,7 +12,6 @@ import type {
 import { createClientToken } from "../../utils/format";
 import { AutoScrollAnchor } from "../ui/AutoScrollAnchor";
 import type { Attachment } from "../ui/ChatPromptInput";
-import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { EmptyState } from "../ui/EmptyState";
 import type { ToolApprovalStatus } from "../ui/ToolApprovalCard";
 import { UiIcon } from "../ui/UiIcon";
@@ -23,6 +22,11 @@ import { SessionInteractionBar, type SteerFeedbackState } from "./SessionInterac
 import { SessionPendingNotice } from "./SessionPendingNotice";
 import { SessionRuntimePanel } from "./SessionRuntimePanel";
 import { SessionTranscriptList } from "./SessionTranscriptList";
+import {
+  useWorktreeCleanup,
+  WorktreeCleanupBanner,
+  WorktreeCleanupDialog,
+} from "./SessionWorktreeCleanup";
 import {
   asRecord,
   buildDisplayBlocks,
@@ -74,26 +78,17 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     text: string;
     isError?: boolean;
   } | null>(null);
-  const [worktreeConfirmOpen, setWorktreeConfirmOpen] = useState(false);
-  const [worktreeDirtyPrompt, setWorktreeDirtyPrompt] = useState<string | null>(null);
-  const [worktreeFeedback, setWorktreeFeedback] = useState<{
-    text: string;
-    isError?: boolean;
-  } | null>(null);
-  const [copiedNativeId, setCopiedNativeId] = useState(false);
+  const [renameError, setRenameError] = useState<string | null>(null);
+  const worktreeCleanup = useWorktreeCleanup(sessionId);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
   const runtimeFeedbackTimerRef = useRef<number | null>(null);
-  const copyTimerRef = useRef<number | null>(null);
   const questionTokensRef = useRef<Map<string, string>>(new Map());
 
   useEffect(() => {
     return () => {
       if (runtimeFeedbackTimerRef.current !== null) {
         window.clearTimeout(runtimeFeedbackTimerRef.current);
-      }
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
       }
     };
   }, []);
@@ -129,18 +124,8 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
       runtimeFeedbackTimerRef.current = null;
     }
     setRuntimeFeedback(null);
-    setWorktreeConfirmOpen(false);
-    setWorktreeDirtyPrompt(null);
-    setWorktreeFeedback(null);
+    setRenameError(null);
   }, [sessionId]);
-
-  useEffect(() => {
-    if (copyTimerRef.current !== null) {
-      window.clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = null;
-    }
-    setCopiedNativeId(false);
-  }, [sessionId, session?.native_id]);
 
   const history = useSessionHistory(sessionId);
   const eventsQuery = history.query;
@@ -478,80 +463,24 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     },
   });
 
-  const cleanupWorktreeMutation = useMutation({
-    mutationFn: ({ id, force }: { id: string; force: boolean }) =>
-      api.cleanupSessionWorktree(id, { force }),
+  const renameMutation = useMutation({
+    mutationFn: ({ id, title }: { id: string; title: string }) =>
+      api.renameSession(id, title),
     onSuccess: (res, vars) => {
+      if (res?.session) {
+        queryClient.setQueryData(["session-detail", vars.id], { session: res.session });
+      }
       void queryClient.invalidateQueries({ queryKey: ["session-detail", vars.id] });
       void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
-      if (vars.id !== sessionId) return;
-      setWorktreeConfirmOpen(false);
-      setWorktreeDirtyPrompt(null);
-      const out = res?.worktree_cleanup;
-      const text = out?.already_gone
-        ? "托管 Worktree 目录已不存在（无需清理）"
-        : out?.message?.trim()
-          ? out.message.trim()
-          : out?.branch_deleted
-            ? "已清理托管 Worktree 并删除临时分支"
-            : "已清理托管 Worktree";
-      setWorktreeFeedback({ text });
+      if (vars.id === sessionId) {
+        setRenameError(null);
+      }
     },
     onError: (err, vars) => {
       if (vars.id !== sessionId) return;
-      if (err instanceof ApiError && err.status === 409 && err.code === "worktree_dirty") {
-        setWorktreeDirtyPrompt(
-          err.message || "托管 Worktree 中存在未提交修改或未跟踪文件。"
-        );
-        return;
-      }
-      setWorktreeConfirmOpen(false);
-      setWorktreeDirtyPrompt(null);
-      setWorktreeFeedback({
-        text: err instanceof Error ? err.message : "清理托管 Worktree 失败",
-        isError: true,
-      });
+      setRenameError(err instanceof Error ? err.message : "重命名会话失败");
     },
   });
-
-  const handleCopyNativeId = async () => {
-    const nativeId = session?.native_id?.trim();
-    if (!nativeId) return;
-    let copied = false;
-    try {
-      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(nativeId);
-        copied = true;
-      }
-    } catch {
-      copied = false;
-    }
-    if (!copied && typeof document !== "undefined") {
-      try {
-        const textarea = document.createElement("textarea");
-        textarea.value = nativeId;
-        textarea.setAttribute("readonly", "");
-        textarea.style.position = "fixed";
-        textarea.style.opacity = "0";
-        textarea.style.pointerEvents = "none";
-        document.body.appendChild(textarea);
-        textarea.select();
-        copied = document.execCommand("copy");
-        document.body.removeChild(textarea);
-      } catch {
-        copied = false;
-      }
-    }
-    if (!copied) return;
-    setCopiedNativeId(true);
-    if (copyTimerRef.current !== null) {
-      window.clearTimeout(copyTimerRef.current);
-    }
-    copyTimerRef.current = window.setTimeout(() => {
-      setCopiedNativeId(false);
-      copyTimerRef.current = null;
-    }, 1500);
-  };
 
   const approveMutateRef = useRef(approveMutation.mutate);
   approveMutateRef.current = approveMutation.mutate;
@@ -708,8 +637,6 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
         paneLabel={paneLabel}
         sessionStatusInfo={sessionStatusInfo}
         isNativeTerminal={isNativeTerminal}
-        copiedNativeId={copiedNativeId}
-        onCopyNativeId={() => void handleCopyNativeId()}
         modelOverride={modelOverride}
         effortOverride={effortOverride}
         modeOverride={modeOverride}
@@ -728,11 +655,13 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
         onSelectPaneSession={onSelectPaneSession}
         stopPending={stopMutation.isPending}
         onStop={() => stopMutation.mutate(session.id)}
-        worktreeCleanupPending={cleanupWorktreeMutation.isPending}
-        onOpenWorktreeCleanup={() => {
-          setWorktreeDirtyPrompt(null);
-          setWorktreeFeedback(null);
-          setWorktreeConfirmOpen(true);
+        worktreeCleanupPending={worktreeCleanup.isPending}
+        onOpenWorktreeCleanup={worktreeCleanup.open}
+        renamePending={renameMutation.isPending}
+        renameError={renameError}
+        onClearRenameError={() => setRenameError(null)}
+        onRenameSession={async (title) => {
+          await renameMutation.mutateAsync({ id: session.id, title });
         }}
       />
 
@@ -754,33 +683,10 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
         </div>
       )}
 
-      {worktreeFeedback && (
-        <div
-          role={worktreeFeedback.isError ? "alert" : "status"}
-          className={`flex items-center justify-between gap-2 border-b px-4 py-2 text-xs shrink-0 ${
-            worktreeFeedback.isError
-              ? "border-rose-200/80 dark:border-rose-800/60 bg-rose-50/80 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300"
-              : "border-emerald-200/80 dark:border-emerald-800/60 bg-emerald-50/80 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300"
-          }`}
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            <UiIcon
-              name={worktreeFeedback.isError ? "alert-triangle" : "check-circle"}
-              size={13}
-              className="shrink-0"
-            />
-            <span className="truncate">{worktreeFeedback.text}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setWorktreeFeedback(null)}
-            aria-label="关闭 Worktree 提示"
-            className="rounded p-0.5 hover:bg-black/5 dark:hover:bg-white/10"
-          >
-            <UiIcon name="x" size={12} />
-          </button>
-        </div>
-      )}
+      <WorktreeCleanupBanner
+        feedback={worktreeCleanup.feedback}
+        onDismiss={worktreeCleanup.dismissFeedback}
+      />
 
       {/* Lazy Interactive Terminal Pane (loads @xterm/xterm chunk on demand) */}
       {terminalOpen && hasTerminalWorkspace && !terminalBrokerDisabled && (
@@ -992,34 +898,12 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
         />
       </div>
 
-      <ConfirmDialog
-        isOpen={worktreeConfirmOpen}
-        tone={worktreeDirtyPrompt ? "danger" : "warning"}
-        title={
-          worktreeDirtyPrompt
-            ? "检测到未提交修改 — 确认强制清理 Worktree？"
-            : "清理托管 Worktree"
-        }
-        description={
-          worktreeDirtyPrompt
-            ? `${worktreeDirtyPrompt} 强制清理将永久丢弃该 Worktree 中的未提交修改并删除临时分支，且不可撤销。`
-            : "将移除该会话关联的托管 Git Worktree 工作目录与临时分支。若后续继续向此会话发送消息，系统会自动从主仓库重建干净的 Worktree。"
-        }
-        confirmText={worktreeDirtyPrompt ? "强制清理（丢弃修改）" : "确认清理"}
-        cancelText="取消"
-        loading={cleanupWorktreeMutation.isPending}
-        onCancel={() => {
-          if (cleanupWorktreeMutation.isPending) return;
-          setWorktreeConfirmOpen(false);
-          setWorktreeDirtyPrompt(null);
-        }}
-        onConfirm={() => {
-          if (!sessionId) return;
-          cleanupWorktreeMutation.mutate({
-            id: sessionId,
-            force: Boolean(worktreeDirtyPrompt),
-          });
-        }}
+      <WorktreeCleanupDialog
+        isOpen={worktreeCleanup.confirmOpen}
+        dirtyPrompt={worktreeCleanup.dirtyPrompt}
+        loading={worktreeCleanup.isPending}
+        onCancel={worktreeCleanup.cancel}
+        onConfirm={worktreeCleanup.confirm}
       />
     </div>
   );
