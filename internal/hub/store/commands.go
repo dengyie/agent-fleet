@@ -397,19 +397,3 @@ func (s *Store) GetCommandBySessionActionClientToken(ctx context.Context, sessio
 	}
 	return cmd, nil
 }
-
-func (s *Store) AppendAudit(ctx context.Context, entry AuditEntry) error {
-	if entry.CreatedAt.IsZero() {
-		entry.CreatedAt = time.Now().UTC()
-	}
-	_, err := s.writer.ExecContext(ctx,
-		`INSERT INTO audit_log (actor_id, actor_name, action, target_type, target_id, detail_json, remote_addr, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		nullString(entry.ActorID), entry.ActorName, entry.Action, entry.TargetType,
-		entry.TargetID, normalizeJSON(entry.Detail), entry.RemoteAddr, formatTime(entry.CreatedAt),
-	)
-	if err != nil {
-		return fmt.Errorf("append audit log: %w", err)
-	}
-	return nil
-}

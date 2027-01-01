@@ -28,6 +28,10 @@ import {
   WorktreeCleanupDialog,
 } from "./SessionWorktreeCleanup";
 import {
+  buildTranscriptExportFilename,
+  formatSessionTranscriptMarkdown,
+} from "./transcriptExport";
+import {
   asRecord,
   buildDisplayBlocks,
   mapSessionStatus,
@@ -622,6 +626,23 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     effortOverride.trim() !== (session.effort ?? "").trim() ||
     modeOverride.trim() !== (session.mode ?? "").trim();
 
+  const handleExportMarkdown = () => {
+    if (!session || displayBlocks.length === 0) return;
+    const md = formatSessionTranscriptMarkdown(session, displayBlocks, {
+      nodeName: node?.name,
+    });
+    const filename = buildTranscriptExportFilename(session);
+    const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
   return (
     <div
       onClick={onFocus}
@@ -663,6 +684,8 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
         onRenameSession={async (title) => {
           await renameMutation.mutateAsync({ id: session.id, title });
         }}
+        canExportMarkdown={displayBlocks.length > 0}
+        onExportMarkdown={handleExportMarkdown}
       />
 
       {/* Native Local Terminal Takeover Banner */}

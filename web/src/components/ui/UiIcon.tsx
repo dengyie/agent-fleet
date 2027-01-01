@@ -11,7 +11,7 @@ export type UiIconName =
   | "terminal" | "thumbs-down" | "thumbs-up" | "tool" | "user" | "x" | "zap"
   | "trending-up" | "trending-down" | "filter" | "more-horizontal" | "trash" | "mail"
   | "settings" | "users" | "bell" | "calendar" | "upload" | "send" | "star" | "info" | "credit-card"
-  | "mic" | "folder" | "edit";
+  | "mic" | "folder" | "edit" | "download";
 
 const paths: Record<UiIconName, React.ReactNode> = {
   "alert-triangle": <><path d="M12 9v4" /><path d="M12 17h.01" /><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z" /></>,
@@ -64,7 +64,8 @@ const paths: Record<UiIconName, React.ReactNode> = {
   "credit-card": <><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M3 10h18" /></>,
   mic: <><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3" /></>,
   folder: <path d="M5 4h4l3 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z" />,
-  edit: <><path d="M7 7H6a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2v-1" /><path d="M20.385 6.585a2.1 2.1 0 0 0-2.97-2.97L9 12v3h3l8.385-8.415Z" /><path d="m16 5 3 3" /></>
+  edit: <><path d="M7 7H6a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2v-1" /><path d="M20.385 6.585a2.1 2.1 0 0 0-2.97-2.97L9 12v3h3l8.385-8.415Z" /><path d="m16 5 3 3" /></>,
+  download: <><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" /><path d="m7 11 5 5 5-5M12 4v12" /></>
 };
 
 export interface UiIconProps extends React.SVGProps<SVGSVGElement> { name: UiIconName; size?: number | string; strokeWidth?: number; }
@@ -134,3 +135,4 @@ export const Info = icon("info");
 export const CreditCard = icon("credit-card");
 export const Folder = icon("folder");
 export const Edit = icon("edit");
+export const Download = icon("download");

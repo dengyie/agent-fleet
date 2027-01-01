@@ -1017,6 +1017,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/releases/agf/{target}/binary", s.handleReleaseBinary)
 
 	// System info and realtime SSE stream.
+	s.mux.Handle("GET /api/v1/audit", adminWrap(s.handleListAuditLogs))
 	s.mux.Handle("GET /api/v1/system/info", authWrap(s.handleSystemInfo))
 	s.mux.Handle("GET /api/v1/stream", authWrap(s.handleStream))
 

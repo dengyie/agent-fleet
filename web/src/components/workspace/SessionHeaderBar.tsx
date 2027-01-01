@@ -36,6 +36,8 @@ export interface SessionHeaderBarProps {
   renameError?: string | null;
   onRenameSession?: (title: string) => Promise<void> | void;
   onClearRenameError?: () => void;
+  canExportMarkdown?: boolean;
+  onExportMarkdown?: () => void;
 }
 
 export const SessionHeaderBar: React.FC<SessionHeaderBarProps> = ({
@@ -69,6 +71,8 @@ export const SessionHeaderBar: React.FC<SessionHeaderBarProps> = ({
   renameError = null,
   onRenameSession,
   onClearRenameError,
+  canExportMarkdown = false,
+  onExportMarkdown,
 }) => {
   const [editingTitle, setEditingTitle] = useState(false);
   const [draftTitle, setDraftTitle] = useState(session.title || "");
@@ -430,6 +434,24 @@ export const SessionHeaderBar: React.FC<SessionHeaderBarProps> = ({
               </option>
             ))}
           </select>
+        )}
+
+        {onExportMarkdown && (
+          <button
+            type="button"
+            disabled={!canExportMarkdown}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (!canExportMarkdown) return;
+              onExportMarkdown();
+            }}
+            aria-label="导出会话 Markdown"
+            title="导出当前会话记录为 Markdown"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 px-2.5 py-1.5 text-xs font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
+          >
+            <UiIcon name="download" size={13} />
+            <span className="hidden md:inline">导出 MD</span>
+          </button>
         )}
 
         <button
