@@ -52,11 +52,21 @@ func (s *Server) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	facets, facetErr := s.store.ListAuditFacets(r.Context())
+	if facetErr != nil {
+		facets = store.AuditFacets{
+			Actions:     []string{},
+			TargetTypes: []string{},
+			Actors:      []string{},
+		}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"entries":  entries,
 		"total":    total,
 		"limit":    limit,
 		"offset":   offset,
 		"has_more": offset+len(entries) < total,
+		"facets":   facets,
 	})
 }

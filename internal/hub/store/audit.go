@@ -149,3 +149,61 @@ func (s *Store) ListAuditLogs(ctx context.Context, filter AuditLogFilter) ([]Aud
 	}
 	return entries, total, nil
 }
+
+type AuditFacets struct {
+	Actions     []string `json:"actions"`
+	TargetTypes []string `json:"target_types"`
+	Actors      []string `json:"actors"`
+}
+
+func (s *Store) distinctAuditColumn(ctx context.Context, column string) ([]string, error) {
+	switch column {
+	case "action", "target_type", "actor_name":
+	default:
+		return nil, fmt.Errorf("unsupported audit facet column: %q", column)
+	}
+	query := fmt.Sprintf(
+		`SELECT DISTINCT %s FROM audit_log WHERE %s != '' ORDER BY %s ASC LIMIT 100`,
+		column, column, column,
+	)
+	rows, err := s.reader.QueryContext(ctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("list audit facets (%s): %w", column, err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	values := make([]string, 0)
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return nil, fmt.Errorf("scan audit facet (%s): %w", column, err)
+		}
+		if v != "" {
+			values = append(values, v)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate audit facets (%s): %w", column, err)
+	}
+	return values, nil
+}
+
+func (s *Store) ListAuditFacets(ctx context.Context) (AuditFacets, error) {
+	actions, err := s.distinctAuditColumn(ctx, "action")
+	if err != nil {
+		return AuditFacets{}, err
+	}
+	targetTypes, err := s.distinctAuditColumn(ctx, "target_type")
+	if err != nil {
+		return AuditFacets{}, err
+	}
+	actors, err := s.distinctAuditColumn(ctx, "actor_name")
+	if err != nil {
+		return AuditFacets{}, err
+	}
+	return AuditFacets{
+		Actions:     actions,
+		TargetTypes: targetTypes,
+		Actors:      actors,
+	}, nil
+}

@@ -38,6 +38,7 @@ export interface SessionHeaderBarProps {
   onClearRenameError?: () => void;
   canExportMarkdown?: boolean;
   onExportMarkdown?: () => void;
+  onCloneSession?: () => void;
 }
 
 export const SessionHeaderBar: React.FC<SessionHeaderBarProps> = ({
@@ -73,6 +74,7 @@ export const SessionHeaderBar: React.FC<SessionHeaderBarProps> = ({
   onClearRenameError,
   canExportMarkdown = false,
   onExportMarkdown,
+  onCloneSession,
 }) => {
   const [editingTitle, setEditingTitle] = useState(false);
   const [draftTitle, setDraftTitle] = useState(session.title || "");
@@ -451,6 +453,22 @@ export const SessionHeaderBar: React.FC<SessionHeaderBarProps> = ({
           >
             <UiIcon name="download" size={13} />
             <span className="hidden md:inline">导出 MD</span>
+          </button>
+        )}
+
+        {onCloneSession && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onCloneSession();
+            }}
+            aria-label="基于当前配置新建会话"
+            title="复制当前会话配置并新建会话"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 px-2.5 py-1.5 text-xs font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
+          >
+            <UiIcon name="copy" size={13} />
+            <span className="hidden md:inline">克隆配置</span>
           </button>
         )}
 
