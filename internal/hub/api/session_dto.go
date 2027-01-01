@@ -47,6 +47,7 @@ type SessionDTO struct {
 	UseWorktree         bool                         `json:"use_worktree,omitempty"`
 	Archived            bool                         `json:"archived,omitempty"`
 	ArchivedAt          *time.Time                   `json:"archived_at,omitempty"`
+	Pinned              bool                         `json:"pinned,omitempty"`
 	Evidence            SessionFieldEvidence         `json:"evidence"`
 }
 
@@ -83,6 +84,7 @@ func toSessionDTO(sess store.SessionRecord) SessionDTO {
 		UseWorktree:         sess.UseWorktree,
 		Archived:            sess.Archived,
 		ArchivedAt:          sess.ArchivedAt,
+		Pinned:              sess.Pinned,
 		Evidence: SessionFieldEvidence{
 			Title:         "unknown",
 			Project:       "unknown",

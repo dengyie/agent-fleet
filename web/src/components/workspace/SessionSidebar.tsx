@@ -46,6 +46,8 @@ export interface SessionSidebarProps {
   onToggleShowArchived?: () => void;
   onArchiveSession?: (sessionId: string, archived: boolean) => void;
   archivingSessionId?: string | null;
+  onPinSession?: (sessionId: string, pinned: boolean) => void;
+  pinningSessionId?: string | null;
   onBatchArchive?: (req: {
     session_ids?: string[];
     older_than_days?: number;
@@ -94,6 +96,8 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
   onToggleShowArchived,
   onArchiveSession,
   archivingSessionId = null,
+  onPinSession,
+  pinningSessionId = null,
   onBatchArchive,
   batchArchiving = false,
 }) => {
@@ -244,18 +248,27 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
   ).length;
 
   const filteredSessions = useMemo(() => {
-    if (activeTab === "running") {
-      return scopedSessions.filter((s) => s.status === "running");
+    const base =
+      activeTab === "running"
+        ? scopedSessions.filter((s) => s.status === "running")
+        : activeTab === "pending"
+          ? scopedSessions.filter(
+              (s) =>
+                s.status === "waiting_approval" ||
+                s.status === "waiting_input" ||
+                s.status === "error"
+            )
+          : scopedSessions;
+    const pinned: SessionSummary[] = [];
+    const others: SessionSummary[] = [];
+    for (const s of base) {
+      if (!s.archived && s.pinned) {
+        pinned.push(s);
+      } else {
+        others.push(s);
+      }
     }
-    if (activeTab === "pending") {
-      return scopedSessions.filter(
-        (s) =>
-          s.status === "waiting_approval" ||
-          s.status === "waiting_input" ||
-          s.status === "error"
-      );
-    }
-    return scopedSessions;
+    return [...pinned, ...others];
   }, [scopedSessions, activeTab]);
 
   const chatSessionItems = useMemo<ChatSessionItem[]>(() => {
@@ -263,15 +276,60 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
       const nodeName = s.node_id ? nodeById.get(s.node_id)?.name : undefined;
       const isNativeTerminal = s.source === "native_agent" && Boolean(s.native_id);
       const isArchived = Boolean(s.archived);
+      const isPinned = Boolean(s.pinned);
       const group = isArchived
         ? "已归档"
-        : s.status === "running"
-          ? "运行中"
-          : s.status === "waiting_approval"
-            ? "待审批"
-            : s.status === "waiting_input"
-              ? "等待回复"
-              : "最近会话";
+        : isPinned
+          ? "已置顶"
+          : s.status === "running"
+            ? "运行中"
+            : s.status === "waiting_approval"
+              ? "待审批"
+              : s.status === "waiting_input"
+                ? "等待回复"
+                : "最近会话";
+
+      const actionButtons: React.ReactNode[] = [];
+      if (!isArchived && onPinSession) {
+        actionButtons.push(
+          <button
+            key="pin"
+            type="button"
+            disabled={pinningSessionId === s.id}
+            onClick={(e) => {
+              e.stopPropagation();
+              onPinSession(s.id, !isPinned);
+            }}
+            aria-label={isPinned ? "取消置顶" : "置顶会话"}
+            aria-pressed={isPinned}
+            title={isPinned ? "取消置顶" : "置顶会话"}
+            className={`rounded-md border px-1 py-0.5 transition-all shrink-0 disabled:opacity-40 ${
+              isPinned
+                ? "border-amber-300/80 dark:border-amber-700/80 bg-amber-50/90 dark:bg-amber-950/50 text-amber-500 opacity-100"
+                : "opacity-70 group-hover:opacity-100 focus:opacity-100 border-zinc-200/80 dark:border-zinc-700/80 bg-white/80 dark:bg-zinc-900/80 text-zinc-400 hover:border-amber-400 hover:text-amber-500 dark:text-zinc-500 dark:hover:text-amber-400"
+            }`}
+          >
+            <UiIcon name="star" size={11} />
+          </button>
+        );
+      }
+      if (onArchiveSession) {
+        actionButtons.push(
+          <button
+            key="archive"
+            type="button"
+            disabled={archivingSessionId === s.id}
+            onClick={(e) => {
+              e.stopPropagation();
+              onArchiveSession(s.id, !isArchived);
+            }}
+            title={isArchived ? "恢复该会话" : "归档该会话"}
+            className="opacity-70 group-hover:opacity-100 focus:opacity-100 rounded-md border border-zinc-200/80 dark:border-zinc-700/80 bg-white/80 dark:bg-zinc-900/80 px-1.5 py-0.5 text-[10px] font-medium text-zinc-500 hover:border-indigo-400 hover:text-indigo-600 dark:text-zinc-400 dark:hover:text-indigo-300 transition-all shrink-0 disabled:opacity-40"
+          >
+            {isArchived ? "恢复" : "归档"}
+          </button>
+        );
+      }
 
       return {
         id: s.id,
@@ -298,23 +356,13 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
             {isArchived && <Tag label="已归档" tone="neutral" size="sm" />}
           </>
         ),
-        actions: onArchiveSession ? (
-          <button
-            type="button"
-            disabled={archivingSessionId === s.id}
-            onClick={(e) => {
-              e.stopPropagation();
-              onArchiveSession(s.id, !isArchived);
-            }}
-            title={isArchived ? "恢复该会话" : "归档该会话"}
-            className="opacity-70 group-hover:opacity-100 focus:opacity-100 rounded-md border border-zinc-200/80 dark:border-zinc-700/80 bg-white/80 dark:bg-zinc-900/80 px-1.5 py-0.5 text-[10px] font-medium text-zinc-500 hover:border-indigo-400 hover:text-indigo-600 dark:text-zinc-400 dark:hover:text-indigo-300 transition-all shrink-0 disabled:opacity-40"
-          >
-            {isArchived ? "恢复" : "归档"}
-          </button>
-        ) : undefined,
+        actions:
+          actionButtons.length > 0 ? (
+            <div className="flex items-center gap-1">{actionButtons}</div>
+          ) : undefined,
       };
     });
-  }, [filteredSessions, nodeById, onArchiveSession, archivingSessionId]);
+  }, [filteredSessions, nodeById, onArchiveSession, archivingSessionId, onPinSession, pinningSessionId]);
 
   const assistantSessionItems = useMemo<ChatSessionItem[]>(() => {
     return assistantSessions.map((s) => ({

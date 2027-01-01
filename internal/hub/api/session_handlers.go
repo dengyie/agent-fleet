@@ -208,6 +208,47 @@ func (s *Server) handleArchiveSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func (s *Server) handlePinSession(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "session id is required")
+		return
+	}
+
+	var req struct {
+		Pinned bool `json:"pinned"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
+		return
+	}
+
+	updated, err := s.store.SetSessionPinned(r.Context(), id, req.Pinned)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "session not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to update session pin state")
+		return
+	}
+
+	dto := toSessionDTO(updated)
+	s.broker.Publish("session.updated", dto)
+	s.recordAudit(r.Context(), r, &p.User, "session.pin", "session", updated.ID, map[string]any{
+		"pinned": updated.Pinned,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session": dto,
+	})
+}
+
 func (s *Server) invokeWorktreeCleanup(ctx context.Context, sess store.SessionRecord, force bool, timeout time.Duration) protocol.WorktreeCleanupResponse {
 	if !s.nodeHub.IsOnline(sess.NodeID) {
 		return protocol.WorktreeCleanupResponse{

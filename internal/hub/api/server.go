@@ -654,6 +654,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/v1/sessions/{id}", authWrap(s.handleGetSession))
 	s.mux.Handle("PATCH /api/v1/sessions/{id}", authWrap(s.handleRenameSession))
 	s.mux.Handle("POST /api/v1/sessions/{id}/archive", authWrap(s.handleArchiveSession))
+	s.mux.Handle("POST /api/v1/sessions/{id}/pin", authWrap(s.handlePinSession))
 	s.mux.Handle("POST /api/v1/sessions/{id}/worktree/cleanup", authWrap(s.handleCleanupSessionWorktree))
 	s.mux.Handle("GET /api/v1/sessions/{id}/events", authWrap(s.handleGetSessionEvents))
 	s.mux.Handle("GET /api/v1/sessions/{id}/files", authWrap(s.handleSearchSessionFiles))

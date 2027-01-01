@@ -126,6 +126,15 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
     },
   });
 
+  const pinMutation = useMutation({
+    mutationFn: ({ sessionId, pinned }: { sessionId: string; pinned: boolean }) =>
+      api.pinSession(sessionId, pinned),
+    onSuccess: (_res, vars) => {
+      void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
+      void queryClient.invalidateQueries({ queryKey: ["session-detail", vars.sessionId] });
+    },
+  });
+
   const batchArchiveMutation = useMutation({
     mutationFn: (req: {
       session_ids?: string[];
@@ -342,6 +351,10 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
       }}
       archivingSessionId={
         archiveMutation.isPending ? archiveMutation.variables?.sessionId ?? null : null
+      }
+      onPinSession={(sessionId, pinned) => pinMutation.mutate({ sessionId, pinned })}
+      pinningSessionId={
+        pinMutation.isPending ? pinMutation.variables?.sessionId ?? null : null
       }
       onBatchArchive={(req) => batchArchiveMutation.mutateAsync(req)}
       batchArchiving={batchArchiveMutation.isPending}

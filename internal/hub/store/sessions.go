@@ -40,6 +40,7 @@ type SessionRecord struct {
 	LastSeq             int64                        `json:"last_seq"`
 	Archived            bool                         `json:"archived,omitempty"`
 	ArchivedAt          *time.Time                   `json:"archived_at,omitempty"`
+	Pinned              bool                         `json:"pinned,omitempty"`
 	CreatedAt           time.Time                    `json:"created_at"`
 	UpdatedAt           time.Time                    `json:"updated_at"`
 }
@@ -120,7 +121,7 @@ func (s *Store) ListSessionDirectoryPage(ctx context.Context, generation string,
 	page.SnapshotSeq = snapshotSeq
 	const prefixedSessionColumns = `s.id, s.node_id, s.source, s.engine, s.project, s.native_id, s.work_dir, s.account_slot, s.account_slot_explicit,
 		s.rotation_group, s.model, s.effort, s.mode, s.title,
-		s.status, s.capabilities_json, s.use_worktree, s.last_seq, s.archived, s.archived_at, s.created_at, s.updated_at, s.client_version, s.native_started_at, s.native_ended_at, s.evidence_json, s.capture_quality`
+		s.status, s.capabilities_json, s.use_worktree, s.last_seq, s.archived, s.archived_at, s.created_at, s.updated_at, s.client_version, s.native_started_at, s.native_ended_at, s.evidence_json, s.capture_quality, s.pinned`
 	query := `SELECT d.seq, ` + prefixedSessionColumns + `
 		FROM session_directory d
 		JOIN sessions s ON s.id = d.session_id
@@ -160,13 +161,14 @@ func (s *Store) ListSessionDirectoryPage(ctx context.Context, generation string,
 			clientVersion   sql.NullString
 			nativeStartedAt sql.NullString
 			nativeEndedAt   sql.NullString
+			pinned          int
 		)
 		if err := rows.Scan(
 			&seq,
 			&sess.ID, &nodeID, &source, &engine, &sess.Project, &sess.NativeID, &sess.WorkDir,
 			&sess.AccountSlot, &accountSlotExp, &sess.RotationGroup, &sess.Model, &sess.Effort, &sess.Mode, &sess.Title,
 			&status, &capsJSON, &useWorktree, &sess.LastSeq, &archived, &archivedAt, &createdAt, &updatedAt,
-			&clientVersion, &nativeStartedAt, &nativeEndedAt, &evidenceJSON, &sess.CaptureQuality,
+			&clientVersion, &nativeStartedAt, &nativeEndedAt, &evidenceJSON, &sess.CaptureQuality, &pinned,
 		); err != nil {
 			_ = rows.Close()
 			return page, err
@@ -179,6 +181,7 @@ func (s *Store) ListSessionDirectoryPage(ctx context.Context, generation string,
 		sess.UseWorktree = useWorktree != 0
 		sess.AccountSlotExplicit = accountSlotExp != 0
 		sess.Archived = archived != 0
+		sess.Pinned = pinned != 0
 		if capsJSON != "" {
 			if err := json.Unmarshal([]byte(capsJSON), &sess.Capabilities); err != nil {
 				_ = rows.Close()
@@ -238,7 +241,7 @@ func (s *Store) ListSessionDirectoryPage(ctx context.Context, generation string,
 
 const sessionSelectColumns = `id, node_id, source, engine, project, native_id, work_dir, account_slot, account_slot_explicit,
 	rotation_group, model, effort, mode, title,
-	status, capabilities_json, use_worktree, last_seq, archived, archived_at, created_at, updated_at, client_version, native_started_at, native_ended_at, evidence_json, capture_quality`
+	status, capabilities_json, use_worktree, last_seq, archived, archived_at, created_at, updated_at, client_version, native_started_at, native_ended_at, evidence_json, capture_quality, pinned`
 
 type PromptQueueItem struct {
 	ID          string         `json:"id"`
@@ -612,14 +615,16 @@ func scanSession(row interface{ Scan(...any) error }) (SessionRecord, error) {
 		updatedAt                         string
 		clientVersion, startedAt, endedAt sql.NullString
 		evidenceJSON                      string
+		pinned                            int
 	)
 	if err := row.Scan(
 		&s.ID, &nodeID, &source, &engine, &s.Project, &s.NativeID, &s.WorkDir, &s.AccountSlot, &accountSlotExplicit,
 		&s.RotationGroup, &s.Model, &s.Effort, &s.Mode, &s.Title,
-		&status, &capsJSON, &useWorktree, &s.LastSeq, &archived, &archivedAt, &createdAt, &updatedAt, &clientVersion, &startedAt, &endedAt, &evidenceJSON, &s.CaptureQuality,
+		&status, &capsJSON, &useWorktree, &s.LastSeq, &archived, &archivedAt, &createdAt, &updatedAt, &clientVersion, &startedAt, &endedAt, &evidenceJSON, &s.CaptureQuality, &pinned,
 	); err != nil {
 		return SessionRecord{}, err
 	}
+	s.Pinned = pinned != 0
 	s.ClientVersion = clientVersion.String
 	if err := json.Unmarshal([]byte(evidenceJSON), &s.Evidence); err != nil {
 		return SessionRecord{}, fmt.Errorf("invalid session evidence")
@@ -722,7 +727,7 @@ func (s *Store) ListSessionsWithOptions(ctx context.Context, filter SessionFilte
 	if len(clauses) > 0 {
 		query += " WHERE " + strings.Join(clauses, " AND ")
 	}
-	query += " ORDER BY updated_at DESC"
+	query += " ORDER BY pinned DESC, updated_at DESC"
 	if filter.Limit > 0 {
 		query += " LIMIT ?"
 		args = append(args, filter.Limit)
