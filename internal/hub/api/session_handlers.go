@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -819,14 +820,38 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to query cache stats")
 		return
 	}
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
+	uptimeSec := int64(time.Since(s.startedAt).Seconds())
+	if uptimeSec < 0 {
+		uptimeSec = 0
+	}
+	onlineNodes := 0
+	if s.nodeHub != nil {
+		onlineNodes = len(s.nodeHub.OnlineNodeIDs())
+	}
+	sseSubscribers := 0
+	if s.broker != nil {
+		sseSubscribers = s.broker.SubscriberCount()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":     s.buildInfo.Version,
 		"commit":      s.buildInfo.Commit,
+		"build_date":  s.buildInfo.BuildDate,
 		"cache_stats": stats,
 		"cache_policy": map[string]any{
 			"retention_days":         s.cfg.CacheRetentionDays,
 			"max_events_per_session": s.cfg.CacheMaxEventsPerSession,
 			"max_bytes":              s.cfg.CacheMaxBytes,
+		},
+		"runtime": map[string]any{
+			"uptime_seconds":   uptimeSec,
+			"goroutines":       runtime.NumGoroutine(),
+			"heap_alloc_bytes": mem.HeapAlloc,
+			"go_version":       runtime.Version(),
+			"online_nodes":     onlineNodes,
+			"active_terminals": s.activeTerminalCount(),
+			"sse_subscribers":  sseSubscribers,
 		},
 	})
 }

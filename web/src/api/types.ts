@@ -415,6 +415,7 @@ export interface SendMessageResponse {
 export interface SystemInfoResponse {
   version: string;
   commit: string;
+  build_date?: string;
   cache_stats: {
     event_count: number;
     session_count: number;
@@ -424,6 +425,15 @@ export interface SystemInfoResponse {
     retention_days: number;
     max_events_per_session: number;
     max_bytes: number;
+  };
+  runtime?: {
+    uptime_seconds: number;
+    goroutines: number;
+    heap_alloc_bytes: number;
+    go_version: string;
+    online_nodes: number;
+    active_terminals: number;
+    sse_subscribers: number;
   };
 }
 
