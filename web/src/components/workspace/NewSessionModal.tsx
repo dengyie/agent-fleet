@@ -14,10 +14,12 @@ import {
 import { Tag } from "../ui/Tag";
 import { UiIcon } from "../ui/UiIcon";
 import { RemoteDirBrowser } from "./RemoteDirBrowser";
+import type { SessionCloneDraft } from "./sessionClone";
 
 export interface NewSessionModalProps {
   isOpen: boolean;
   nodes: NodeRecord[];
+  initialDraft?: SessionCloneDraft | null;
   onClose: () => void;
   onCreated: (session: SessionSummary) => void;
 }
@@ -25,6 +27,7 @@ export interface NewSessionModalProps {
 export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   isOpen,
   nodes,
+  initialDraft = null,
   onClose,
   onCreated,
 }) => {
@@ -59,7 +62,49 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       userPickedEngineRef.current = false;
       return;
     }
-    if (nodes.length === 0) return;
+    if (initialDraft) {
+      userPickedEngineRef.current = true;
+      const targetNodeId =
+        initialDraft.node_id ||
+        nodes.find((n) => n.status === "online")?.id ||
+        nodes[0]?.id ||
+        "";
+      setSelectedNodeId(targetNodeId);
+      setSelectedEngine(initialDraft.engine);
+      const knownProjects = nodeById.get(targetNodeId)?.telemetry?.projects ?? [];
+      if (
+        initialDraft.project &&
+        (knownProjects.length === 0 || !knownProjects.includes(initialDraft.project))
+      ) {
+        setSelectedProject("__custom__");
+        setCustomProject(initialDraft.project);
+      } else {
+        setSelectedProject(initialDraft.project || knownProjects[0] || "");
+        setCustomProject("");
+      }
+      setUseWorktree(initialDraft.use_worktree);
+      setAgyMode(initialDraft.agy_mode);
+      setAccountSlot(initialDraft.account_slot);
+      setRotationGroup(initialDraft.rotation_group);
+      setModelName(initialDraft.model);
+      setEffortLevel(initialDraft.effort);
+      setRunMode(initialDraft.mode);
+      setSessionTitle(initialDraft.title);
+      setWorkDir("");
+      setInitialPrompt("");
+      setShowDirBrowser(false);
+      setCreateError(null);
+      return;
+    }
+    setSessionTitle("");
+    setInitialPrompt("");
+    setWorkDir("");
+    setShowDirBrowser(false);
+    setCreateError(null);
+  }, [isOpen, initialDraft]);
+
+  useEffect(() => {
+    if (!isOpen || initialDraft || nodes.length === 0) return;
     const current = nodeById.get(selectedNodeId);
     const chosen = current || nodes.find((n) => n.status === "online") || nodes[0];
     if (!chosen) return;

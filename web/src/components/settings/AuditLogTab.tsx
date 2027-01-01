@@ -5,6 +5,7 @@ import type { AuditLogEntry } from "../../api/types";
 import { formatRelativeTime } from "../../utils/format";
 import { EmptyState } from "../ui/EmptyState";
 import { UiIcon } from "../ui/UiIcon";
+import { buildAuditExportFilename, formatAuditLogsCSV } from "./auditExport";
 
 export interface AuditLogTabProps {
   isAdmin: boolean;
@@ -85,20 +86,43 @@ export const AuditLogTab: React.FC<AuditLogTabProps> = ({ isAdmin }) => {
               查询控制平面关键操作（支持前缀通配如 session.*，详情已自动脱敏）
             </p>
           </div>
-          <button
-            type="button"
-            aria-label="刷新审计日志"
-            disabled={auditQuery.isFetching}
-            onClick={() => void auditQuery.refetch()}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 px-3 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
-          >
-            <UiIcon
-              name={auditQuery.isFetching ? "loader" : "refresh"}
-              size={13}
-              className={auditQuery.isFetching ? "animate-spin" : undefined}
-            />
-            <span>刷新</span>
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              aria-label="导出审计日志 CSV"
+              disabled={entries.length === 0}
+              onClick={() => {
+                const csv = "\uFEFF" + formatAuditLogsCSV(entries);
+                const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                a.href = url;
+                a.download = buildAuditExportFilename();
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                URL.revokeObjectURL(url);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 px-3 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-45"
+            >
+              <UiIcon name="download" size={13} />
+              <span>导出 CSV</span>
+            </button>
+            <button
+              type="button"
+              aria-label="刷新审计日志"
+              disabled={auditQuery.isFetching}
+              onClick={() => void auditQuery.refetch()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 px-3 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
+            >
+              <UiIcon
+                name={auditQuery.isFetching ? "loader" : "refresh"}
+                size={13}
+                className={auditQuery.isFetching ? "animate-spin" : undefined}
+              />
+              <span>刷新</span>
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
@@ -125,11 +149,17 @@ export const AuditLogTab: React.FC<AuditLogTabProps> = ({ isAdmin }) => {
           <input
             type="text"
             aria-label="操作过滤"
+            list="audit-action-facets"
             value={actionFilter}
             onChange={(e) => resetAndSet(setActionFilter)(e.target.value)}
             placeholder="如 session.* 或 session.rename"
             className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
           />
+          <datalist id="audit-action-facets">
+            {(auditQuery.data?.facets?.actions ?? []).map((act) => (
+              <option key={act} value={act} />
+            ))}
+          </datalist>
         </div>
       </div>
 

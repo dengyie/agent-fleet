@@ -54,6 +54,7 @@ export interface SessionPaneProps {
   onToggleDiffDrawer?: () => void;
   onOpenMobileList?: () => void;
   onNewSession: () => void;
+  onCloneSession?: (session: SessionSummary) => void;
 }
 
 export const SessionPane: React.FC<SessionPaneProps> = ({
@@ -70,6 +71,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
   onToggleDiffDrawer,
   onOpenMobileList,
   onNewSession,
+  onCloneSession,
 }) => {
   const queryClient = useQueryClient();
   const sessionId = session?.id ?? null;
@@ -686,6 +688,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
         }}
         canExportMarkdown={displayBlocks.length > 0}
         onExportMarkdown={handleExportMarkdown}
+        onCloneSession={onCloneSession ? () => onCloneSession(session) : undefined}
       />
 
       {/* Native Local Terminal Takeover Banner */}

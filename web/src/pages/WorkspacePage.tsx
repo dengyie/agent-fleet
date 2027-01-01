@@ -9,6 +9,10 @@ import { ArchiveSessionModal } from "../components/workspace/ArchiveSessionModal
 import { DiffReviewDrawer } from "../components/workspace/DiffReviewDrawer";
 import { HubAssistantPane } from "../components/workspace/HubAssistantPane";
 import { NewSessionModal } from "../components/workspace/NewSessionModal";
+import {
+  buildSessionCloneDraft,
+  type SessionCloneDraft,
+} from "../components/workspace/sessionClone";
 import { SessionPane } from "../components/workspace/SessionPane";
 import { SessionSidebar } from "../components/workspace/SessionSidebar";
 
@@ -30,6 +34,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
   );
   const [mobileListOpen, setMobileListOpen] = useState(false);
   const [newModalOpen, setNewModalOpen] = useState(false);
+  const [cloneDraft, setCloneDraft] = useState<SessionCloneDraft | null>(null);
   const [splitMode, setSplitMode] = useState(false);
   const [focusedPane, setFocusedPane] = useState<0 | 1>(0);
   const [secondarySessionId, setSecondarySessionId] = useState<string | null>(null);
@@ -198,6 +203,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
   // Open new session modal if ?new=1
   useEffect(() => {
     if (searchParams.get("new") === "1") {
+      setCloneDraft(null);
       setNewModalOpen(true);
       const next = new URLSearchParams(searchParams);
       next.delete("new");
@@ -314,6 +320,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
       onSelectSession={handleSelectSession}
       onNewSession={() => {
         setSidebarMode("sessions");
+        setCloneDraft(null);
         setNewModalOpen(true);
       }}
       onOpenSettings={() => navigate("/settings", { state: { backgroundLocation: location } })}
@@ -498,7 +505,14 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
                 setDiffDrawerOpen((v) => !v);
               }}
               onOpenMobileList={() => setMobileListOpen(true)}
-              onNewSession={() => setNewModalOpen(true)}
+              onNewSession={() => {
+                setCloneDraft(null);
+                setNewModalOpen(true);
+              }}
+              onCloneSession={(sess) => {
+                setCloneDraft(buildSessionCloneDraft(sess));
+                setNewModalOpen(true);
+              }}
             />}
 
             {splitMode && (
@@ -522,7 +536,14 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
                   setFocusedPane(1);
                   setDiffDrawerOpen((v) => !v);
                 }}
-                onNewSession={() => setNewModalOpen(true)}
+                onNewSession={() => {
+                  setCloneDraft(null);
+                  setNewModalOpen(true);
+                }}
+                onCloneSession={(sess) => {
+                  setCloneDraft(buildSessionCloneDraft(sess));
+                  setNewModalOpen(true);
+                }}
               />
             )}
           </div>
@@ -543,8 +564,13 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
       <NewSessionModal
         isOpen={newModalOpen}
         nodes={nodes}
-        onClose={() => setNewModalOpen(false)}
+        initialDraft={cloneDraft}
+        onClose={() => {
+          setNewModalOpen(false);
+          setCloneDraft(null);
+        }}
         onCreated={(created) => {
+          setCloneDraft(null);
           setJustCreatedSession(created);
           void directory.reset();
           setShowArchived(false);

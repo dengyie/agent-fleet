@@ -1016,4 +1016,9 @@ export interface AuditLogListResponse {
   limit: number;
   offset: number;
   has_more: boolean;
+  facets?: {
+    actions: string[];
+    target_types: string[];
+    actors: string[];
+  };
 }
