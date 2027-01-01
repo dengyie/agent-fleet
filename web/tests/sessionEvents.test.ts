@@ -12,9 +12,9 @@ function makeEvent(
     event_id: `ev-${seq}-${text}`,
     session_id: "sess-1",
     seq,
-    type: "assistant_message",
+    kind: "assistant_message",
     payload: { text },
-    timestamp: "2026-12-31T08:00:00Z",
+    emitted_at: "2026-12-31T08:00:00Z",
     cursor,
   };
 }

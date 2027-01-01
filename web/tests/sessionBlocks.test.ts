@@ -52,11 +52,15 @@ test("buildDisplayBlocks coalesces assistant_delta and reasoning_delta streams",
 
   assert.equal(blocks.length, 2);
   assert.equal(blocks[0].kind, "thinking");
-  assert.equal(blocks[0].text, "Think step 2");
-  assert.equal(blocks[0].durationSeconds, 1.5);
+  if (blocks[0].kind === "thinking") {
+    assert.equal(blocks[0].text, "Think step 2");
+    assert.equal(blocks[0].durationSeconds, 1.5);
+  }
   assert.equal(blocks[1].kind, "assistant");
-  assert.equal(blocks[1].text, "Hello!");
-  assert.equal(blocks[1].isDeltaStream, false);
+  if (blocks[1].kind === "assistant") {
+    assert.equal(blocks[1].text, "Hello!");
+    assert.equal(blocks[1].isDeltaStream, false);
+  }
 });
 
 test("extractPlanPayload supports entries and buildDisplayBlocks merges tool_result", () => {
@@ -89,8 +93,10 @@ test("extractPlanPayload supports entries and buildDisplayBlocks merges tool_res
   ]);
   assert.equal(blocks.length, 1);
   assert.equal(blocks[0].kind, "tool");
-  assert.equal(blocks[0].status, "success");
-  assert.equal(blocks[0].output, "ok");
+  if (blocks[0].kind === "tool") {
+    assert.equal(blocks[0].status, "success");
+    assert.equal(blocks[0].output, "ok");
+  }
   assert.deepEqual(mapSessionStatus("running"), {
     indicator: "busy",
     label: "运行中",

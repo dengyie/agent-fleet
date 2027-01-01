@@ -34,6 +34,7 @@ describe("formatSessionTranscriptMarkdown", () => {
         title: "Empty Session",
         engine: "claude_code",
         status: "idle",
+        updated_at: "2027-01-01T00:00:00Z",
       },
       [],
       { exportedAt: "2027-01-01T00:00:00Z" }
@@ -56,6 +57,7 @@ describe("formatSessionTranscriptMarkdown", () => {
         mode: "auto",
         status: "idle",
         native_id: "nat-42",
+        updated_at: "2027-01-01T00:02:00Z",
       },
       [
         { kind: "user", key: "u1", text: "Run tests", emittedAt: "2027-01-01T00:01:00Z" },

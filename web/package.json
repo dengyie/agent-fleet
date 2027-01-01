@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.tests.json --noEmit",
+    "build": "tsc --noEmit && tsc -p tsconfig.tests.json --noEmit && vite build",
     "preview": "vite preview",
     "test:unit": "node --experimental-strip-types --test tests/*.test.ts",
     "test:e2e": "playwright test"
