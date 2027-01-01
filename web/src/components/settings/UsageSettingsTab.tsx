@@ -8,7 +8,12 @@ import TokenCostBreakdown, {
   type TokenCostSegment,
   type TokenUsageRow,
 } from "../ui/TokenCostBreakdown";
+import { UiIcon } from "../ui/UiIcon";
 import { NodeEngineQuotaBoard } from "../usage/NodeEngineQuotaBoard";
+import {
+  buildUsageExportFilename,
+  formatUsageBucketsCSV,
+} from "./usageExport";
 
 const USAGE_COLUMNS: DataTableColumn[] = [
   { key: "key", label: "维度标识", align: "left" },
@@ -74,6 +79,20 @@ export const UsageSettingsTab: React.FC = () => {
     if (!usageReport) return [];
     return usageReport[usageDim] ?? [];
   }, [usageReport, usageDim]);
+
+  const handleExportCSV = () => {
+    if (activeUsageBuckets.length === 0) return;
+    const csv = formatUsageBucketsCSV(activeUsageBuckets, usageDim);
+    const blob = new Blob(["\uFEFF", csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = buildUsageExportFilename(usageDays, usageDim);
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  };
 
   const usageTableRows = useMemo(
     () =>
@@ -224,6 +243,16 @@ export const UsageSettingsTab: React.FC = () => {
                 {label}
               </button>
             ))}
+            <button
+              type="button"
+              disabled={activeUsageBuckets.length === 0}
+              onClick={handleExportCSV}
+              aria-label="导出用量报表 CSV"
+              className="ml-1 inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+            >
+              <UiIcon name="download" size={12} />
+              <span>导出 CSV</span>
+            </button>
           </div>
         </div>
 
