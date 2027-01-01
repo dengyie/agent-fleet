@@ -19,6 +19,10 @@ import { EmptyState } from "../ui/EmptyState";
 import { Tabs } from "../ui/Tabs";
 import { Tag, type TagTone } from "../ui/Tag";
 import { UiIcon } from "../ui/UiIcon";
+import {
+  buildDiffPatchFilename,
+  normalizeDiffPatchContent,
+} from "./diffExport";
 import { GitWorkbenchPanel } from "./GitWorkbenchPanel";
 
 export interface DiffReviewDrawerProps {
@@ -138,6 +142,7 @@ export const DiffReviewDrawer: React.FC<DiffReviewDrawerProps> = ({
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [revertConfirmOpen, setRevertConfirmOpen] = useState(false);
+  const [copiedPatch, setCopiedPatch] = useState(false);
 
   const turnsQuery = useQuery({
     queryKey: ["session-turns", sessionId],
@@ -180,6 +185,35 @@ export const DiffReviewDrawer: React.FC<DiffReviewDrawerProps> = ({
     () => parseUnifiedDiff(activeTurn?.diff_patch),
     [activeTurn?.diff_patch]
   );
+
+  const normalizedPatch = useMemo(
+    () => normalizeDiffPatchContent(activeTurn?.diff_patch),
+    [activeTurn?.diff_patch]
+  );
+
+  const handleDownloadPatch = () => {
+    if (!normalizedPatch) return;
+    const blob = new Blob([normalizedPatch], { type: "text/x-diff;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = buildDiffPatchFilename(sessionId, activeTurn?.turn_index);
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleCopyPatch = async () => {
+    if (!normalizedPatch) return;
+    try {
+      await navigator.clipboard.writeText(normalizedPatch);
+      setCopiedPatch(true);
+      window.setTimeout(() => setCopiedPatch(false), 1800);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "复制补丁失败");
+    }
+  };
 
   const diffStats = useMemo(() => parseDiffStats(activeTurn), [activeTurn]);
   const turnPlan = useMemo(() => parseTurnPlan(activeTurn), [activeTurn]);
@@ -425,17 +459,41 @@ export const DiffReviewDrawer: React.FC<DiffReviewDrawerProps> = ({
                     </span>
                   )}
                 </div>
-                {activeTurn.checkpoint_ref && (
-                  <button
-                    type="button"
-                    disabled={revertTurnMutation.isPending}
-                    onClick={() => setRevertConfirmOpen(true)}
-                    className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 px-2 py-1 text-[11px] font-semibold text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/50 disabled:opacity-45"
-                  >
-                    <UiIcon name="refresh" size={11} />
-                    <span>回滚到此轮</span>
-                  </button>
-                )}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {normalizedPatch && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyPatch()}
+                        aria-label="复制补丁内容"
+                        className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-1 text-[11px] font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800"
+                      >
+                        <UiIcon name={copiedPatch ? "check" : "copy"} size={11} />
+                        <span>{copiedPatch ? "已复制" : "复制 Patch"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDownloadPatch}
+                        aria-label="下载补丁文件"
+                        className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-1 text-[11px] font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800"
+                      >
+                        <UiIcon name="download" size={11} />
+                        <span>下载 .patch</span>
+                      </button>
+                    </>
+                  )}
+                  {activeTurn.checkpoint_ref && (
+                    <button
+                      type="button"
+                      disabled={revertTurnMutation.isPending}
+                      onClick={() => setRevertConfirmOpen(true)}
+                      className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 px-2 py-1 text-[11px] font-semibold text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/50 disabled:opacity-45"
+                    >
+                      <UiIcon name="refresh" size={11} />
+                      <span>回滚到此轮</span>
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           );
