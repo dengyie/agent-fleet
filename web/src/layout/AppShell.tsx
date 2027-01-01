@@ -5,6 +5,8 @@ import { api } from "../api/client";
 import { useFleetSSE } from "../api/sse";
 import type { UserInfo } from "../api/types";
 import { CommandPalette, type CommandItem } from "../components/ui/CommandPalette";
+import { KeyboardShortcutsModal } from "../components/ui/KeyboardShortcutsModal";
+import { shouldOpenShortcutsModal } from "../components/ui/keyboardShortcuts";
 import { StatusIndicator } from "../components/ui/StatusIndicator";
 import { ThemeToggle } from "../components/ui/ThemeToggle";
 import { UiIcon, type UiIconName } from "../components/ui/UiIcon";
@@ -33,6 +35,7 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState("");
   const [debouncedPaletteQuery, setDebouncedPaletteQuery] = useState("");
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
@@ -108,12 +111,18 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
+        setShortcutsOpen(false);
         setPaletteOpen((prev) => !prev);
+        return;
+      }
+      if (!paletteOpen && shouldOpenShortcutsModal(e)) {
+        e.preventDefault();
+        setShortcutsOpen((prev) => !prev);
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, []);
+  }, [paletteOpen]);
 
   const commandItems = useMemo<CommandItem[]>(() => {
     const items: CommandItem[] = [
@@ -130,6 +139,14 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
         hint: "在工作台启动新的 Agent 会话",
         icon: "plus",
         group: "快捷操作",
+      },
+      {
+        id: "action:shortcuts",
+        label: "快捷键帮助",
+        hint: "查看全局与工作台键盘快捷键",
+        icon: "info",
+        group: "快捷操作",
+        shortcut: "?",
       },
     ];
 
@@ -243,6 +260,10 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
     }
     if (item.id === "action:new-session") {
       navigate("/workspace?new=1");
+      return;
+    }
+    if (item.id === "action:shortcuts") {
+      setShortcutsOpen(true);
       return;
     }
     if (item.id.startsWith("session:")) {
@@ -429,6 +450,16 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
 
             <ThemeToggle storageKey="agent-fleet-theme" variant="menu" />
 
+            <button
+              type="button"
+              onClick={() => setShortcutsOpen(true)}
+              aria-label="查看快捷键"
+              title="快捷键一览 (?)"
+              className="hidden sm:inline-flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-200 dark:border-zinc-700/80 bg-zinc-50 dark:bg-zinc-800/70 font-mono text-xs font-semibold text-zinc-500 dark:text-zinc-400 hover:border-zinc-300 dark:hover:border-zinc-600 hover:text-zinc-800 dark:hover:text-zinc-200 transition-colors"
+            >
+              ?
+            </button>
+
             <div className="hidden sm:flex items-center gap-2 pl-2 border-l border-[var(--fleet-border)]">
               <div className="hidden sm:flex items-center gap-2 rounded-xl bg-zinc-100 dark:bg-zinc-800/80 px-2.5 py-1">
                 <UiIcon name="user" size={13} className="text-indigo-500" />
@@ -454,6 +485,11 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
         onSelect={handlePaletteSelect}
         onQueryChange={setPaletteQuery}
         placeholder="输入页面、会话名称或节点名..."
+      />
+
+      <KeyboardShortcutsModal
+        isOpen={shortcutsOpen}
+        onClose={() => setShortcutsOpen(false)}
       />
     </div>
   );
