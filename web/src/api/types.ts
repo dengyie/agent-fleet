@@ -987,3 +987,23 @@ export interface TerminalExitEvent {
   exit_code: number;
   reason?: string;
 }
+
+export interface AuditLogEntry {
+  id: number;
+  actor_id?: string;
+  actor_name?: string;
+  action: string;
+  target_type?: string;
+  target_id?: string;
+  detail?: Record<string, unknown> | unknown;
+  remote_addr?: string;
+  created_at: string;
+}
+
+export interface AuditLogListResponse {
+  entries: AuditLogEntry[];
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+}

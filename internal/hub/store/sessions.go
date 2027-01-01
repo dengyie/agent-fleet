@@ -270,18 +270,6 @@ type CommandRecord struct {
 	FinishedAt  *time.Time      `json:"finished_at,omitempty"`
 }
 
-type AuditEntry struct {
-	ID         int64           `json:"id"`
-	ActorID    string          `json:"actor_id,omitempty"`
-	ActorName  string          `json:"actor_name,omitempty"`
-	Action     string          `json:"action"`
-	TargetType string          `json:"target_type,omitempty"`
-	TargetID   string          `json:"target_id,omitempty"`
-	Detail     json.RawMessage `json:"detail,omitempty"`
-	RemoteAddr string          `json:"remote_addr,omitempty"`
-	CreatedAt  time.Time       `json:"created_at"`
-}
-
 func (s *Store) UpsertSession(ctx context.Context, sess SessionRecord) (SessionRecord, error) {
 	now := time.Now().UTC()
 	sess.AccountSlotExplicit = sess.AccountSlotExplicit || sess.AccountSlot > 0

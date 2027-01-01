@@ -7,6 +7,7 @@ import type { UserInfo } from "../api/types";
 import { Tabs } from "../components/ui/Tabs";
 import { UiIcon } from "../components/ui/UiIcon";
 import { AGYControlMatrix } from "../components/agy/AGYControlMatrix";
+import { AuditLogTab } from "../components/settings/AuditLogTab";
 import { AutomationSettingsTab } from "../components/settings/AutomationSettingsTab";
 import { McpSettingsTab } from "../components/settings/McpSettingsTab";
 import { ModelsSettingsTab } from "../components/settings/ModelsSettingsTab";
@@ -25,7 +26,8 @@ type SettingsTabId =
   | "mcp"
   | "notifications"
   | "usage"
-  | "system";
+  | "system"
+  | "audit";
 
 const VALID_TABS: SettingsTabId[] = [
   "models",
@@ -35,6 +37,7 @@ const VALID_TABS: SettingsTabId[] = [
   "notifications",
   "usage",
   "system",
+  "audit",
 ];
 
 export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
@@ -146,6 +149,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
               label: "系统与缓存 (System & Cache)",
               icon: "sliders",
             },
+            {
+              id: "audit",
+              label: "审计日志 (Audit)",
+              icon: "lock",
+            },
           ]}
         />
 
@@ -253,6 +261,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
             onFetchingChange={setSystemFetching}
           />
         )}
+
+        {/* Tab 8: Audit Log */}
+        {activeTab === "audit" && <AuditLogTab isAdmin={isAdmin} />}
       </div>
     </div>
   );

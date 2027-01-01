@@ -5,6 +5,7 @@ import type {
   APIKeyInfo,
   ArtifactPreviewResponse,
   ArtifactRecord,
+  AuditLogListResponse,
   AssistantChatResult,
   AssistantMessage,
   AuthMeResponse,
@@ -1364,4 +1365,26 @@ export const api = {
         method: "DELETE",
       }
     ),
+
+  // --- Audit Log (Admin) ---
+  listAuditLogs: (params?: {
+    action?: string;
+    actor?: string;
+    target_type?: string;
+    target_id?: string;
+    q?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.action) qs.set("action", params.action);
+    if (params?.actor) qs.set("actor", params.actor);
+    if (params?.target_type) qs.set("target_type", params.target_type);
+    if (params?.target_id) qs.set("target_id", params.target_id);
+    if (params?.q) qs.set("q", params.q);
+    if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+    if (params?.offset !== undefined) qs.set("offset", String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiFetch<AuditLogListResponse>(`/api/v1/audit${suffix}`);
+  },
 };
