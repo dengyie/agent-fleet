@@ -14,6 +14,7 @@ import { AgentStepTimeline, type AgentStep } from "../components/ui/AgentStepTim
 import { ArtifactCanvas } from "../components/ui/ArtifactCanvas";
 import { EmptyState } from "../components/ui/EmptyState";
 import LiveTailLogConsole, { type TailLogLine } from "../components/ui/LiveTailLogConsole";
+import { SearchInput } from "../components/ui/SearchInput";
 import StatusCountTabs from "../components/ui/StatusCountTabs";
 import { StatusIndicator } from "../components/ui/StatusIndicator";
 import { Tag } from "../components/ui/Tag";
@@ -21,6 +22,7 @@ import { UiIcon } from "../components/ui/UiIcon";
 import { CreateWorkflowModal } from "../components/workflows/CreateWorkflowModal";
 import { WorkflowArtifactsSection } from "../components/workflows/WorkflowArtifactsSection";
 import { WorkflowDagGraph } from "../components/workflows/WorkflowDagGraph";
+import { filterWorkflowJobs } from "../components/workflows/workflowFilter";
 import { WorkflowStepInspector } from "../components/workflows/WorkflowStepInspector";
 import {
   buildWorkflowCloneDraft,
@@ -40,6 +42,7 @@ export const WorkflowsPage: React.FC = () => {
   const queryClient = useQueryClient();
 
   const [filterTab, setFilterTab] = useState<JobFilterTab>("all");
+  const [jobQuery, setJobQuery] = useState("");
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [stepViewMode, setStepViewMode] = useState<"dag" | "timeline">("dag");
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
@@ -82,25 +85,25 @@ export const WorkflowsPage: React.FC = () => {
   }, [nodes]);
 
   const filteredJobs = useMemo(() => {
-    if (filterTab === "running") {
-      return jobs.filter((j) => j.status === "running" || j.status === "pending");
-    }
-    if (filterTab === "pending_accept") {
-      return jobs.filter(
-        (j) =>
-          j.execution_state === "succeeded" && j.acceptance_state === "pending"
-      );
-    }
-    if (filterTab === "failed") {
-      return jobs.filter(
-        (j) =>
-          j.status === "failed" ||
-          j.status === "rejected" ||
-          j.status === "cancelled"
-      );
-    }
-    return jobs;
-  }, [jobs, filterTab]);
+    const byTab =
+      filterTab === "running"
+        ? jobs.filter((j) => j.status === "running" || j.status === "pending")
+        : filterTab === "pending_accept"
+          ? jobs.filter(
+              (j) =>
+                j.execution_state === "succeeded" &&
+                j.acceptance_state === "pending"
+            )
+          : filterTab === "failed"
+            ? jobs.filter(
+                (j) =>
+                  j.status === "failed" ||
+                  j.status === "rejected" ||
+                  j.status === "cancelled"
+              )
+            : jobs;
+    return filterWorkflowJobs(byTab, jobQuery);
+  }, [jobs, filterTab, jobQuery]);
 
   useEffect(() => {
     if (jobs.length === 0) {
@@ -418,7 +421,13 @@ export const WorkflowsPage: React.FC = () => {
         </div>
       </div>
 
-      <div className="px-3 py-2 border-b border-zinc-100 dark:border-zinc-800 shrink-0">
+      <div className="px-3 py-2 space-y-2 border-b border-zinc-100 dark:border-zinc-800 shrink-0">
+        <SearchInput
+          value={jobQuery}
+          onChange={setJobQuery}
+          onClear={() => setJobQuery("")}
+          placeholder="搜索任务标题、ID 或步骤..."
+        />
         <StatusCountTabs
           size="sm"
           fullWidth

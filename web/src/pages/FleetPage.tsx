@@ -9,6 +9,7 @@ import type {
 } from "../api/types";
 import { ConfirmDialog } from "../components/ui/ConfirmDialog";
 import { EmptyState } from "../components/ui/EmptyState";
+import { SearchInput } from "../components/ui/SearchInput";
 import ServiceStatusList, { type DevService } from "../components/ui/ServiceStatusList";
 import { StatusIndicator } from "../components/ui/StatusIndicator";
 import { Tag } from "../components/ui/Tag";
@@ -21,6 +22,7 @@ import {
   isHealthyAGYSlot,
   quotaTextColorClass,
 } from "../components/agy/agyUtils";
+import { filterNodes, type NodeStatusFilter } from "../components/fleet/fleetFilter";
 import { NodeCapabilityMatrix } from "../components/fleet/NodeCapabilityMatrix";
 import { NodeEnrollModal } from "../components/fleet/NodeEnrollModal";
 import { NodeProjectsModal } from "../components/fleet/NodeProjectsModal";
@@ -84,6 +86,8 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [refreshingAgyNodeId, setRefreshingAgyNodeId] = useState<string | null>(null);
   const [projectsModalNode, setProjectsModalNode] = useState<NodeRecord | null>(null);
+  const [nodeQuery, setNodeQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState<NodeStatusFilter>("all");
 
   const nodesQuery = useQuery({
     queryKey: ["nodes"],
@@ -139,6 +143,12 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
 
   const nodes = useMemo(() => nodesQuery.data?.nodes ?? [], [nodesQuery.data?.nodes]);
   const onlineCount = nodes.filter((n) => n.status === "online").length;
+  const offlineCount = nodes.length - onlineCount;
+  const filteredNodes = useMemo(
+    () => filterNodes(nodes, { query: nodeQuery, status: statusFilter }),
+    [nodes, nodeQuery, statusFilter]
+  );
+  const hasActiveFilter = nodeQuery.trim().length > 0 || statusFilter !== "all";
 
   useEffect(() => {
     if (!highlightedNodeId || nodes.length === 0) return;
@@ -336,8 +346,72 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
               </div>
             ) : (
               <>
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-4 py-3 shadow-sm">
+                  <div className="w-full sm:w-72">
+                    <SearchInput
+                      value={nodeQuery}
+                      onChange={setNodeQuery}
+                      onClear={() => setNodeQuery("")}
+                      placeholder="搜索节点名称、主机名、项目..."
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="按状态筛选节点">
+                    {(
+                      [
+                        { id: "all", label: `全部 (${nodes.length})` },
+                        { id: "online", label: `在线 (${onlineCount})` },
+                        { id: "offline", label: `离线 (${offlineCount})` },
+                      ] as const
+                    ).map((pill) => {
+                      const active = statusFilter === pill.id;
+                      return (
+                        <button
+                          key={pill.id}
+                          type="button"
+                          onClick={() => setStatusFilter(pill.id)}
+                          aria-pressed={active}
+                          className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                            active
+                              ? "bg-indigo-600 text-white"
+                              : "bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700"
+                          }`}
+                        >
+                          {pill.label}
+                        </button>
+                      );
+                    })}
+                    {hasActiveFilter && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNodeQuery("");
+                          setStatusFilter("all");
+                        }}
+                        className="ml-1 rounded-lg border border-zinc-200 dark:border-zinc-700 px-2.5 py-1 text-xs text-zinc-500 hover:bg-zinc-50 dark:hover:bg-zinc-800 hover:text-zinc-800 dark:hover:text-zinc-200"
+                      >
+                        重置筛选
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {filteredNodes.length === 0 ? (
+                  <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-8 text-center text-xs text-zinc-500 dark:text-zinc-400">
+                    <p>没有符合当前筛选条件的计算节点</p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNodeQuery("");
+                        setStatusFilter("all");
+                      }}
+                      className="mt-3 rounded-lg border border-zinc-200 dark:border-zinc-700 px-3 py-1.5 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:bg-zinc-50 dark:hover:bg-zinc-800"
+                    >
+                      重置筛选
+                    </button>
+                  </div>
+                ) : (
                 <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-                  {nodes.map((node: NodeRecord) => {
+                  {filteredNodes.map((node: NodeRecord) => {
                     const tel = node.telemetry;
                     const memPct = calcPercent(
                       tel?.mem_used_bytes,
@@ -745,6 +819,7 @@ export const FleetPage: React.FC<FleetPageProps> = ({ user }) => {
                     );
                   })}
                 </div>
+                )}
 
                 <ServiceStatusList
                   services={nodeDevServices}
