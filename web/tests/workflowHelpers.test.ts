@@ -45,6 +45,7 @@ function makeArtifact(name: string, mime_type = "application/octet-stream"): Art
     mime_type,
     size_bytes: 123,
     sha256: "abc",
+    storage_path: "artifacts/art-1",
     created_at: "2026-12-31T08:00:00Z",
   };
 }

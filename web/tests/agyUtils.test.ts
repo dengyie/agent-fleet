@@ -19,6 +19,7 @@ function makeSlot(overrides: Partial<AGYSlotSummary> = {}): AGYSlotSummary {
   return {
     slot: 1,
     logged_in: true,
+    last_checked_at: "",
     ...overrides,
   };
 }
@@ -129,6 +130,7 @@ describe("getSlotQuotaSummary and getAvailableRotationGroups", () => {
       getSlotQuotaSummary(
         makeSlot({
           quota: {
+            status: "ok",
             gemini_5h: { pct: 80 },
             claude_weekly: { pct: 35.2 },
           },
@@ -146,15 +148,15 @@ describe("getSlotQuotaSummary and getAvailableRotationGroups", () => {
 
   it("skips slot 0, puts default first, and uses only healthy slots for counts and bestMinPct", () => {
     const groups = getAvailableRotationGroups([
-      makeSlot({ slot: 0, rotation_group: "default", quota: { gemini_5h: { pct: 100 } } }),
-      makeSlot({ slot: 1, rotation_group: "Pro", quota: { gemini_5h: { pct: 60 } } }),
+      makeSlot({ slot: 0, rotation_group: "default", quota: { status: "ok", gemini_5h: { pct: 100 } } }),
+      makeSlot({ slot: 1, rotation_group: "Pro", quota: { status: "ok", gemini_5h: { pct: 60 } } }),
       makeSlot({
         slot: 2,
         rotation_group: "Pro",
         quota: { status: "error", gemini_5h: { pct: 99 } },
       }),
-      makeSlot({ slot: 3, rotation_group: "default", quota: { gemini_5h: { pct: 40 } } }),
-      makeSlot({ slot: 4, rotation_group: "default", quota: { gemini_5h: { pct: 85 } } }),
+      makeSlot({ slot: 3, rotation_group: "default", quota: { status: "ok", gemini_5h: { pct: 40 } } }),
+      makeSlot({ slot: 4, rotation_group: "default", quota: { status: "ok", gemini_5h: { pct: 85 } } }),
     ]);
 
     assert.equal(groups.length, 2);

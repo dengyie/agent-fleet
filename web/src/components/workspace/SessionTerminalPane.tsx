@@ -62,9 +62,12 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
   const fitAddonRef = useRef<FitAddon | null>(null);
   const activeIdRef = useRef<string | null>(null);
   const lastSeqRef = useRef<number>(0);
+  const initDimsRef = useRef<{ cols: number; rows: number }>({ cols: 100, rows: 24 });
   const inputChainRef = useRef<Promise<void>>(Promise.resolve());
   const utf8DecoderRef = useRef<TextDecoder>(new TextDecoder("utf-8"));
 
+  const [terminals, setTerminals] = useState<TerminalOpenResponse[]>([]);
+  const [creatingTerminal, setCreatingTerminal] = useState(false);
   const [meta, setMeta] = useState<TerminalOpenResponse | null>(null);
   const [connState, setConnState] = useState<
     "connecting" | "running" | "exited" | "error"
@@ -172,6 +175,7 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
     let cancelled = false;
     activeIdRef.current = null;
     lastSeqRef.current = 0;
+    setTerminals([]);
     setMeta(null);
     setConnState("connecting");
     setErrorMsg(null);
@@ -237,6 +241,7 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
       }
       lastCols = curTerm.cols;
       lastRows = curTerm.rows;
+      initDimsRef.current = { cols: lastCols, rows: lastRows };
       if (resizeTimer) clearTimeout(resizeTimer);
       resizeTimer = setTimeout(() => {
         void api.resizeTerminal(tid, lastCols, lastRows).catch(() => {
@@ -254,6 +259,7 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
 
     const initCols = term?.cols || 100;
     const initRows = term?.rows || 24;
+    initDimsRef.current = { cols: initCols, rows: initRows };
 
     // Subscribe before opening/reattaching so early output and exit frames are never dropped.
     const unsubEvents = subscribeTerminalEvents((ev) => {
@@ -283,14 +289,16 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
     const attachOrOpen = async () => {
       try {
         const listed = await api.listSessionTerminals(sessionId);
-        const existing = listed.terminals?.[0];
+        const list = listed.terminals ?? [];
+        const existing = list[0];
         if (existing && existing.terminal_id) {
           if (cancelled) return;
+          setTerminals(list);
           activeIdRef.current = existing.terminal_id;
           setMeta(existing);
           setConnState("running");
           terminalRef.current?.focus();
-          await refreshSnapshot(existing.terminal_id);
+          await refreshSnapshot(existing.terminal_id, true);
           return;
         }
       } catch {
@@ -303,11 +311,12 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
       if (cancelled) {
         return;
       }
+      setTerminals([opened]);
       activeIdRef.current = opened.terminal_id;
       setMeta(opened);
       setConnState("running");
       terminalRef.current?.focus();
-      void refreshSnapshot(opened.terminal_id);
+      void refreshSnapshot(opened.terminal_id, true);
     };
 
     void attachOrOpen().catch((err) => {
@@ -338,6 +347,44 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
     };
   }, [sessionId, appendBytes, refreshSnapshot, sendInputChunk]);
 
+  const activateTerminal = useCallback(
+    (target: TerminalOpenResponse) => {
+      activeIdRef.current = target.terminal_id;
+      lastSeqRef.current = 0;
+      setMeta(target);
+      setConnState("running");
+      setExitNotice(null);
+      setErrorMsg(null);
+      if (terminalRef.current) {
+        terminalRef.current.reset();
+        terminalRef.current.focus();
+      } else {
+        setFallbackLog("");
+      }
+      void refreshSnapshot(target.terminal_id, true);
+    },
+    [refreshSnapshot]
+  );
+
+  const handleNewTerminal = async () => {
+    if (creatingTerminal) return;
+    setCreatingTerminal(true);
+    setErrorMsg(null);
+    try {
+      const opened = await api.openSessionTerminal(sessionId, initDimsRef.current);
+      setTerminals((prev) =>
+        prev.some((t) => t.terminal_id === opened.terminal_id)
+          ? prev
+          : [...prev, opened]
+      );
+      activateTerminal(opened);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "新建交互终端失败");
+    } finally {
+      setCreatingTerminal(false);
+    }
+  };
+
   const handleCloseClick = async () => {
     const tid = activeIdRef.current;
     setClosing(true);
@@ -349,7 +396,13 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
         // Best-effort close
       }
     }
+    const remaining = terminals.filter((t) => t.terminal_id !== tid);
+    setTerminals(remaining);
     setClosing(false);
+    if (remaining.length > 0) {
+      activateTerminal(remaining[0]);
+      return;
+    }
     onClose();
   };
 
@@ -382,6 +435,49 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
           <UiIcon name="terminal" size={13} className="text-indigo-400 shrink-0" />
           <span className="font-semibold text-zinc-100">交互终端</span>
           <StatusIndicator status={indicatorStatus} label={statusLabel} />
+          {terminals.length > 0 && (
+            <div
+              role="tablist"
+              aria-label="终端标签页"
+              className="flex items-center gap-1"
+            >
+              {terminals.map((t, idx) => {
+                const selected = t.terminal_id === meta?.terminal_id;
+                return (
+                  <button
+                    key={t.terminal_id}
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    title={t.shell || t.terminal_id}
+                    onClick={() => activateTerminal(t)}
+                    className={`rounded-md border px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
+                      selected
+                        ? "border-indigo-500/80 bg-indigo-950/70 text-indigo-200"
+                        : "border-zinc-700 bg-zinc-800/80 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-200"
+                    }`}
+                  >
+                    终端 {idx + 1}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          <button
+            type="button"
+            disabled={creatingTerminal}
+            onClick={() => void handleNewTerminal()}
+            aria-label="新建终端"
+            title="在当前会话打开新的交互终端"
+            className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 text-[10.5px] text-zinc-300 hover:bg-zinc-700 disabled:opacity-50"
+          >
+            <UiIcon
+              name={creatingTerminal ? "loader" : "plus"}
+              size={11}
+              className={creatingTerminal ? "animate-spin" : undefined}
+            />
+            <span>新建</span>
+          </button>
           {meta?.shell && <Tag size="sm" tone="sky" label={meta.shell} />}
           {meta?.pty_mode && (
             <Tag size="sm" tone="indigo" label={meta.pty_mode} />
