@@ -328,6 +328,17 @@ func extractEventRoutingMeta(eventType string, raw json.RawMessage) (sessionID, 
 
 // Publish broadcasts an event of eventType with JSON-marshaled payload to matching subscribers.
 func (b *Broker) Publish(eventType string, payload any) {
+	b.publishInternal(eventType, "", "", "", payload, false, true)
+}
+
+// PublishWithMeta publishes an event with explicit routing metadata so hot paths
+// avoid re-unmarshaling JSON payloads. When skipReplay is true, the event is
+// delivered to live subscribers without polluting the global replay ring.
+func (b *Broker) PublishWithMeta(eventType, sessionID, nodeID, jobID string, payload any, skipReplay bool) {
+	b.publishInternal(eventType, sessionID, nodeID, jobID, payload, skipReplay, false)
+}
+
+func (b *Broker) publishInternal(eventType, sessionID, nodeID, jobID string, payload any, skipReplay, extractMeta bool) {
 	if b == nil || eventType == "" {
 		return
 	}
@@ -349,7 +360,9 @@ func (b *Broker) Publish(eventType string, payload any) {
 		raw = encoded
 	}
 
-	sessionID, nodeID, jobID := extractEventRoutingMeta(eventType, raw)
+	if extractMeta && sessionID == "" && nodeID == "" && jobID == "" {
+		sessionID, nodeID, jobID = extractEventRoutingMeta(eventType, raw)
+	}
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -368,7 +381,9 @@ func (b *Broker) Publish(eventType string, payload any) {
 		NodeID:    nodeID,
 		JobID:     jobID,
 	}
-	b.appendRingLocked(ev)
+	if !skipReplay {
+		b.appendRingLocked(ev)
+	}
 
 	for _, sub := range b.subs {
 		if !sub.filter.matches(ev) {

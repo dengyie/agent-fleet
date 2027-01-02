@@ -43,6 +43,7 @@ export const GitWorkbenchPanel: React.FC<GitWorkbenchPanelProps> = ({
     queryKey: ["session-git-status", sessionId],
     queryFn: () => api.getSessionGitStatus(sessionId),
     enabled: isActive && Boolean(sessionId),
+    gcTime: 60_000,
     retry: false,
   });
 

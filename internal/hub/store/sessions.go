@@ -354,14 +354,130 @@ func isActiveSessionStatus(status protocol.SessionStatus) bool {
 }
 
 func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entry DiscoveredSessionInput) (SessionRecord, bool, error) {
+	rec, created, _, err := s.UpsertDiscoveredSessionDetailed(ctx, nodeID, entry)
+	return rec, created, err
+}
+
+func computeDiscoveredSessionFields(existing SessionRecord, entry DiscoveredSessionInput, status protocol.SessionStatus, updatedAt, now time.Time, nextStatus protocol.SessionStatus) (SessionRecord, mergedSessionObservation, bool, error) {
+	obs, err := mergeSessionObservation(existing, entry)
+	if err != nil {
+		return SessionRecord{}, mergedSessionObservation{}, false, err
+	}
+	nextUpdatedAt := existing.UpdatedAt
+	if updatedAt.After(nextUpdatedAt) {
+		nextUpdatedAt = updatedAt
+	}
+	nextNativeID := firstNonEmpty(existing.NativeID, entry.NativeID)
+	nextTitle := firstNonEmpty(existing.Title, entry.Title)
+	nextWorkDir := firstNonEmpty(existing.WorkDir, entry.WorkDir)
+	nextProject := firstNonEmpty(existing.Project, entry.Project)
+	nextSlot := existing.AccountSlot
+	nextSlotExplicit := existing.AccountSlotExplicit
+	if !nextSlotExplicit && nextSlot == 0 && entry.AccountSlot > 0 {
+		nextSlot = entry.AccountSlot
+		nextSlotExplicit = true
+	}
+	nextRotGroup := firstNonEmpty(existing.RotationGroup, entry.RotationGroup)
+	incomingModel := strings.TrimSpace(entry.Model)
+	nextModel := existing.Model
+	if incomingModel != "" {
+		nextModel = incomingModel
+	}
+	nextEffort := firstNonEmpty(existing.Effort, entry.Effort)
+	incomingMode := strings.TrimSpace(entry.Mode)
+	nextMode := existing.Mode
+	if incomingMode != "" {
+		nextMode = incomingMode
+	}
+	mergedCaps := mergeSessionCapabilities(existing.Capabilities, entry.Capabilities)
+
+	changed := nextNativeID != existing.NativeID ||
+		nextTitle != existing.Title ||
+		nextStatus != existing.Status ||
+		nextProject != existing.Project ||
+		nextWorkDir != existing.WorkDir ||
+		nextSlot != existing.AccountSlot ||
+		nextSlotExplicit != existing.AccountSlotExplicit ||
+		nextRotGroup != existing.RotationGroup ||
+		nextModel != existing.Model ||
+		nextEffort != existing.Effort ||
+		nextMode != existing.Mode ||
+		mergedCaps != existing.Capabilities ||
+		!nextUpdatedAt.Equal(existing.UpdatedAt) ||
+		obs.clientVersion != existing.ClientVersion ||
+		!sameOptionalTime(obs.startedAt, existing.StartedAt) ||
+		!sameOptionalTime(obs.endedAt, existing.EndedAt) ||
+		obs.evidence != existing.Evidence ||
+		obs.captureQuality != existing.CaptureQuality
+
+	out := existing
+	out.NativeID = nextNativeID
+	out.Title = nextTitle
+	out.Status = nextStatus
+	out.Project = nextProject
+	out.WorkDir = nextWorkDir
+	out.AccountSlot = nextSlot
+	out.AccountSlotExplicit = nextSlotExplicit
+	out.RotationGroup = nextRotGroup
+	out.Model = nextModel
+	out.Effort = nextEffort
+	out.Mode = nextMode
+	out.Capabilities = mergedCaps
+	out.UpdatedAt = nextUpdatedAt
+	out.ClientVersion = obs.clientVersion
+	out.StartedAt = obs.startedAt
+	out.EndedAt = obs.endedAt
+	out.Evidence = obs.evidence
+	out.CaptureQuality = obs.captureQuality
+	return out, obs, changed, nil
+}
+
+func sameOptionalTime(a, b *time.Time) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Equal(*b)
+}
+
+func computeNonAGYDiscoveredStatus(existing SessionRecord, entry DiscoveredSessionInput, status protocol.SessionStatus, updatedAt, now time.Time) (nextStatus protocol.SessionStatus, needsActiveTxCheck bool) {
+	nextStatus = existing.Status
+	if !isActiveSessionStatus(existing.Status) {
+		if status != "" {
+			if existing.Status == protocol.StatusError && status == protocol.StatusIdle {
+				if updatedAt.After(existing.UpdatedAt) {
+					nextStatus = status
+				}
+			} else if !isActiveSessionStatus(status) || updatedAt.After(existing.UpdatedAt) {
+				nextStatus = status
+			}
+		}
+		return nextStatus, false
+	}
+	if entry.Engine == protocol.EngineAGY {
+		canTransition := (existing.Status == protocol.StatusRunning && (status == protocol.StatusIdle || status == protocol.StatusWaitingInput)) ||
+			(existing.Status == protocol.StatusWaitingInput && (status == protocol.StatusIdle || status == protocol.StatusRunning))
+		return nextStatus, canTransition
+	}
+	if existing.Status == protocol.StatusRunning && status == protocol.StatusIdle && existing.UpdatedAt.Before(now.Add(-10*time.Minute)) {
+		nextStatus = protocol.StatusIdle
+	}
+	return nextStatus, false
+}
+
+// UpsertDiscoveredSessionDetailed deduplicates a node-discovered native session and reports
+// whether a row was newly created or mutated (allowing unchanged sync waves to skip writes and SSE fanout).
+func (s *Store) UpsertDiscoveredSessionDetailed(ctx context.Context, nodeID string, entry DiscoveredSessionInput) (SessionRecord, bool, bool, error) {
 	if strings.TrimSpace(nodeID) == "" {
-		return SessionRecord{}, false, errors.New("nodeID must not be empty")
+		return SessionRecord{}, false, false, errors.New("nodeID must not be empty")
 	}
 	if strings.TrimSpace(entry.NativeID) == "" {
-		return SessionRecord{}, false, errors.New("native_id must not be empty")
+		return SessionRecord{}, false, false, errors.New("native_id must not be empty")
 	}
 	if entry.Engine == "" {
-		return SessionRecord{}, false, errors.New("engine must not be empty")
+		return SessionRecord{}, false, false, errors.New("engine must not be empty")
 	}
 
 	now := time.Now().UTC()
@@ -373,14 +489,34 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 	if updatedAt.IsZero() {
 		updatedAt = now
 	}
+
+	// Read-only fast path: unchanged steady-state sessions never acquire the SQLite writer lock.
+	if existing, err := scanSession(s.reader.QueryRowContext(ctx,
+		`SELECT `+sessionSelectColumns+`
+		 FROM sessions
+		 WHERE node_id = ? AND engine = ? AND native_id = ?`,
+		nodeID, string(entry.Engine), entry.NativeID,
+	)); err == nil {
+		nextStatus, needsActiveTxCheck := computeNonAGYDiscoveredStatus(existing, entry, status, updatedAt, now)
+		if !needsActiveTxCheck {
+			out, _, changed, mergeErr := computeDiscoveredSessionFields(existing, entry, status, updatedAt, now, nextStatus)
+			if mergeErr != nil {
+				return SessionRecord{}, false, false, mergeErr
+			}
+			if !changed {
+				return out, false, false, nil
+			}
+		}
+	}
+
 	capsBytes, err := json.Marshal(entry.Capabilities)
 	if err != nil {
-		return SessionRecord{}, false, fmt.Errorf("marshal session capabilities: %w", err)
+		return SessionRecord{}, false, false, fmt.Errorf("marshal session capabilities: %w", err)
 	}
 
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
-		return SessionRecord{}, false, fmt.Errorf("begin upsert discovered session: %w", err)
+		return SessionRecord{}, false, false, fmt.Errorf("begin upsert discovered session: %w", err)
 	}
 	defer func() {
 		_ = tx.Rollback()
@@ -405,74 +541,40 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 		))
 	}
 	if scanErr == nil {
-		nextStatus := existing.Status
-		if !isActiveSessionStatus(existing.Status) {
-			if status != "" {
-				if existing.Status == protocol.StatusError && status == protocol.StatusIdle {
-					if updatedAt.After(existing.UpdatedAt) {
-						nextStatus = status
-					}
-				} else if !isActiveSessionStatus(status) || updatedAt.After(existing.UpdatedAt) {
-					nextStatus = status
-				}
+		nextStatus, needsActiveTxCheck := computeNonAGYDiscoveredStatus(existing, entry, status, updatedAt, now)
+		if needsActiveTxCheck {
+			var hasActiveCommand int
+			if err := tx.QueryRowContext(ctx,
+				`SELECT EXISTS(SELECT 1 FROM commands WHERE session_id = ? AND status IN ('pending', 'dispatched', 'running'))`,
+				existing.ID,
+			).Scan(&hasActiveCommand); err != nil {
+				return SessionRecord{}, false, false, fmt.Errorf("check active commands for agy discovery: %w", err)
 			}
-		} else if entry.Engine == protocol.EngineAGY {
-			canTransition := (existing.Status == protocol.StatusRunning && (status == protocol.StatusIdle || status == protocol.StatusWaitingInput)) ||
-				(existing.Status == protocol.StatusWaitingInput && (status == protocol.StatusIdle || status == protocol.StatusRunning))
-			if canTransition {
-				var hasActiveCommand int
+			var hasPendingQuestion int
+			if existing.Status == protocol.StatusWaitingInput {
 				if err := tx.QueryRowContext(ctx,
-					`SELECT EXISTS(SELECT 1 FROM commands WHERE session_id = ? AND status IN ('pending', 'dispatched', 'running'))`,
+					`SELECT EXISTS(SELECT 1 FROM pending_session_questions WHERE session_id = ?)`,
 					existing.ID,
-				).Scan(&hasActiveCommand); err != nil {
-					return SessionRecord{}, false, fmt.Errorf("check active commands for agy discovery: %w", err)
-				}
-				var hasPendingQuestion int
-				if existing.Status == protocol.StatusWaitingInput {
-					if err := tx.QueryRowContext(ctx,
-						`SELECT EXISTS(SELECT 1 FROM pending_session_questions WHERE session_id = ?)`,
-						existing.ID,
-					).Scan(&hasPendingQuestion); err != nil {
-						return SessionRecord{}, false, fmt.Errorf("check pending questions for agy discovery: %w", err)
-					}
-				}
-				if hasActiveCommand == 0 && hasPendingQuestion == 0 && (updatedAt.After(existing.UpdatedAt) || existing.UpdatedAt.Before(now.Add(-30*time.Second))) {
-					nextStatus = status
+				).Scan(&hasPendingQuestion); err != nil {
+					return SessionRecord{}, false, false, fmt.Errorf("check pending questions for agy discovery: %w", err)
 				}
 			}
-		} else if existing.Status == protocol.StatusRunning && status == protocol.StatusIdle && existing.UpdatedAt.Before(now.Add(-10*time.Minute)) {
-			nextStatus = protocol.StatusIdle
+			if hasActiveCommand == 0 && hasPendingQuestion == 0 && (updatedAt.After(existing.UpdatedAt) || existing.UpdatedAt.Before(now.Add(-30*time.Second))) {
+				nextStatus = status
+			}
 		}
-		nextUpdatedAt := existing.UpdatedAt
-		if updatedAt.After(nextUpdatedAt) {
-			nextUpdatedAt = updatedAt
+
+		updated, obs, changed, mergeErr := computeDiscoveredSessionFields(existing, entry, status, updatedAt, now, nextStatus)
+		if mergeErr != nil {
+			return SessionRecord{}, false, false, mergeErr
 		}
-		nextNativeID := firstNonEmpty(existing.NativeID, entry.NativeID)
-		nextTitle := firstNonEmpty(existing.Title, entry.Title)
-		nextWorkDir := firstNonEmpty(existing.WorkDir, entry.WorkDir)
-		nextProject := firstNonEmpty(existing.Project, entry.Project)
-		nextSlot := existing.AccountSlot
-		nextSlotExplicit := existing.AccountSlotExplicit
-		if !nextSlotExplicit && nextSlot == 0 && entry.AccountSlot > 0 {
-			nextSlot = entry.AccountSlot
-			nextSlotExplicit = true
+		if !changed {
+			return updated, false, false, nil
 		}
-		nextRotGroup := firstNonEmpty(existing.RotationGroup, entry.RotationGroup)
-		incomingModel := strings.TrimSpace(entry.Model)
-		nextModel := existing.Model
-		if incomingModel != "" {
-			nextModel = incomingModel
-		}
-		nextEffort := firstNonEmpty(existing.Effort, entry.Effort)
-		incomingMode := strings.TrimSpace(entry.Mode)
-		nextMode := existing.Mode
-		if incomingMode != "" {
-			nextMode = incomingMode
-		}
-		mergedCaps := mergeSessionCapabilities(existing.Capabilities, entry.Capabilities)
-		mergedCapsBytes, err := json.Marshal(mergedCaps)
+
+		mergedCapsBytes, err := json.Marshal(updated.Capabilities)
 		if err != nil {
-			return SessionRecord{}, false, fmt.Errorf("marshal merged capabilities: %w", err)
+			return SessionRecord{}, false, false, fmt.Errorf("marshal merged capabilities: %w", err)
 		}
 
 		if _, err := tx.ExecContext(ctx,
@@ -485,46 +587,39 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 			     account_slot = ?,
 			     account_slot_explicit = ?,
 			     rotation_group = ?,
-			     model = COALESCE(NULLIF(?, ''), model),
+			     model = ?,
 			     effort = ?,
-			     mode = COALESCE(NULLIF(?, ''), mode),
+			     mode = ?,
 			     capabilities_json = ?,
-			     updated_at = ?
+			     updated_at = ?,
+			     client_version = ?,
+			     native_started_at = ?,
+			     native_ended_at = ?,
+			     evidence_json = ?,
+			     capture_quality = ?
 			 WHERE id = ?`,
-			nextNativeID, nextTitle, string(nextStatus), nextProject, nextWorkDir, nextSlot, boolInt(nextSlotExplicit),
-			nextRotGroup, incomingModel, nextEffort, incomingMode,
-			string(mergedCapsBytes), formatTime(nextUpdatedAt), existing.ID,
+			updated.NativeID, updated.Title, string(updated.Status), updated.Project, updated.WorkDir,
+			updated.AccountSlot, boolInt(updated.AccountSlotExplicit),
+			updated.RotationGroup, updated.Model, updated.Effort, updated.Mode,
+			string(mergedCapsBytes), formatTime(updated.UpdatedAt),
+			obs.clientVersion, formatNullTime(obs.startedAt), formatNullTime(obs.endedAt),
+			obs.evidenceJSON, obs.captureQuality, updated.ID,
 		); err != nil {
-			return SessionRecord{}, false, fmt.Errorf("update discovered session: %w", err)
-		}
-		if err := persistSessionObservation(ctx, tx, existing.ID, entry); err != nil {
-			return SessionRecord{}, false, err
-		}
-		observed, err := scanSession(tx.QueryRowContext(ctx, `SELECT `+sessionSelectColumns+` FROM sessions WHERE id=?`, existing.ID))
-		if err != nil {
-			return SessionRecord{}, false, err
+			return SessionRecord{}, false, false, fmt.Errorf("update discovered session: %w", err)
 		}
 		if err := tx.Commit(); err != nil {
-			return SessionRecord{}, false, fmt.Errorf("commit discovered session update: %w", err)
+			return SessionRecord{}, false, false, fmt.Errorf("commit discovered session update: %w", err)
 		}
-		existing.Title = nextTitle
-		existing.Status = nextStatus
-		existing.Project = nextProject
-		existing.WorkDir = nextWorkDir
-		existing.AccountSlot = nextSlot
-		existing.AccountSlotExplicit = nextSlotExplicit
-		existing.RotationGroup = nextRotGroup
-		existing.Model = nextModel
-		existing.Effort = nextEffort
-		existing.Mode = nextMode
-		existing.Capabilities = mergedCaps
-		existing.UpdatedAt = nextUpdatedAt
-		return observed, false, nil
+		return updated, false, true, nil
 	}
 	if !errors.Is(scanErr, sql.ErrNoRows) {
-		return SessionRecord{}, false, fmt.Errorf("lookup discovered session: %w", scanErr)
+		return SessionRecord{}, false, false, fmt.Errorf("lookup discovered session: %w", scanErr)
 	}
 
+	obs, obsErr := mergeSessionObservation(SessionRecord{}, entry)
+	if obsErr != nil {
+		return SessionRecord{}, false, false, obsErr
+	}
 	rec := SessionRecord{
 		ID:                  uuid.NewString(),
 		NodeID:              nodeID,
@@ -544,31 +639,32 @@ func (s *Store) UpsertDiscoveredSession(ctx context.Context, nodeID string, entr
 		Capabilities:        entry.Capabilities,
 		CreatedAt:           now,
 		UpdatedAt:           updatedAt,
+		ClientVersion:       obs.clientVersion,
+		StartedAt:           obs.startedAt,
+		EndedAt:             obs.endedAt,
+		Evidence:            obs.evidence,
+		CaptureQuality:      obs.captureQuality,
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO sessions (
 		     id, node_id, source, engine, project, native_id, work_dir, account_slot, account_slot_explicit,
 		     rotation_group, model, effort, mode, title,
-		     status, capabilities_json, use_worktree, last_seq, archived, archived_at, created_at, updated_at
-		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, NULL, ?, ?)`,
+		     status, capabilities_json, use_worktree, last_seq, archived, archived_at, created_at, updated_at,
+		     client_version, native_started_at, native_ended_at, evidence_json, capture_quality
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, NULL, ?, ?, ?, ?, ?, ?, ?)`,
 		rec.ID, rec.NodeID, string(rec.Source), string(rec.Engine), rec.Project,
 		rec.NativeID, rec.WorkDir, rec.AccountSlot, boolInt(rec.AccountSlotExplicit || rec.AccountSlot > 0),
 		rec.RotationGroup, rec.Model, rec.Effort, rec.Mode, rec.Title, string(rec.Status),
 		string(capsBytes), formatTime(rec.CreatedAt), formatTime(rec.UpdatedAt),
+		obs.clientVersion, formatNullTime(obs.startedAt), formatNullTime(obs.endedAt),
+		obs.evidenceJSON, obs.captureQuality,
 	); err != nil {
-		return SessionRecord{}, false, fmt.Errorf("insert discovered session: %w", err)
-	}
-	if err := persistSessionObservation(ctx, tx, rec.ID, entry); err != nil {
-		return SessionRecord{}, false, err
-	}
-	observed, err := scanSession(tx.QueryRowContext(ctx, `SELECT `+sessionSelectColumns+` FROM sessions WHERE id=?`, rec.ID))
-	if err != nil {
-		return SessionRecord{}, false, err
+		return SessionRecord{}, false, false, fmt.Errorf("insert discovered session: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
-		return SessionRecord{}, false, fmt.Errorf("commit discovered session insert: %w", err)
+		return SessionRecord{}, false, false, fmt.Errorf("commit discovered session insert: %w", err)
 	}
-	return observed, true, nil
+	return rec, true, true, nil
 }
 
 func firstNonEmpty(existing, incoming string) string {

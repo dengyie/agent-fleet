@@ -4,10 +4,21 @@ import { useQuery } from "@tanstack/react-query";
 import { api } from "./api/client";
 import { UiIcon } from "./components/ui/UiIcon";
 import { AppShell } from "./layout/AppShell";
-import { CliAuthorizePage, LoginPage } from "./pages/LoginPage";
-import { SettingsOverlay } from "./components/settings/SettingsOverlay";
-import { WorkspacePage } from "./pages/WorkspacePage";
 
+const CliAuthorizePage = React.lazy(() =>
+  import("./pages/LoginPage").then((m) => ({ default: m.CliAuthorizePage }))
+);
+const LoginPage = React.lazy(() =>
+  import("./pages/LoginPage").then((m) => ({ default: m.LoginPage }))
+);
+const SettingsOverlay = React.lazy(() =>
+  import("./components/settings/SettingsOverlay").then((m) => ({
+    default: m.SettingsOverlay,
+  }))
+);
+const WorkspacePage = React.lazy(() =>
+  import("./pages/WorkspacePage").then((m) => ({ default: m.WorkspacePage }))
+);
 const FleetPage = React.lazy(() => import("./pages/FleetPage"));
 const MusePage = React.lazy(() => import("./pages/MusePage"));
 const SettingsPage = React.lazy(() => import("./pages/SettingsPage"));
@@ -52,7 +63,11 @@ const AuthenticatedApp: React.FC = () => {
 
   const auth = authQuery.data;
   if (authQuery.isError || !auth || !auth.authenticated || !auth.user) {
-    return <LoginPage needsSetup={auth?.needs_setup ?? false} />;
+    return (
+      <Suspense fallback={<RouteFallback />}>
+        <LoginPage needsSetup={auth?.needs_setup ?? false} />
+      </Suspense>
+    );
   }
 
   return (
@@ -68,16 +83,18 @@ const AuthenticatedApp: React.FC = () => {
         </Routes>
       </Suspense>
       {settingsOpen && (
-        <SettingsOverlay
-          onClose={() => {
-            if (backgroundLocation) navigate(-1);
-            else navigate("/workspace", { replace: true });
-          }}
-        >
-          <Suspense fallback={<RouteFallback />}>
-            <SettingsPage user={auth.user} />
-          </Suspense>
-        </SettingsOverlay>
+        <Suspense fallback={<RouteFallback />}>
+          <SettingsOverlay
+            onClose={() => {
+              if (backgroundLocation) navigate(-1);
+              else navigate("/workspace", { replace: true });
+            }}
+          >
+            <Suspense fallback={<RouteFallback />}>
+              <SettingsPage user={auth.user} />
+            </Suspense>
+          </SettingsOverlay>
+        </Suspense>
       )}
     </AppShell>
   );
@@ -85,10 +102,12 @@ const AuthenticatedApp: React.FC = () => {
 
 export const App: React.FC = () => {
   return (
-    <Routes>
-      <Route path="/cli-authorize" element={<CliAuthorizePage />} />
-      <Route path="*" element={<AuthenticatedApp />} />
-    </Routes>
+    <Suspense fallback={<RouteFallback />}>
+      <Routes>
+        <Route path="/cli-authorize" element={<CliAuthorizePage />} />
+        <Route path="*" element={<AuthenticatedApp />} />
+      </Routes>
+    </Suspense>
   );
 };
 

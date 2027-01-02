@@ -56,12 +56,13 @@ func CaptureTurnDiffWithState(ctx context.Context, workDir string) ([]protocol.D
 	}
 
 	var nameStatusOut, patchOut string
+	truncated := false
 	if strings.TrimSpace(numstatOut) != "" {
 		nameStatusOut, err = gitOutput(ctx, workDir, "diff", "--name-status", diffTarget)
 		if err != nil {
 			return nil, "", "", "unknown"
 		}
-		patchOut, err = gitOutput(ctx, workDir, "diff", diffTarget)
+		patchOut, truncated, err = gitOutputCapped(ctx, workDir, MaxDiffPatchBytes+8192, "diff", diffTarget)
 		if err != nil {
 			return nil, "", "", "unknown"
 		}
@@ -70,10 +71,9 @@ func CaptureTurnDiffWithState(ctx context.Context, workDir string) ([]protocol.D
 	statusByPath := parseNameStatus(nameStatusOut)
 	files := parseNumstat(numstatOut, statusByPath)
 
-	truncated := false
 	var patchBuf strings.Builder
 	if patchOut != "" {
-		patchBuf.WriteString(protocol.RedactText(patchOut))
+		patchBuf.WriteString(patchOut)
 	}
 
 	untrackedOut, err := gitOutput(ctx, workDir, "ls-files", "--others", "--exclude-standard")
@@ -96,22 +96,27 @@ func CaptureTurnDiffWithState(ctx context.Context, workDir string) ([]protocol.D
 			Status:    "added",
 		})
 		if syntheticPatch != "" {
-			if patchBuf.Len() < MaxDiffPatchBytes {
+			if patchBuf.Len() < MaxDiffPatchBytes+8192 {
 				if patchBuf.Len() > 0 && !strings.HasSuffix(patchBuf.String(), "\n") {
 					patchBuf.WriteByte('\n')
 				}
-				patchBuf.WriteString(protocol.RedactText(syntheticPatch))
+				patchBuf.WriteString(syntheticPatch)
 			} else {
 				truncated = true
 			}
 		}
 	}
 
-	redactedFull := protocol.RedactText(patchBuf.String())
-	if len(redactedFull) > MaxDiffPatchBytes {
+	// Cap before redacting so multi-megabyte diffs never burn regex CPU, then redact once.
+	rawCombined := patchBuf.String()
+	if len(rawCombined) > MaxDiffPatchBytes {
 		truncated = true
 	}
-	patch := capUTF8(redactedFull, MaxDiffPatchBytes)
+	redactedPatch := protocol.RedactText(capUTF8(rawCombined, MaxDiffPatchBytes+8192))
+	if len(redactedPatch) > MaxDiffPatchBytes {
+		truncated = true
+	}
+	patch := capUTF8(redactedPatch, MaxDiffPatchBytes)
 	summary := formatDiffSummary(files)
 	captureState := "complete"
 	if truncated {

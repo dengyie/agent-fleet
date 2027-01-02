@@ -20,9 +20,14 @@ import (
 // ErrWorktreeDirty indicates a managed session worktree has uncommitted changes.
 var ErrWorktreeDirty = errors.New("worktree has uncommitted changes")
 
+type worktreeLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 var (
 	worktreeOpMu  sync.Mutex
-	worktreeLocks = make(map[string]*sync.Mutex)
+	worktreeLocks = make(map[string]*worktreeLockEntry)
 )
 
 func lockWorktreeKeys(keys ...string) func() {
@@ -41,24 +46,35 @@ func lockWorktreeKeys(keys ...string) func() {
 		unique = append(unique, norm)
 	}
 	sort.Strings(unique)
-	acquired := make([]*sync.Mutex, 0, len(unique))
+	acquired := make([]*worktreeLockEntry, 0, len(unique))
 	worktreeOpMu.Lock()
 	for _, norm := range unique {
-		mu, ok := worktreeLocks[norm]
+		entry, ok := worktreeLocks[norm]
 		if !ok {
-			mu = &sync.Mutex{}
-			worktreeLocks[norm] = mu
+			entry = &worktreeLockEntry{}
+			worktreeLocks[norm] = entry
 		}
-		acquired = append(acquired, mu)
+		entry.refs++
+		acquired = append(acquired, entry)
 	}
 	worktreeOpMu.Unlock()
-	for _, mu := range acquired {
-		mu.Lock()
+	for _, entry := range acquired {
+		entry.mu.Lock()
 	}
 	return func() {
 		for i := len(acquired) - 1; i >= 0; i-- {
-			acquired[i].Unlock()
+			acquired[i].mu.Unlock()
 		}
+		worktreeOpMu.Lock()
+		for _, norm := range unique {
+			if entry, ok := worktreeLocks[norm]; ok {
+				entry.refs--
+				if entry.refs <= 0 {
+					delete(worktreeLocks, norm)
+				}
+			}
+		}
+		worktreeOpMu.Unlock()
 	}
 }
 

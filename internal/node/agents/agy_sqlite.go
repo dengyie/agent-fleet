@@ -420,28 +420,35 @@ func readAGYSQLiteHistoryPage(path, sessionID string, req protocol.ReadHistoryRe
 		}
 		boundary = &parsed
 	}
-	query := "SELECT idx FROM steps ORDER BY idx DESC LIMIT ?"
-	args := []any{100}
+	query := "SELECT idx, step_type, status, substr(step_payload, 1, ?), substr(metadata, 1, ?), step_format FROM steps ORDER BY idx DESC LIMIT ?"
+	args := []any{agyMaxBlobBytes + 1, agyMaxBlobBytes + 1, 100}
 	if boundary != nil {
-		query = "SELECT idx FROM steps WHERE idx <= ? ORDER BY idx DESC LIMIT ?"
-		args = []any{boundary.idx, 100}
+		query = "SELECT idx, step_type, status, substr(step_payload, 1, ?), substr(metadata, 1, ?), step_format FROM steps WHERE idx <= ? ORDER BY idx DESC LIMIT ?"
+		args = []any{agyMaxBlobBytes + 1, agyMaxBlobBytes + 1, boundary.idx, 100}
 	}
 	rows, err := db.Query(query, args...)
 	if err != nil {
 		return protocol.ReadHistoryResponse{}, err
 	}
-	var indexes []int64
+	type indexedEvents struct {
+		idx    int64
+		events []protocol.TranscriptEvent
+	}
+	var byStep []indexedEvents
+	bytesRead := int64(0)
+	var stepRows []agySQLiteStepRow
 	for rows.Next() {
-		var idx int64
-		if err := rows.Scan(&idx); err != nil {
+		var row agySQLiteStepRow
+		var stepFormat int64
+		if err := rows.Scan(&row.idx, &row.stepType, &row.status, &row.payload, &row.metadata, &stepFormat); err != nil {
 			rows.Close()
 			return protocol.ReadHistoryResponse{}, err
 		}
-		if idx < 0 {
+		if row.idx < 0 || stepFormat != 0 || len(row.payload) > agyMaxBlobBytes || len(row.metadata) > agyMaxBlobBytes {
 			rows.Close()
 			return protocol.ReadHistoryResponse{}, errors.New("agy_step_invalid")
 		}
-		indexes = append(indexes, idx)
+		stepRows = append(stepRows, row)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -449,26 +456,9 @@ func readAGYSQLiteHistoryPage(path, sessionID string, req protocol.ReadHistoryRe
 	}
 	rows.Close()
 
-	type indexedEvents struct {
-		idx    int64
-		events []protocol.TranscriptEvent
-	}
-	byStep := make([]indexedEvents, 0, len(indexes))
-	bytesRead := int64(0)
-	for _, idx := range indexes {
-		var row agySQLiteStepRow
-		var stepType, status uint64
-		var stepFormat int64
-		if err := db.QueryRow(
-			"SELECT idx, step_type, status, substr(step_payload, 1, ?), substr(metadata, 1, ?), step_format FROM steps WHERE idx = ?",
-			agyMaxBlobBytes+1, agyMaxBlobBytes+1, idx,
-		).Scan(&row.idx, &stepType, &status, &row.payload, &row.metadata, &stepFormat); err != nil {
-			return protocol.ReadHistoryResponse{}, err
-		}
-		if row.idx != idx || stepFormat != 0 || len(row.payload) > agyMaxBlobBytes || len(row.metadata) > agyMaxBlobBytes {
-			return protocol.ReadHistoryResponse{}, errors.New("agy_step_invalid")
-		}
-		row.stepType, row.status = stepType, status
+	byStep = make([]indexedEvents, 0, len(stepRows))
+	for _, row := range stepRows {
+		idx := row.idx
 		rowBytes := int64(len(row.payload) + len(row.metadata))
 		if rowBytes+bytesRead > maxHistoryPageBytes {
 			break
@@ -525,7 +515,7 @@ func readAGYSQLiteHistoryPage(path, sessionID string, req protocol.ReadHistoryRe
 		if more {
 			next = encodeAGYHistoryCursor(agyHistoryPosition{idx: oldestIdx, ordinal: 1 << 30})
 		}
-	} else if len(indexes) > 0 {
+	} else if len(stepRows) > 0 {
 		return protocol.ReadHistoryResponse{SessionID: sessionID, Events: []protocol.TranscriptEvent{}, HasMore: true, HistoryQuality: protocol.HistoryQualityPartial}, nil
 	}
 	quality := protocol.HistoryQualityComplete

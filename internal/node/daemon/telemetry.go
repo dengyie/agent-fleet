@@ -100,6 +100,7 @@ func (c *telemetryProbeCache) getGHStatus(ctx context.Context) *protocol.GHAuthS
 func (c *telemetryProbeCache) getEnginesAndCapabilities(
 	ctx context.Context,
 	cfg *config.NodeConfig,
+	mgr *agents.Manager,
 	termEnabled bool,
 ) (map[protocol.Engine]bool, map[protocol.Engine]protocol.EngineCapabilityEntry) {
 	key := enginesCacheKey(termEnabled)
@@ -116,7 +117,10 @@ func (c *telemetryProbeCache) getEnginesAndCapabilities(
 
 	engines := probeEngines(ctx, exec.LookPath)
 	if ctx == nil || ctx.Err() == nil {
-		for eng, avail := range agents.NewManager(cfg).AvailableEngines() {
+		if mgr == nil {
+			mgr = agents.NewManager(cfg)
+		}
+		for eng, avail := range mgr.AvailableEngines() {
 			engines[eng] = avail
 		}
 	}
@@ -216,6 +220,10 @@ func CollectProjectRoots(cfg *config.NodeConfig) []protocol.ProjectRoot {
 // CollectTelemetry gathers cross-platform host, engine, and project telemetry.
 // Engine probes only report booleans and never expose filesystem paths.
 func CollectTelemetry(ctx context.Context, cfg *config.NodeConfig, agentVersion string, startedAt time.Time) protocol.NodeTelemetry {
+	return CollectTelemetryWithManager(ctx, cfg, nil, agentVersion, startedAt)
+}
+
+func CollectTelemetryWithManager(ctx context.Context, cfg *config.NodeConfig, mgr *agents.Manager, agentVersion string, startedAt time.Time) protocol.NodeTelemetry {
 	hostname, _ := os.Hostname()
 	if hostname == "" {
 		hostname = "unknown"
@@ -236,7 +244,7 @@ func CollectTelemetry(ctx context.Context, cfg *config.NodeConfig, agentVersion 
 	diskTotal, diskUsed := readDiskStats(pickDiskProbePath(cfg))
 
 	termEnabled := cfg.TerminalBrokerEnabled()
-	engines, engineCaps := defaultTelemetryCache.getEnginesAndCapabilities(ctx, cfg, termEnabled)
+	engines, engineCaps := defaultTelemetryCache.getEnginesAndCapabilities(ctx, cfg, mgr, termEnabled)
 	policy := cfg.GetAGYPolicy()
 	engineQuotas := agents.CollectEngineUsageSummaries(ctx)
 

@@ -85,21 +85,24 @@ type Server struct {
 	securityTelemetryMu sync.Mutex
 	securityTelemetryAt map[string]time.Time
 
-	rateLimitMu sync.Mutex
-	rateLimits  map[string]*rateLimitBucket
+	rateLimitMu        sync.Mutex
+	rateLimits         map[string]*rateLimitBucket
+	rateLimitLastSweep time.Time
 
 	trustedProxies []netip.Prefix
 
 	releaseHashMu sync.RWMutex
 	releaseHashes map[string]cachedReleaseHash
 
-	approvalsMu      sync.RWMutex
-	pendingApprovals map[string]map[string]protocol.ApprovalRequestPayload
-	questionsMu      sync.RWMutex
-	pendingQuestions map[string]map[string]pendingQuestion
-	terminalsMu      sync.RWMutex
-	activeTerminals  map[string]activeTerminalMeta
-	notifierMu       sync.RWMutex
+	approvalsMu              sync.RWMutex
+	pendingApprovals         map[string]map[string]protocol.ApprovalRequestPayload
+	pendingApprovalsHydrated bool
+	questionsMu              sync.RWMutex
+	pendingQuestions         map[string]map[string]pendingQuestion
+	pendingQuestionsHydrated bool
+	terminalsMu              sync.RWMutex
+	activeTerminals          map[string]activeTerminalMeta
+	notifierMu               sync.RWMutex
 
 	wsShutdownMu sync.Mutex
 	shuttingDown bool
@@ -114,8 +117,15 @@ type keyedLockEntry struct {
 	refs int
 }
 
+const (
+	rateLimitSweepInterval = 30 * time.Second
+	rateLimitSoftCap       = 4096
+	rateLimitHardCap       = 8192
+)
+
 type rateLimitBucket struct {
 	windowStart time.Time
+	expiresAt   time.Time
 	count       int
 }
 
@@ -137,16 +147,30 @@ func (s *Server) allowRateLimited(r *http.Request, scope string, limit int, wind
 	if s.rateLimits == nil {
 		s.rateLimits = make(map[string]*rateLimitBucket)
 	}
-	if len(s.rateLimits) >= 4096 {
+	if len(s.rateLimits) >= rateLimitSoftCap && (now.Sub(s.rateLimitLastSweep) >= rateLimitSweepInterval || len(s.rateLimits) >= rateLimitHardCap) {
 		for k, b := range s.rateLimits {
-			if now.Sub(b.windowStart) >= window {
+			if !now.Before(b.expiresAt) {
 				delete(s.rateLimits, k)
 			}
 		}
+		s.rateLimitLastSweep = now
 	}
 	b, ok := s.rateLimits[key]
-	if !ok || now.Sub(b.windowStart) >= window {
-		s.rateLimits[key] = &rateLimitBucket{windowStart: now, count: 1}
+	if !ok || !now.Before(b.expiresAt) {
+		if !ok && len(s.rateLimits) >= rateLimitHardCap {
+			var oldestKey string
+			var oldestTime time.Time
+			for k, cand := range s.rateLimits {
+				if oldestKey == "" || cand.windowStart.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = cand.windowStart
+				}
+			}
+			if oldestKey != "" {
+				delete(s.rateLimits, oldestKey)
+			}
+		}
+		s.rateLimits[key] = &rateLimitBucket{windowStart: now, expiresAt: now.Add(window), count: 1}
 		return true
 	}
 	if b.count >= limit {
@@ -256,9 +280,11 @@ func NewServer(deps ServerDependencies) (*Server, error) {
 	if err := s.restorePendingQuestions(context.Background()); err != nil {
 		return nil, fmt.Errorf("restore pending questions: %w", err)
 	}
+	s.pendingQuestionsHydrated = true
 	if err := s.restorePendingApprovals(context.Background()); err != nil {
 		return nil, fmt.Errorf("restore pending approvals: %w", err)
 	}
+	s.pendingApprovalsHydrated = true
 	if s.workflow == nil {
 		s.workflow = workflow.NewEngine(s.store, s, s.broker)
 	}
@@ -525,7 +551,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "csrf_origin_mismatch", "cross-origin request blocked")
 		return
 	}
-	s.mux.ServeHTTP(w, r)
+	serveWithGzip(w, r, s.mux)
 }
 
 func setSecurityHeaders(w http.ResponseWriter) {

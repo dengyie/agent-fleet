@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../../api/client";
 import type { AuditLogEntry } from "../../api/types";
@@ -29,11 +29,33 @@ export const AuditLogTab: React.FC<AuditLogTabProps> = ({ isAdmin }) => {
   const [queryInput, setQueryInput] = useState("");
   const [actionFilter, setActionFilter] = useState("");
   const [targetTypeFilter, setTargetTypeFilter] = useState("");
+  const [debouncedQ, setDebouncedQ] = useState("");
+  const [debouncedAction, setDebouncedAction] = useState("");
   const [offset, setOffset] = useState(0);
   const [expandedId, setExpandedId] = useState<number | null>(null);
 
-  const q = queryInput.trim();
-  const action = actionFilter.trim();
+  useEffect(() => {
+    const trimmed = queryInput.trim();
+    if (!trimmed) {
+      setDebouncedQ("");
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedQ(trimmed), 250);
+    return () => window.clearTimeout(timer);
+  }, [queryInput]);
+
+  useEffect(() => {
+    const trimmed = actionFilter.trim();
+    if (!trimmed) {
+      setDebouncedAction("");
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedAction(trimmed), 250);
+    return () => window.clearTimeout(timer);
+  }, [actionFilter]);
+
+  const q = debouncedQ;
+  const action = debouncedAction;
   const targetType = targetTypeFilter.trim();
 
   const auditQuery = useQuery({

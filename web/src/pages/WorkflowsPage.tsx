@@ -2,13 +2,11 @@ import React, { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
-import { subscribeWorkflowStepLogs } from "../api/sse";
 import type {
   ArtifactRecord,
   NodeRecord,
   WorkflowJob,
   WorkflowStep,
-  WorkflowStepLog,
 } from "../api/types";
 import { AgentStepTimeline, type AgentStep } from "../components/ui/AgentStepTimeline";
 import { ArtifactCanvas } from "../components/ui/ArtifactCanvas";
@@ -46,7 +44,6 @@ export const WorkflowsPage: React.FC = () => {
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [stepViewMode, setStepViewMode] = useState<"dag" | "timeline">("dag");
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
-  const [liveStepLogs, setLiveStepLogs] = useState<WorkflowStepLog[]>([]);
   const [mobileListOpen, setMobileListOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [cloneDraft, setCloneDraft] = useState<WorkflowCloneDraft | null>(null);
@@ -135,25 +132,6 @@ export const WorkflowsPage: React.FC = () => {
 
   useEffect(() => {
     setSelectedStepId(null);
-    setLiveStepLogs([]);
-  }, [selectedJobId]);
-
-  useEffect(() => {
-    if (!selectedJobId) return;
-    return subscribeWorkflowStepLogs((log) => {
-      if (log.job_id !== selectedJobId) return;
-      setLiveStepLogs((prev) => {
-        const dup = prev.some(
-          (item) =>
-            item.step_id === log.step_id &&
-            item.seq === log.seq &&
-            item.stream === log.stream &&
-            item.text === log.text
-        );
-        if (dup) return prev;
-        return [...prev, log].slice(-1000);
-      });
-    });
   }, [selectedJobId]);
 
   const activeJob = detailQuery.data?.job ?? jobs.find((j) => j.id === selectedJobId) ?? null;
@@ -209,15 +187,8 @@ export const WorkflowsPage: React.FC = () => {
 
   const mergedStepLogs = useMemo(() => {
     const fetched = logsQuery.data?.logs ?? [];
-    const seen = new Set<string>();
-    const combined: WorkflowStepLog[] = [];
-    for (const entry of [...fetched, ...liveStepLogs]) {
-      const k = `${entry.step_id}:${entry.seq}:${entry.stream}:${entry.text}`;
-      if (seen.has(k)) continue;
-      seen.add(k);
-      combined.push(entry);
-    }
-    return combined.sort((a, b) => {
+    if (fetched.length <= 1) return fetched;
+    return [...fetched].sort((a, b) => {
       const tA = Date.parse(a.emitted_at || "");
       const tB = Date.parse(b.emitted_at || "");
       if (Number.isFinite(tA) && Number.isFinite(tB) && tA !== tB) {
@@ -228,7 +199,7 @@ export const WorkflowsPage: React.FC = () => {
       }
       return a.seq - b.seq;
     });
-  }, [logsQuery.data?.logs, liveStepLogs]);
+  }, [logsQuery.data?.logs]);
 
   const logLines = useMemo<TailLogLine[]>(() => {
     if (!activeJob) return [];

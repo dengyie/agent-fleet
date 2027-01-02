@@ -305,7 +305,7 @@ func (d *Daemon) runSession(ctx context.Context) error {
 	hello := protocol.HelloPayload{
 		NodeID:    d.cfg.NodeID,
 		NodeName:  d.cfg.NodeName,
-		Telemetry: CollectTelemetry(ctx, d.cfg, d.agentVersion, d.startedAt),
+		Telemetry: CollectTelemetryWithManager(ctx, d.cfg, d.agentMgr, d.agentVersion, d.startedAt),
 		ProtocolCapabilities: map[string]protocol.CapabilityEvidence{
 			protocol.CapabilitySessionAccountSlotPresence: {Status: protocol.CapSupported, Source: "protocol_contract"},
 		},
@@ -920,7 +920,7 @@ func (d *Daemon) buildHeartbeatPayload(ctx context.Context) HeartbeatPayload {
 	return HeartbeatPayload{
 		NodeID:    d.cfg.NodeID,
 		NodeName:  d.cfg.NodeName,
-		Telemetry: CollectTelemetry(ctx, d.cfg, d.agentVersion, d.startedAt),
+		Telemetry: CollectTelemetryWithManager(ctx, d.cfg, d.agentMgr, d.agentVersion, d.startedAt),
 	}
 }
 

@@ -134,7 +134,7 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     setRenameError(null);
   }, [sessionId]);
 
-  const history = useSessionHistory(sessionId);
+  const history = useSessionHistory(sessionId, session?.status);
   const eventsQuery = history.query;
   const approvalsQuery = useQuery({
     queryKey: ["session-approvals", sessionId],
@@ -577,12 +577,15 @@ export const SessionPane: React.FC<SessionPaneProps> = ({
     setRuntimePanelOpen(true);
   }, []);
 
-  const hasPendingApprovalBlock =
-    pendingApprovals.length > 0 ||
-    displayBlocks.some(
-      (b) =>
-        b.kind === "approval" && (approvalOverrides[b.key] ?? b.status) === "pending"
-    );
+  const hasPendingApprovalBlock = useMemo(
+    () =>
+      pendingApprovals.length > 0 ||
+      displayBlocks.some(
+        (b) =>
+          b.kind === "approval" && (approvalOverrides[b.key] ?? b.status) === "pending"
+      ),
+    [pendingApprovals.length, displayBlocks, approvalOverrides]
+  );
 
   if (!session) {
     return (

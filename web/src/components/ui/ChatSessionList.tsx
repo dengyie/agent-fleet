@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import { UiIcon } from "./UiIcon";
 
 export interface ChatSessionItem {
@@ -32,7 +32,7 @@ export interface ChatSessionListProps {
   className?: string;
 }
 
-export const ChatSessionList: React.FC<ChatSessionListProps> = ({
+export const ChatSessionList: React.FC<ChatSessionListProps> = React.memo(({
   sessions = [],
   activeId = null,
   onSelect,
@@ -54,14 +54,22 @@ export const ChatSessionList: React.FC<ChatSessionListProps> = ({
     });
   };
 
-  // Preserve the sessions' original order; group headers appear on first occurrence.
-  const groups: { label: string; items: ChatSessionItem[] }[] = [];
-  sessions.forEach((s) => {
-    const label = s.group || "Recent";
-    const existing = groups.find((g) => g.label === label);
-    if (existing) existing.items.push(s);
-    else groups.push({ label, items: [s] });
-  });
+  // Preserve the sessions' original order; group headers appear on first occurrence in O(N).
+  const groups = useMemo(() => {
+    const out: { label: string; items: ChatSessionItem[] }[] = [];
+    const byLabel = new Map<string, { label: string; items: ChatSessionItem[] }>();
+    for (const s of sessions) {
+      const label = s.group || "Recent";
+      let group = byLabel.get(label);
+      if (!group) {
+        group = { label, items: [] };
+        byLabel.set(label, group);
+        out.push(group);
+      }
+      group.items.push(s);
+    }
+    return out;
+  }, [sessions]);
 
   const initials = user ? (user.name || "?").trim().split(/\s+/).map((w) => w[0]).slice(0, 2).join("").toUpperCase() : "";
 
@@ -102,7 +110,13 @@ export const ChatSessionList: React.FC<ChatSessionListProps> = ({
                     {group.items.map((s) => {
                       const isActive = String(s.id) === String(activeId);
                       return (
-                        <li key={s.id}>
+                        <li
+                          key={s.id}
+                          style={{
+                            contentVisibility: "auto",
+                            containIntrinsicSize: "auto 72px",
+                          }}
+                        >
                           <div
                             role="button"
                             tabIndex={0}
@@ -173,5 +187,6 @@ export const ChatSessionList: React.FC<ChatSessionListProps> = ({
       )}
     </div>
   );
-};
+});
+ChatSessionList.displayName = "ChatSessionList";
 export default ChatSessionList;

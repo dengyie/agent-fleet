@@ -76,7 +76,7 @@ function extractSnippet(payload: unknown): string {
   return "";
 }
 
-export const SessionSidebar: React.FC<SessionSidebarProps> = ({
+export const SessionSidebar: React.FC<SessionSidebarProps> = React.memo(({
   sessions,
   directoryLoading, directoryError, hasMore, loadingMore, onLoadMore, onRefresh,
   nodes,
@@ -239,13 +239,22 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
     });
   }, [sessions, nodeFilter, engineFilter]);
 
-  const runningCount = scopedSessions.filter((s) => s.status === "running").length;
-  const pendingCount = scopedSessions.filter(
-    (s) =>
-      s.status === "waiting_approval" ||
-      s.status === "waiting_input" ||
-      s.status === "error"
-  ).length;
+  const { runningCount, pendingCount } = useMemo(() => {
+    let running = 0;
+    let pending = 0;
+    for (const s of scopedSessions) {
+      if (s.status === "running") {
+        running += 1;
+      } else if (
+        s.status === "waiting_approval" ||
+        s.status === "waiting_input" ||
+        s.status === "error"
+      ) {
+        pending += 1;
+      }
+    }
+    return { runningCount: running, pendingCount: pending };
+  }, [scopedSessions]);
 
   const filteredSessions = useMemo(() => {
     const base =
@@ -686,6 +695,7 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
       )}
     </div>
   );
-};
+});
+SessionSidebar.displayName = "SessionSidebar";
 
 export default SessionSidebar;

@@ -60,16 +60,18 @@ var coreMigrations = []migration{
 var cacheMigrations = []migration{
 	{version: 1, file: "migrations/001_cache.sql"},
 	{version: 2, file: "migrations/002_cache_ingestion_cursor.sql"},
+	{version: 3, file: "migrations/003_cache_perf_index.sql"},
 }
 
 // Store manages the persistent fleet.db (writer + reader pools) and disposable transcript_cache.db.
 type Store struct {
-	dataDir   string
-	corePath  string
-	cachePath string
-	writer    *sql.DB
-	reader    *sql.DB
-	cacheDB   *sql.DB
+	dataDir     string
+	corePath    string
+	cachePath   string
+	writer      *sql.DB
+	reader      *sql.DB
+	cacheDB     *sql.DB
+	cacheReader *sql.DB
 
 	apiKeyTouchMu   sync.Mutex
 	apiKeyLastTouch map[string]time.Time
@@ -77,6 +79,10 @@ type Store struct {
 	cursorGenMu    sync.RWMutex
 	cachedCacheGen string
 	cachedDirGen   string
+
+	auditFacetsMu sync.RWMutex
+	auditFacets   AuditFacets
+	auditFacetsAt time.Time
 }
 
 // Open initializes the SQLite databases in dataDir, configures pragmas and connection pools,
@@ -92,17 +98,17 @@ func Open(dataDir string) (*Store, error) {
 	corePath := filepath.Join(dataDir, "fleet.db")
 	cachePath := filepath.Join(dataDir, "transcript_cache.db")
 
-	coreQuery := "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)"
-	coreDSN := buildSQLiteDSN(corePath, coreQuery)
+	coreWriterQuery := "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(0)&_pragma=cache_size(-8000)"
+	coreReaderQuery := "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(0)&_pragma=cache_size(-4000)&_pragma=query_only(ON)"
 
-	writer, err := sql.Open(sqliteDriver, coreDSN)
+	writer, err := sql.Open(sqliteDriver, buildSQLiteDSN(corePath, coreWriterQuery))
 	if err != nil {
 		return nil, fmt.Errorf("open core writer db: %w", err)
 	}
 	writer.SetMaxOpenConns(1)
 	writer.SetMaxIdleConns(1)
 
-	reader, err := sql.Open(sqliteDriver, coreDSN)
+	reader, err := sql.Open(sqliteDriver, buildSQLiteDSN(corePath, coreReaderQuery))
 	if err != nil {
 		_ = writer.Close()
 		return nil, fmt.Errorf("open core reader db: %w", err)
@@ -110,10 +116,10 @@ func Open(dataDir string) (*Store, error) {
 	reader.SetMaxOpenConns(4)
 	reader.SetMaxIdleConns(4)
 
-	cacheQuery := "_pragma=auto_vacuum(INCREMENTAL)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)"
-	cacheDSN := buildSQLiteDSN(cachePath, cacheQuery)
+	cacheWriterQuery := "_pragma=auto_vacuum(INCREMENTAL)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(0)&_pragma=cache_size(-4000)"
+	cacheReaderQuery := "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(0)&_pragma=cache_size(-4000)&_pragma=query_only(ON)"
 
-	cacheDB, err := sql.Open(sqliteDriver, cacheDSN)
+	cacheDB, err := sql.Open(sqliteDriver, buildSQLiteDSN(cachePath, cacheWriterQuery))
 	if err != nil {
 		_ = reader.Close()
 		_ = writer.Close()
@@ -122,6 +128,16 @@ func Open(dataDir string) (*Store, error) {
 	cacheDB.SetMaxOpenConns(1)
 	cacheDB.SetMaxIdleConns(1)
 
+	cacheReader, err := sql.Open(sqliteDriver, buildSQLiteDSN(cachePath, cacheReaderQuery))
+	if err != nil {
+		_ = cacheDB.Close()
+		_ = reader.Close()
+		_ = writer.Close()
+		return nil, fmt.Errorf("open cache reader db: %w", err)
+	}
+	cacheReader.SetMaxOpenConns(4)
+	cacheReader.SetMaxIdleConns(4)
+
 	s := &Store{
 		dataDir:         dataDir,
 		corePath:        corePath,
@@ -129,6 +145,7 @@ func Open(dataDir string) (*Store, error) {
 		writer:          writer,
 		reader:          reader,
 		cacheDB:         cacheDB,
+		cacheReader:     cacheReader,
 		apiKeyLastTouch: make(map[string]time.Time),
 	}
 
@@ -160,7 +177,7 @@ func (s *Store) initAndMigrate() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	for _, db := range []*sql.DB{s.writer, s.reader, s.cacheDB} {
+	for _, db := range []*sql.DB{s.writer, s.reader, s.cacheDB, s.cacheReader} {
 		if err := db.PingContext(ctx); err != nil {
 			return fmt.Errorf("ping sqlite db: %w", err)
 		}
@@ -418,6 +435,15 @@ func executeMigrationSQL(ctx context.Context, db *sql.DB, version int, rawSQL st
 	return tx.Commit()
 }
 
+// CheckpointCoreWAL performs a passive WAL checkpoint on fleet.db to keep WAL growth bounded.
+func (s *Store) CheckpointCoreWAL(ctx context.Context) error {
+	if s == nil || s.writer == nil {
+		return nil
+	}
+	var busy, logPages, checkpointed int
+	return s.writer.QueryRowContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)").Scan(&busy, &logPages, &checkpointed)
+}
+
 // Close closes all database connection pools held by Store.
 func (s *Store) Close() error {
 	if s == nil {
@@ -429,6 +455,9 @@ func (s *Store) Close() error {
 	}
 	if s.writer != nil {
 		errs = append(errs, s.writer.Close())
+	}
+	if s.cacheReader != nil {
+		errs = append(errs, s.cacheReader.Close())
 	}
 	if s.cacheDB != nil {
 		errs = append(errs, s.cacheDB.Close())

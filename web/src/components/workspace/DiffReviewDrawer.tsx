@@ -150,6 +150,7 @@ export const DiffReviewDrawer: React.FC<DiffReviewDrawerProps> = ({
     queryKey: ["session-turns", sessionId],
     queryFn: () => api.listTurns(sessionId),
     enabled: isOpen && Boolean(sessionId),
+    gcTime: 60_000,
   });
 
   const commentsQuery = useQuery({

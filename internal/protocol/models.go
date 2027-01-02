@@ -378,6 +378,8 @@ type SessionSyncEntry struct {
 	Capabilities   SessionCapabilities `json:"capabilities"`
 	UpdatedAt      time.Time           `json:"updated_at"`
 	RecentEvents   []TranscriptEvent   `json:"recent_events,omitempty"`
+	Sanitized      bool                `json:"-"`
+	CachedHash     string              `json:"-"`
 }
 
 type AGYQuotaBucket struct {

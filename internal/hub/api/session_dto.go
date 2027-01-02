@@ -486,11 +486,25 @@ func replaceProjectRoot(value, workDir string) string {
 	if root == "" || value == "" {
 		return value
 	}
-	variants := []string{root, filepath.Clean(root), strings.ReplaceAll(root, "\\", "/"), strings.ReplaceAll(root, "/", "\\")}
-	for _, variant := range variants {
-		if variant == "" {
+	raw := [4]string{root, filepath.Clean(root), strings.ReplaceAll(root, "\\", "/"), strings.ReplaceAll(root, "/", "\\")}
+	var seen [4]string
+	seenCount := 0
+	for _, variant := range raw {
+		if variant == "" || len(value) < len(variant) {
 			continue
 		}
+		dup := false
+		for i := 0; i < seenCount; i++ {
+			if seen[i] == variant {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		seen[seenCount] = variant
+		seenCount++
 		value = replacePathIgnoreCase(value, variant)
 	}
 	return value

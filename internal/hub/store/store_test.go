@@ -110,8 +110,8 @@ func TestPragmasAndSchema(t *testing.T) {
 	if err := s.cacheDB.QueryRowContext(ctx, "PRAGMA user_version").Scan(&cacheVer); err != nil {
 		t.Fatalf("cache user_version: %v", err)
 	}
-	if coreVer != 14 || cacheVer != 2 {
-		t.Fatalf("expected user_version 14/2, got %d/%d", coreVer, cacheVer)
+	if coreVer != 14 || cacheVer != 3 {
+		t.Fatalf("expected user_version 14/3, got %d/%d", coreVer, cacheVer)
 	}
 
 	// Reopening existing DB directory must be idempotent.
@@ -119,7 +119,7 @@ func TestPragmasAndSchema(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatalf("close before reopen: %v", err)
 	}
-	s.writer, s.reader, s.cacheDB = nil, nil, nil
+	s.writer, s.reader, s.cacheDB, s.cacheReader = nil, nil, nil, nil
 	reopened, err := Open(dir)
 	if err != nil {
 		t.Fatalf("reopen store: %v", err)

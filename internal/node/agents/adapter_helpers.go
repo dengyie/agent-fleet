@@ -33,9 +33,11 @@ func (m *Manager) DiscoverSessions(ctx context.Context) []protocol.SessionSyncEn
 			continue
 		}
 		for i := range entries {
-			entries[i].Title = protocol.RedactText(entries[i].Title)
-			for j := range entries[i].RecentEvents {
-				entries[i].RecentEvents[j].Payload = protocol.RedactJSON(entries[i].RecentEvents[j].Payload)
+			if !entries[i].Sanitized {
+				entries[i].Title = protocol.RedactText(entries[i].Title)
+				for j := range entries[i].RecentEvents {
+					entries[i].RecentEvents[j].Payload = protocol.RedactJSON(entries[i].RecentEvents[j].Payload)
+				}
 			}
 			all = append(all, entries[i])
 		}

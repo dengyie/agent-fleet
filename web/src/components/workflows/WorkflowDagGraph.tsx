@@ -284,6 +284,7 @@ export const WorkflowDagGraph: React.FC<WorkflowDagGraphProps> = ({
     if (!hasRunningStep) return;
     setNowMs(Date.now());
     const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
       setNowMs(Date.now());
     }, 1000);
     return () => window.clearInterval(timer);

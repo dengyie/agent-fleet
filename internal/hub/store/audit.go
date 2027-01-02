@@ -49,6 +49,9 @@ func (s *Store) AppendAudit(ctx context.Context, entry AuditEntry) error {
 	if err != nil {
 		return fmt.Errorf("append audit log: %w", err)
 	}
+	s.auditFacetsMu.Lock()
+	s.auditFacetsAt = time.Time{}
+	s.auditFacetsMu.Unlock()
 	return nil
 }
 
@@ -188,7 +191,26 @@ func (s *Store) distinctAuditColumn(ctx context.Context, column string) ([]strin
 	return values, nil
 }
 
+const auditFacetsCacheTTL = 30 * time.Second
+
+func cloneAuditFacets(f AuditFacets) AuditFacets {
+	return AuditFacets{
+		Actions:     append([]string(nil), f.Actions...),
+		TargetTypes: append([]string(nil), f.TargetTypes...),
+		Actors:      append([]string(nil), f.Actors...),
+	}
+}
+
 func (s *Store) ListAuditFacets(ctx context.Context) (AuditFacets, error) {
+	now := time.Now()
+	s.auditFacetsMu.RLock()
+	if !s.auditFacetsAt.IsZero() && now.Sub(s.auditFacetsAt) < auditFacetsCacheTTL {
+		cached := cloneAuditFacets(s.auditFacets)
+		s.auditFacetsMu.RUnlock()
+		return cached, nil
+	}
+	s.auditFacetsMu.RUnlock()
+
 	actions, err := s.distinctAuditColumn(ctx, "action")
 	if err != nil {
 		return AuditFacets{}, err
@@ -201,9 +223,14 @@ func (s *Store) ListAuditFacets(ctx context.Context) (AuditFacets, error) {
 	if err != nil {
 		return AuditFacets{}, err
 	}
-	return AuditFacets{
+	res := AuditFacets{
 		Actions:     actions,
 		TargetTypes: targetTypes,
 		Actors:      actors,
-	}, nil
+	}
+	s.auditFacetsMu.Lock()
+	s.auditFacets = cloneAuditFacets(res)
+	s.auditFacetsAt = time.Now()
+	s.auditFacetsMu.Unlock()
+	return res, nil
 }

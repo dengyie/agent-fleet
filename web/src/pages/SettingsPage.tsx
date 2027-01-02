@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { Suspense, useEffect, useMemo, useState } from "react";
 import { useLocation, useSearchParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../api/client";
@@ -6,14 +6,43 @@ import { copyToClipboard } from "../utils/clipboard";
 import type { UserInfo } from "../api/types";
 import { Tabs } from "../components/ui/Tabs";
 import { UiIcon } from "../components/ui/UiIcon";
-import { AGYControlMatrix } from "../components/agy/AGYControlMatrix";
-import { AuditLogTab } from "../components/settings/AuditLogTab";
-import { AutomationSettingsTab } from "../components/settings/AutomationSettingsTab";
-import { McpSettingsTab } from "../components/settings/McpSettingsTab";
 import { ModelsSettingsTab } from "../components/settings/ModelsSettingsTab";
-import { NotificationsSettingsTab } from "../components/settings/NotificationsSettingsTab";
-import { SystemSettingsTab } from "../components/settings/SystemSettingsTab";
-import { UsageSettingsTab } from "../components/settings/UsageSettingsTab";
+
+const AGYControlMatrix = React.lazy(() =>
+  import("../components/agy/AGYControlMatrix").then((m) => ({
+    default: m.AGYControlMatrix,
+  }))
+);
+const AuditLogTab = React.lazy(() =>
+  import("../components/settings/AuditLogTab").then((m) => ({
+    default: m.AuditLogTab,
+  }))
+);
+const AutomationSettingsTab = React.lazy(() =>
+  import("../components/settings/AutomationSettingsTab").then((m) => ({
+    default: m.AutomationSettingsTab,
+  }))
+);
+const McpSettingsTab = React.lazy(() =>
+  import("../components/settings/McpSettingsTab").then((m) => ({
+    default: m.McpSettingsTab,
+  }))
+);
+const NotificationsSettingsTab = React.lazy(() =>
+  import("../components/settings/NotificationsSettingsTab").then((m) => ({
+    default: m.NotificationsSettingsTab,
+  }))
+);
+const SystemSettingsTab = React.lazy(() =>
+  import("../components/settings/SystemSettingsTab").then((m) => ({
+    default: m.SystemSettingsTab,
+  }))
+);
+const UsageSettingsTab = React.lazy(() =>
+  import("../components/settings/UsageSettingsTab").then((m) => ({
+    default: m.UsageSettingsTab,
+  }))
+);
 
 export interface SettingsPageProps {
   user: UserInfo;
@@ -188,6 +217,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
         )}
 
         {/* Tab 2: AGY 1-10 Slots */}
+        <Suspense
+          fallback={
+            <div className="flex items-center justify-center py-12 text-xs text-zinc-400">
+              <UiIcon name="loader" size={16} className="mr-2 animate-spin text-indigo-500" />
+              正在加载设置模块...
+            </div>
+          }
+        >
         {activeTab === "agy" && (
           <div className="space-y-5">
             <div className="rounded-2xl border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/60 dark:bg-indigo-950/20 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -266,6 +303,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
 
         {/* Tab 8: Audit Log */}
         {activeTab === "audit" && <AuditLogTab isAdmin={isAdmin} />}
+        </Suspense>
       </div>
     </div>
   );

@@ -428,12 +428,18 @@ func (m *Manager) activeCountLocked() int {
 }
 
 func (m *Manager) pruneExitedLocked() {
+	now := time.Now()
+	const exitedTTL = 5 * time.Minute
 	var exited []*termSession
-	for _, sess := range m.terminals {
+	for id, sess := range m.terminals {
 		sess.mu.Lock()
 		running := sess.running
 		sess.mu.Unlock()
 		if !running {
+			if now.Sub(sess.createdAt) >= exitedTTL {
+				delete(m.terminals, id)
+				continue
+			}
 			exited = append(exited, sess)
 		}
 	}
@@ -569,6 +575,9 @@ func (m *Manager) emitLoop(sess *termSession, chunkCh <-chan []byte) {
 				copy(pending, pending[outputMaxFrameBytes:])
 				pending = pending[:len(pending)-outputMaxFrameBytes]
 				flushFrame(frame)
+			}
+			if len(pending) == 0 && cap(pending) > 4*outputMaxFrameBytes {
+				pending = nil
 			}
 			if len(pending) > 0 && batchCh == nil {
 				batchTimer.Reset(outputBatchWindow)

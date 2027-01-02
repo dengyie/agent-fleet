@@ -58,6 +58,7 @@ export const AutomationSettingsTab: React.FC<AutomationSettingsTabProps> = ({
 
   const [memoryScopeFilter, setMemoryScopeFilter] = useState("");
   const [memorySearch, setMemorySearch] = useState("");
+  const [debouncedMemorySearch, setDebouncedMemorySearch] = useState("");
   const [memEditingId, setMemEditingId] = useState<string | null>(null);
   const [memScope, setMemScope] = useState("global");
   const [memScopeId, setMemScopeId] = useState("");
@@ -66,12 +67,22 @@ export const AutomationSettingsTab: React.FC<AutomationSettingsTabProps> = ({
   const [memTags, setMemTags] = useState("");
   const [memError, setMemError] = useState<string | null>(null);
 
+  useEffect(() => {
+    const trimmed = memorySearch.trim();
+    if (!trimmed) {
+      setDebouncedMemorySearch("");
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedMemorySearch(trimmed), 250);
+    return () => window.clearTimeout(timer);
+  }, [memorySearch]);
+
   const memoriesQuery = useQuery({
-    queryKey: ["memories", memoryScopeFilter, memorySearch],
+    queryKey: ["memories", memoryScopeFilter, debouncedMemorySearch],
     queryFn: () =>
       api.listMemories({
         scope: memoryScopeFilter || undefined,
-        q: memorySearch.trim() || undefined,
+        q: debouncedMemorySearch || undefined,
       }),
   });
 

@@ -47,7 +47,7 @@ const STATUS_ICON: Record<AgentTaskStatus, { icon: UiIconName; cls: string }> = 
   skipped: { icon: "minus", cls: "text-zinc-400 dark:text-zinc-500" },
 };
 
-export const AgentTaskChecklist: React.FC<AgentTaskChecklistProps> = ({
+export const AgentTaskChecklist: React.FC<AgentTaskChecklistProps> = React.memo(({
   items = [],
   title = "执行计划",
   onToggle,
@@ -102,6 +102,8 @@ export const AgentTaskChecklist: React.FC<AgentTaskChecklistProps> = ({
       </ul>
     </div>
   );
-};
+});
+
+AgentTaskChecklist.displayName = "AgentTaskChecklist";
 
 export default AgentTaskChecklist;

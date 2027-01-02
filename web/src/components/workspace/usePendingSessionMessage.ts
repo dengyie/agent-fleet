@@ -10,6 +10,36 @@ import {
   type PendingSessionMessage,
 } from "./sessionMessage";
 
+const PENDING_PREFIX = "agf:pending-message:";
+
+function pruneOldPendingMessages(keepKey: string, maxKeys: number) {
+  try {
+    const entries: Array<{ key: string; ts: number }> = [];
+    for (let i = 0; i < sessionStorage.length; i += 1) {
+      const key = sessionStorage.key(i);
+      if (!key || !key.startsWith(PENDING_PREFIX) || key === keepKey) continue;
+      let ts = 0;
+      try {
+        const parsed = JSON.parse(sessionStorage.getItem(key) || "{}") as { createdAt?: string };
+        const parsedTs = parsed.createdAt ? Date.parse(parsed.createdAt) : 0;
+        if (Number.isFinite(parsedTs)) ts = parsedTs;
+      } catch {
+        ts = 0;
+      }
+      entries.push({ key, ts });
+    }
+    const maxOthers = Math.max(0, maxKeys - 1);
+    if (entries.length <= maxOthers) return;
+    entries.sort((a, b) => a.ts - b.ts);
+    const removeCount = entries.length - maxOthers;
+    for (let i = 0; i < removeCount; i += 1) {
+      sessionStorage.removeItem(entries[i].key);
+    }
+  } catch {
+    // Best-effort pruning
+  }
+}
+
 export interface UsePendingSessionMessageOptions {
   operatorId: string;
   sessionId: string | null;
@@ -64,8 +94,10 @@ export function usePendingSessionMessage({
         return false;
       }
       try {
-        if (value) sessionStorage.setItem(storageKey, JSON.stringify(value));
-        else sessionStorage.removeItem(storageKey);
+        if (value) {
+          sessionStorage.setItem(storageKey, JSON.stringify(value));
+          pruneOldPendingMessages(storageKey, 20);
+        } else sessionStorage.removeItem(storageKey);
       } catch {
         onStorageError(
           "浏览器无法保存请求恢复信息；请保留当前页面并开启站点存储。"
