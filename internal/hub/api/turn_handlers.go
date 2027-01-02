@@ -410,6 +410,9 @@ func (s *Server) clearPendingApprovals(sessionID string) {
 	}
 	s.approvalsMu.Lock()
 	defer s.approvalsMu.Unlock()
+	if s.pendingApprovalsHydrated && len(s.pendingApprovals[sessionID]) == 0 {
+		return
+	}
 	if s.store != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := s.store.ClearPendingApprovals(ctx, sessionID); err != nil {
@@ -647,6 +650,9 @@ func (s *Server) clearPendingQuestions(sessionID string) {
 	}
 	s.questionsMu.Lock()
 	defer s.questionsMu.Unlock()
+	if s.pendingQuestionsHydrated && len(s.pendingQuestions[sessionID]) == 0 {
+		return
+	}
 	if err := s.store.DeletePendingSessionQuestions(context.Background(), sessionID); err != nil {
 		s.logger.Warn("failed to clear durable pending questions", "session_id", sessionID, "err", err)
 		return

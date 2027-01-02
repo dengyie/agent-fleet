@@ -96,7 +96,7 @@ func ResolveSession(ctx context.Context, st *store.Store, r *http.Request) (*sto
 		return nil, nil, nil
 	}
 
-	sess, err := st.GetUserSessionByTokenHash(ctx, HashToken(rawToken))
+	sess, user, err := st.GetUserSessionWithUser(ctx, HashToken(rawToken))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return nil, nil, nil
@@ -109,13 +109,6 @@ func ResolveSession(ctx context.Context, st *store.Store, r *http.Request) (*sto
 		return nil, nil, nil
 	}
 
-	user, err := st.GetUserByID(ctx, sess.UserID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, nil, nil
-		}
-		return nil, nil, err
-	}
 	if user.Disabled {
 		return nil, nil, nil
 	}

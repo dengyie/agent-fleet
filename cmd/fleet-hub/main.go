@@ -101,6 +101,7 @@ func newServeCmd(configPath *string) *cobra.Command {
 			}
 
 			logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+			configureAutoMemoryLimit(logger)
 			app, err := hub.NewApp(cfg, api.BuildInfo{
 				Version:   Version,
 				Commit:    Commit,

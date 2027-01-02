@@ -2,9 +2,12 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -103,6 +106,19 @@ func (s *Server) dispatchQueuedSessionAnswers(nodeID string, expected *realtime.
 	}
 }
 
+func tailSeedIngestionKey(ev protocol.TranscriptEvent) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte(ev.EventID))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(strconv.FormatInt(ev.Seq, 10)))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(ev.Kind))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(ev.Payload)
+	sum := h.Sum(nil)
+	return "tail_seed:" + hex.EncodeToString(sum[:16])
+}
+
 func sessionSyncInterruptReason(ctx context.Context, hub *realtime.NodeHub, nodeID string, nc *realtime.NodeConn) error {
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
@@ -136,7 +152,7 @@ func (s *Server) processSessionSyncPayload(ctx context.Context, nodeID string, n
 				return
 			}
 		}
-		sess, _, err := s.store.UpsertDiscoveredSession(ctx, nodeID, store.DiscoveredSessionInput{
+		sess, created, changed, err := s.store.UpsertDiscoveredSessionDetailed(ctx, nodeID, store.DiscoveredSessionInput{
 			NativeID:      entry.NativeID,
 			RotationGroup: entry.RotationGroup, Effort: entry.Effort, ClientVersion: entry.ClientVersion,
 			StartedAt: entry.StartedAt, EndedAt: entry.EndedAt, Evidence: entry.Evidence, CaptureQuality: entry.CaptureQuality,
@@ -159,6 +175,7 @@ func (s *Server) processSessionSyncPayload(ctx context.Context, nodeID string, n
 			s.logger.Warn("failed to upsert discovered session", "node_id", nodeID, "native_id", entry.NativeID, "err", err)
 			continue
 		}
+		maxSeqUpdated := false
 		if len(entry.RecentEvents) > 0 {
 			var maxSeq int64
 			cleanEvents := make([]protocol.TranscriptEvent, 0, len(entry.RecentEvents))
@@ -170,6 +187,9 @@ func (s *Server) processSessionSyncPayload(ctx context.Context, nodeID string, n
 				}
 				event.SessionID = sess.ID
 				if clean, keep := sanitizeTranscriptEvent(sess, event); keep {
+					if clean.IngestionKey == "" {
+						clean.IngestionKey = tailSeedIngestionKey(clean)
+					}
 					cleanEvents = append(cleanEvents, clean)
 					if clean.Seq > maxSeq {
 						maxSeq = clean.Seq
@@ -187,6 +207,7 @@ func (s *Server) processSessionSyncPayload(ctx context.Context, nodeID string, n
 			} else if maxSeq > sess.LastSeq {
 				if err := s.store.UpdateSessionStatusForNode(ctx, sess.ID, nodeID, sess.Status, maxSeq); err == nil {
 					sess.LastSeq = maxSeq
+					maxSeqUpdated = true
 				} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					s.logSessionSyncInterrupted(nodeID, i, total, err)
 					return
@@ -197,7 +218,9 @@ func (s *Server) processSessionSyncPayload(ctx context.Context, nodeID string, n
 			s.clearPendingApprovals(sess.ID)
 			s.clearPendingQuestions(sess.ID)
 		}
-		s.broker.Publish("session.updated", toSessionDTO(sess))
+		if created || changed || maxSeqUpdated {
+			s.broker.PublishWithMeta("session.updated", sess.ID, sess.NodeID, "", toSessionDTO(sess), false)
+		}
 	}
 	if len(syncPayload.AGYSlots) > 0 && ctx.Err() == nil && s.nodeHub.IsCurrent(nodeID, nc) {
 		if node, err := s.store.GetNode(ctx, nodeID); err == nil {

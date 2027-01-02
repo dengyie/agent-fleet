@@ -382,11 +382,18 @@ func readJSONLHeadTail(path string, headBytes, tailBytes int64, onLine func(idx 
 			return decodeJSONLFromReader(bufio.NewReaderSize(f, 64*1024), &lineNum, onLine)
 		}
 
-		skippedNewlines, cerr := countNewlinesInRange(f, headEnd, tailStart)
-		if cerr != nil {
-			return cerr
+		const maxMiddleNewlineScanBytes = 2 * 1024 * 1024
+		if gap := tailStart - headEnd; gap <= maxMiddleNewlineScanBytes {
+			skippedNewlines, cerr := countNewlinesInRange(f, headEnd, tailStart)
+			if cerr != nil {
+				return cerr
+			}
+			lineNum += skippedNewlines
+		} else {
+			// Skip scanning multi-megabyte middles solely to compute an approximate line number;
+			// cold history pagination uses byte offsets instead of discovery sequence numbers.
+			lineNum += int(gap/64) + 1
 		}
-		lineNum += skippedNewlines
 
 		if _, err := f.Seek(tailStart, io.SeekStart); err != nil {
 			return err

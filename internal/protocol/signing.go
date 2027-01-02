@@ -213,10 +213,11 @@ func VerifyHandshake(pub ed25519.PublicKey, nodeID string, tsUnix int64, nonce, 
 
 // NonceCache prevents replay attacks within a bounded memory footprint.
 type NonceCache struct {
-	mu      sync.Mutex
-	ttl     time.Duration
-	maxSize int
-	seen    map[string]time.Time
+	mu        sync.Mutex
+	ttl       time.Duration
+	maxSize   int
+	lastPrune time.Time
+	seen      map[string]time.Time
 }
 
 func NewNonceCache(ttl time.Duration, maxSize int) *NonceCache {
@@ -236,14 +237,20 @@ func NewNonceCache(ttl time.Duration, maxSize int) *NonceCache {
 func (c *NonceCache) CheckAndRecord(nonce string, now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	cutoff := now.Add(-c.ttl)
-	for k, exp := range c.seen {
-		if exp.Before(cutoff) {
-			delete(c.seen, k)
-		}
-	}
 	if _, exists := c.seen[nonce]; exists {
-		return false
+		if exp := c.seen[nonce]; !exp.Before(now.Add(-c.ttl)) {
+			return false
+		}
+		delete(c.seen, nonce)
+	}
+	if c.lastPrune.IsZero() || now.Sub(c.lastPrune) >= 30*time.Second || len(c.seen) >= c.maxSize {
+		cutoff := now.Add(-c.ttl)
+		for k, exp := range c.seen {
+			if exp.Before(cutoff) {
+				delete(c.seen, k)
+			}
+		}
+		c.lastPrune = now
 	}
 	if len(c.seen) >= c.maxSize {
 		// Evict oldest entry to keep cache bounded

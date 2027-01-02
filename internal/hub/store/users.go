@@ -319,6 +319,53 @@ func (s *Store) GetUserSessionByTokenHash(ctx context.Context, tokenHash string)
 	return sess, nil
 }
 
+// GetUserSessionWithUser fetches a user session and its owning user in a single JOIN query.
+func (s *Store) GetUserSessionWithUser(ctx context.Context, tokenHash string) (UserSession, User, error) {
+	var (
+		sess          UserSession
+		expiresAt     string
+		createdAt     string
+		lastSeenAt    string
+		u             User
+		disabled      int
+		userCreatedAt string
+		userUpdatedAt string
+	)
+	err := s.reader.QueryRowContext(ctx,
+		`SELECT s.id, s.user_id, s.token_hash, s.user_agent, s.remote_addr, s.expires_at, s.created_at, s.last_seen_at,
+		        u.id, u.username, u.display_name, u.password_hash, u.role, u.disabled, u.created_at, u.updated_at
+		 FROM user_sessions s
+		 JOIN users u ON u.id = s.user_id
+		 WHERE s.token_hash = ?`, tokenHash,
+	).Scan(
+		&sess.ID, &sess.UserID, &sess.TokenHash, &sess.UserAgent, &sess.RemoteAddr, &expiresAt, &createdAt, &lastSeenAt,
+		&u.ID, &u.Username, &u.DisplayName, &u.PasswordHash, &u.Role, &disabled, &userCreatedAt, &userUpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return UserSession{}, User{}, ErrNotFound
+		}
+		return UserSession{}, User{}, fmt.Errorf("get user session with user: %w", err)
+	}
+	if sess.ExpiresAt, err = parseTime(expiresAt); err != nil {
+		return UserSession{}, User{}, err
+	}
+	if sess.CreatedAt, err = parseTime(createdAt); err != nil {
+		return UserSession{}, User{}, err
+	}
+	if sess.LastSeenAt, err = parseTime(lastSeenAt); err != nil {
+		return UserSession{}, User{}, err
+	}
+	u.Disabled = disabled != 0
+	if u.CreatedAt, err = parseTime(userCreatedAt); err != nil {
+		return UserSession{}, User{}, err
+	}
+	if u.UpdatedAt, err = parseTime(userUpdatedAt); err != nil {
+		return UserSession{}, User{}, err
+	}
+	return sess, u, nil
+}
+
 func (s *Store) DeleteUserSession(ctx context.Context, id string) error {
 	res, err := s.writer.ExecContext(ctx, `DELETE FROM user_sessions WHERE id = ?`, id)
 	if err != nil {
@@ -606,6 +653,9 @@ func (s *Store) RevokeAPIKey(ctx context.Context, id, userID string, isAdmin boo
 	if n == 0 {
 		return ErrNotFound
 	}
+	s.apiKeyTouchMu.Lock()
+	delete(s.apiKeyLastTouch, id)
+	s.apiKeyTouchMu.Unlock()
 	return nil
 }
 
@@ -649,6 +699,9 @@ func (s *Store) AuthenticateAPIKey(ctx context.Context, rawToken string) (APIKey
 	}
 	if rec.Scopes, err = unmarshalStringSlice(scopesJSON); err != nil {
 		return APIKeyRecord{}, User{}, fmt.Errorf("unmarshal api key scopes: %w", err)
+	}
+	if rec.LastUsedAt, err = parseNullTime(lastUsedAt); err != nil {
+		return APIKeyRecord{}, User{}, err
 	}
 	if rec.CreatedAt, err = parseTime(createdAt); err != nil {
 		return APIKeyRecord{}, User{}, err

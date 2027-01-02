@@ -134,6 +134,9 @@ func cachedSessionParse(
 	sessionParseMu.Unlock()
 
 	entry, ok := parseFn()
+	if ok {
+		entry = sanitizeAndHashSyncEntry(entry)
+	}
 
 	sessionParseMu.Lock()
 	if len(sessionParseCache) >= maxSessionParseEntries {
@@ -157,6 +160,17 @@ func cachedSessionParse(
 	sessionParseMu.Unlock()
 
 	return entry, ok
+}
+
+func sanitizeAndHashSyncEntry(entry protocol.SessionSyncEntry) protocol.SessionSyncEntry {
+	entry.Title = protocol.RedactText(entry.Title)
+	entry.WorkDir = protocol.RedactText(entry.WorkDir)
+	for j := range entry.RecentEvents {
+		entry.RecentEvents[j].Payload = truncateSyncEventPayload(entry.RecentEvents[j].Payload)
+	}
+	entry.CachedHash = fingerprintSyncEntry(entry)
+	entry.Sanitized = true
+	return entry
 }
 
 func evictOldestCacheEntriesLocked() {
@@ -592,10 +606,8 @@ func (s *Syncer) SyncOnce(ctx context.Context) bool {
 	slots := ListAGYSlots()
 
 	for i := range sessions {
-		sessions[i].Title = protocol.RedactText(sessions[i].Title)
-		sessions[i].WorkDir = protocol.RedactText(sessions[i].WorkDir)
-		for j := range sessions[i].RecentEvents {
-			sessions[i].RecentEvents[j].Payload = truncateSyncEventPayload(sessions[i].RecentEvents[j].Payload)
+		if !sessions[i].Sanitized {
+			sessions[i] = sanitizeAndHashSyncEntry(sessions[i])
 		}
 	}
 	for i := range slots {
@@ -606,7 +618,10 @@ func (s *Syncer) SyncOnce(ctx context.Context) bool {
 	currentHashes := make(map[string]string, len(sessions))
 	entryHashes := make([]string, len(sessions))
 	for i, entry := range sessions {
-		entryHash := fingerprintSyncEntry(entry)
+		entryHash := entry.CachedHash
+		if entryHash == "" {
+			entryHash = fingerprintSyncEntry(entry)
+		}
 		entryHashes[i] = entryHash
 		currentHashes[syncSessionKey(entry)] = entryHash
 	}
@@ -628,13 +643,26 @@ func (s *Syncer) SyncOnce(ctx context.Context) bool {
 		fullInterval = defaultFullSyncInterval
 	}
 
-	isFullSync := s.lastFullSyncAt.IsZero() || now.Sub(s.lastFullSyncAt) >= fullInterval
+	isInitialFullSync := s.lastFullSyncAt.IsZero()
+	isFullSync := isInitialFullSync || now.Sub(s.lastFullSyncAt) >= fullInterval
 	var emitSessions []protocol.SessionSyncEntry
 	var emitSlots []protocol.AGYSlotSummary
 	var slotsChanged bool
 
 	if isFullSync {
-		emitSessions = sessions
+		if isInitialFullSync {
+			emitSessions = sessions
+		} else {
+			// On periodic full-sync heartbeats, omit RecentEvents for unchanged sessions
+			// so we neither burn WAN bandwidth nor re-send tail_seed events unnecessarily.
+			emitSessions = make([]protocol.SessionSyncEntry, len(sessions))
+			for i, entry := range sessions {
+				if s.lastSessionHashes[syncSessionKey(entry)] == entryHashes[i] && len(entry.RecentEvents) > 0 {
+					entry.RecentEvents = nil
+				}
+				emitSessions[i] = entry
+			}
+		}
 		emitSlots = slots
 	} else {
 		for i, entry := range sessions {

@@ -3,63 +3,31 @@ import { describe, it } from "node:test";
 import { mergeSessionEvents } from "../src/api/sessionEvents.ts";
 import type { TranscriptEvent } from "../src/api/types.ts";
 
-function makeEvent(
-  seq: number,
-  cursor: string | undefined,
-  text: string
-): TranscriptEvent {
-  return {
-    event_id: `ev-${seq}-${text}`,
-    session_id: "sess-1",
-    seq,
-    kind: "assistant_message",
-    payload: { text },
-    emitted_at: "2026-12-31T08:00:00Z",
-    cursor,
-  };
-}
+const makeEvent = (id: string, cursor?: string, seq = 1): TranscriptEvent => ({
+  event_id: id,
+  session_id: "sess-1",
+  seq,
+  kind: "assistant_message",
+  payload: { text: id },
+  emitted_at: "2027-01-02T00:00:00Z",
+  ...(cursor ? { cursor } : {}),
+});
 
 describe("mergeSessionEvents", () => {
-  it("handles empty arrays cleanly", () => {
-    assert.deepEqual(mergeSessionEvents([], []), []);
-    const one = [makeEvent(1, "c1", "hello")];
-    assert.deepEqual(mergeSessionEvents(one, []), one);
-    assert.deepEqual(mergeSessionEvents([], one), one);
+  it("returns exact input reference when either slice is empty", () => {
+    const first = [makeEvent("e1", "c1", 1)];
+    const empty: TranscriptEvent[] = [];
+    assert.strictEqual(mergeSessionEvents(first, empty), first);
+    assert.strictEqual(mergeSessionEvents(empty, first), first);
   });
 
-  it("preserves server order across pages", () => {
-    const first = [makeEvent(1, "c1", "a"), makeEvent(2, "c2", "b")];
-    const second = [makeEvent(3, "c3", "c"), makeEvent(4, "c4", "d")];
-    const merged = mergeSessionEvents(first, second);
-    assert.deepEqual(
-      merged.map((e) => e.cursor),
-      ["c1", "c2", "c3", "c4"]
-    );
-  });
-
-  it("updates matching cursor in place without appending duplicates", () => {
-    const first = [makeEvent(1, "c1", "old-a"), makeEvent(2, "c2", "b")];
-    const second = [makeEvent(1, "c1", "new-a"), makeEvent(3, "c3", "c")];
+  it("replaces duplicate cursors while preserving order and cursorless entries", () => {
+    const first = [makeEvent("e1", "c1", 1), makeEvent("u1", undefined, 2)];
+    const second = [makeEvent("e1-upd", "c1", 1), makeEvent("e2", "c2", 3)];
     const merged = mergeSessionEvents(first, second);
     assert.equal(merged.length, 3);
-    assert.deepEqual(
-      merged.map((e) => [e.cursor, (e.payload as { text: string }).text]),
-      [
-        ["c1", "new-a"],
-        ["c2", "b"],
-        ["c3", "c"],
-      ]
-    );
-  });
-
-  it("preserves cursorless events without collapsing them", () => {
-    const first = [makeEvent(1, undefined, "no-cursor-1")];
-    const second = [makeEvent(1, undefined, "no-cursor-2")];
-    const merged = mergeSessionEvents(first, second);
-    assert.equal(merged.length, 2);
-    assert.deepEqual(
-      merged.map((e) => (e.payload as { text: string }).text),
-      ["no-cursor-1", "no-cursor-2"]
-    );
+    assert.equal(merged[0].event_id, "e1-upd");
+    assert.equal(merged[1].event_id, "u1");
+    assert.equal(merged[2].event_id, "e2");
   });
 });

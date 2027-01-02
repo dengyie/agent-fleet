@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"sort"
 	"time"
 )
 
@@ -28,70 +29,89 @@ type UsageSummaryReport struct {
 	ByModel        []UsageBucket `json:"by_model"`
 }
 
-// GetUsageSummary aggregates usage_ledger rows from the trailing days window across totals, date, node, provider, and model.
+// GetUsageSummary aggregates usage_ledger rows from the trailing days window in a single SQL scan.
 func (s *Store) GetUsageSummary(ctx context.Context, days int) (UsageSummaryReport, error) {
 	if days <= 0 {
 		days = 30
 	}
 	cutoff := formatTime(time.Now().UTC().AddDate(0, 0, -days))
 
-	report := UsageSummaryReport{Days: days}
-	if err := s.reader.QueryRowContext(ctx,
-		`SELECT COUNT(*), COALESCE(SUM(tokens_in), 0), COALESCE(SUM(tokens_out), 0), COALESCE(SUM(cost_usd), 0)
-		 FROM usage_ledger
-		 WHERE recorded_at >= ?`,
-		cutoff,
-	).Scan(&report.TotalRequests, &report.TotalTokensIn, &report.TotalTokensOut, &report.TotalCostUSD); err != nil {
-		return UsageSummaryReport{}, fmt.Errorf("query usage totals: %w", err)
-	}
-
-	var err error
-	if report.ByDate, err = s.queryUsageBuckets(ctx, "substr(recorded_at, 1, 10)", "bucket_key ASC", cutoff); err != nil {
-		return UsageSummaryReport{}, fmt.Errorf("query usage by date: %w", err)
-	}
-	if report.ByNode, err = s.queryUsageBuckets(ctx, "COALESCE(node_id, '')", "cost_usd DESC, requests DESC, bucket_key ASC", cutoff); err != nil {
-		return UsageSummaryReport{}, fmt.Errorf("query usage by node: %w", err)
-	}
-	if report.ByProvider, err = s.queryUsageBuckets(ctx, "provider", "cost_usd DESC, requests DESC, bucket_key ASC", cutoff); err != nil {
-		return UsageSummaryReport{}, fmt.Errorf("query usage by provider: %w", err)
-	}
-	if report.ByModel, err = s.queryUsageBuckets(ctx, "model", "cost_usd DESC, requests DESC, bucket_key ASC", cutoff); err != nil {
-		return UsageSummaryReport{}, fmt.Errorf("query usage by model: %w", err)
-	}
-
-	return report, nil
-}
-
-func (s *Store) queryUsageBuckets(ctx context.Context, groupExpr, orderExpr, cutoff string) ([]UsageBucket, error) {
-	query := fmt.Sprintf(
-		`SELECT %s AS bucket_key,
-		        COUNT(*) AS requests,
-		        COALESCE(SUM(tokens_in), 0) AS tokens_in,
-		        COALESCE(SUM(tokens_out), 0) AS tokens_out,
-		        COALESCE(SUM(cost_usd), 0) AS cost_usd
+	rows, err := s.reader.QueryContext(ctx,
+		`SELECT substr(recorded_at, 1, 10), COALESCE(node_id, ''), provider, model,
+		        COUNT(*), COALESCE(SUM(tokens_in), 0), COALESCE(SUM(tokens_out), 0), COALESCE(SUM(cost_usd), 0)
 		 FROM usage_ledger
 		 WHERE recorded_at >= ?
-		 GROUP BY bucket_key
-		 ORDER BY %s`,
-		groupExpr, orderExpr,
+		 GROUP BY 1, 2, 3, 4`,
+		cutoff,
 	)
-
-	rows, err := s.reader.QueryContext(ctx, query, cutoff)
 	if err != nil {
-		return nil, err
+		return UsageSummaryReport{}, fmt.Errorf("query usage summary: %w", err)
 	}
 	defer rows.Close()
 
-	out := []UsageBucket{}
-	for rows.Next() {
-		var b UsageBucket
-		if err := rows.Scan(&b.Key, &b.Requests, &b.TokensIn, &b.TokensOut, &b.CostUSD); err != nil {
-			return nil, err
+	report := UsageSummaryReport{Days: days}
+	byDate := make(map[string]*UsageBucket)
+	byNode := make(map[string]*UsageBucket)
+	byProvider := make(map[string]*UsageBucket)
+	byModel := make(map[string]*UsageBucket)
+
+	addBucket := func(m map[string]*UsageBucket, key string, req, inTok, outTok int64, cost float64) {
+		b := m[key]
+		if b == nil {
+			b = &UsageBucket{Key: key}
+			m[key] = b
 		}
-		out = append(out, b)
+		b.Requests += req
+		b.TokensIn += inTok
+		b.TokensOut += outTok
+		b.CostUSD += cost
+	}
+
+	for rows.Next() {
+		var (
+			date, node, provider, model string
+			req, inTok, outTok          int64
+			cost                        float64
+		)
+		if err := rows.Scan(&date, &node, &provider, &model, &req, &inTok, &outTok, &cost); err != nil {
+			return UsageSummaryReport{}, fmt.Errorf("scan usage summary: %w", err)
+		}
+		report.TotalRequests += req
+		report.TotalTokensIn += inTok
+		report.TotalTokensOut += outTok
+		report.TotalCostUSD += cost
+		addBucket(byDate, date, req, inTok, outTok, cost)
+		addBucket(byNode, node, req, inTok, outTok, cost)
+		addBucket(byProvider, provider, req, inTok, outTok, cost)
+		addBucket(byModel, model, req, inTok, outTok, cost)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return UsageSummaryReport{}, fmt.Errorf("iterate usage summary: %w", err)
 	}
-	return out, nil
+
+	report.ByDate = flattenUsageBuckets(byDate, true)
+	report.ByNode = flattenUsageBuckets(byNode, false)
+	report.ByProvider = flattenUsageBuckets(byProvider, false)
+	report.ByModel = flattenUsageBuckets(byModel, false)
+	return report, nil
+}
+
+func flattenUsageBuckets(m map[string]*UsageBucket, sortByKeyAsc bool) []UsageBucket {
+	out := make([]UsageBucket, 0, len(m))
+	for _, b := range m {
+		out = append(out, *b)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if sortByKeyAsc {
+			return out[i].Key < out[j].Key
+		}
+		if out[i].CostUSD != out[j].CostUSD {
+			return out[i].CostUSD > out[j].CostUSD
+		}
+		if out[i].Requests != out[j].Requests {
+			return out[i].Requests > out[j].Requests
+		}
+		return out[i].Key < out[j].Key
+	})
+	return out
 }

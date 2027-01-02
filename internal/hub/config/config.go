@@ -19,7 +19,7 @@ const (
 	DefaultWebDir                   = "./web/dist"
 	DefaultCacheRetentionDays       = 3
 	DefaultCacheMaxEventsPerSession = 100
-	DefaultCacheMaxBytes            = int64(256 * 1024 * 1024)
+	DefaultCacheMaxBytes            = int64(64 * 1024 * 1024)
 )
 
 // Config holds the runtime configuration for fleet-hub.

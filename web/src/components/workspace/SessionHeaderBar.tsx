@@ -41,7 +41,7 @@ export interface SessionHeaderBarProps {
   onCloneSession?: () => void;
 }
 
-export const SessionHeaderBar: React.FC<SessionHeaderBarProps> = ({
+export const SessionHeaderBar: React.FC<SessionHeaderBarProps> = React.memo(({
   session,
   node,
   allSessions,
@@ -532,4 +532,5 @@ export const SessionHeaderBar: React.FC<SessionHeaderBarProps> = ({
       </div>
     </div>
   );
-};
+});
+SessionHeaderBar.displayName = "SessionHeaderBar";

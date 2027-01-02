@@ -3,6 +3,7 @@ package protocol
 import (
 	"encoding/json"
 	"regexp"
+	"strings"
 )
 
 const redactedMarker = "[REDACTED]"
@@ -35,12 +36,90 @@ var secretPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|INGEST_TOKEN|PASSWORD|PRIVATE_KEY|SECRET)\s*[=:]\s*)([^\s"',;}{]{6,})`),
 }
 
+func containsASCIIFold(s, lowerSub string) bool {
+	n := len(lowerSub)
+	if n == 0 {
+		return true
+	}
+	if len(s) < n {
+		return false
+	}
+	first := lowerSub[0]
+	for i := 0; i <= len(s)-n; i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			cj := s[i+j]
+			if cj >= 'A' && cj <= 'Z' {
+				cj += 'a' - 'A'
+			}
+			if cj != lowerSub[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func maybeHasSecretPattern(idx int, s string) bool {
+	switch idx {
+	case 0:
+		return strings.Contains(s, "PRIVATE KEY")
+	case 1:
+		return strings.Contains(s, "sk-")
+	case 2:
+		return strings.Contains(s, "AIza")
+	case 3:
+		return strings.Contains(s, "af_")
+	case 4:
+		return strings.Contains(s, "gh")
+	case 5:
+		return strings.Contains(s, "github_pat_")
+	case 6:
+		return strings.Contains(s, "xox")
+	case 7:
+		return strings.Contains(s, "AKIA") || strings.Contains(s, "ASIA")
+	case 8:
+		return strings.Contains(s, "eyJ")
+	case 9:
+		return containsASCIIFold(s, "bearer")
+	case 10:
+		return containsASCIIFold(s, "af_session=")
+	case 11:
+		return strings.Contains(s, "://") && strings.IndexByte(s, '@') >= 0
+	case 12:
+		if strings.IndexByte(s, '=') < 0 && strings.IndexByte(s, ':') < 0 {
+			return false
+		}
+		return containsASCIIFold(s, "secret") ||
+			containsASCIIFold(s, "token") ||
+			containsASCIIFold(s, "api_key") ||
+			containsASCIIFold(s, "password") ||
+			containsASCIIFold(s, "private_key")
+	default:
+		return true
+	}
+}
+
 func RedactText(input string) string {
 	if input == "" {
 		return ""
 	}
 	out := input
 	for i, re := range secretPatterns {
+		if !maybeHasSecretPattern(i, out) {
+			continue
+		}
 		switch i {
 		case len(secretPatterns) - 1, len(secretPatterns) - 3:
 			out = re.ReplaceAllString(out, "${1}"+redactedMarker)

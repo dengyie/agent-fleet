@@ -152,35 +152,55 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
 
   useEffect(() => {
     if (!sessionId) return;
-    return subscribeAssistantEvents((ev: TranscriptEvent) => {
+    let pendingThinking = "";
+    let pendingText = "";
+    let flushTimer: number | null = null;
+
+    const flushDeltas = () => {
+      if (flushTimer !== null) {
+        window.clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (!pendingThinking && !pendingText) return;
+      const addThinking = pendingThinking;
+      const addText = pendingText;
+      pendingThinking = "";
+      pendingText = "";
+      setLiveStream((prev) => ({
+        sessionId,
+        thinking: (prev?.sessionId === sessionId ? prev.thinking : "") + addThinking,
+        text: (prev?.sessionId === sessionId ? prev.text : "") + addText,
+        tools: prev?.sessionId === sessionId ? prev.tools : [],
+      }));
+    };
+
+    const scheduleFlush = () => {
+      if (flushTimer !== null) return;
+      flushTimer = window.setTimeout(flushDeltas, 80);
+    };
+
+    const unsubscribe = subscribeAssistantEvents((ev: TranscriptEvent) => {
       if (ev.session_id !== sessionId) return;
       const obj = asRecord(ev.payload);
 
       if (ev.kind === "assistant_delta") {
         const delta = typeof obj.text === "string" ? obj.text : "";
         if (!delta) return;
-        setLiveStream((prev) => ({
-          sessionId,
-          thinking: prev?.sessionId === sessionId ? prev.thinking : "",
-          text: (prev?.sessionId === sessionId ? prev.text : "") + delta,
-          tools: prev?.sessionId === sessionId ? prev.tools : [],
-        }));
+        pendingText += delta;
+        scheduleFlush();
         return;
       }
 
       if (ev.kind === "thinking") {
         const delta = typeof obj.text === "string" ? obj.text : "";
         if (!delta) return;
-        setLiveStream((prev) => ({
-          sessionId,
-          thinking: (prev?.sessionId === sessionId ? prev.thinking : "") + delta,
-          text: prev?.sessionId === sessionId ? prev.text : "",
-          tools: prev?.sessionId === sessionId ? prev.tools : [],
-        }));
+        pendingThinking += delta;
+        scheduleFlush();
         return;
       }
 
       if (ev.kind === "tool_call") {
+        flushDeltas();
         const callId =
           (typeof obj.id === "string" && obj.id) ||
           ev.event_id ||
@@ -208,6 +228,7 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
       }
 
       if (ev.kind === "tool_result") {
+        flushDeltas();
         const callId =
           (typeof obj.tool_call_id === "string" && obj.tool_call_id) ||
           (typeof obj.id === "string" && obj.id) ||
@@ -234,12 +255,26 @@ export const HubAssistantPane: React.FC<HubAssistantPaneProps> = ({
       }
 
       if (ev.kind === "assistant_message" || ev.kind === "error") {
+        if (flushTimer !== null) {
+          window.clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+        pendingThinking = "";
+        pendingText = "";
         setLiveStream(null);
         void queryClient.invalidateQueries({
           queryKey: ["assistant-messages", sessionId],
         });
       }
     });
+
+    return () => {
+      if (flushTimer !== null) {
+        window.clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      unsubscribe();
+    };
   }, [sessionId, queryClient]);
 
   const handleAddAttachment = async (file: File) => {

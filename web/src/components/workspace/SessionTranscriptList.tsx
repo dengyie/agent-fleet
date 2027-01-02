@@ -190,6 +190,11 @@ export const SessionTranscriptList: React.FC<SessionTranscriptListProps> = React
             return (
               <div
                 key={block.key}
+                style={
+                  isLast
+                    ? undefined
+                    : { contentVisibility: "auto", containIntrinsicSize: "auto 120px" }
+                }
                 className="rounded-2xl border border-zinc-100 dark:border-zinc-800/80 bg-zinc-50/50 dark:bg-zinc-950/30 px-4 py-3"
               >
                 <StreamMarkdown
@@ -243,12 +248,20 @@ export const SessionTranscriptList: React.FC<SessionTranscriptListProps> = React
 
           if (block.kind === "diff") {
             return (
-              <DiffViewer
+              <div
                 key={block.key}
-                filename={block.filename}
-                lines={block.lines}
-                files={block.files}
-              />
+                style={
+                  isLast
+                    ? undefined
+                    : { contentVisibility: "auto", containIntrinsicSize: "auto 180px" }
+                }
+              >
+                <DiffViewer
+                  filename={block.filename}
+                  lines={block.lines}
+                  files={block.files}
+                />
+              </div>
             );
           }
 

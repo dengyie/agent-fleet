@@ -112,7 +112,7 @@ const buildRows = (lines: DiffLine[], contextSize: number): RenderRow[] => {
   return rows;
 };
 
-export const DiffViewer: React.FC<DiffViewerProps> = ({
+export const DiffViewer: React.FC<DiffViewerProps> = React.memo(({
   lines = [],
   filename,
   language,
@@ -134,8 +134,32 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
 
   const rows = useMemo(() => buildRows(activeLines, contextSize), [activeLines, contextSize]);
 
-  const added = activeLines.filter((l) => l.type === "add").length;
-  const removed = activeLines.filter((l) => l.type === "remove").length;
+  const fileCounts = useMemo(
+    () =>
+      files.map((file) => {
+        let add = 0;
+        let rem = 0;
+        for (const l of file.lines) {
+          if (l.type === "add") add += 1;
+          else if (l.type === "remove") rem += 1;
+        }
+        return { add, rem };
+      }),
+    [files]
+  );
+
+  const { added, removed } = useMemo(() => {
+    if (active) {
+      return { add: fileCounts[safeIdx]?.add ?? 0, rem: fileCounts[safeIdx]?.rem ?? 0, added: fileCounts[safeIdx]?.add ?? 0, removed: fileCounts[safeIdx]?.rem ?? 0 };
+    }
+    let add = 0;
+    let rem = 0;
+    for (const l of activeLines) {
+      if (l.type === "add") add += 1;
+      else if (l.type === "remove") rem += 1;
+    }
+    return { add, rem, added: add, removed: rem };
+  }, [active, activeLines, fileCounts, safeIdx]);
 
   const toggleGap = (key: string) => {
     setExpandedGaps((prev) => {
@@ -153,8 +177,8 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
         <div role="tablist" className="flex gap-1 overflow-x-auto border-b border-zinc-100 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 px-1.5 pt-1.5">
           {files.map((file, idx) => {
             const isActive = idx === safeIdx;
-            const fileAdded = file.lines.filter((l) => l.type === "add").length;
-            const fileRemoved = file.lines.filter((l) => l.type === "remove").length;
+            const fileAdded = fileCounts[idx]?.add ?? 0;
+            const fileRemoved = fileCounts[idx]?.rem ?? 0;
             return (
               <button
                 key={file.filename}
@@ -282,6 +306,8 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
       </div>
     </div>
   );
-};
+});
+
+DiffViewer.displayName = "DiffViewer";
 
 export default DiffViewer;

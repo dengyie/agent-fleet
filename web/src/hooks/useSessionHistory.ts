@@ -4,9 +4,14 @@ import { api, ApiError } from "../api/client";
 import { mergeSessionEvents } from "../api/sessionEvents";
 import type { SessionEventsResponse, TranscriptEvent } from "../api/types";
 
-export function useSessionHistory(sessionId: string | null) {
+export function useSessionHistory(sessionId: string | null, sessionStatus?: string) {
   const client = useQueryClient();
   const key = ["session-events", sessionId] as const;
+  const isActive =
+    !sessionStatus ||
+    sessionStatus === "running" ||
+    sessionStatus === "waiting_approval" ||
+    sessionStatus === "waiting_input";
   const olderRequest = useRef<{ controller: AbortController; done: Promise<void> } | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
@@ -51,6 +56,13 @@ export function useSessionHistory(sessionId: string | null) {
           if (!page.has_more) {
             // Another pane can load this session's older page while we await I/O.
             const current = client.getQueryData<SessionEventsResponse>(key) ?? previous;
+            if (
+              fetchedEvents.length === 0 &&
+              cursor === current.live_cursor &&
+              (current.history_gap || !historyGap)
+            ) {
+              return current;
+            }
             return { ...current, events: mergeSessionEvents(current.events, fetchedEvents), live_cursor: cursor, history_gap: current.history_gap || historyGap };
           }
         }
@@ -60,8 +72,9 @@ export function useSessionHistory(sessionId: string | null) {
         return { ...tail, recovery_notice: "实时位置已过期，已重新加载最近历史；较早内容可重新加载。" };
       }
     },
-    // Also recover missed events when a transport reconnect notification is lost.
-    refetchInterval: 10_000,
+    gcTime: 60_000,
+    // Poll active sessions tightly; relax polling for settled sessions since SSE covers live updates.
+    refetchInterval: isActive ? 10_000 : 60_000,
   });
   const loadOlder = async () => {
     const before = client.getQueryData<SessionEventsResponse>(key)?.before_cursor;

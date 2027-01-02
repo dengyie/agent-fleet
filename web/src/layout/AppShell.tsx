@@ -1,12 +1,22 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
 import { useFleetSSE } from "../api/sse";
 import type { UserInfo } from "../api/types";
-import { CommandPalette, type CommandItem } from "../components/ui/CommandPalette";
-import { KeyboardShortcutsModal } from "../components/ui/KeyboardShortcutsModal";
+import type { CommandItem } from "../components/ui/CommandPalette";
 import { shouldOpenShortcutsModal } from "../components/ui/keyboardShortcuts";
+
+const CommandPalette = React.lazy(() =>
+  import("../components/ui/CommandPalette").then((m) => ({
+    default: m.CommandPalette,
+  }))
+);
+const KeyboardShortcutsModal = React.lazy(() =>
+  import("../components/ui/KeyboardShortcutsModal").then((m) => ({
+    default: m.KeyboardShortcutsModal,
+  }))
+);
 import { StatusIndicator } from "../components/ui/StatusIndicator";
 import { ThemeToggle } from "../components/ui/ThemeToggle";
 import { UiIcon, type UiIconName } from "../components/ui/UiIcon";
@@ -60,7 +70,10 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
   const sseStatus = useFleetSSE(true);
 
   const directory = useSessionDirectory();
-  const sessionsData = { sessions: directory.sessions.filter(session => !session.archived) };
+  const activeSessions = useMemo(
+    () => directory.sessions.filter((session) => !session.archived),
+    [directory.sessions]
+  );
 
   const { data: nodesData } = useQuery({
     queryKey: ["nodes"],
@@ -125,6 +138,7 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
   }, [paletteOpen]);
 
   const commandItems = useMemo<CommandItem[]>(() => {
+    if (!paletteOpen) return [];
     const items: CommandItem[] = [
       ...NAV_ITEMS.map((item) => ({
         id: `nav:${item.to}`,
@@ -151,7 +165,7 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
     ];
 
     const seenSessionIds = new Set<string>();
-    for (const s of sessionsData?.sessions ?? []) {
+    for (const s of activeSessions) {
       seenSessionIds.add(s.id);
       items.push({
         id: `session:${s.id}`,
@@ -251,7 +265,7 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
     }
 
     return items;
-  }, [sessionsData, nodesData, paletteSearchQuery.data]);
+  }, [paletteOpen, activeSessions, nodesData, paletteSearchQuery.data]);
 
   const handlePaletteSelect = (item: CommandItem) => {
     if (item.id.startsWith("nav:")) {
@@ -478,19 +492,27 @@ export const AppShell: React.FC<AppShellProps> = ({ user, children }) => {
         <main className="flex-1 min-h-0 overflow-hidden">{children}</main>
       </div>
 
-      <CommandPalette
-        isOpen={paletteOpen}
-        onClose={() => setPaletteOpen(false)}
-        items={commandItems}
-        onSelect={handlePaletteSelect}
-        onQueryChange={setPaletteQuery}
-        placeholder="输入页面、会话名称或节点名..."
-      />
+      {paletteOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette
+            isOpen={paletteOpen}
+            onClose={() => setPaletteOpen(false)}
+            items={commandItems}
+            onSelect={handlePaletteSelect}
+            onQueryChange={setPaletteQuery}
+            placeholder="输入页面、会话名称或节点名..."
+          />
+        </Suspense>
+      )}
 
-      <KeyboardShortcutsModal
-        isOpen={shortcutsOpen}
-        onClose={() => setShortcutsOpen(false)}
-      />
+      {shortcutsOpen && (
+        <Suspense fallback={null}>
+          <KeyboardShortcutsModal
+            isOpen={shortcutsOpen}
+            onClose={() => setShortcutsOpen(false)}
+          />
+        </Suspense>
+      )}
     </div>
   );
 };

@@ -19,10 +19,41 @@ import (
 )
 
 const (
-	engineUsageCacheTTL   = 5 * time.Minute
-	maxUsageFileReadBytes = 4 * 1024 * 1024
-	maxUsageLineScanBytes = 2 * 1024 * 1024
+	engineUsageCacheTTL    = 5 * time.Minute
+	maxUsageFileReadBytes  = 4 * 1024 * 1024
+	maxUsageLineScanBytes  = 2 * 1024 * 1024
+	maxUsagePerFileEntries = 256
 )
+
+type codexUsageEntry struct {
+	ts        time.Time
+	tokens    int64
+	isRequest bool
+}
+
+type codexUsageFileCacheEntry struct {
+	size         int64
+	modNano      int64
+	latestUpdate time.Time
+	latestRL     map[string]any
+	latestRLTime time.Time
+	events       []codexUsageEntry
+	lastAccess   int64
+}
+
+type claudeUsageEntry struct {
+	ts     time.Time
+	tokens int64
+	cost   float64
+}
+
+type claudeUsageFileCacheEntry struct {
+	size         int64
+	modNano      int64
+	latestUpdate time.Time
+	events       []claudeUsageEntry
+	lastAccess   int64
+}
 
 var (
 	engineUsageCacheMu sync.Mutex
@@ -31,6 +62,9 @@ var (
 		cachedAt  time.Time
 		summaries map[protocol.Engine]protocol.EngineQuotaSummary
 	}
+	usageFileCacheSeq int64
+	codexFileCache    = make(map[string]codexUsageFileCacheEntry)
+	claudeFileCache   = make(map[string]claudeUsageFileCacheEntry)
 )
 
 // InvalidateEngineUsageCache clears the in-memory engine usage cache (used by tests).
@@ -39,6 +73,8 @@ func InvalidateEngineUsageCache() {
 	engineUsageCache.key = ""
 	engineUsageCache.cachedAt = time.Time{}
 	engineUsageCache.summaries = nil
+	clear(codexFileCache)
+	clear(claudeFileCache)
 	engineUsageCacheMu.Unlock()
 }
 
@@ -241,88 +277,129 @@ func collectCodexUsageSummary(ctx context.Context, now time.Time) protocol.Engin
 		if ctx.Err() != nil {
 			break
 		}
-		var fileModTime time.Time
-		if info, err := os.Stat(path); err == nil {
-			fileModTime = info.ModTime().UTC()
+		info, statErr := os.Stat(path)
+		if statErr != nil {
+			continue
 		}
+		fileSize := info.Size()
+		fileModNano := info.ModTime().UnixNano()
+		fileModTime := info.ModTime().UTC()
 
-		var prevTotal int64
-		var sawTokenCount bool
+		engineUsageCacheMu.Lock()
+		cached, hit := codexFileCache[path]
+		if hit && cached.size == fileSize && cached.modNano == fileModNano {
+			usageFileCacheSeq++
+			cached.lastAccess = usageFileCacheSeq
+			codexFileCache[path] = cached
+			engineUsageCacheMu.Unlock()
+		} else {
+			engineUsageCacheMu.Unlock()
+			var prevTotal int64
+			var sawTokenCount bool
+			cached = codexUsageFileCacheEntry{size: fileSize, modNano: fileModNano}
 
-		_ = readJSONLBoundedTail(path, maxUsageFileReadBytes, func(obj map[string]any) {
-			ts := parseTimestampAny(obj["timestamp"])
-			if ts.IsZero() {
-				ts = fileModTime
-			}
-			if ts.After(latestUpdated) {
-				latestUpdated = ts
-			}
-
-			if rl := extractCodexRateLimits(obj); rl != nil {
-				if latestRL == nil || !ts.Before(latestRLTime) {
-					latestRL = rl
-					latestRLTime = ts
+			_ = readJSONLBoundedTailFiltered(path, maxUsageFileReadBytes, codexUsageLineFilter, func(obj map[string]any) {
+				ts := parseTimestampAny(obj["timestamp"])
+				if ts.IsZero() {
+					ts = fileModTime
 				}
-			}
-
-			typ := extractString(obj, "type")
-			payload, _ := obj["payload"].(map[string]any)
-
-			if typ == "event_msg" && payload != nil && extractString(payload, "type") == "token_count" {
-				sawTokenCount = true
-				infoMap, _ := payload["info"].(map[string]any)
-				if infoMap == nil {
-					return
+				if ts.After(cached.latestUpdate) {
+					cached.latestUpdate = ts
 				}
-				totalMap, _ := infoMap["total_token_usage"].(map[string]any)
-				lastMap, _ := infoMap["last_token_usage"].(map[string]any)
 
-				curTotal := extractCodexTokenCount(totalMap)
-				stepTokens := extractCodexTokenCount(lastMap)
+				if rl := extractCodexRateLimits(obj); rl != nil {
+					if cached.latestRL == nil || !ts.Before(cached.latestRLTime) {
+						cached.latestRL = rl
+						cached.latestRLTime = ts
+					}
+				}
 
-				if totalMap != nil {
-					if curTotal > 0 && curTotal == prevTotal {
+				typ := extractString(obj, "type")
+				payload, _ := obj["payload"].(map[string]any)
+
+				if typ == "event_msg" && payload != nil && extractString(payload, "type") == "token_count" {
+					sawTokenCount = true
+					infoMap, _ := payload["info"].(map[string]any)
+					if infoMap == nil {
 						return
 					}
-					if stepTokens == 0 && curTotal > prevTotal {
-						stepTokens = curTotal - prevTotal
+					totalMap, _ := infoMap["total_token_usage"].(map[string]any)
+					lastMap, _ := infoMap["last_token_usage"].(map[string]any)
+
+					curTotal := extractCodexTokenCount(totalMap)
+					stepTokens := extractCodexTokenCount(lastMap)
+
+					if totalMap != nil {
+						if curTotal > 0 && curTotal == prevTotal {
+							return
+						}
+						if stepTokens == 0 && curTotal > prevTotal {
+							stepTokens = curTotal - prevTotal
+						}
+						if curTotal > prevTotal {
+							prevTotal = curTotal
+						}
 					}
-					if curTotal > prevTotal {
-						prevTotal = curTotal
+
+					if stepTokens > 0 && !ts.IsZero() {
+						cached.events = append(cached.events, codexUsageEntry{ts: ts, tokens: stepTokens, isRequest: true})
 					}
+					return
 				}
 
-				if stepTokens > 0 && !ts.IsZero() {
-					if !ts.Before(cutoff7d) {
-						sum.Tokens7d += stepTokens
-						sum.Requests7d++
+				if typ == "turn.completed" && !sawTokenCount {
+					usageMap, _ := obj["usage"].(map[string]any)
+					if usageMap == nil && payload != nil {
+						usageMap, _ = payload["usage"].(map[string]any)
 					}
-					if !ts.Before(cutoff24h) {
-						sum.Tokens24h += stepTokens
-						sum.Requests24h++
+					stepTokens := extractCodexTokenCount(usageMap)
+					if stepTokens > 0 && !ts.IsZero() {
+						cached.events = append(cached.events, codexUsageEntry{ts: ts, tokens: stepTokens, isRequest: true})
 					}
 				}
-				return
-			}
+			})
 
-			if typ == "turn.completed" && !sawTokenCount {
-				usageMap, _ := obj["usage"].(map[string]any)
-				if usageMap == nil && payload != nil {
-					usageMap, _ = payload["usage"].(map[string]any)
+			engineUsageCacheMu.Lock()
+			if len(codexFileCache) >= maxUsagePerFileEntries {
+				var oldestPath string
+				var oldestSeq int64
+				for k, v := range codexFileCache {
+					if oldestPath == "" || v.lastAccess < oldestSeq {
+						oldestPath = k
+						oldestSeq = v.lastAccess
+					}
 				}
-				stepTokens := extractCodexTokenCount(usageMap)
-				if stepTokens > 0 && !ts.IsZero() {
-					if !ts.Before(cutoff7d) {
-						sum.Tokens7d += stepTokens
-						sum.Requests7d++
-					}
-					if !ts.Before(cutoff24h) {
-						sum.Tokens24h += stepTokens
-						sum.Requests24h++
-					}
+				if oldestPath != "" {
+					delete(codexFileCache, oldestPath)
 				}
 			}
-		})
+			usageFileCacheSeq++
+			cached.lastAccess = usageFileCacheSeq
+			codexFileCache[path] = cached
+			engineUsageCacheMu.Unlock()
+		}
+
+		if cached.latestUpdate.After(latestUpdated) {
+			latestUpdated = cached.latestUpdate
+		}
+		if cached.latestRL != nil && (latestRL == nil || !cached.latestRLTime.Before(latestRLTime)) {
+			latestRL = cached.latestRL
+			latestRLTime = cached.latestRLTime
+		}
+		for _, ev := range cached.events {
+			if !ev.ts.Before(cutoff7d) {
+				sum.Tokens7d += ev.tokens
+				if ev.isRequest {
+					sum.Requests7d++
+				}
+			}
+			if !ev.ts.Before(cutoff24h) {
+				sum.Tokens24h += ev.tokens
+				if ev.isRequest {
+					sum.Requests24h++
+				}
+			}
+		}
 	}
 
 	if latestRL != nil {
@@ -367,81 +444,126 @@ func collectClaudeUsageSummary(ctx context.Context, now time.Time) protocol.Engi
 		if ctx.Err() != nil {
 			break
 		}
-		var fileModTime time.Time
-		if info, err := os.Stat(path); err == nil {
-			fileModTime = info.ModTime().UTC()
+		info, statErr := os.Stat(path)
+		if statErr != nil {
+			continue
+		}
+		fileSize := info.Size()
+		fileModNano := info.ModTime().UnixNano()
+		fileModTime := info.ModTime().UTC()
+
+		engineUsageCacheMu.Lock()
+		cached, hit := claudeFileCache[path]
+		if hit && cached.size == fileSize && cached.modNano == fileModNano {
+			usageFileCacheSeq++
+			cached.lastAccess = usageFileCacheSeq
+			claudeFileCache[path] = cached
+			engineUsageCacheMu.Unlock()
+		} else {
+			engineUsageCacheMu.Unlock()
+			byMsgID := make(map[string]msgUsage)
+			var anonymous []msgUsage
+			cached = claudeUsageFileCacheEntry{size: fileSize, modNano: fileModNano}
+
+			_ = readJSONLBoundedTailFiltered(path, maxUsageFileReadBytes, claudeUsageLineFilter, func(obj map[string]any) {
+				ts := parseTimestampAny(obj["timestamp"])
+				if ts.IsZero() {
+					ts = fileModTime
+				}
+				if ts.After(cached.latestUpdate) {
+					cached.latestUpdate = ts
+				}
+
+				msg, _ := obj["message"].(map[string]any)
+				var usageMap map[string]any
+				if msg != nil {
+					usageMap, _ = msg["usage"].(map[string]any)
+				}
+				if usageMap == nil {
+					usageMap, _ = obj["usage"].(map[string]any)
+				}
+
+				var tok int64
+				if usageMap != nil {
+					tok = extractInt64(usageMap, "input_tokens", "tokens_in") +
+						extractInt64(usageMap, "cache_creation_input_tokens") +
+						extractInt64(usageMap, "cache_read_input_tokens") +
+						extractInt64(usageMap, "output_tokens", "tokens_out")
+				}
+
+				cost := extractFloat64(obj, "costUSD", "cost_usd", "total_cost_usd")
+				if cost == 0 && msg != nil {
+					cost = extractFloat64(msg, "costUSD", "cost_usd", "total_cost_usd")
+				}
+				if cost == 0 && usageMap != nil {
+					cost = extractFloat64(usageMap, "costUSD", "cost_usd", "total_cost_usd")
+				}
+
+				if tok == 0 && cost == 0 {
+					return
+				}
+
+				msgID := ""
+				if msg != nil {
+					msgID = extractString(msg, "id")
+				}
+				if msgID == "" {
+					msgID = extractString(obj, "requestId", "request_id")
+				}
+
+				entry := msgUsage{ts: ts, tokens: tok, cost: cost}
+				if msgID == "" {
+					anonymous = append(anonymous, entry)
+					return
+				}
+				prev, exists := byMsgID[msgID]
+				if !exists || entry.tokens >= prev.tokens {
+					if entry.cost == 0 {
+						entry.cost = prev.cost
+					}
+					if entry.ts.IsZero() {
+						entry.ts = prev.ts
+					}
+					byMsgID[msgID] = entry
+				}
+			})
+
+			cached.events = make([]claudeUsageEntry, 0, len(byMsgID)+len(anonymous))
+			for _, u := range byMsgID {
+				if !u.ts.IsZero() {
+					cached.events = append(cached.events, claudeUsageEntry{ts: u.ts, tokens: u.tokens, cost: u.cost})
+				}
+			}
+			for _, u := range anonymous {
+				if !u.ts.IsZero() {
+					cached.events = append(cached.events, claudeUsageEntry{ts: u.ts, tokens: u.tokens, cost: u.cost})
+				}
+			}
+
+			engineUsageCacheMu.Lock()
+			if len(claudeFileCache) >= maxUsagePerFileEntries {
+				var oldestPath string
+				var oldestSeq int64
+				for k, v := range claudeFileCache {
+					if oldestPath == "" || v.lastAccess < oldestSeq {
+						oldestPath = k
+						oldestSeq = v.lastAccess
+					}
+				}
+				if oldestPath != "" {
+					delete(claudeFileCache, oldestPath)
+				}
+			}
+			usageFileCacheSeq++
+			cached.lastAccess = usageFileCacheSeq
+			claudeFileCache[path] = cached
+			engineUsageCacheMu.Unlock()
 		}
 
-		byMsgID := make(map[string]msgUsage)
-		var anonymous []msgUsage
-
-		_ = readJSONLBoundedTail(path, maxUsageFileReadBytes, func(obj map[string]any) {
-			ts := parseTimestampAny(obj["timestamp"])
-			if ts.IsZero() {
-				ts = fileModTime
-			}
-			if ts.After(latestUpdated) {
-				latestUpdated = ts
-			}
-
-			msg, _ := obj["message"].(map[string]any)
-			var usageMap map[string]any
-			if msg != nil {
-				usageMap, _ = msg["usage"].(map[string]any)
-			}
-			if usageMap == nil {
-				usageMap, _ = obj["usage"].(map[string]any)
-			}
-
-			var tok int64
-			if usageMap != nil {
-				tok = extractInt64(usageMap, "input_tokens", "tokens_in") +
-					extractInt64(usageMap, "cache_creation_input_tokens") +
-					extractInt64(usageMap, "cache_read_input_tokens") +
-					extractInt64(usageMap, "output_tokens", "tokens_out")
-			}
-
-			cost := extractFloat64(obj, "costUSD", "cost_usd", "total_cost_usd")
-			if cost == 0 && msg != nil {
-				cost = extractFloat64(msg, "costUSD", "cost_usd", "total_cost_usd")
-			}
-			if cost == 0 && usageMap != nil {
-				cost = extractFloat64(usageMap, "costUSD", "cost_usd", "total_cost_usd")
-			}
-
-			if tok == 0 && cost == 0 {
-				return
-			}
-
-			msgID := ""
-			if msg != nil {
-				msgID = extractString(msg, "id")
-			}
-			if msgID == "" {
-				msgID = extractString(obj, "requestId", "request_id")
-			}
-
-			entry := msgUsage{ts: ts, tokens: tok, cost: cost}
-			if msgID == "" {
-				anonymous = append(anonymous, entry)
-				return
-			}
-			prev, exists := byMsgID[msgID]
-			if !exists || entry.tokens >= prev.tokens {
-				if entry.cost == 0 {
-					entry.cost = prev.cost
-				}
-				if entry.ts.IsZero() {
-					entry.ts = prev.ts
-				}
-				byMsgID[msgID] = entry
-			}
-		})
-
-		record := func(u msgUsage) {
-			if u.ts.IsZero() {
-				return
-			}
+		if cached.latestUpdate.After(latestUpdated) {
+			latestUpdated = cached.latestUpdate
+		}
+		for _, u := range cached.events {
 			if !u.ts.Before(cutoff7d) {
 				sum.Tokens7d += u.tokens
 				sum.Cost7dUSD += u.cost
@@ -451,12 +573,6 @@ func collectClaudeUsageSummary(ctx context.Context, now time.Time) protocol.Engi
 				sum.Tokens24h += u.tokens
 				sum.Requests24h++
 			}
-		}
-		for _, u := range byMsgID {
-			record(u)
-		}
-		for _, u := range anonymous {
-			record(u)
 		}
 	}
 
@@ -625,7 +741,25 @@ func clampPct(v int) int {
 	return v
 }
 
+func codexUsageLineFilter(line []byte) bool {
+	return bytes.Contains(line, []byte("token_count")) ||
+		bytes.Contains(line, []byte("rate_limits")) ||
+		bytes.Contains(line, []byte("turn.completed")) ||
+		bytes.Contains(line, []byte("total_token_usage"))
+}
+
+func claudeUsageLineFilter(line []byte) bool {
+	return bytes.Contains(line, []byte(`"usage"`)) ||
+		bytes.Contains(line, []byte("input_tokens")) ||
+		bytes.Contains(line, []byte("costUSD")) ||
+		bytes.Contains(line, []byte("cost_usd"))
+}
+
 func readJSONLBoundedTail(path string, maxBytes int64, fn func(map[string]any)) error {
+	return readJSONLBoundedTailFiltered(path, maxBytes, nil, fn)
+}
+
+func readJSONLBoundedTailFiltered(path string, maxBytes int64, filter func([]byte) bool, fn func(map[string]any)) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -654,7 +788,7 @@ func readJSONLBoundedTail(path string, maxBytes int64, fn func(map[string]any)) 
 		line, readErr := reader.ReadBytes('\n')
 		if len(line) > 0 && len(line) <= maxUsageLineScanBytes {
 			trimmed := bytes.TrimSpace(line)
-			if len(trimmed) > 0 {
+			if len(trimmed) > 0 && (filter == nil || filter(trimmed)) {
 				var obj map[string]any
 				if err := json.Unmarshal(trimmed, &obj); err == nil && obj != nil {
 					fn(obj)

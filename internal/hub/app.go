@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	maintenanceInterval       = 30 * time.Minute
+	maintenanceInterval       = 10 * time.Minute
 	maintenanceStartupDelay   = 15 * time.Second
 	turnEventRecoveryInterval = 5 * time.Second
 	staleNodeCutoff           = 3 * time.Minute
@@ -470,6 +470,9 @@ func (a *App) runMaintenanceOnce(ctx context.Context) {
 	a.reconcileStaleNodes(evictCtx, now)
 	a.reconcileStaleCommands(evictCtx, now)
 	a.reconcileStaleSessions(evictCtx, now)
+	if err := a.store.CheckpointCoreWAL(evictCtx); err != nil {
+		a.logger.Warn("core WAL checkpoint failed", "err", err)
+	}
 }
 
 func (a *App) reconcileStaleNodes(ctx context.Context, now time.Time) {

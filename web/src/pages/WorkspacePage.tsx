@@ -1,20 +1,37 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
 import type { NodeRecord, SessionSummary, UserInfo } from "../api/types";
 import { useSessionDirectory } from "../hooks/useSessionDirectory";
 import { UiIcon } from "../components/ui/UiIcon";
-import { ArchiveSessionModal } from "../components/workspace/ArchiveSessionModal";
-import { DiffReviewDrawer } from "../components/workspace/DiffReviewDrawer";
-import { HubAssistantPane } from "../components/workspace/HubAssistantPane";
-import { NewSessionModal } from "../components/workspace/NewSessionModal";
 import {
   buildSessionCloneDraft,
   type SessionCloneDraft,
 } from "../components/workspace/sessionClone";
 import { SessionPane } from "../components/workspace/SessionPane";
 import { SessionSidebar } from "../components/workspace/SessionSidebar";
+
+const ArchiveSessionModal = React.lazy(() =>
+  import("../components/workspace/ArchiveSessionModal").then((m) => ({
+    default: m.ArchiveSessionModal,
+  }))
+);
+const DiffReviewDrawer = React.lazy(() =>
+  import("../components/workspace/DiffReviewDrawer").then((m) => ({
+    default: m.DiffReviewDrawer,
+  }))
+);
+const HubAssistantPane = React.lazy(() =>
+  import("../components/workspace/HubAssistantPane").then((m) => ({
+    default: m.HubAssistantPane,
+  }))
+);
+const NewSessionModal = React.lazy(() =>
+  import("../components/workspace/NewSessionModal").then((m) => ({
+    default: m.NewSessionModal,
+  }))
+);
 
 export interface WorkspacePageProps {
   user: UserInfo;
@@ -158,6 +175,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
   const assistantSessionsQuery = useQuery({
     queryKey: ["assistant-sessions"],
     queryFn: () => api.listAssistantSessions(50),
+    enabled: sidebarMode === "assistant",
   });
 
   const nodesQuery = useQuery({
@@ -310,59 +328,124 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
     });
   };
 
+  const directorySessionsRef = useRef(directory.sessions);
+  directorySessionsRef.current = directory.sessions;
+  const justCreatedSessionRef = useRef(justCreatedSession);
+  justCreatedSessionRef.current = justCreatedSession;
+
+  const handleLoadMore = useCallback(() => {
+    void directory.fetchNextPage();
+  }, [directory]);
+  const handleRefreshDirectory = useCallback(() => {
+    void directory.reset();
+  }, [directory]);
+  const handleModeChange = useCallback((nextMode: "sessions" | "assistant") => {
+    setSidebarMode(nextMode);
+  }, []);
+  const handleSelectAssistantSession = useCallback((id: string) => {
+    setSidebarMode("assistant");
+    setActiveAssistantId(id);
+    setMobileListOpen(false);
+  }, []);
+  const handleNewAssistantSession = useCallback(() => {
+    createAssistantMutation.mutate();
+  }, [createAssistantMutation]);
+  const handleOpenNewSession = useCallback(() => {
+    setSidebarMode("sessions");
+    setCloneDraft(null);
+    setNewModalOpen(true);
+  }, []);
+  const handleOpenSettings = useCallback(() => {
+    navigate("/settings", { state: { backgroundLocation: location } });
+  }, [navigate, location]);
+  const handleToggleShowArchived = useCallback(() => {
+    setShowArchived((prev) => !prev);
+  }, []);
+  const handleArchiveSession = useCallback(
+    (sessionId: string, archived: boolean) => {
+      const target =
+        directorySessionsRef.current.find((s) => s.id === sessionId) ??
+        (justCreatedSessionRef.current?.id === sessionId
+          ? justCreatedSessionRef.current
+          : undefined);
+      if (archived && target?.use_worktree && target.status !== "running") {
+        setArchiveFeedback(null);
+        setArchiveDirtyPrompt(null);
+        setArchiveCleanupWorktree(true);
+        setArchiveTarget(target);
+        return;
+      }
+      archiveMutation.mutate({ sessionId, archived });
+    },
+    [archiveMutation]
+  );
+  const handlePinSession = useCallback(
+    (sessionId: string, pinned: boolean) => {
+      pinMutation.mutate({ sessionId, pinned });
+    },
+    [pinMutation]
+  );
+  const handleBatchArchive = useCallback(
+    (req: {
+      node_id?: string;
+      engine?: string;
+      project?: string;
+      older_than_days?: number;
+      archived?: boolean;
+      cleanup_worktree?: boolean;
+    }) => batchArchiveMutation.mutateAsync(req),
+    [batchArchiveMutation]
+  );
+  const handleTogglePrimaryDiff = useCallback(() => {
+    setFocusedPane(0);
+    setDiffDrawerOpen((v) => !v);
+  }, []);
+  const handleToggleSecondaryDiff = useCallback(() => {
+    setFocusedPane(1);
+    setDiffDrawerOpen((v) => !v);
+  }, []);
+  const handlePaneNewSession = useCallback(() => {
+    setCloneDraft(null);
+    setNewModalOpen(true);
+  }, []);
+  const handleCloneSession = useCallback((sess: SessionSummary) => {
+    setCloneDraft(buildSessionCloneDraft(sess));
+    setNewModalOpen(true);
+  }, []);
+
   const sidebarNode = (
     <SessionSidebar
       directoryLoading={directory.isPending}
       directoryError={directory.error?.message}
       hasMore={Boolean(directory.hasNextPage)}
       loadingMore={directory.isFetchingNextPage}
-      onLoadMore={() => void directory.fetchNextPage()}
-      onRefresh={() => void directory.reset()}
+      onLoadMore={handleLoadMore}
+      onRefresh={handleRefreshDirectory}
       sessions={sessions}
       nodes={nodes}
       activeSessionId={activePaneSession?.id ?? null}
       user={user}
       mode={sidebarMode}
-      onModeChange={(nextMode) => setSidebarMode(nextMode)}
+      onModeChange={handleModeChange}
       assistantSessions={assistantSessions}
       activeAssistantSessionId={activeAssistantSession?.id ?? null}
-      onSelectAssistantSession={(id) => {
-        setSidebarMode("assistant");
-        setActiveAssistantId(id);
-        setMobileListOpen(false);
-      }}
-      onNewAssistantSession={() => createAssistantMutation.mutate()}
+      onSelectAssistantSession={handleSelectAssistantSession}
+      onNewAssistantSession={handleNewAssistantSession}
       onSelectSession={handleSelectSession}
-      onNewSession={() => {
-        setSidebarMode("sessions");
-        setCloneDraft(null);
-        setNewModalOpen(true);
-      }}
-      onOpenSettings={() => navigate("/settings", { state: { backgroundLocation: location } })}
+      onNewSession={handleOpenNewSession}
+      onOpenSettings={handleOpenSettings}
       showArchived={showArchived}
       archivedCount={archivedCount}
-      onToggleShowArchived={() => setShowArchived((prev) => !prev)}
-      onArchiveSession={(sessionId, archived) => {
-        const target =
-          directory.sessions.find((s) => s.id === sessionId) ??
-          (justCreatedSession?.id === sessionId ? justCreatedSession : undefined);
-        if (archived && target?.use_worktree && target.status !== "running") {
-          setArchiveFeedback(null);
-          setArchiveDirtyPrompt(null);
-          setArchiveCleanupWorktree(true);
-          setArchiveTarget(target);
-          return;
-        }
-        archiveMutation.mutate({ sessionId, archived });
-      }}
+      onToggleShowArchived={handleToggleShowArchived}
+      onArchiveSession={handleArchiveSession}
       archivingSessionId={
         archiveMutation.isPending ? archiveMutation.variables?.sessionId ?? null : null
       }
-      onPinSession={(sessionId, pinned) => pinMutation.mutate({ sessionId, pinned })}
+      onPinSession={handlePinSession}
       pinningSessionId={
         pinMutation.isPending ? pinMutation.variables?.sessionId ?? null : null
       }
-      onBatchArchive={(req) => batchArchiveMutation.mutateAsync(req)}
+      onBatchArchive={handleBatchArchive}
       batchArchiving={batchArchiveMutation.isPending}
     />
   );
@@ -387,11 +470,20 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
 
       {/* Main Workspace Area: Hub Assistant OR Multi-Pane Agent Sessions */}
       {sidebarMode === "assistant" ? (
-        <HubAssistantPane
-          session={activeAssistantSession}
-          onSessionCreated={(created) => setActiveAssistantId(created.id)}
-          onOpenMobileList={() => setMobileListOpen(true)}
-        />
+        <Suspense
+          fallback={
+            <div className="flex flex-1 items-center justify-center text-xs text-zinc-400">
+              <UiIcon name="loader" size={16} className="mr-2 animate-spin text-indigo-500" />
+              正在加载 Hub 主助手...
+            </div>
+          }
+        >
+          <HubAssistantPane
+            session={activeAssistantSession}
+            onSessionCreated={(created) => setActiveAssistantId(created.id)}
+            onOpenMobileList={() => setMobileListOpen(true)}
+          />
+        </Suspense>
       ) : (
         <div className="flex flex-1 flex-col min-w-0 h-full overflow-hidden">
         {paramSessionId && !sessionById.has(paramSessionId) && selectedQuery.isError && <div role="alert" className="p-3 text-sm text-rose-600">无法打开所选会话：{selectedQuery.error.message}<button type="button" onClick={() => void selectedQuery.refetch()} className="ml-3 underline">重试</button></div>}
@@ -519,19 +611,10 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
               diffDrawerOpen={diffDrawerOpen && (!splitMode || focusedPane === 0)}
               onFocus={() => setFocusedPane(0)}
               onSelectPaneSession={(id) => setSearchParams({ session: id })}
-              onToggleDiffDrawer={() => {
-                setFocusedPane(0);
-                setDiffDrawerOpen((v) => !v);
-              }}
+              onToggleDiffDrawer={handleTogglePrimaryDiff}
               onOpenMobileList={() => setMobileListOpen(true)}
-              onNewSession={() => {
-                setCloneDraft(null);
-                setNewModalOpen(true);
-              }}
-              onCloneSession={(sess) => {
-                setCloneDraft(buildSessionCloneDraft(sess));
-                setNewModalOpen(true);
-              }}
+              onNewSession={handlePaneNewSession}
+              onCloneSession={handleCloneSession}
             />}
 
             {splitMode && (
@@ -551,78 +634,77 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
                 diffDrawerOpen={diffDrawerOpen && focusedPane === 1}
                 onFocus={() => setFocusedPane(1)}
                 onSelectPaneSession={(id) => setSecondarySessionId(id)}
-                onToggleDiffDrawer={() => {
-                  setFocusedPane(1);
-                  setDiffDrawerOpen((v) => !v);
-                }}
-                onNewSession={() => {
-                  setCloneDraft(null);
-                  setNewModalOpen(true);
-                }}
-                onCloneSession={(sess) => {
-                  setCloneDraft(buildSessionCloneDraft(sess));
-                  setNewModalOpen(true);
-                }}
+                onToggleDiffDrawer={handleToggleSecondaryDiff}
+                onNewSession={handlePaneNewSession}
+                onCloneSession={handleCloneSession}
               />
             )}
           </div>
 
-          {activePaneSession && (
-            <DiffReviewDrawer
-              sessionId={activePaneSession.id}
-              currentUsername={user.display_name || user.username}
-              isOpen={diffDrawerOpen}
-              onClose={() => setDiffDrawerOpen(false)}
-            />
+          {diffDrawerOpen && activePaneSession && (
+            <Suspense fallback={null}>
+              <DiffReviewDrawer
+                sessionId={activePaneSession.id}
+                currentUsername={user.display_name || user.username}
+                isOpen={diffDrawerOpen}
+                onClose={() => setDiffDrawerOpen(false)}
+              />
+            </Suspense>
           )}
         </div>
         </div>
       )}
 
       {/* New Session Modal */}
-      <NewSessionModal
-        isOpen={newModalOpen}
-        nodes={nodes}
-        initialDraft={cloneDraft}
-        onClose={() => {
-          setNewModalOpen(false);
-          setCloneDraft(null);
-        }}
-        onCreated={(created) => {
-          setCloneDraft(null);
-          setJustCreatedSession(created);
-          void directory.reset();
-          setShowArchived(false);
-          queryClient.setQueryData(["session-detail", created.id], { session: created });
-          handleSelectSession(created.id);
-        }}
-      />
+      {newModalOpen && (
+        <Suspense fallback={null}>
+          <NewSessionModal
+            isOpen={newModalOpen}
+            nodes={nodes}
+            initialDraft={cloneDraft}
+            onClose={() => {
+              setNewModalOpen(false);
+              setCloneDraft(null);
+            }}
+            onCreated={(created) => {
+              setCloneDraft(null);
+              setJustCreatedSession(created);
+              void directory.reset();
+              setShowArchived(false);
+              queryClient.setQueryData(["session-detail", created.id], { session: created });
+              handleSelectSession(created.id);
+            }}
+          />
+        </Suspense>
+      )}
 
       {archiveTarget && (
-        <ArchiveSessionModal
-          session={archiveTarget}
-          cleanupWorktree={archiveCleanupWorktree}
-          dirtyPrompt={archiveDirtyPrompt}
-          isPending={archiveMutation.isPending || forceWorktreeCleanupMutation.isPending}
-          onCleanupWorktreeChange={setArchiveCleanupWorktree}
-          onConfirmArchive={() =>
-            archiveMutation.mutate({
-              sessionId: archiveTarget.id,
-              archived: true,
-              cleanupWorktree: archiveCleanupWorktree,
-            })
-          }
-          onForceCleanup={() => forceWorktreeCleanupMutation.mutate(archiveTarget.id)}
-          onKeepWorktree={() => {
-            setArchiveTarget(null);
-            setArchiveDirtyPrompt(null);
-            setArchiveFeedback({ text: "已归档会话（已保留托管 Worktree）" });
-          }}
-          onClose={() => {
-            setArchiveTarget(null);
-            setArchiveDirtyPrompt(null);
-          }}
-        />
+        <Suspense fallback={null}>
+          <ArchiveSessionModal
+            session={archiveTarget}
+            cleanupWorktree={archiveCleanupWorktree}
+            dirtyPrompt={archiveDirtyPrompt}
+            isPending={archiveMutation.isPending || forceWorktreeCleanupMutation.isPending}
+            onCleanupWorktreeChange={setArchiveCleanupWorktree}
+            onConfirmArchive={() =>
+              archiveMutation.mutate({
+                sessionId: archiveTarget.id,
+                archived: true,
+                cleanupWorktree: archiveCleanupWorktree,
+              })
+            }
+            onForceCleanup={() => forceWorktreeCleanupMutation.mutate(archiveTarget.id)}
+            onKeepWorktree={() => {
+              setArchiveTarget(null);
+              setArchiveDirtyPrompt(null);
+              setArchiveFeedback({ text: "已归档会话（已保留托管 Worktree）" });
+            }}
+            onClose={() => {
+              setArchiveTarget(null);
+              setArchiveDirtyPrompt(null);
+            }}
+          />
+        </Suspense>
       )}
     </div>
   );

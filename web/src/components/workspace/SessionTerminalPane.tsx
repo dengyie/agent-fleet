@@ -64,7 +64,7 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
   const lastSeqRef = useRef<number>(0);
   const initDimsRef = useRef<{ cols: number; rows: number }>({ cols: 100, rows: 24 });
   const inputChainRef = useRef<Promise<void>>(Promise.resolve());
-  const utf8DecoderRef = useRef<TextDecoder>(new TextDecoder("utf-8"));
+  const utf8DecoderRef = useRef<TextDecoder | null>(null);
 
   const [terminals, setTerminals] = useState<TerminalOpenResponse[]>([]);
   const terminalsRef = useRef<TerminalOpenResponse[]>([]);
@@ -162,6 +162,9 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
     if (term) {
       term.write(bytes);
     } else {
+      if (!utf8DecoderRef.current) {
+        utf8DecoderRef.current = new TextDecoder("utf-8");
+      }
       const text = utf8DecoderRef.current.decode(bytes, { stream: true });
       setFallbackLog((prev) => (prev + text).slice(-32_000));
     }

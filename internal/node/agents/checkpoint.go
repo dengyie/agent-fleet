@@ -500,3 +500,59 @@ func gitOutputWithEnv(ctx context.Context, dir string, extraEnv []string, args .
 	}
 	return stdout.String(), nil
 }
+
+type limitedWriter struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (w *limitedWriter) Write(p []byte) (int, error) {
+	origLen := len(p)
+	remaining := w.limit - w.buf.Len()
+	if remaining <= 0 {
+		w.truncated = true
+		return origLen, nil
+	}
+	if len(p) > remaining {
+		p = p[:remaining]
+		w.truncated = true
+	}
+	_, _ = w.buf.Write(p)
+	return origLen, nil
+}
+
+func gitOutputCapped(ctx context.Context, dir string, maxBytes int, args ...string) (string, bool, error) {
+	if maxBytes <= 0 {
+		out, err := gitOutput(ctx, dir, args...)
+		return out, false, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	procutil.HideConsoleWindow(cmd)
+	baseEnv := os.Environ()
+	filtered := make([]string, 0, len(baseEnv)+1)
+	for _, kv := range baseEnv {
+		if idx := strings.IndexByte(kv, '='); idx > 0 && strings.EqualFold(kv[:idx], "GIT_TERMINAL_PROMPT") {
+			continue
+		}
+		filtered = append(filtered, kv)
+	}
+	filtered = append(filtered, "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = filtered
+
+	stdout := &limitedWriter{limit: maxBytes}
+	var stderr bytes.Buffer
+	cmd.Stdout = stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return "", stdout.truncated, fmt.Errorf("%w: %s", err, msg)
+		}
+		return "", stdout.truncated, err
+	}
+	return stdout.buf.String(), stdout.truncated, nil
+}

@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useMemo } from "react";
 import { UiIcon } from "./UiIcon";
 
 export type ToolApprovalStatus = "pending" | "approved" | "rejected";
@@ -17,7 +17,7 @@ export interface ToolApprovalCardProps {
   className?: string;
 }
 
-export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
+export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = React.memo(({
   toolName,
   description,
   args,
@@ -31,7 +31,10 @@ export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
   className = "",
 }) => {
   const isHigh = risk === "high";
-  const argsText = typeof args === "string" ? args : args ? JSON.stringify(args, null, 2) : "";
+  const argsText = useMemo(
+    () => (typeof args === "string" ? args : args ? JSON.stringify(args, null, 2) : ""),
+    [args]
+  );
 
   return (
     <div
@@ -103,5 +106,6 @@ export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
       </div>
     </div>
   );
-};
+});
+ToolApprovalCard.displayName = "ToolApprovalCard";
 export default ToolApprovalCard;

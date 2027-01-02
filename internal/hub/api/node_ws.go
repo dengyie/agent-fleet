@@ -852,13 +852,13 @@ func (s *Server) handleNodeFrame(ctx context.Context, nodeID string, nc *realtim
 		if sessionID == "" {
 			sessionID = meta.SessionID
 		}
-		s.broker.Publish("terminal.output", map[string]any{
+		s.broker.PublishWithMeta("terminal.output", sessionID, nodeID, "", map[string]any{
 			"terminal_id": payload.TerminalID,
 			"session_id":  sessionID,
 			"node_id":     nodeID,
 			"seq":         payload.Seq,
 			"data_b64":    payload.DataB64,
-		})
+		}, true)
 
 	case protocol.FrameTerminalExit:
 		payload, err := protocol.DecodePayload[protocol.TerminalExitPayload](frame)

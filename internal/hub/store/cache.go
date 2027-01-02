@@ -44,7 +44,7 @@ func (s *Store) CursorGenerations(ctx context.Context) (cacheGeneration, directo
 		return cacheGeneration, directoryGeneration, nil
 	}
 	if cacheGeneration == "" {
-		if err = s.cacheDB.QueryRowContext(ctx, `SELECT cursor_generation FROM cache_metadata WHERE id=1`).Scan(&cacheGeneration); err != nil {
+		if err = s.cacheReaderDB().QueryRowContext(ctx, `SELECT cursor_generation FROM cache_metadata WHERE id=1`).Scan(&cacheGeneration); err != nil {
 			return "", "", err
 		}
 	}
@@ -233,7 +233,7 @@ func insertCachedEventsOptionsTx(ctx context.Context, tx *sql.Tx, events []proto
 		if payloadStr == "" {
 			payloadStr = "{}"
 		}
-		preview := extractTextPreview(redacted)
+		preview := extractTextPreviewPreRedacted(redacted)
 		emitted := ev.EmittedAt
 		if emitted.IsZero() {
 			emitted = time.Now().UTC()
@@ -270,10 +270,17 @@ func insertCachedEventsOptionsTx(ctx context.Context, tx *sql.Tx, events []proto
 	return nil
 }
 
+func (s *Store) cacheReaderDB() *sql.DB {
+	if s.cacheReader != nil {
+		return s.cacheReader
+	}
+	return s.cacheDB
+}
+
 func (s *Store) GetCachedEventByHubCursor(ctx context.Context, sessionID string, cursor int64) (protocol.TranscriptEvent, error) {
 	var ev protocol.TranscriptEvent
 	var payload, emitted string
-	err := s.cacheDB.QueryRowContext(ctx, `SELECT hub_cursor,event_id,session_id,seq,kind,payload_json,emitted_at,capture_class FROM cached_events WHERE session_id=? AND hub_cursor=?`, sessionID, cursor).
+	err := s.cacheReaderDB().QueryRowContext(ctx, `SELECT hub_cursor,event_id,session_id,seq,kind,payload_json,emitted_at,capture_class FROM cached_events WHERE session_id=? AND hub_cursor=?`, sessionID, cursor).
 		Scan(&ev.HubCursor, &ev.EventID, &ev.SessionID, &ev.Seq, &ev.Kind, &payload, &emitted, &ev.CaptureClass)
 	if errors.Is(err, sql.ErrNoRows) {
 		return protocol.TranscriptEvent{}, ErrNotFound
@@ -288,7 +295,7 @@ func (s *Store) GetCachedEventByHubCursor(ctx context.Context, sessionID string,
 
 func (s *Store) ListCachedEventTail(ctx context.Context, sessionID string, limit int) (CachedEventPage, error) {
 	limit = boundedEventLimit(limit)
-	tx, err := s.cacheDB.BeginTx(ctx, nil)
+	tx, err := s.cacheReaderDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return CachedEventPage{}, err
 	}
@@ -300,10 +307,7 @@ func (s *Store) ListCachedEventTail(ctx context.Context, sessionID string, limit
 	if err := readCacheCursorState(ctx, tx, &page); err != nil {
 		return CachedEventPage{}, err
 	}
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(hub_cursor),0) FROM cached_events WHERE session_id=? AND capture_class='live'`, sessionID).Scan(&page.LiveCursor); err != nil {
-		return CachedEventPage{}, err
-	}
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MIN(hub_cursor),0) FROM cached_events WHERE session_id=? AND capture_class='live'`, sessionID).Scan(&page.EarliestLiveCursor); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(hub_cursor),0), COALESCE(MIN(hub_cursor),0) FROM cached_events WHERE session_id=? AND capture_class='live'`, sessionID).Scan(&page.LiveCursor, &page.EarliestLiveCursor); err != nil {
 		return CachedEventPage{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -338,7 +342,7 @@ func boundedEventLimit(limit int) int {
 
 func (s *Store) listCachedCursorPage(ctx context.Context, sessionID string, position int64, limit int, classes ...string) (CachedEventPage, error) {
 	limit = boundedEventLimit(limit)
-	tx, err := s.cacheDB.BeginTx(ctx, nil)
+	tx, err := s.cacheReaderDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return CachedEventPage{}, err
 	}
@@ -407,7 +411,7 @@ func listCachedCursorPageTx(ctx context.Context, tx *sql.Tx, sessionID string, p
 }
 
 func (s *Store) ListCachedLiveEventsAfterCursor(ctx context.Context, sessionID string, after int64, limit int) (CachedEventPage, error) {
-	tx, err := s.cacheDB.BeginTx(ctx, nil)
+	tx, err := s.cacheReaderDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return CachedEventPage{}, err
 	}
@@ -436,7 +440,7 @@ func readCacheCursorState(ctx context.Context, tx *sql.Tx, page *CachedEventPage
 }
 
 func (s *Store) listCachedEventsAfter(ctx context.Context, sessionID string, after int64, limit int, classes ...string) (CachedEventPage, error) {
-	tx, err := s.cacheDB.BeginTx(ctx, nil)
+	tx, err := s.cacheReaderDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return CachedEventPage{}, err
 	}
@@ -532,7 +536,7 @@ func (s *Store) ListCachedEvents(ctx context.Context, sessionID string, beforeSe
 		reverse = true
 	}
 
-	rows, err := s.cacheDB.QueryContext(ctx, query, args...)
+	rows, err := s.cacheReaderDB().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, false, fmt.Errorf("list cached events: %w", err)
 	}
@@ -583,7 +587,7 @@ func (s *Store) SearchCachedEvents(ctx context.Context, query string, limit int)
 		limit = 500
 	}
 
-	rows, err := s.cacheDB.QueryContext(ctx,
+	rows, err := s.cacheReaderDB().QueryContext(ctx,
 		`SELECT e.event_id, e.session_id, e.seq, e.kind, e.payload_json, e.emitted_at
 		 FROM cached_events_fts f
 		 JOIN cached_events e ON e.rowid = f.rowid
@@ -621,7 +625,7 @@ func (s *Store) SearchCachedEvents(ctx context.Context, query string, limit int)
 
 func (s *Store) CacheStats(ctx context.Context) (CacheStats, error) {
 	var stats CacheStats
-	if err := s.cacheDB.QueryRowContext(ctx,
+	if err := s.cacheReaderDB().QueryRowContext(ctx,
 		`SELECT COUNT(*), COUNT(DISTINCT session_id) FROM cached_events`,
 	).Scan(&stats.EventCount, &stats.SessionCount); err != nil {
 		return CacheStats{}, fmt.Errorf("query cache stats: %w", err)
@@ -636,10 +640,10 @@ func (s *Store) CacheStats(ctx context.Context) (CacheStats, error) {
 
 func (s *Store) cacheDBBytes(ctx context.Context) (int64, error) {
 	var pageCount, pageSize int64
-	if err := s.cacheDB.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pageCount); err != nil {
+	if err := s.cacheReaderDB().QueryRowContext(ctx, "PRAGMA page_count").Scan(&pageCount); err != nil {
 		return 0, fmt.Errorf("query cache page_count: %w", err)
 	}
-	if err := s.cacheDB.QueryRowContext(ctx, "PRAGMA page_size").Scan(&pageSize); err != nil {
+	if err := s.cacheReaderDB().QueryRowContext(ctx, "PRAGMA page_size").Scan(&pageSize); err != nil {
 		return 0, fmt.Errorf("query cache page_size: %w", err)
 	}
 	return pageCount * pageSize, nil
@@ -668,27 +672,66 @@ func (s *Store) EvictCache(ctx context.Context, maxAge time.Duration, maxPerSess
 		totalDeleted += n
 	}
 
-	// 2. Enforce per-session row cap, keeping the most recently ingested rows.
-	res, err = s.cacheDB.ExecContext(ctx,
-		`DELETE FROM cached_events
-		 WHERE rowid IN (
-		     SELECT rowid FROM (
-			         SELECT rowid, ROW_NUMBER() OVER (PARTITION BY session_id,CASE WHEN capture_class='history' THEN 'history' ELSE 'recent' END ORDER BY hub_cursor DESC) AS rn
-		         FROM cached_events
-		     )
-		     WHERE rn > ?
-		 )`,
+	// 2. Enforce per-session row cap without a full-table window sort: only trim offending buckets.
+	overRows, err := s.cacheDB.QueryContext(ctx,
+		`SELECT session_id, CASE WHEN capture_class='history' THEN 'history' ELSE 'recent' END AS bucket
+		 FROM cached_events
+		 GROUP BY session_id, bucket
+		 HAVING COUNT(*) > ?`,
 		maxPerSession,
 	)
 	if err != nil {
-		return totalDeleted, fmt.Errorf("evict cache per session: %w", err)
+		return totalDeleted, fmt.Errorf("find overflowing cache sessions: %w", err)
 	}
-	if n, err := res.RowsAffected(); err == nil {
-		totalDeleted += n
+	type cacheBucketKey struct {
+		sessionID string
+		bucket    string
+	}
+	var offending []cacheBucketKey
+	for overRows.Next() {
+		var k cacheBucketKey
+		if scanErr := overRows.Scan(&k.sessionID, &k.bucket); scanErr != nil {
+			_ = overRows.Close()
+			return totalDeleted, fmt.Errorf("scan overflowing cache session: %w", scanErr)
+		}
+		offending = append(offending, k)
+	}
+	if rowsErr := overRows.Err(); rowsErr != nil {
+		_ = overRows.Close()
+		return totalDeleted, fmt.Errorf("iterate overflowing cache sessions: %w", rowsErr)
+	}
+	_ = overRows.Close()
+
+	for _, k := range offending {
+		var delQuery string
+		if k.bucket == "history" {
+			delQuery = `DELETE FROM cached_events
+				WHERE session_id = ? AND capture_class = 'history'
+				  AND rowid NOT IN (
+				      SELECT rowid FROM cached_events
+				      WHERE session_id = ? AND capture_class = 'history'
+				      ORDER BY hub_cursor DESC LIMIT ?
+				  )`
+		} else {
+			delQuery = `DELETE FROM cached_events
+				WHERE session_id = ? AND capture_class != 'history'
+				  AND rowid NOT IN (
+				      SELECT rowid FROM cached_events
+				      WHERE session_id = ? AND capture_class != 'history'
+				      ORDER BY hub_cursor DESC LIMIT ?
+				  )`
+		}
+		delRes, delErr := s.cacheDB.ExecContext(ctx, delQuery, k.sessionID, k.sessionID, maxPerSession)
+		if delErr != nil {
+			return totalDeleted, fmt.Errorf("evict cache per session: %w", delErr)
+		}
+		if n, raErr := delRes.RowsAffected(); raErr == nil {
+			totalDeleted += n
+		}
 	}
 
 	if totalDeleted > 0 {
-		if _, err := s.cacheDB.ExecContext(ctx, "PRAGMA incremental_vacuum"); err != nil {
+		if _, err := s.cacheDB.ExecContext(ctx, "PRAGMA incremental_vacuum(200)"); err != nil {
 			return totalDeleted, fmt.Errorf("incremental vacuum cache: %w", err)
 		}
 	}
@@ -721,7 +764,7 @@ func (s *Store) EvictCache(ctx context.Context, maxAge time.Duration, maxPerSess
 			break
 		}
 		totalDeleted += n
-		if _, err := s.cacheDB.ExecContext(ctx, "PRAGMA incremental_vacuum"); err != nil {
+		if _, err := s.cacheDB.ExecContext(ctx, "PRAGMA incremental_vacuum(200)"); err != nil {
 			return totalDeleted, fmt.Errorf("incremental vacuum cache after size eviction: %w", err)
 		}
 	}
@@ -747,52 +790,98 @@ func sanitizeFTSQuery(raw string) string {
 	return strings.Join(quoted, " ")
 }
 
+var previewPriorityKeys = [...]string{"text", "content", "message", "delta", "thinking", "output", "error", "title", "command"}
+
+func isPreviewPriorityKey(k string) bool {
+	for _, pk := range previewPriorityKeys {
+		if k == pk {
+			return true
+		}
+	}
+	return false
+}
+
 func extractTextPreview(raw json.RawMessage) string {
+	return extractTextPreviewInner(raw, false)
+}
+
+func extractTextPreviewPreRedacted(raw json.RawMessage) string {
+	return extractTextPreviewInner(raw, true)
+}
+
+func extractTextPreviewInner(raw json.RawMessage, alreadyRedacted bool) string {
 	if len(raw) == 0 {
 		return ""
 	}
 	var v any
 	if err := json.Unmarshal(raw, &v); err != nil {
-		return truncateRunes(protocol.RedactText(string(raw)), maxTextPreviewRunes)
+		s := string(raw)
+		if !alreadyRedacted {
+			s = protocol.RedactText(s)
+		}
+		return truncateRunes(s, maxTextPreviewRunes)
 	}
-	var parts []string
-	collectPreviewStrings(v, &parts, 0)
-	if len(parts) == 0 {
+	var b strings.Builder
+	remaining := maxTextPreviewRunes
+	collectPreviewStrings(v, &b, &remaining, 0)
+	if b.Len() == 0 {
 		return ""
 	}
-	joined := strings.Join(parts, " ")
-	return truncateRunes(protocol.RedactText(joined), maxTextPreviewRunes)
+	out := b.String()
+	if !alreadyRedacted {
+		out = protocol.RedactText(out)
+	}
+	return truncateRunes(out, maxTextPreviewRunes)
 }
 
-func collectPreviewStrings(v any, parts *[]string, depth int) {
-	if depth > 6 {
+func collectPreviewStrings(v any, b *strings.Builder, remaining *int, depth int) {
+	if depth > 6 || *remaining <= 0 {
 		return
 	}
 	switch x := v.(type) {
 	case string:
 		trimmed := strings.TrimSpace(x)
-		if trimmed != "" {
-			*parts = append(*parts, trimmed)
+		if trimmed == "" {
+			return
+		}
+		if b.Len() > 0 {
+			b.WriteByte(' ')
+			*remaining--
+			if *remaining <= 0 {
+				return
+			}
+		}
+		for _, r := range trimmed {
+			if *remaining <= 0 {
+				return
+			}
+			b.WriteRune(r)
+			*remaining--
 		}
 	case []any:
 		for _, item := range x {
-			collectPreviewStrings(item, parts, depth+1)
+			if *remaining <= 0 {
+				return
+			}
+			collectPreviewStrings(item, b, remaining, depth+1)
 		}
 	case map[string]any:
-		// Prioritize common human-readable text keys first.
-		priorityKeys := []string{"text", "content", "message", "delta", "thinking", "output", "error", "title", "command"}
-		seen := make(map[string]bool, len(priorityKeys))
-		for _, k := range priorityKeys {
+		for _, k := range previewPriorityKeys {
+			if *remaining <= 0 {
+				return
+			}
 			if val, ok := x[k]; ok {
-				seen[k] = true
-				collectPreviewStrings(val, parts, depth+1)
+				collectPreviewStrings(val, b, remaining, depth+1)
 			}
 		}
 		for k, val := range x {
-			if seen[k] {
+			if *remaining <= 0 {
+				return
+			}
+			if isPreviewPriorityKey(k) {
 				continue
 			}
-			collectPreviewStrings(val, parts, depth+1)
+			collectPreviewStrings(val, b, remaining, depth+1)
 		}
 	}
 }

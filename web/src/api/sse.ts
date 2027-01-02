@@ -97,7 +97,22 @@ export function useFleetSSE(enabled: boolean): StatusType {
     const refreshingSessions = new Set<string>();
     const dirtySessions = new Set<string>();
     let closed = false;
+    const hiddenDirtySessions = new Set<string>();
+    let hiddenDirtyDirectory = false;
+    const isPageHidden = () =>
+      typeof document !== "undefined" && document.visibilityState === "hidden";
+
     const scheduleHistoryRefresh = (sessionId: string) => {
+      // Skip fetching events for sessions that have no mounted UI observer.
+      const existingQuery = queryClient.getQueryCache().find({
+        queryKey: ["session-events", sessionId],
+        exact: true,
+      });
+      if (!existingQuery || existingQuery.getObserversCount() === 0) return;
+      if (isPageHidden()) {
+        hiddenDirtySessions.add(sessionId);
+        return;
+      }
       dirtySessions.add(sessionId);
       if (eventTimers.has(sessionId) || refreshingSessions.has(sessionId)) return;
       eventTimers.set(sessionId, setTimeout(async () => {
@@ -119,12 +134,34 @@ export function useFleetSSE(enabled: boolean): StatusType {
     let sessionsInvalidateTimer: ReturnType<typeof setTimeout> | null = null;
 
     const scheduleSessionsInvalidate = () => {
+      if (isPageHidden()) {
+        hiddenDirtyDirectory = true;
+        return;
+      }
       if (sessionsInvalidateTimer !== null) return;
       sessionsInvalidateTimer = setTimeout(() => {
         sessionsInvalidateTimer = null;
         void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
       }, 250);
     };
+
+    const onVisibilityChange = () => {
+      if (closed || isPageHidden()) return;
+      if (hiddenDirtyDirectory) {
+        hiddenDirtyDirectory = false;
+        scheduleSessionsInvalidate();
+      }
+      if (hiddenDirtySessions.size > 0) {
+        const pending = Array.from(hiddenDirtySessions);
+        hiddenDirtySessions.clear();
+        for (const sid of pending) {
+          scheduleHistoryRefresh(sid);
+        }
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
 
     const onOpen = () => {
       setStatus("online");
@@ -182,7 +219,7 @@ export function useFleetSSE(enabled: boolean): StatusType {
 
     const onSessionUpdated = (ev: MessageEvent<string>) => {
       const sessionId = extractSessionId(ev.data);
-      void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
+      scheduleSessionsInvalidate();
       if (sessionId) {
         void queryClient.invalidateQueries({ queryKey: ["session-detail", sessionId] });
         void queryClient.invalidateQueries({ queryKey: ["session-queue", sessionId] });
@@ -228,7 +265,7 @@ export function useFleetSSE(enabled: boolean): StatusType {
       } else {
         void queryClient.invalidateQueries({ queryKey: ["session-approvals"] });
       }
-      void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
+      scheduleSessionsInvalidate();
     };
 
     const onQuestionRequested = (ev: MessageEvent<string>) => {
@@ -274,7 +311,7 @@ export function useFleetSSE(enabled: boolean): StatusType {
       } else {
         void queryClient.invalidateQueries({ queryKey: ["session-questions"] });
       }
-      void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
+      scheduleSessionsInvalidate();
     };
 
     const onQuestionAnswered = (ev: MessageEvent<string>) => {
@@ -305,7 +342,7 @@ export function useFleetSSE(enabled: boolean): StatusType {
       } else {
         void queryClient.invalidateQueries({ queryKey: ["session-questions"] });
       }
-      void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
+      scheduleSessionsInvalidate();
     };
 
     const onSessionEvent = (ev: MessageEvent<string>) => {
@@ -671,6 +708,9 @@ export function useFleetSSE(enabled: boolean): StatusType {
 
     return () => {
       closed = true;
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
       if (reconnectTimer !== null) clearTimeout(reconnectTimer);
       for (const timer of eventTimers.values()) clearTimeout(timer);
       if (sessionsInvalidateTimer !== null) {

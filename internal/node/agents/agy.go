@@ -257,7 +257,7 @@ func ListAGYSlots() []protocol.AGYSlotSummary {
 				hint = formatAGYConfigAccountHint(cfg)
 			}
 		} else {
-			loggedIn, hint = inspectAGYSlotAuth(homeDir)
+			loggedIn, hint = inspectAGYSlotAuthWithConfig(homeDir, &cfg)
 		}
 
 		var slotQuota *protocol.AGYSlotQuota
@@ -310,7 +310,7 @@ func slotFromAGYHomeDir(homeDir string) int {
 
 func inspectAGYSlot0Auth(userHomeDir string, quota0 *protocol.AGYSlotQuota) (bool, string) {
 	const defaultSlotHint = "默认本机 (~/.gemini)"
-	loggedIn, hint := inspectAGYSlotAuth(userHomeDir)
+	loggedIn, hint := inspectAGYSlotAuthWithConfig(userHomeDir, &AGYSlotConfig{AuthMethod: string(AGYAuthOAuthPersonal)})
 	if !loggedIn && userHomeDir != "" {
 		cliDir := filepath.Join(userHomeDir, ".gemini", "antigravity-cli")
 		for _, fname := range []string{"antigravity-oauth-token", "conversation_summaries.db", "settings.json"} {
@@ -330,7 +330,18 @@ func inspectAGYSlot0Auth(userHomeDir string, quota0 *protocol.AGYSlotQuota) (boo
 }
 
 func inspectAGYSlotAuth(homeDir string) (bool, string) {
-	if slot := slotFromAGYHomeDir(homeDir); slot > 0 {
+	return inspectAGYSlotAuthWithConfig(homeDir, nil)
+}
+
+func inspectAGYSlotAuthWithConfig(homeDir string, preloaded *AGYSlotConfig) (bool, string) {
+	if preloaded != nil {
+		if preloaded.AuthMethod == string(AGYAuthGeminiAPIKey) || preloaded.AuthMethod == string(AGYAuthAgentPlatform) {
+			if preloaded.APIKey != "" {
+				return true, formatAGYConfigAccountHint(*preloaded)
+			}
+			return false, ""
+		}
+	} else if slot := slotFromAGYHomeDir(homeDir); slot > 0 {
 		cfg := GetAGYSlotConfig(slot)
 		if cfg.AuthMethod == string(AGYAuthGeminiAPIKey) || cfg.AuthMethod == string(AGYAuthAgentPlatform) {
 			if cfg.APIKey != "" {
