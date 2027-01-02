@@ -127,6 +127,7 @@ func isAbsorbableDiscoveredDuplicateTx(ctx context.Context, tx *sql.Tx, dup Sess
 		"usage_ledger",
 		"session_message_operations",
 		"pending_session_questions",
+		"pending_approvals",
 	}
 	for _, table := range referencingTables {
 		var exists int

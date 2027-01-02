@@ -322,9 +322,11 @@ export const McpSettingsTab: React.FC<McpSettingsTabProps> = ({
             <button
               type="button"
               onClick={() => {
-                void copyToClipboard(mcpEndpointUrl);
-                setMcpUrlCopied(true);
-                setTimeout(() => setMcpUrlCopied(false), 1600);
+                void copyToClipboard(mcpEndpointUrl).then((ok) => {
+                  if (!ok) return;
+                  setMcpUrlCopied(true);
+                  setTimeout(() => setMcpUrlCopied(false), 1600);
+                });
               }}
               className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 px-2.5 py-1 text-[11px] font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800"
             >
@@ -396,9 +398,15 @@ export const McpSettingsTab: React.FC<McpSettingsTabProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  void copyToClipboard(createdPlaintextKey);
-                  setPlaintextCopied(true);
-                  setTimeout(() => setPlaintextCopied(false), 1800);
+                  void copyToClipboard(createdPlaintextKey).then((ok) => {
+                    if (!ok) {
+                      setApiKeyError("复制密钥失败，请手动选中复制");
+                      return;
+                    }
+                    setApiKeyError(null);
+                    setPlaintextCopied(true);
+                    setTimeout(() => setPlaintextCopied(false), 1800);
+                  });
                 }}
                 className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 py-2 text-xs font-semibold text-white"
               >

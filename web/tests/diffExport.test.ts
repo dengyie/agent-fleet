@@ -14,12 +14,16 @@ describe("buildDiffPatchFilename", () => {
 });
 
 describe("normalizeDiffPatchContent", () => {
-  it("returns empty string for blank patches and ensures single trailing newline", () => {
+  it("preserves blank context lines and trailing spaces while normalizing trailing newlines", () => {
     assert.equal(normalizeDiffPatchContent(undefined), "");
     assert.equal(normalizeDiffPatchContent("   \n\t  "), "");
     assert.equal(
       normalizeDiffPatchContent("diff --git a/x b/x\n+hello   \n\n"),
-      "diff --git a/x b/x\n+hello\n"
+      "diff --git a/x b/x\n+hello   \n"
+    );
+    assert.equal(
+      normalizeDiffPatchContent("@@ -1,2 +1,2 @@\n+a\n \r\n"),
+      "@@ -1,2 +1,2 @@\n+a\n \n"
     );
   });
 });

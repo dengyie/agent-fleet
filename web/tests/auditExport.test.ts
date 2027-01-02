@@ -9,6 +9,8 @@ import {
 describe("sanitizeCSVCell", () => {
   it("neutralizes spreadsheet formula prefixes and escapes CSV metacharacters", () => {
     assert.equal(sanitizeCSVCell("=CMD()"), "'=CMD()");
+    assert.equal(sanitizeCSVCell("  =SUM(1)"), "'  =SUM(1)");
+    assert.equal(sanitizeCSVCell("\n=CMD()"), '"\'\n=CMD()"');
     assert.equal(sanitizeCSVCell("+1+1"), "'+1+1");
     assert.equal(sanitizeCSVCell("-1"), "'-1");
     assert.equal(sanitizeCSVCell("@SUM(A1)"), "'@SUM(A1)");

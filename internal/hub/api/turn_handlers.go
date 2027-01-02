@@ -357,15 +357,17 @@ func (s *Server) addPendingApproval(req protocol.ApprovalRequestPayload) {
 	if req.SessionID == "" || req.RequestID == "" {
 		return
 	}
-	if s.store != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if err := s.store.SavePendingApproval(ctx, req); err != nil {
-			s.logger.Warn("failed to persist pending approval", "session_id", req.SessionID, "request_id", req.RequestID, "err", err)
-		}
-		cancel()
-	}
 	s.approvalsMu.Lock()
 	defer s.approvalsMu.Unlock()
+	if s.store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := s.store.SavePendingApproval(ctx, req)
+		cancel()
+		if err != nil {
+			s.logger.Warn("failed to persist pending approval", "session_id", req.SessionID, "request_id", req.RequestID, "err", err)
+			return
+		}
+	}
 	if s.pendingApprovals == nil {
 		s.pendingApprovals = make(map[string]map[string]protocol.ApprovalRequestPayload)
 	}
@@ -381,6 +383,8 @@ func (s *Server) removePendingApproval(sessionID, requestID string) int {
 	if sessionID == "" || requestID == "" {
 		return 0
 	}
+	s.approvalsMu.Lock()
+	defer s.approvalsMu.Unlock()
 	if s.store != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := s.store.DeletePendingApproval(ctx, sessionID, requestID); err != nil {
@@ -388,8 +392,6 @@ func (s *Server) removePendingApproval(sessionID, requestID string) int {
 		}
 		cancel()
 	}
-	s.approvalsMu.Lock()
-	defer s.approvalsMu.Unlock()
 	byReq := s.pendingApprovals[sessionID]
 	if byReq == nil {
 		return 0
@@ -406,6 +408,8 @@ func (s *Server) clearPendingApprovals(sessionID string) {
 	if sessionID == "" {
 		return
 	}
+	s.approvalsMu.Lock()
+	defer s.approvalsMu.Unlock()
 	if s.store != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := s.store.ClearPendingApprovals(ctx, sessionID); err != nil {
@@ -413,9 +417,7 @@ func (s *Server) clearPendingApprovals(sessionID string) {
 		}
 		cancel()
 	}
-	s.approvalsMu.Lock()
 	delete(s.pendingApprovals, sessionID)
-	s.approvalsMu.Unlock()
 }
 
 func (s *Server) listPendingApprovals(sessionID string) []protocol.ApprovalRequestPayload {

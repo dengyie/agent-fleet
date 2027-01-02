@@ -3,7 +3,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { api } from "../../api/client";
+import { api, ApiError } from "../../api/client";
 import { subscribeTerminalEvents } from "../../api/sse";
 import type { TerminalOpenResponse } from "../../api/types";
 import { StatusIndicator, type StatusType } from "../ui/StatusIndicator";
@@ -67,6 +67,12 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
   const utf8DecoderRef = useRef<TextDecoder>(new TextDecoder("utf-8"));
 
   const [terminals, setTerminals] = useState<TerminalOpenResponse[]>([]);
+  const terminalsRef = useRef<TerminalOpenResponse[]>([]);
+  const [exitedMap, setExitedMap] = useState<Record<string, string>>({});
+  const exitedMapRef = useRef<Record<string, string>>({});
+  const mountedRef = useRef(true);
+  const sessionIdRef = useRef(sessionId);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
   const [creatingTerminal, setCreatingTerminal] = useState(false);
   const [meta, setMeta] = useState<TerminalOpenResponse | null>(null);
   const [connState, setConnState] = useState<
@@ -82,9 +88,32 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
   const [maximized, setMaximized] = useState(false);
   const dragStartRef = useRef<{ y: number; h: number } | null>(null);
 
+  useEffect(() => {
+    terminalsRef.current = terminals;
+  }, [terminals]);
+
+  useEffect(() => {
+    sessionIdRef.current = sessionId;
+  }, [sessionId]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+    };
+  }, []);
+
+  const markTerminalExited = useCallback((tid: string, message: string) => {
+    exitedMapRef.current = { ...exitedMapRef.current, [tid]: message };
+    setExitedMap((prev) => (prev[tid] === message ? prev : { ...prev, [tid]: message }));
+  }, []);
+
   const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
     setMaximized(false);
+    resizeCleanupRef.current?.();
     dragStartRef.current = { y: e.clientY, h: heightPx };
     const onMove = (ev: PointerEvent) => {
       if (!dragStartRef.current) return;
@@ -94,9 +123,16 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
       );
       setHeightPx(next);
     };
-    const onUp = (ev: PointerEvent) => {
+    const cleanup = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      if (resizeCleanupRef.current === cleanup) {
+        resizeCleanupRef.current = null;
+      }
+    };
+    const onUp = (ev: PointerEvent) => {
+      cleanup();
       if (!dragStartRef.current) return;
       const finalH = Math.min(
         maxTerminalHeight,
@@ -110,8 +146,14 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
         // Ignore storage errors
       }
     };
+    const onCancel = () => {
+      cleanup();
+      dragStartRef.current = null;
+    };
+    resizeCleanupRef.current = cleanup;
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
   };
 
   const appendBytes = useCallback((bytes: Uint8Array) => {
@@ -158,16 +200,26 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
           lastSeqRef.current = snap.seq;
         }
         if (!snap.running) {
+          const msg =
+            typeof snap.exit_code === "number"
+              ? `进程已退出 (exit_code=${snap.exit_code})`
+              : "终端会话已退出";
+          markTerminalExited(tid, msg);
           setConnState("exited");
-          if (typeof snap.exit_code === "number") {
-            setExitNotice(`进程已退出 (exit_code=${snap.exit_code})`);
+          setExitNotice(msg);
+        }
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 404) {
+          const msg = "终端会话已退出或不存在";
+          markTerminalExited(tid, msg);
+          if (activeIdRef.current === tid) {
+            setConnState("exited");
+            setExitNotice(msg);
           }
         }
-      } catch {
-        // Snapshot is best-effort; live SSE output continues.
       }
     },
-    [appendBytes]
+    [appendBytes, markTerminalExited]
   );
 
   // Initialize xterm instance + open backend PTY session
@@ -176,6 +228,9 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
     activeIdRef.current = null;
     lastSeqRef.current = 0;
     setTerminals([]);
+    terminalsRef.current = [];
+    exitedMapRef.current = {};
+    setExitedMap({});
     setMeta(null);
     setConnState("connecting");
     setErrorMsg(null);
@@ -263,26 +318,34 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
 
     // Subscribe before opening/reattaching so early output and exit frames are never dropped.
     const unsubEvents = subscribeTerminalEvents((ev) => {
+      const eventTid = ev.event.terminal_id;
       const tid = activeIdRef.current;
-      if (!tid || ev.event.terminal_id !== tid) return;
-      if (ev.type === "output") {
-        if (ev.event.seq > 0 && ev.event.seq <= lastSeqRef.current) {
-          return;
-        }
-        if (ev.event.seq > lastSeqRef.current) {
-          lastSeqRef.current = ev.event.seq;
-        }
-        try {
-          appendBytes(decodeBase64ToBytes(ev.event.data_b64));
-        } catch {
-          // Ignore malformed base64 frames
-        }
-      } else if (ev.type === "exit") {
-        setConnState("exited");
+      if (ev.type === "exit") {
+        const known =
+          (tid && eventTid === tid) ||
+          terminalsRef.current.some((t) => t.terminal_id === eventTid);
+        if (!known) return;
         const reasonPart = ev.event.reason ? ` (${ev.event.reason})` : "";
         const msg = `终端会话已退出: code=${ev.event.exit_code}${reasonPart}`;
-        setExitNotice(msg);
-        appendBytes(new TextEncoder().encode(`\r\n[${msg}]\r\n`));
+        markTerminalExited(eventTid, msg);
+        if (tid && eventTid === tid) {
+          setConnState("exited");
+          setExitNotice(msg);
+          appendBytes(new TextEncoder().encode(`\r\n[${msg}]\r\n`));
+        }
+        return;
+      }
+      if (!tid || eventTid !== tid) return;
+      if (ev.event.seq > 0 && ev.event.seq <= lastSeqRef.current) {
+        return;
+      }
+      if (ev.event.seq > lastSeqRef.current) {
+        lastSeqRef.current = ev.event.seq;
+      }
+      try {
+        appendBytes(decodeBase64ToBytes(ev.event.data_b64));
+      } catch {
+        // Ignore malformed base64 frames
       }
     });
 
@@ -293,6 +356,7 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
         const existing = list[0];
         if (existing && existing.terminal_id) {
           if (cancelled) return;
+          terminalsRef.current = list;
           setTerminals(list);
           activeIdRef.current = existing.terminal_id;
           setMeta(existing);
@@ -311,7 +375,9 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
       if (cancelled) {
         return;
       }
-      setTerminals([opened]);
+      const nextOpened = [opened];
+      terminalsRef.current = nextOpened;
+      setTerminals(nextOpened);
       activeIdRef.current = opened.terminal_id;
       setMeta(opened);
       setConnState("running");
@@ -352,8 +418,9 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
       activeIdRef.current = target.terminal_id;
       lastSeqRef.current = 0;
       setMeta(target);
-      setConnState("running");
-      setExitNotice(null);
+      const exitedMsg = exitedMapRef.current[target.terminal_id];
+      setConnState(exitedMsg ? "exited" : "running");
+      setExitNotice(exitedMsg ?? null);
       setErrorMsg(null);
       if (terminalRef.current) {
         terminalRef.current.reset();
@@ -361,31 +428,46 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
       } else {
         setFallbackLog("");
       }
+      if (!exitedMsg) {
+        const dims = initDimsRef.current;
+        if (target.cols !== dims.cols || target.rows !== dims.rows) {
+          void api.resizeTerminal(target.terminal_id, dims.cols, dims.rows).catch(() => {
+            // Ignore transient resize errors
+          });
+        }
+      }
       void refreshSnapshot(target.terminal_id, true);
     },
     [refreshSnapshot]
   );
 
   const handleNewTerminal = async () => {
-    if (creatingTerminal) return;
+    if (creatingTerminal || closing) return;
+    const reqSessionId = sessionId;
     setCreatingTerminal(true);
     setErrorMsg(null);
     try {
-      const opened = await api.openSessionTerminal(sessionId, initDimsRef.current);
-      setTerminals((prev) =>
-        prev.some((t) => t.terminal_id === opened.terminal_id)
-          ? prev
-          : [...prev, opened]
-      );
+      const opened = await api.openSessionTerminal(reqSessionId, initDimsRef.current);
+      if (!mountedRef.current || sessionIdRef.current !== reqSessionId) return;
+      const nextList = terminalsRef.current.some((t) => t.terminal_id === opened.terminal_id)
+        ? terminalsRef.current
+        : [...terminalsRef.current, opened];
+      terminalsRef.current = nextList;
+      setTerminals(nextList);
       activateTerminal(opened);
     } catch (err) {
+      if (!mountedRef.current || sessionIdRef.current !== reqSessionId) return;
       setErrorMsg(err instanceof Error ? err.message : "新建交互终端失败");
     } finally {
-      setCreatingTerminal(false);
+      if (mountedRef.current && sessionIdRef.current === reqSessionId) {
+        setCreatingTerminal(false);
+      }
     }
   };
 
   const handleCloseClick = async () => {
+    if (closing) return;
+    const reqSessionId = sessionId;
     const tid = activeIdRef.current;
     setClosing(true);
     activeIdRef.current = null;
@@ -396,11 +478,20 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
         // Best-effort close
       }
     }
-    const remaining = terminals.filter((t) => t.terminal_id !== tid);
+    if (!mountedRef.current || sessionIdRef.current !== reqSessionId) return;
+    const remaining = terminalsRef.current.filter((t) => t.terminal_id !== tid);
+    terminalsRef.current = remaining;
     setTerminals(remaining);
+    const nextTab = remaining[0] ?? null;
+    if (tid && exitedMapRef.current[tid]) {
+      const nextExited = { ...exitedMapRef.current };
+      delete nextExited[tid];
+      exitedMapRef.current = nextExited;
+      setExitedMap(nextExited);
+    }
     setClosing(false);
-    if (remaining.length > 0) {
-      activateTerminal(remaining[0]);
+    if (nextTab) {
+      activateTerminal(nextTab);
       return;
     }
     onClose();
@@ -443,21 +534,23 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
             >
               {terminals.map((t, idx) => {
                 const selected = t.terminal_id === meta?.terminal_id;
+                const tabExited = Boolean(exitedMap[t.terminal_id]);
                 return (
                   <button
                     key={t.terminal_id}
                     type="button"
                     role="tab"
+                    disabled={closing}
                     aria-selected={selected}
-                    title={t.shell || t.terminal_id}
+                    title={tabExited ? `${t.shell || t.terminal_id} (已退出)` : (t.shell || t.terminal_id)}
                     onClick={() => activateTerminal(t)}
-                    className={`rounded-md border px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
+                    className={`rounded-md border px-2 py-0.5 text-[10.5px] font-medium transition-colors disabled:opacity-50 ${
                       selected
                         ? "border-indigo-500/80 bg-indigo-950/70 text-indigo-200"
                         : "border-zinc-700 bg-zinc-800/80 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-200"
                     }`}
                   >
-                    终端 {idx + 1}
+                    终端 {idx + 1}{tabExited ? " · 已退出" : ""}
                   </button>
                 );
               })}
@@ -465,7 +558,7 @@ export const SessionTerminalPane: React.FC<SessionTerminalPaneProps> = ({
           )}
           <button
             type="button"
-            disabled={creatingTerminal}
+            disabled={creatingTerminal || closing}
             onClick={() => void handleNewTerminal()}
             aria-label="新建终端"
             title="在当前会话打开新的交互终端"

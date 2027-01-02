@@ -137,7 +137,10 @@ export const CreateWorkflowModal: React.FC<CreateWorkflowModalProps> = ({
         nodeById.get(initialDraft.node_id) ||
         nodes.find((n) => n.status === "online") ||
         nodes[0];
-      const nextNodeId = initialDraft.node_id || targetNode?.id || "";
+      const nextNodeId =
+        initialDraft.node_id && nodeById.has(initialDraft.node_id)
+          ? initialDraft.node_id
+          : targetNode?.id || "";
       setNodeId(nextNodeId);
       setEngine(initialDraft.engine || "claude_code");
       const knownProjects = nodeById.get(nextNodeId)?.telemetry?.projects ?? [];
@@ -170,6 +173,8 @@ export const CreateWorkflowModal: React.FC<CreateWorkflowModalProps> = ({
     }
     setKind("preset");
     setTitle("");
+    setProject("");
+    setCustomProject("");
     setPrompt("");
     setDagSteps([]);
     setErrorMsg(null);
@@ -726,6 +731,9 @@ export const CreateWorkflowModal: React.FC<CreateWorkflowModalProps> = ({
                               }
                               className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-1.5 text-[11px] text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
                             >
+                              {step.project && !stepNodeProjects.includes(step.project) && (
+                                <option value={step.project}>{step.project}</option>
+                              )}
                               {stepNodeProjects.map((p) => (
                                 <option key={p} value={p}>
                                   {p}

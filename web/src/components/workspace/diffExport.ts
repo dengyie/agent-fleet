@@ -16,8 +16,6 @@ export function buildDiffPatchFilename(
 }
 
 export function normalizeDiffPatchContent(patch?: string | null): string {
-  if (!patch) return "";
-  const trimmed = patch.trimEnd();
-  if (!trimmed) return "";
-  return `${trimmed}\n`;
+  if (!patch || !patch.trim()) return "";
+  return `${patch.replace(/[\r\n]+$/, "")}\n`;
 }

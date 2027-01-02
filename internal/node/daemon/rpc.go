@@ -64,27 +64,39 @@ func (d *Daemon) handleRPC(ctx context.Context, sc *sessionConn, frameID string,
 		})
 	case "git.status":
 		resp = handleJSONRPC(req.Params, func(args protocol.GitStatusRequest) (protocol.GitStatusResponse, error) {
-			return agents.GitStatus(ctx, d.cfg, args)
+			rpcCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+			defer cancel()
+			return agents.GitStatus(rpcCtx, d.cfg, args)
 		})
 	case "git.checkout":
 		resp = handleJSONRPC(req.Params, func(args protocol.GitCheckoutRequest) (protocol.GitCheckoutResponse, error) {
-			return agents.GitCheckout(ctx, d.cfg, args)
+			rpcCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+			defer cancel()
+			return agents.GitCheckout(rpcCtx, d.cfg, args)
 		})
 	case "git.commit":
 		resp = handleJSONRPC(req.Params, func(args protocol.GitCommitRequest) (protocol.GitCommitResponse, error) {
-			return agents.GitCommit(ctx, d.cfg, args)
+			rpcCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+			defer cancel()
+			return agents.GitCommit(rpcCtx, d.cfg, args)
 		})
 	case "git.push":
 		resp = handleJSONRPC(req.Params, func(args protocol.GitPushRequest) (protocol.GitPushResponse, error) {
-			return agents.GitPush(ctx, d.cfg, args)
+			rpcCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+			defer cancel()
+			return agents.GitPush(rpcCtx, d.cfg, args)
 		})
 	case "git.revert_checkpoint":
 		resp = handleJSONRPC(req.Params, func(args protocol.GitRevertRequest) (protocol.GitRevertResponse, error) {
-			return agents.RevertToCheckpoint(ctx, d.cfg, args.WorkDir, args.SessionID, args.TargetRef, args.ConfirmRevert)
+			rpcCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+			defer cancel()
+			return agents.RevertToCheckpoint(rpcCtx, d.cfg, args.WorkDir, args.SessionID, args.TargetRef, args.ConfirmRevert)
 		})
 	case "session.cleanup_worktree":
 		resp = handleJSONRPC(req.Params, func(args protocol.WorktreeCleanupRequest) (protocol.WorktreeCleanupResponse, error) {
-			return agents.RemoveWorktree(ctx, d.cfg, args)
+			rpcCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+			defer cancel()
+			return agents.RemoveWorktree(rpcCtx, d.cfg, args)
 		})
 	case "terminal.open":
 		resp = handleJSONRPC(req.Params, func(args protocol.TerminalOpenRequest) (protocol.TerminalOpenResponse, error) {

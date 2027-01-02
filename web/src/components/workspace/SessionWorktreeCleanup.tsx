@@ -27,6 +27,7 @@ export function useWorktreeCleanup(sessionId: string | null) {
     onSuccess: (res, vars) => {
       void queryClient.invalidateQueries({ queryKey: ["session-detail", vars.id] });
       void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
+      void queryClient.invalidateQueries({ queryKey: ["session-git-status", vars.id] });
       if (vars.id !== sessionId) return;
       setConfirmOpen(false);
       setDirtyPrompt(null);

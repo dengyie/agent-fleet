@@ -133,6 +133,12 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
       void queryClient.invalidateQueries({ queryKey: ["session-directory"] });
       void queryClient.invalidateQueries({ queryKey: ["session-detail", vars.sessionId] });
     },
+    onError: (err) => {
+      setArchiveFeedback({
+        text: err instanceof Error ? err.message : "更新置顶状态失败",
+        isError: true,
+      });
+    },
   });
 
   const batchArchiveMutation = useMutation({
@@ -178,7 +184,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({ user }) => {
       );
       if (
         !justCreatedSession ||
-        listed.some((session) => session.id === justCreatedSession.id) ||
+        directory.sessions.some((session) => session.id === justCreatedSession.id) ||
         Boolean(justCreatedSession.archived) !== showArchived
       ) {
         return listed;

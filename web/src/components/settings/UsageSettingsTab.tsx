@@ -9,6 +9,7 @@ import TokenCostBreakdown, {
   type TokenUsageRow,
 } from "../ui/TokenCostBreakdown";
 import { UiIcon } from "../ui/UiIcon";
+import { downloadBlob } from "../../utils/download";
 import { NodeEngineQuotaBoard } from "../usage/NodeEngineQuotaBoard";
 import {
   buildUsageExportFilename,
@@ -84,14 +85,7 @@ export const UsageSettingsTab: React.FC = () => {
     if (activeUsageBuckets.length === 0) return;
     const csv = formatUsageBucketsCSV(activeUsageBuckets, usageDim);
     const blob = new Blob(["\uFEFF", csv], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = buildUsageExportFilename(usageDays, usageDim);
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
+    downloadBlob(blob, buildUsageExportFilename(usageDays, usageDim));
   };
 
   const usageTableRows = useMemo(

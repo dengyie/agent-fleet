@@ -65,10 +65,11 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     if (initialDraft) {
       userPickedEngineRef.current = true;
       const targetNodeId =
-        initialDraft.node_id ||
-        nodes.find((n) => n.status === "online")?.id ||
-        nodes[0]?.id ||
-        "";
+        initialDraft.node_id && nodeById.has(initialDraft.node_id)
+          ? initialDraft.node_id
+          : nodes.find((n) => n.status === "online")?.id ||
+            nodes[0]?.id ||
+            "";
       setSelectedNodeId(targetNodeId);
       setSelectedEngine(initialDraft.engine);
       const knownProjects = nodeById.get(targetNodeId)?.telemetry?.projects ?? [];
@@ -96,6 +97,18 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setCreateError(null);
       return;
     }
+    const defaultNode = nodes.find((n) => n.status === "online") || nodes[0];
+    const defaultProjects = defaultNode?.telemetry?.projects ?? [];
+    setSelectedNodeId(defaultNode?.id || "");
+    setSelectedProject(defaultProjects[0] || "");
+    setCustomProject("");
+    setUseWorktree(false);
+    setAgyMode("slot");
+    setAccountSlot(undefined);
+    setRotationGroup("");
+    setModelName("");
+    setEffortLevel("");
+    setRunMode("");
     setSessionTitle("");
     setInitialPrompt("");
     setWorkDir("");
