@@ -266,7 +266,7 @@ export function buildWorkflowCloneDraft(
   return {
     kind,
     title,
-    node_id: first?.node_id || "",
+    node_id: first?.node_id || job.node_id || "",
     engine: first?.engine || "claude_code",
     project: first?.project || "",
     prompt: first?.prompt || "",

@@ -76,9 +76,28 @@ func (s *Server) cleanupNodeTerminals(nodeID, reason string) {
 	}
 }
 
+const maxReconciledTerminalsPerHello = 64
+
+func validReconciledTerminalID(tid string) bool {
+	if len(tid) == 0 || len(tid) > 128 {
+		return false
+	}
+	for i := 0; i < len(tid); i++ {
+		c := tid[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == ':' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 func (s *Server) reconcileNodeTerminals(ctx context.Context, nodeID string, active []protocol.TerminalOpenResponse) {
 	if nodeID == "" {
 		return
+	}
+	if len(active) > maxReconciledTerminalsPerHello {
+		active = active[:maxReconciledTerminalsPerHello]
 	}
 	seen := make(map[string]struct{}, len(active))
 	now := time.Now().UTC()
@@ -86,26 +105,36 @@ func (s *Server) reconcileNodeTerminals(ctx context.Context, nodeID string, acti
 	for _, item := range active {
 		tid := strings.TrimSpace(item.TerminalID)
 		sid := strings.TrimSpace(item.SessionID)
-		if tid == "" || sid == "" {
+		if !validReconciledTerminalID(tid) || sid == "" {
 			continue
 		}
-		if _, err := s.store.GetSessionForNode(ctx, sid, nodeID); err != nil {
+		sess, err := s.store.GetSessionForNode(ctx, sid, nodeID)
+		if err != nil {
 			continue
+		}
+		shellName := strings.TrimSpace(item.Shell)
+		if shellName != "" {
+			shellName = truncatePublicUTF8(sanitizePublicText(filepath.Base(shellName), sess.WorkDir), 128)
+		}
+		ptyMode := strings.TrimSpace(strings.ToLower(item.PTYMode))
+		if ptyMode != "" && ptyMode != "pty" && ptyMode != "pipe" {
+			ptyMode = "pipe"
 		}
 		seen[tid] = struct{}{}
 		toRestore = append(toRestore, activeTerminalMeta{
 			TerminalID: tid,
 			NodeID:     nodeID,
 			SessionID:  sid,
-			CwdLabel:   item.CwdLabel,
+			CwdLabel:   truncatePublicUTF8(sanitizePublicText(item.CwdLabel, sess.WorkDir), 256),
 			Cols:       item.Cols,
 			Rows:       item.Rows,
-			Shell:      item.Shell,
-			PTYMode:    item.PTYMode,
+			Shell:      shellName,
+			PTYMode:    ptyMode,
 			CreatedAt:  now,
 		})
 	}
 
+	var collisions int
 	s.terminalsMu.Lock()
 	if s.activeTerminals == nil {
 		s.activeTerminals = make(map[string]activeTerminalMeta)
@@ -121,12 +150,19 @@ func (s *Server) reconcileNodeTerminals(ctx context.Context, nodeID string, acti
 		}
 	}
 	for _, meta := range toRestore {
-		if existing, ok := s.activeTerminals[meta.TerminalID]; ok && existing.NodeID == nodeID {
+		if existing, ok := s.activeTerminals[meta.TerminalID]; ok {
+			if existing.NodeID != nodeID {
+				collisions++
+			}
 			continue
 		}
 		s.activeTerminals[meta.TerminalID] = meta
 	}
 	s.terminalsMu.Unlock()
+
+	for i := 0; i < collisions; i++ {
+		s.recordNodeBoundaryViolation(nodeID, "terminal_id_collision")
+	}
 
 	for _, meta := range removed {
 		s.broker.Publish("terminal.exit", map[string]any{

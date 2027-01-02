@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/dengyie/agent-fleet/internal/node/config"
@@ -17,6 +19,73 @@ import (
 
 // ErrWorktreeDirty indicates a managed session worktree has uncommitted changes.
 var ErrWorktreeDirty = errors.New("worktree has uncommitted changes")
+
+var (
+	worktreeOpMu  sync.Mutex
+	worktreeLocks = make(map[string]*sync.Mutex)
+)
+
+func lockWorktreeKeys(keys ...string) func() {
+	unique := make([]string, 0, len(keys))
+	seen := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		clean := strings.TrimSpace(k)
+		if clean == "" {
+			continue
+		}
+		norm := strings.ToLower(canonicalPathForCheck(clean))
+		if _, ok := seen[norm]; ok {
+			continue
+		}
+		seen[norm] = struct{}{}
+		unique = append(unique, norm)
+	}
+	sort.Strings(unique)
+	acquired := make([]*sync.Mutex, 0, len(unique))
+	worktreeOpMu.Lock()
+	for _, norm := range unique {
+		mu, ok := worktreeLocks[norm]
+		if !ok {
+			mu = &sync.Mutex{}
+			worktreeLocks[norm] = mu
+		}
+		acquired = append(acquired, mu)
+	}
+	worktreeOpMu.Unlock()
+	for _, mu := range acquired {
+		mu.Lock()
+	}
+	return func() {
+		for i := len(acquired) - 1; i >= 0; i-- {
+			acquired[i].Unlock()
+		}
+	}
+}
+
+func canonicalPathForCheck(p string) string {
+	cleaned := filepath.Clean(p)
+	if abs, err := filepath.Abs(cleaned); err == nil {
+		cleaned = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		return filepath.Clean(resolved)
+	}
+	// Walk upward to resolve symlinks on the longest existing ancestor (e.g. macOS /var -> /private/var).
+	cur := cleaned
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return cleaned
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{filepath.Clean(resolved)}, tail...)
+			return filepath.Clean(filepath.Join(parts...))
+		}
+	}
+}
 
 // WorktreesRoot returns the managed root directory for isolated session git worktrees.
 func WorktreesRoot() string {
@@ -61,6 +130,8 @@ func EnsureWorktree(ctx context.Context, repoDir, sessionID string) (string, err
 	}
 
 	wtDir := filepath.Join(root, project+"-"+shortID)
+	unlock := lockWorktreeKeys(repoTop, wtDir)
+	defer unlock()
 	if info, statErr := os.Stat(wtDir); statErr == nil && info.IsDir() {
 		if _, checkErr := gitOutput(ctx, wtDir, "rev-parse", "--is-inside-work-tree"); checkErr == nil {
 			return wtDir, nil
@@ -134,10 +205,7 @@ func RemoveWorktree(ctx context.Context, cfg *config.NodeConfig, req protocol.Wo
 	}
 
 	shortID := shortSessionID(sessionID)
-	absRoot, err := filepath.Abs(filepath.Clean(WorktreesRoot()))
-	if err != nil {
-		return protocol.WorktreeCleanupResponse{}, fmt.Errorf("resolve worktrees root: %w", err)
-	}
+	absRoot := canonicalPathForCheck(WorktreesRoot())
 
 	var wtDir, repoTop string
 	findProjectDir := func(project string) string {
@@ -160,8 +228,8 @@ func RemoveWorktree(ctx context.Context, cfg *config.NodeConfig, req protocol.Wo
 
 	rawWorkDir := strings.TrimSpace(req.WorkDir)
 	if rawWorkDir != "" {
-		absWorkDir, absErr := filepath.Abs(filepath.Clean(rawWorkDir))
-		if absErr == nil && isSubpathOrEqual(absRoot, absWorkDir) && filepath.Clean(absWorkDir) != absRoot {
+		absWorkDir := canonicalPathForCheck(rawWorkDir)
+		if isSubpathOrEqual(absRoot, absWorkDir) && absWorkDir != absRoot {
 			if !strings.HasSuffix(filepath.Base(absWorkDir), "-"+shortID) {
 				return protocol.WorktreeCleanupResponse{}, errors.New("worktree path does not belong to session")
 			}
@@ -219,19 +287,18 @@ func RemoveWorktree(ctx context.Context, cfg *config.NodeConfig, req protocol.Wo
 		wtDir = filepath.Join(absRoot, project+"-"+shortID)
 	}
 
-	absWt, err := filepath.Abs(filepath.Clean(wtDir))
-	if err != nil {
-		return protocol.WorktreeCleanupResponse{}, fmt.Errorf("resolve worktree path: %w", err)
-	}
+	absWt := canonicalPathForCheck(wtDir)
 	if !isSubpathOrEqual(absRoot, absWt) || absWt == absRoot {
 		return protocol.WorktreeCleanupResponse{}, errors.New("refusing to remove path outside worktrees root")
 	}
 	if !strings.HasSuffix(filepath.Base(absWt), "-"+shortID) {
 		return protocol.WorktreeCleanupResponse{}, errors.New("worktree path does not match session id")
 	}
-	if repoTop != "" && strings.EqualFold(absWt, filepath.Clean(repoTop)) {
+	if repoTop != "" && strings.EqualFold(absWt, canonicalPathForCheck(repoTop)) {
 		return protocol.WorktreeCleanupResponse{}, errors.New("refusing to remove repository root")
 	}
+	unlock := lockWorktreeKeys(repoTop, absWt)
+	defer unlock()
 
 	if _, statErr := os.Stat(absWt); os.IsNotExist(statErr) {
 		if repoTop != "" {
@@ -248,12 +315,18 @@ func RemoveWorktree(ctx context.Context, cfg *config.NodeConfig, req protocol.Wo
 
 	if !req.Force {
 		statusOut, statusErr := gitOutput(ctx, absWt, "status", "--porcelain")
-		if statusErr == nil && strings.TrimSpace(statusOut) != "" {
+		if statusErr != nil {
+			return protocol.WorktreeCleanupResponse{}, fmt.Errorf("check worktree cleanliness: %w", statusErr)
+		}
+		if strings.TrimSpace(statusOut) != "" {
 			return protocol.WorktreeCleanupResponse{
 				Removed: false,
 				Dirty:   true,
 				Message: "worktree has uncommitted changes; pass force=true to discard",
 			}, nil
+		}
+		if repoTop == "" {
+			return protocol.WorktreeCleanupResponse{}, errors.New("cannot safely remove worktree without git repository metadata; pass force=true to remove directory")
 		}
 	}
 
@@ -268,7 +341,7 @@ func RemoveWorktree(ctx context.Context, cfg *config.NodeConfig, req protocol.Wo
 	}
 
 	if _, stillErr := os.Stat(absWt); stillErr == nil {
-		if req.Force || repoTop == "" {
+		if req.Force {
 			if isSubpathOrEqual(absRoot, absWt) && absWt != absRoot && strings.HasSuffix(filepath.Base(absWt), "-"+shortID) {
 				if osErr := os.RemoveAll(absWt); osErr != nil {
 					return protocol.WorktreeCleanupResponse{}, fmt.Errorf("remove worktree dir: %w", osErr)

@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { api } from "../../api/client";
 import type { AuditLogEntry } from "../../api/types";
 import { formatRelativeTime } from "../../utils/format";
+import { downloadBlob } from "../../utils/download";
 import { EmptyState } from "../ui/EmptyState";
 import { UiIcon } from "../ui/UiIcon";
 import { buildAuditExportFilename, formatAuditLogsCSV } from "./auditExport";
@@ -18,9 +19,9 @@ const TARGET_TYPE_OPTIONS = [
   { value: "session", label: "会话 (session)" },
   { value: "node", label: "节点 (node)" },
   { value: "user", label: "用户 (user)" },
-  { value: "workflow", label: "工作流 (workflow)" },
+  { value: "job", label: "工作流 (job)" },
   { value: "provider_account", label: "账号池 (provider_account)" },
-  { value: "mcp", label: "MCP 连接器 (mcp)" },
+  { value: "mcp_connector", label: "MCP 连接器 (mcp_connector)" },
   { value: "settings", label: "系统设置 (settings)" },
 ];
 
@@ -94,14 +95,7 @@ export const AuditLogTab: React.FC<AuditLogTabProps> = ({ isAdmin }) => {
               onClick={() => {
                 const csv = "\uFEFF" + formatAuditLogsCSV(entries);
                 const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement("a");
-                a.href = url;
-                a.download = buildAuditExportFilename();
-                document.body.appendChild(a);
-                a.click();
-                document.body.removeChild(a);
-                URL.revokeObjectURL(url);
+                downloadBlob(blob, buildAuditExportFilename());
               }}
               className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 px-3 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-45"
             >
@@ -140,11 +134,21 @@ export const AuditLogTab: React.FC<AuditLogTabProps> = ({ isAdmin }) => {
             onChange={(e) => resetAndSet(setTargetTypeFilter)(e.target.value)}
             className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 text-xs text-zinc-900 dark:text-zinc-100 focus:border-indigo-500 focus:outline-none"
           >
-            {TARGET_TYPE_OPTIONS.map((opt) => (
-              <option key={opt.value || "all"} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
+            {(() => {
+              const seen = new Set(TARGET_TYPE_OPTIONS.map((opt) => opt.value));
+              const merged = [...TARGET_TYPE_OPTIONS];
+              for (const t of auditQuery.data?.facets?.target_types ?? []) {
+                if (t && !seen.has(t)) {
+                  seen.add(t);
+                  merged.push({ value: t, label: t });
+                }
+              }
+              return merged.map((opt) => (
+                <option key={opt.value || "all"} value={opt.value}>
+                  {opt.label}
+                </option>
+              ));
+            })()}
           </select>
           <input
             type="text"

@@ -213,9 +213,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ user }) => {
               <button
                 type="button"
                 onClick={() => {
-                  void copyToClipboard("agf agy login -N");
-                  setAgyHintCopied(true);
-                  setTimeout(() => setAgyHintCopied(false), 1800);
+                  void copyToClipboard("agf agy login -N").then((ok) => {
+                    if (!ok) return;
+                    setAgyHintCopied(true);
+                    setTimeout(() => setAgyHintCopied(false), 1800);
+                  });
                 }}
                 className="shrink-0 inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-white dark:bg-zinc-900 px-3 py-1.5 text-xs font-medium text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50"
               >

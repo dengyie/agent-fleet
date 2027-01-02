@@ -218,6 +218,14 @@ func (w *rotatingLogWriter) Write(p []byte) (int, error) {
 		backupPath := w.path + ".1"
 		_ = os.Remove(backupPath)
 		if err := os.Rename(w.path, backupPath); err != nil {
+			// Reopen the active log file so a transient rotation failure (e.g. open handle on Windows)
+			// does not permanently brick daemon logging with os.ErrClosed.
+			if reopen, reopenErr := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); reopenErr == nil {
+				w.file = reopen
+				if info, statErr := reopen.Stat(); statErr == nil {
+					w.size = info.Size()
+				}
+			}
 			return 0, fmt.Errorf("rotate daemon log %s: %w", w.path, err)
 		}
 		f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)

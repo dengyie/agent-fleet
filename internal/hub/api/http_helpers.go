@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/dengyie/agent-fleet/internal/hub/store"
+	"github.com/dengyie/agent-fleet/internal/protocol"
 )
 
 const maxJSONBodyBytes = 1 << 20 // 1 MiB
@@ -147,7 +148,7 @@ func (s *Server) recordAudit(ctx context.Context, r *http.Request, actor *store.
 	var detailJSON json.RawMessage
 	if detail != nil {
 		if b, err := json.Marshal(detail); err == nil {
-			detailJSON = b
+			detailJSON = protocol.RedactJSON(b)
 		}
 	}
 	var addr string
@@ -258,23 +259,6 @@ func (s *Server) requestClientIP(r *http.Request) string {
 		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
 			return xri
 		}
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil && host != "" {
-		return host
-	}
-	return r.RemoteAddr
-}
-
-func clientIP(r *http.Request) string {
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		first := strings.TrimSpace(strings.Split(xff, ",")[0])
-		if first != "" {
-			return first
-		}
-	}
-	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-		return xri
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err == nil && host != "" {

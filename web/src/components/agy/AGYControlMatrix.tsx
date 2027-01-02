@@ -379,11 +379,13 @@ export const AGYControlMatrix: React.FC<AGYControlMatrixProps> = ({ nodes }) => 
   };
 
   const handleCopy = (key: string, command: string) => {
-    void copyToClipboard(command);
-    setCopiedKey(key);
-    setTimeout(() => {
-      setCopiedKey((prev) => (prev === key ? null : prev));
-    }, 1600);
+    void copyToClipboard(command).then((ok) => {
+      if (!ok) return;
+      setCopiedKey(key);
+      setTimeout(() => {
+        setCopiedKey((prev) => (prev === key ? null : prev));
+      }, 1600);
+    });
   };
 
   if (sortedNodes.length === 0) {

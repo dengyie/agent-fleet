@@ -9,6 +9,8 @@ import type {
   TurnSubagentItem,
   TurnTestSummary,
 } from "../../api/types";
+import { copyToClipboard } from "../../utils/clipboard";
+import { downloadBlob } from "../../utils/download";
 import { parseUnifiedDiff } from "../../utils/diffParser";
 import { formatRelativeTime } from "../../utils/format";
 import { AgentTaskChecklist } from "../ui/AgentTaskChecklist";
@@ -194,25 +196,18 @@ export const DiffReviewDrawer: React.FC<DiffReviewDrawerProps> = ({
   const handleDownloadPatch = () => {
     if (!normalizedPatch) return;
     const blob = new Blob([normalizedPatch], { type: "text/x-diff;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = buildDiffPatchFilename(sessionId, activeTurn?.turn_index);
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
+    downloadBlob(blob, buildDiffPatchFilename(sessionId, activeTurn?.turn_index));
   };
 
   const handleCopyPatch = async () => {
     if (!normalizedPatch) return;
-    try {
-      await navigator.clipboard.writeText(normalizedPatch);
-      setCopiedPatch(true);
-      window.setTimeout(() => setCopiedPatch(false), 1800);
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : "复制补丁失败");
+    const ok = await copyToClipboard(normalizedPatch);
+    if (!ok) {
+      setActionError("复制补丁失败");
+      return;
     }
+    setCopiedPatch(true);
+    window.setTimeout(() => setCopiedPatch(false), 1800);
   };
 
   const diffStats = useMemo(() => parseDiffStats(activeTurn), [activeTurn]);

@@ -417,7 +417,7 @@ func (s *Server) handleCLIApprove(w http.ResponseWriter, r *http.Request) {
 		UserID:     targetUser.ID,
 		TokenHash:  grant.SecretHash,
 		UserAgent:  "agf-cli",
-		RemoteAddr: clientIP(r),
+		RemoteAddr: s.requestClientIP(r),
 		ExpiresAt:  now.Add(cliSessionTTL),
 		CreatedAt:  now,
 		LastSeenAt: now,
